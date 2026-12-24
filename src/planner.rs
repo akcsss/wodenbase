@@ -7112,6 +7112,14 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
             order_by: &select.order_by,
             group_by: &select.group_by,
             aggregate_state_bytes_per_group,
+            blocking_order_offset: (!select.order_by.is_empty()
+                && select.group_by.is_empty()
+                && select.grouping_sets.is_empty()
+                && select.having.is_none()
+                && aggregate_state_bytes_per_group.is_none()
+                && !select.distinct
+                && !has_window_in_projection(&select.projection))
+            .then(|| limit_usize(select.offset.as_ref()).unwrap_or(0)),
             limit_with_offset,
             row_goal,
             required_columns: if has_wildcard { None } else { Some(required) },
@@ -7183,6 +7191,7 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
                     order_by: &[],
                     group_by: &[],
                     aggregate_state_bytes_per_group: None,
+                    blocking_order_offset: None,
                     limit_with_offset: None,
                     row_goal: None,
                     required_columns: joined_required_columns.get(idx).cloned().flatten(),
@@ -7544,6 +7553,7 @@ fn try_plan_ordered_limit_join(
             order_by: &select.order_by,
             group_by: &[],
             aggregate_state_bytes_per_group: None,
+            blocking_order_offset: None,
             limit_with_offset: Some(driver_goal),
             row_goal: None,
             required_columns: required.get(driver).cloned().flatten(),
@@ -8576,7 +8586,7 @@ fn finish_plan(
     {
         if let Some(pushed) = try_covering_index_aggregate_pushdown(ctx, select, &plan) {
             plan = pushed;
-            plan = apply_parallel_hints(db, plan, select);
+            plan = apply_parallel_hints(db, ctx, plan, select);
             apply_output_column_pruning_pass(&mut plan, select);
             synchronize_and_validate_plan_costs(&mut plan)?;
             return Ok(plan);
@@ -9091,7 +9101,7 @@ fn finish_plan(
             cost,
         };
     }
-    plan = apply_parallel_hints(db, plan, select);
+    plan = apply_parallel_hints(db, ctx, plan, select);
     // Run output-column pruning AFTER the parallel rewrite: the rewrite
     // converts `SeqScan` into `Exchange { ParallelSeqScan }`, and the
     // streaming hash-join probe (the consumer that benefits) only
@@ -9242,6 +9252,24 @@ fn group_by_has_enum_empty_member(plan: &PhysicalPlan, group_by: &[Expr]) -> boo
     })
 }
 
+fn requested_parallel_degree(hints: &[QueryHint]) -> Option<u32> {
+    let mut requested = None;
+    for hint in hints {
+        match hint {
+            QueryHint::NoParallel => return Some(1),
+            QueryHint::Parallel { degree } => {
+                requested = Some(if *degree == 0 {
+                    default_parallel_degree()
+                } else {
+                    (*degree).min(default_parallel_degree())
+                })
+            }
+            _ => {}
+        }
+    }
+    requested
+}
+
 /// Phase 1+2: wire `/*+ PARALLEL(n) */` / `/*+ NO_PARALLEL */` hints
 /// AND CBO auto-parallelism into the physical plan.
 ///
@@ -9250,28 +9278,26 @@ fn group_by_has_enum_empty_member(plan: &PhysicalPlan, group_by: &[Expr]) -> boo
 ///   2. `PARALLEL(n)` hint → wrap reachable scans in `Exchange { Parallel... }`
 ///      unless an ancestor relies on the scan's natural index order.
 ///   3. Otherwise: CBO auto-decides. For each reachable `SeqScan`, compare
-///      the serial cost against the parallel cost (defined as half of the
-///      serial cost). Wrap if the parallel cost is cheaper by at least
+///      the serial cost against the parallel cost. Wrap if the parallel cost is cheaper by at least
 ///      10 % AND the row count exceeds `WB_PARALLEL_THRESHOLD_ROWS`
 ///      AND the table has at least `WB_PARALLEL_MIN_PAGES` heap pages.
 ///
 /// CTE scans and already-parallel nodes are not considered here — Phase 5
 /// (joins) handles its own parallel plan node.
-fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> PhysicalPlan {
-    let mut requested_degree: Option<u32> = None;
-    let mut suppressed = false;
-    for hint in &select.query_hints {
-        match hint {
-            crate::parser::QueryHint::NoParallel => suppressed = true,
-            crate::parser::QueryHint::Parallel { degree } => {
-                requested_degree = Some(*degree);
-            }
-            _ => {}
-        }
-    }
-    if suppressed {
+fn apply_parallel_hints(
+    db: &Database,
+    ctx: &crate::engine::cbo::CboContext,
+    plan: PhysicalPlan,
+    select: &Select,
+) -> PhysicalPlan {
+    if select
+        .query_hints
+        .iter()
+        .any(|hint| matches!(hint, QueryHint::NoParallel))
+    {
         return plan;
     }
+    let requested_degree = requested_parallel_degree(&select.query_hints);
     if parallel_planner_config().disabled {
         if requested_degree.is_some() {
             push_hint_warning("PARALLEL ignored: WB_PARALLEL_DISABLE is set");
@@ -9280,12 +9306,7 @@ fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> P
     }
     let mut plan = plan;
     let output_order_sensitive = !select.order_by.is_empty();
-    if let Some(degree_hint) = requested_degree {
-        let degree = if degree_hint == 0 {
-            default_parallel_degree()
-        } else {
-            degree_hint.min(default_parallel_degree())
-        };
+    if let Some(degree) = requested_degree {
         if degree > 1 {
             parallelize_seq_scans(
                 &mut plan,
@@ -9294,7 +9315,7 @@ fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> P
                 output_order_sensitive,
             );
             parallelize_hash_aggregate(&mut plan, degree, ParallelMode::Forced);
-            parallelize_sort(&mut plan, degree, ParallelMode::Forced);
+            parallelize_sort(ctx, &mut plan, degree, ParallelMode::Forced);
             if !plan_has_parallel_node(&plan) {
                 push_hint_warning("PARALLEL hint did not apply: no eligible scans or aggregates");
             }
@@ -9317,23 +9338,27 @@ fn apply_parallel_hints(db: &Database, plan: PhysicalPlan, select: &Select) -> P
                 output_order_sensitive,
             );
             parallelize_hash_aggregate(&mut plan, degree, ParallelMode::CostBased);
-            parallelize_sort(&mut plan, degree, ParallelMode::CostBased);
+            parallelize_sort(ctx, &mut plan, degree, ParallelMode::CostBased);
         }
     }
     plan
 }
 
-/// Phase 4: replace `Sort { input }` with `ParallelSort { input,
-/// degree }` when the input is already parallel-eligible AND
-/// WB_PARALLEL_SORT_DISABLE is unset.
-fn parallelize_sort(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMode) {
-    if parallel_planner_config().sort_disabled {
-        return;
-    }
-    parallelize_sort_inner(plan, degree, mode);
-}
-
-fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMode) {
+/// Reprice blocking operators after the scan/aggregate rewrite, even if
+/// sorting itself must remain serial. Return whether the cost changed so
+/// the projection and limit above the sort keep their cumulative costs.
+fn parallelize_sort(
+    ctx: &crate::engine::cbo::CboContext,
+    plan: &mut PhysicalPlan,
+    degree: u32,
+    mode: ParallelMode,
+) -> bool {
+    use crate::engine::cbo::operator_cost;
+    let sort_degree = if parallel_planner_config().sort_disabled {
+        1
+    } else {
+        degree
+    };
     match plan {
         PhysicalPlan::Sort {
             input,
@@ -9343,9 +9368,21 @@ fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMo
         } => {
             // CBO mode: only flip when input is already parallel.
             if mode == ParallelMode::CostBased && !plan_contains_parallel(input) {
-                return;
+                return false;
             }
-            let new_cost = parallel_cost_from_serial(*cost, degree);
+            let new_cost = operator_cost::parallel_order(
+                ctx,
+                &plan_cost(input),
+                self::estimated_rows(input),
+                plan_output_width(input),
+                sort_keys_in_plan(input, order_by),
+                None,
+                sort_degree,
+            );
+            if sort_degree <= 1 {
+                *cost = new_cost;
+                return true;
+            }
             let new_rows = *estimated_rows;
             let placeholder = PhysicalPlan::CteScan {
                 name: String::new(),
@@ -9381,9 +9418,21 @@ fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMo
             cost,
         } => {
             if mode == ParallelMode::CostBased && !plan_contains_parallel(input) {
-                return;
+                return false;
             }
-            let new_cost = parallel_cost_from_serial(*cost, degree);
+            let new_cost = operator_cost::parallel_order(
+                ctx,
+                &plan_cost(input),
+                self::estimated_rows(input),
+                plan_output_width(input),
+                sort_keys_in_plan(input, order_by),
+                Some(*k),
+                sort_degree,
+            );
+            if sort_degree <= 1 {
+                *cost = new_cost;
+                return true;
+            }
             let new_rows = *estimated_rows;
             let k_owned = *k;
             let offset_owned = *offset;
@@ -9412,17 +9461,51 @@ fn parallelize_sort_inner(plan: &mut PhysicalPlan, degree: u32, mode: ParallelMo
                 cost: new_cost,
             };
         }
-        // Recurse through wrappers to find a deeper Sort/TopK.
-        PhysicalPlan::Limit { input, .. }
-        | PhysicalPlan::Projection { input, .. }
+        PhysicalPlan::Projection {
+            input,
+            cost,
+            distinct: false,
+            estimated_rows,
+            ..
+        } => {
+            if !parallelize_sort(ctx, input, degree, mode) {
+                return false;
+            }
+            *cost = operator_cost::projection(
+                &plan_cost(input),
+                *estimated_rows,
+                plan_output_width(input),
+            );
+        }
+        PhysicalPlan::Limit {
+            input,
+            cost,
+            limit,
+            offset,
+            estimated_rows,
+            ..
+        } => {
+            if !parallelize_sort(ctx, input, degree, mode) {
+                return false;
+            }
+            *cost = operator_cost::limit(
+                &plan_cost(input),
+                *estimated_rows,
+                (limit.unwrap_or(0) as f64).max(*estimated_rows),
+                offset.unwrap_or(0) as f64,
+            );
+        }
+        PhysicalPlan::Projection { input, .. }
         | PhysicalPlan::WindowAgg { input, .. }
         | PhysicalPlan::StreamingDistinct { input, .. }
         | PhysicalPlan::HashAggregate { input, .. }
         | PhysicalPlan::ParallelHashAggregate { input, .. } => {
-            parallelize_sort_inner(input, degree, mode);
+            parallelize_sort(ctx, input, degree, mode);
+            return false;
         }
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 /// Phase 3: replace `HashAggregate { input }` with
@@ -10198,9 +10281,6 @@ fn parallelize_seq_scans(
                 // `effective_degree_for_pages` cap is the real safety
                 // net.
             }
-            // Keep parallel costing deliberately simple: any parallel
-            // version of a serial operator is estimated as half of the
-            // equivalent non-parallel cost, independent of worker count.
             let degree = cpu_bound_parallel_degree(degree);
             if degree <= 1 {
                 return;
@@ -10317,21 +10397,14 @@ fn parallelize_seq_scans(
             hint_note,
             projected_columns,
         } => {
-            if (*reverse || table.schema.is_partitioned() || order_sensitive) && !index.is_global()
-                || index.is_global() && index.has_multi_valued_parts()
-            {
-                return;
-            }
-            // Generic parameter bounds can make a tiny probe parallel.
-            let bound_has_param = low
-                .as_ref()
-                .map(|b| b.key.contains_param())
-                .unwrap_or(false)
-                || high
-                    .as_ref()
-                    .map(|b| b.key.contains_param())
-                    .unwrap_or(false);
-            if bound_has_param {
+            if !parallel_range_eligible(
+                table,
+                index,
+                low.as_ref(),
+                high.as_ref(),
+                *reverse,
+                order_sensitive,
+            ) {
                 return;
             }
             let degree = cpu_bound_parallel_degree(degree);
@@ -14671,6 +14744,49 @@ fn choose_scan_checked(
             });
         }
     }
+    // Price the same heap alternative for all competing access paths.
+    // TopWindow does not currently admit the parallel scan rewrite. An
+    // offset alone does not imply TopWindow: small pages still use TopK.
+    let blocking_order = hints.blocking_order_offset.is_some_and(|offset| {
+        if offset == 0 {
+            return true;
+        }
+        let Some(k) = hints
+            .limit_with_offset
+            .filter(|k| *k <= topk_max_heap_from_env())
+        else {
+            return false;
+        };
+        let keys = operator_cost::SortKeys::fixed(hints.order_by.len());
+        let topk = operator_cost::top_k_with_keys(
+            &ctx,
+            &seq_cost,
+            seq_output_rows,
+            k as f64,
+            row_width,
+            keys,
+        );
+        let window = operator_cost::top_window_with_keys(
+            &ctx,
+            &seq_cost,
+            seq_output_rows,
+            k.saturating_sub(offset) as f64,
+            offset as f64,
+            row_width,
+            keys,
+        );
+        topk.weighted_total() <= window.weighted_total()
+    });
+    let anticipated_scan = || {
+        anticipated_seq_scan_cost_parts(
+            table,
+            seq_output_rows,
+            selected_seq_access_rows,
+            seq_cost,
+            hints,
+            blocking_order,
+        )
+    };
     // SPATIAL search: a spatial predicate over a SPATIAL-indexed geometry
     // column with a constant query geometry is driven by the R-tree. The
     // residual `filter` is the full WHERE — re-checked per candidate row so
@@ -14702,13 +14818,7 @@ fn choose_scan_checked(
         cost.cpu_units += residual_cpu;
         // Spatial navigation is serial, whereas a winning heap scan can
         // later be parallelized. Compare the paths on that same basis.
-        let seq_candidate_cost = anticipated_seq_scan_cost_parts(
-            table,
-            seq_output_rows,
-            selected_seq_access_rows,
-            seq_cost,
-            hints,
-        );
+        let seq_candidate_cost = anticipated_scan();
         let forced = hints.index_hints.iter().any(|hint| {
             matches!(hint.hint_type, IndexHintType::Force)
                 && hint
@@ -14797,13 +14907,7 @@ fn choose_scan_checked(
                 matches!(hint.hint_type, IndexHintType::Force)
                     && matches!(hint.scope, IndexHintScope::All | IndexHintScope::Join)
             });
-            let scan_cost = anticipated_seq_scan_cost_parts(
-                table,
-                seq_output_rows,
-                selected_seq_access_rows,
-                seq_cost,
-                hints,
-            );
+            let scan_cost = anticipated_scan();
             if !has_query_use_index
                 && !forced_index
                 && (keyset_exceeds_table || total_rows >= 50_000.0)
@@ -14861,13 +14965,7 @@ fn choose_scan_checked(
         let local_cost = index_choice
             .as_ref()
             .map_or(f64::INFINITY, |(_, cost)| *cost);
-        let scan_cost = anticipated_seq_scan_cost_parts(
-            table,
-            seq_output_rows,
-            selected_seq_access_rows,
-            seq_cost,
-            hints,
-        );
+        let scan_cost = anticipated_scan();
         if choice.is_forced(hints)
             || (choice.cost.weighted_total() <= local_cost
                 && choice.cost.weighted_total() <= scan_cost.weighted_total())
@@ -14894,14 +14992,7 @@ fn choose_scan_checked(
                 if children.iter().all(IndexMergeNode::is_row_id_ordered)
                     || single_access_rows * table_pages > total_rows)
             && merge.rows * 4.0 < single_access_rows;
-        let scan_cost = anticipated_seq_scan_cost_parts(
-            table,
-            seq_output_rows,
-            selected_seq_access_rows,
-            seq_cost,
-            hints,
-        )
-        .weighted_total();
+        let scan_cost = anticipated_scan().weighted_total();
         if forced_index_merge
             || ((merge.cost < single_cost || intersection_reduces_heap) && merge.cost < scan_cost)
         {
@@ -14958,13 +15049,7 @@ fn choose_scan_checked(
             &possible_keys,
         ) {
             let ordered_limit = hints.limit_with_offset.unwrap_or(usize::MAX);
-            let scan_cost = anticipated_seq_scan_cost_parts(
-                table,
-                seq_output_rows,
-                selected_seq_access_rows,
-                seq_cost,
-                hints,
-            );
+            let scan_cost = anticipated_scan();
             let unordered_cost = anticipated_ordered_limit_cost(
                 &ctx,
                 scan_cost,
@@ -15136,26 +15221,21 @@ fn choose_scan_checked(
             let cost_output_rows = scan_row_goal
                 .map(|goal| estimated_rows.min(goal as f64))
                 .unwrap_or(estimated_rows);
-            let effective_table_pages = if will_cover {
-                0.0
-            } else {
-                table_pages_for_index_nlj_lookup(
-                    choice.index.unique && exact,
-                    table_pages,
-                    keys.len() as f64,
-                )
-            };
-            let mut cost = operator_cost::index_lookup(
+            let mut cost = multi_lookup_cost(
                 &ctx,
-                height,
+                &table.schema,
+                &choice.index,
+                keys.len(),
+                exact,
+                will_cover,
                 cost_access_rows,
-                effective_table_pages,
+                total_rows,
+                table_pages,
                 row_width,
             );
             let qual_cpu = qual_cpu * cost_access_rows;
-            let probe_cpu = extra_multi_lookup_cpu(height, keys.len());
-            cost.total += qual_cpu + probe_cpu;
-            cost.cpu_units += qual_cpu + probe_cpu;
+            cost.total += qual_cpu;
+            cost.cpu_units += qual_cpu;
             PhysicalPlan::IndexMultiLookup {
                 table: table.clone(),
                 index: choice.index,
@@ -15239,13 +15319,7 @@ fn choose_scan_checked(
                     },
                 );
                 let residual_qual_cpu = qual_cpu * cost_access_rows;
-                let seq_candidate_cost = anticipated_seq_scan_cost_parts(
-                    table,
-                    seq_output_rows,
-                    selected_seq_access_rows,
-                    seq_cost,
-                    hints,
-                );
+                let seq_candidate_cost = anticipated_scan();
                 crate::engine::cbo::trace::event(
                     "scan_candidates",
                     serde_json::json!({
@@ -15398,38 +15472,102 @@ fn choose_scan_checked(
         //     the index choice.
         let ordered_cost_comparable = !order_preserving_with_limit || ordered_limit.is_some();
         if !index.primary && ordered_cost_comparable && total_rows > 0.0 && matched > 1000.0 {
-            let scan_cost = anticipated_seq_scan_cost_parts(
-                table,
-                seq_output_rows,
-                selected_seq_access_rows,
-                seq_cost,
-                hints,
+            let scan_cost = anticipated_scan();
+            // A heap scan under Sort/TopK may run in parallel. Give an
+            // unordered, splittable range the same opportunity. An ordered
+            // index can instead avoid sorting and sometimes stop early.
+            let mut index_candidate = *index_cost;
+            let degree = cpu_bound_parallel_degree(
+                requested_parallel_degree(hints.query_hints)
+                    .unwrap_or_else(default_parallel_degree),
             );
-            let complete_seq_cost = ordered_limit
-                .map(|limit| {
-                    anticipated_ordered_limit_cost(
-                        &ctx,
-                        scan_cost,
-                        seq_output_rows,
-                        row_width,
-                        limit,
-                        hints.order_by.len(),
-                    )
-                })
-                .unwrap_or(scan_cost)
-                .weighted_total();
+            if blocking_order && !order_preserving && degree > 1 {
+                if let PhysicalPlan::IndexRangeScan {
+                    low,
+                    high,
+                    reverse,
+                    estimated_rows,
+                    ..
+                } = &index_plan
+                {
+                    if parallel_range_eligible(
+                        table,
+                        index,
+                        low.as_ref(),
+                        high.as_ref(),
+                        *reverse,
+                        false,
+                    ) && cbo_wants_parallel_for_index_range_scan(
+                        *estimated_rows,
+                        matched,
+                        *index_cost,
+                        degree,
+                    ) {
+                        index_candidate = parallel_cost_from_serial(*index_cost, degree);
+                    }
+                }
+            }
+            let with_order = |input: crate::engine::cbo::Cost, rows: f64, parallel: bool| {
+                let workers = if parallel && !parallel_planner_config().sort_disabled {
+                    degree
+                } else {
+                    1
+                };
+                operator_cost::parallel_order(
+                    &ctx,
+                    &input,
+                    rows,
+                    row_width,
+                    operator_cost::SortKeys::fixed(hints.order_by.len()),
+                    hints
+                        .limit_with_offset
+                        .filter(|k| *k <= topk_max_heap_from_env()),
+                    workers,
+                )
+            };
+            let seq_parallel = scan_cost.total < seq_cost.total;
+            let complete_seq_cost = if blocking_order || ordered_limit.is_some() {
+                with_order(scan_cost, seq_output_rows, seq_parallel)
+            } else {
+                scan_cost
+            }
+            .weighted_total();
+            let complete_index_cost = if blocking_order && !order_preserving {
+                with_order(
+                    index_candidate,
+                    estimated_rows(&index_plan),
+                    index_candidate.total < index_cost.total,
+                )
+            } else {
+                index_candidate
+            }
+            .weighted_total();
             if let Some(row_goal) = ordered_limit {
                 crate::engine::cbo::trace::event(
                     "ordered_limit_scan_candidates",
                     serde_json::json!({
                         "table": table.schema.name,
                         "limit_with_offset": row_goal,
-                        "ordered_index_cost": index_cost.weighted_total(),
+                        "ordered_index_cost": complete_index_cost,
                         "unordered_scan_with_order_cost": complete_seq_cost,
                     }),
                 );
+            } else if matches!(index_plan, PhysicalPlan::IndexMultiLookup { .. }) {
+                crate::engine::cbo::trace::event(
+                    "multi_lookup_candidates",
+                    serde_json::json!({
+                        "table": table.schema.name,
+                        "index": index.name,
+                        "candidate_rows": matched,
+                        "serial_scan_cost": seq_cost.total,
+                        "scan_cost": scan_cost.total,
+                        "index_cost": index_cost.total,
+                        "complete_scan_cost": complete_seq_cost,
+                        "complete_index_cost": complete_index_cost,
+                    }),
+                );
             }
-            if complete_seq_cost <= index_cost.weighted_total() {
+            if complete_seq_cost <= complete_index_cost {
                 let (seq_filter, seq_possible_keys) = seq_fallback_inputs
                     .expect("dense heap access retains sequential fallback inputs");
                 return Ok(set_scan_query_hint_note(
@@ -15545,22 +15683,40 @@ fn range_scan_mrr_chunk_rows() -> Option<f64> {
     Some(crate::engine::cbo::PLANNING_MRR_WINDOW_ROWS)
 }
 
+fn parallel_range_eligible(
+    table: &PlanTable,
+    index: &IndexSchema,
+    low: Option<&IndexBound>,
+    high: Option<&IndexBound>,
+    reverse: bool,
+    order_sensitive: bool,
+) -> bool {
+    let eligible = if index.is_global() {
+        !index.has_multi_valued_parts()
+    } else {
+        !reverse && !table.schema.is_partitioned() && !order_sensitive
+    };
+    eligible
+        && ![low, high]
+            .into_iter()
+            .flatten()
+            .any(|b| b.key.contains_param())
+}
+
 fn anticipated_seq_scan_cost_parts(
     table: &PlanTable,
     estimated_rows: f64,
     access_rows: f64,
     serial: crate::engine::cbo::Cost,
     hints: &ScanHints<'_>,
+    blocking_order: bool,
 ) -> crate::engine::cbo::Cost {
-    let parallel_disabled = hints
-        .query_hints
-        .iter()
-        .any(|hint| matches!(hint, crate::parser::QueryHint::NoParallel))
-        || parallel_planner_config().disabled;
-    if parallel_disabled || hints.row_goal.is_some() || !hints.order_by.is_empty() {
+    if hints.row_goal.is_some() || (!hints.order_by.is_empty() && !blocking_order) {
         return serial;
     }
-    let degree = cpu_bound_parallel_degree(default_parallel_degree());
+    let degree = cpu_bound_parallel_degree(
+        requested_parallel_degree(hints.query_hints).unwrap_or_else(default_parallel_degree),
+    );
     if degree > 1
         && cbo_wants_parallel_for_seqscan(
             estimated_rows,
@@ -17520,6 +17676,9 @@ struct ScanHints<'a> {
     /// Scan enumeration uses it to compare the complete HashAgg alternative
     /// with an order-preserving streaming aggregate.
     aggregate_state_bytes_per_group: Option<f64>,
+    /// Offset for simple ORDER BY shapes where a heap scan can feed a
+    /// blocking Sort/TopK. A deep page may instead require TopWindow.
+    blocking_order_offset: Option<usize>,
     /// LIMIT + OFFSET for a non-blocking single-table ORDER BY shape. An index
     /// that provides the requested order can stop after this goal; an
     /// unordered scan must include TopK/Sort before its cost is comparable.
@@ -17596,6 +17755,7 @@ impl<'a> ScanHints<'a> {
             order_by: &[],
             group_by: &[],
             aggregate_state_bytes_per_group: None,
+            blocking_order_offset: None,
             limit_with_offset: None,
             row_goal: None,
             required_columns: None,
@@ -19213,6 +19373,61 @@ fn extra_multi_lookup_cpu(height: f64, keys: usize) -> f64 {
     keys.saturating_sub(1) as f64 * height * crate::engine::cbo::cbo_consts().cpu_index_tuple_cost()
 }
 
+/// A short IN list can produce many RIDs per key. The vector reader
+/// gathers them in key order and groups heap fetches within each batch,
+/// so a page can be probed again in the next batch even on a warm cache.
+#[allow(clippy::too_many_arguments)]
+fn multi_lookup_cost(
+    ctx: &crate::engine::cbo::CboContext,
+    table: &TableSchema,
+    index: &IndexSchema,
+    probes: usize,
+    exact: bool,
+    covering: bool,
+    rows: f64,
+    total_rows: f64,
+    table_pages: f64,
+    row_width: f64,
+) -> crate::engine::cbo::Cost {
+    use crate::engine::cbo::operator_cost;
+    let height = index_cost_height(table, index, total_rows);
+    let unique = index.unique && exact;
+    let mut cost = if covering || unique || rows <= probes as f64 {
+        let pages = if covering {
+            0.0
+        } else {
+            table_pages_for_index_nlj_lookup(unique, table_pages, probes as f64)
+        };
+        operator_cost::index_lookup(ctx, height, rows, pages, row_width)
+    } else {
+        // Use the stable vector batch size, never a live work-area grant.
+        let window = crate::engine::executor::vec::DEFAULT_BATCH_ROWS as f64;
+        let estimate = operator_cost::estimate_index_range_scan(
+            ctx,
+            operator_cost::IndexRangeScanInput {
+                index_height: height,
+                leaf_pages: index_cost_leaf_pages(table, index, rows, total_rows),
+                matched_rows: rows,
+                table_rows: total_rows,
+                table_pages,
+                output_width: row_width,
+                correlation: index_cost_correlation(table, index),
+                mrr_chunk_rows: Some(window),
+            },
+        );
+        // Nonunique probes also deduplicate RIDs before heap access.
+        let dedup = rows * ctx.model.cpu_operator_cost;
+        let mut cost = estimate.cost;
+        cost.total += dedup;
+        cost.cpu_units += dedup;
+        cost
+    };
+    let routing = extra_multi_lookup_cpu(height, probes);
+    cost.total += routing;
+    cost.cpu_units += routing;
+    cost
+}
+
 fn effective_index_access_cost(
     ctx: &crate::engine::cbo::CboContext,
     table: &TableSchema,
@@ -19245,21 +19460,21 @@ fn effective_index_access_cost(
             cost
         }
         IndexAccessKind::MultiLookup { keys, exact } => {
-            let effective_table_pages = if will_cover {
-                0.0
-            } else {
-                table_pages_for_index_nlj_lookup(
-                    access.index.unique && *exact,
-                    table_pages,
-                    keys.len() as f64,
-                )
-            };
-            let mut cost =
-                operator_cost::index_lookup(ctx, height, rows, effective_table_pages, row_width);
+            let mut cost = multi_lookup_cost(
+                ctx,
+                table,
+                &access.index,
+                keys.len(),
+                *exact,
+                will_cover,
+                rows,
+                total_rows,
+                table_pages,
+                row_width,
+            );
             let qual_cpu = qual_cost_per_row(expr) * rows;
-            let probe_cpu = extra_multi_lookup_cpu(height, keys.len());
-            cost.total += qual_cpu + probe_cpu;
-            cost.cpu_units += qual_cpu + probe_cpu;
+            cost.total += qual_cpu;
+            cost.cpu_units += qual_cpu;
             cost
         }
         IndexAccessKind::Range { .. } if will_cover => {
