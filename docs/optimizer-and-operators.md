@@ -87,6 +87,12 @@ cost is higher.
 | `VectorIndexScan` | HNSW/IVF vector KNN | After candidates are generated, re-ranks using MVCC-visible heap vectors; the approximate index affects recall but never relaxes visibility |
 | `VectorBruteScan` | Exact brute-force KNN | Scans all visible vectors with a bounded Top-K; materializes only the winners |
 
+A short `IN` list can still match many rows per key. For noncovering
+`IndexMultiLookup` with estimated fanout, the optimizer prices index leaf
+visits, row ID deduplication and heap probes within each read batch. A
+page visited by two batches counts twice toward lookup work, even if it
+stays in memory. Covering and exact unique lookups keep point-probe costs.
+
 On selective scans with wide output, the executor can evaluate leading
 simple conditions in an AND expression before decoding the remaining
 columns. Only a definite false result rejects a row at this stage. The
@@ -414,7 +420,11 @@ usually collected by an `Exchange`:
 | `Exchange` | Unordered concatenation, reuse of an exact global sort order, or an explicit sort and merge with spill support |
 
 Automatic parallelism considers input size, page count, and the expected
-benefit after worker setup costs.
+benefit after worker setup costs. For a simple single-table query where a
+blocking `Sort` or `TopK` will establish the requested order, the optimizer
+can compare a parallel heap scan with index access before choosing a path.
+The sort cost includes the selected input once, worker-local ordering and
+the final merge. An index that supplies the order can still stop early.
 `PARALLEL(n)` can request a degree and `NO_PARALLEL` forbids the rewrite;
 order-sensitive ancestors such as natural index order, streaming aggregation,
 and ordered LIMIT block parallel scans that would destroy the order. At

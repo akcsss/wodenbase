@@ -7305,3 +7305,84 @@ fn dict_kernel_frequency_comparisons_match_executor_domains() {
         });
     }
 }
+
+#[test]
+fn blocking_order_compares_parallel_heap_and_prices_the_rewritten_input() {
+    crate::util::env::with_vars(
+        &[
+            ("WB_PARALLEL_DEGREE", Some("4")),
+            ("WB_PARALLEL_DISABLE", Some("0")),
+            ("WB_PARALLEL_SORT_DISABLE", Some("0")),
+            ("WB_PARALLEL_USE_ALL_CORES", Some("1")),
+        ],
+        || {
+            let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+            let engine = open_test_engine(dir.path());
+            engine.execute("CREATE TABLE ranked(id BIGINT PRIMARY KEY, k INT, v VARCHAR(1000), KEY by_k(k))").unwrap();
+            engine
+                .execute("INSERT INTO ranked VALUES(1,1,'a'),(2,2,'b'),(3,3,'c')")
+                .unwrap();
+            engine.execute("ANALYZE TABLE ranked").unwrap();
+            let db = engine.db_for_tests();
+            let mut schema = db.table("ranked").unwrap();
+            let stats = &mut Arc::make_mut(&mut schema).stats;
+            stats.row_count = 800_000;
+            stats.heap_page_count = 10_000;
+            let column = stats.columns.get_mut("k").unwrap();
+            column.distinct_count = 8;
+            column.top_values.clear();
+            column.histogram.clear();
+            column.frequency = Default::default();
+            stats
+                .indexes
+                .get_mut("by_k")
+                .unwrap()
+                .prefix_distinct_counts = vec![8];
+            let table = PlanTable::new(schema.id, schema, None);
+            let ctx = crate::engine::cbo::CboContext::from_db(db);
+            let plan = |hint: &str, index: &str, order: &str, offset: usize| {
+                let Statement::Select(select) = parse_statement(&format!(
+                    "SELECT {hint} * FROM ranked {index} WHERE k IN (1,2) ORDER BY {order} LIMIT 5 OFFSET {offset}"
+                ))
+                .unwrap() else {
+                    unreachable!()
+                };
+                let hints = ScanHints {
+                    order_by: &select.order_by,
+                    limit_with_offset: Some(5 + offset),
+                    blocking_order_offset: Some(offset),
+                    index_hints: &select.from[0].index_hints,
+                    query_hints: &select.query_hints,
+                    ..ScanHints::none()
+                };
+                let scan = choose_scan(db, &table, select.selection.clone(), &hints).unwrap();
+                finish_plan(db, &ctx, &select, scan).unwrap()
+            };
+            let serial = plan("/*+ NO_PARALLEL */", "IGNORE INDEX(by_k)", "v,id", 0);
+            let parallel = plan("", "IGNORE INDEX(by_k)", "v,id", 0);
+            let mut checked = false;
+            parallel.walk(|node| {
+                if let PhysicalPlan::ParallelTopK { cost, input, .. } = node {
+                    checked = true;
+                    assert!(cost.startup >= plan_cost_total(input));
+                    assert!(cost.total < plan_cost_total(&serial), "{cost:?}");
+                    assert!(plan_cost_total(&parallel) >= cost.total);
+                }
+            });
+            assert!(checked && plan_cost_total(&parallel) < plan_cost_total(&serial));
+            let automatic = plan("", "", "v,id", 0);
+            assert!(plan_contains_parallel(&automatic), "{automatic:?}");
+            let shallow = plan("", "", "v,id", 2);
+            assert!(plan_contains_parallel(&shallow), "{shallow:?}");
+            let forced = plan("", "FORCE INDEX(by_k)", "v,id", 0);
+            assert!(
+                plan_cost(&forced).io_seq_pages > 0.0,
+                "missing index leaf work"
+            );
+            assert!(!plan_contains_parallel(&forced));
+            let ordered = plan("", "", "id", 0);
+            assert!(!plan_contains_parallel(&ordered), "{ordered:?}");
+            assert!(plan_cost_total(&ordered) < plan_cost_total(&automatic));
+        },
+    );
+}
