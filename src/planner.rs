@@ -39,6 +39,7 @@ pub(crate) use estimate::{
 #[cfg(test)]
 mod expr_visit_tests;
 pub(crate) mod index_bounds;
+use crate::engine::executor::select::plan::PhysicalExprTypes;
 use crate::parser::boolean::flip_cmp as mirror_cmp_op;
 use crate::parser::boolean::flip_cmp;
 use crate::parser::boolean::{
@@ -17251,6 +17252,7 @@ fn compact_key_only_group_state_bytes(
     if !aggregates.is_empty() || group_by.is_empty() || group_by.len() > 8 {
         return None;
     }
+    let types = PhysicalExprTypes::new(plan);
     for expr in group_by {
         let expr = match expr {
             Expr::GroupKeyRef { expr, .. } => expr,
@@ -17258,7 +17260,7 @@ fn compact_key_only_group_state_bytes(
         };
         if expr_column_name(expr).is_none()
             || !matches!(
-                crate::engine::executor::select::plan::physical_expr_type(plan, expr).kind,
+                types.infer(expr).kind,
                 ExprTypeKind::Integer {
                     unsigned: false,
                     ..
@@ -21449,13 +21451,18 @@ impl<'a> PlanColumnEquivalences<'a> {
 
 fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKey, usize> {
     fn add_edge(
-        plan: &PhysicalPlan,
+        types: &PhysicalExprTypes<'_>,
         graph: &mut HashMap<EqColumnKey, Vec<EqColumnKey>>,
         left: &Expr,
         right: &Expr,
     ) {
-        let left_type = crate::engine::executor::select::plan::physical_expr_type(plan, left);
-        let right_type = crate::engine::executor::select::plan::physical_expr_type(plan, right);
+        let (Some(left_key), Some(right_key)) =
+            (equivalence_column_key(left), equivalence_column_key(right))
+        else {
+            return;
+        };
+        let left_type = types.infer(left);
+        let right_type = types.infer(right);
         if left_type.kind != right_type.kind
             || left_type.collation_id != right_type.collation_id
             || matches!(
@@ -21466,17 +21473,15 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
         {
             return;
         }
-        let (Some(left), Some(right)) =
-            (equivalence_column_key(left), equivalence_column_key(right))
-        else {
-            return;
-        };
-        graph.entry(left.clone()).or_default().push(right.clone());
-        graph.entry(right).or_default().push(left);
+        graph
+            .entry(left_key.clone())
+            .or_default()
+            .push(right_key.clone());
+        graph.entry(right_key).or_default().push(left_key);
     }
 
     fn add_expr_edges(
-        plan: &PhysicalPlan,
+        types: &PhysicalExprTypes<'_>,
         graph: &mut HashMap<EqColumnKey, Vec<EqColumnKey>>,
         expr: &Expr,
     ) {
@@ -21489,12 +21494,13 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
                 right,
             } = conjunct
             {
-                add_edge(plan, graph, left, right);
+                add_edge(types, graph, left, right);
             }
         }
     }
 
     fn collect(plan: &PhysicalPlan, graph: &mut HashMap<EqColumnKey, Vec<EqColumnKey>>) {
+        let types = PhysicalExprTypes::new(plan);
         match plan {
             PhysicalPlan::HashJoin {
                 join_type: JoinType::Inner,
@@ -21504,10 +21510,10 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
                 ..
             } => {
                 for (left, right) in left_keys.iter().zip(right_keys.iter()) {
-                    add_edge(plan, graph, left, right);
+                    add_edge(&types, graph, left, right);
                 }
                 if let Some(residual) = residual {
-                    add_expr_edges(plan, graph, residual);
+                    add_expr_edges(&types, graph, residual);
                 }
             }
             PhysicalPlan::NestedLoopJoin {
@@ -21519,9 +21525,9 @@ fn plan_column_equivalence_components(plan: &PhysicalPlan) -> HashMap<EqColumnKe
                 join_type: JoinType::Inner,
                 condition: Some(condition),
                 ..
-            } => add_expr_edges(plan, graph, condition),
+            } => add_expr_edges(&types, graph, condition),
             PhysicalPlan::Filter { predicate, .. } | PhysicalPlan::Apply { predicate, .. } => {
-                add_expr_edges(plan, graph, predicate)
+                add_expr_edges(&types, graph, predicate)
             }
             _ => {}
         }
@@ -23073,6 +23079,7 @@ fn apply_inlj_right_only_residual_selectivity(
             })
         })
     };
+    let types = PhysicalExprTypes::new(left_plan);
     let residuals = expr_conjuncts(&combined)
         .into_iter()
         .filter(|conjunct| {
@@ -23082,7 +23089,7 @@ fn apply_inlj_right_only_residual_selectivity(
                     right_table,
                     right_index,
                     pos,
-                    left_plan,
+                    &types,
                 ) else {
                     return false;
                 };
@@ -23097,7 +23104,7 @@ fn apply_inlj_right_only_residual_selectivity(
                             right_table,
                             right_index,
                             pos,
-                            left_plan,
+                            &types,
                         )
                     })
                     .all(|binding| {
@@ -23275,9 +23282,11 @@ fn index_nlj_dependent_range_fraction(
         }
         None => None,
     };
+    let types = PhysicalExprTypes::new(left);
+    let conjuncts = expr_conjuncts(condition);
     for pos in 0..eq_prefix_len {
-        let value = expr_conjuncts(condition).into_iter().find_map(|expr| {
-            equality_between_index_part_and_left_plan(expr, table, index, pos, left)
+        let value = conjuncts.iter().find_map(|expr| {
+            equality_between_index_part_and_left_plan(expr, table, index, pos, &types)
         });
         if value
             .as_ref()
@@ -23288,7 +23297,7 @@ fn index_nlj_dependent_range_fraction(
             return 1.0;
         }
     }
-    let has_dependent_range = expr_conjuncts(condition).into_iter().any(|expr| {
+    let has_dependent_range = conjuncts.iter().any(|expr| {
         let bound = match index.key_part(eq_prefix_len) {
             Some(crate::storage::IndexKeyPart::Column(column)) => {
                 range_on_table_column_with_left_expr(expr, table, column, left)
@@ -23494,6 +23503,7 @@ fn dependent_range_join_index(
     // Candidate selection must see the same equalities: an inner constant can
     // bind a composite prefix before the outer-driven suffix. Keep the scan
     // predicate intact as the execution-time correctness recheck.
+    let types = PhysicalExprTypes::new(left);
     let scan_filter = extract_scan_filter(right);
     let mut conjuncts = expr_conjuncts(condition);
     if let Some(filter) = &scan_filter {
@@ -23536,7 +23546,7 @@ fn dependent_range_join_index(
             let eq_prefix_len = (0..index.columns.len())
                 .take_while(|pos| {
                     conjuncts.iter().any(|expr| {
-                        equality_between_index_part_and_left_plan(expr, table, index, *pos, left)
+                        equality_between_index_part_and_left_plan(expr, table, index, *pos, &types)
                             .is_some()
                     })
                 })
@@ -23671,8 +23681,9 @@ fn equality_between_index_part_and_left_plan(
     table: &PlanTable,
     index: &IndexSchema,
     pos: usize,
-    left: &PhysicalPlan,
+    types: &PhysicalExprTypes<'_>,
 ) -> Option<Expr> {
+    let left = types.plan;
     let Expr::Binary {
         left: a,
         op: BinaryOp::Eq,
@@ -23722,7 +23733,7 @@ fn equality_between_index_part_and_left_plan(
         return None;
     };
     use crate::engine::expr_type::ExprTypeKind;
-    let outer_descriptor = crate::engine::executor::select::plan::physical_expr_type(left, outer);
+    let outer_descriptor = types.infer(outer);
     let outer_type = outer_descriptor.kind;
     if matches!(outer_type, ExprTypeKind::String { .. }) {
         if let Some(crate::storage::IndexKeyPart::Column(name)) = index.key_part(pos) {
@@ -25381,12 +25392,13 @@ pub(crate) fn extract_join_keys_for_plans(
     if left_keys.is_empty() {
         return None;
     }
+    let left_types = PhysicalExprTypes::new(left);
+    let right_types = PhysicalExprTypes::new(right);
     for ((left_key, right_key), is_null_safe) in
         left_keys.iter_mut().zip(&mut right_keys).zip(&null_safe)
     {
-        let left_type = crate::engine::executor::select::plan::physical_expr_type(left, left_key);
-        let right_type =
-            crate::engine::executor::select::plan::physical_expr_type(right, right_key);
+        let left_type = left_types.infer(left_key);
+        let right_type = right_types.infer(right_key);
         if crate::engine::expr_type::equality_key_needs_recheck(left_type.kind, right_type.kind) {
             residuals.push(Expr::Binary {
                 left: Box::new(left_key.clone()),
@@ -27065,6 +27077,36 @@ fn collect_correlated_group_columns_checked(
 /// only miss a violation MySQL would catch (e.g. across two tables sharing a
 /// column name); it never rejects a query MySQL accepts.
 pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result<(), QueryError> {
+    check_grouping_scope(db, select).map(drop)
+}
+
+/// Check grouping first to retain error precedence. Resolving a derived
+/// source also binds and validates its nested tables, so use that same
+/// scope for the remaining column checks on this unmodified query block.
+pub(crate) fn validate_select_for_execution(
+    db: &Database,
+    select: &Select,
+    check_columns: bool,
+) -> Result<(), QueryError> {
+    let scope = if crate::engine::expr::session_only_full_group_by() {
+        check_grouping_scope(db, select)?
+    } else {
+        None
+    };
+    if !check_columns {
+        return Ok(());
+    }
+    match scope {
+        Some(scope) => validate_select_in_column_scope(db, select, &scope),
+        None => validate_select_column_references(db, select),
+    }
+}
+
+// The root scope owns its tables and has no borrowed outer scope.
+fn check_grouping_scope(
+    db: &Database,
+    select: &Select,
+) -> Result<Option<ColumnScope<'static>>, QueryError> {
     use std::collections::HashSet;
     let has_agg = select_has_aggregate(db, select)
         || select.having.as_ref().is_some_and(expr_has_aggregate)
@@ -27074,7 +27116,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
             .any(|ob| expr_has_aggregate(&ob.expr));
     let grouped = !select.group_by.is_empty() || !select.grouping_sets.is_empty() || has_agg;
     if !grouped {
-        return Ok(());
+        return Ok(None);
     }
     // Candidate (hidden) columns: non-aggregated bare column refs not already
     // equal to a GROUP BY expression. Reuses the exact collector the
@@ -27167,7 +27209,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
         )?;
     }
     if hidden.is_empty() {
-        return Ok(());
+        return Ok(Some(outer_scope));
     }
     // Functional dependencies belong to relation instances, including aliases.
     let column_key = |expr: &Expr| -> Option<String> {
@@ -27366,7 +27408,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
             }
         }
     }
-    Ok(())
+    Ok(Some(outer_scope))
 }
 
 fn collect_hidden_group_columns(

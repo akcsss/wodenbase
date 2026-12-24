@@ -5160,8 +5160,8 @@ struct NativeInljPlanRowStream<'a> {
     txn: TxnView,
     left_plan: &'a PhysicalPlan,
     left: Box<dyn super::plan::PlanStream + 'a>,
-    right_table: crate::planner::PlanTable,
-    right_index: crate::storage::IndexSchema,
+    right_table: &'a crate::planner::PlanTable,
+    right_index: &'a crate::storage::IndexSchema,
     join_type: crate::parser::JoinType,
     lookup_plan: super::plan::IndexLookupPlan,
     right_covering: bool,
@@ -5172,6 +5172,7 @@ struct NativeInljPlanRowStream<'a> {
     current_charge: Option<InljChunkCharge>,
     unique_bounded_output: bool,
     left_finished: bool,
+    first_chunk: Option<usize>,
     chunk_rows: usize,
 }
 
@@ -5342,7 +5343,7 @@ fn fused_inlj_stream_chunk_rows() -> usize {
 
 impl super::plan::PlanStream for NativeInljPlanRowStream<'_> {
     fn install_runtime_filter(&mut self, filter: crate::planner::RuntimeFilter) -> bool {
-        if super::plan::runtime_filter_schema_indices(&filter, &self.right_table).is_some() {
+        if super::plan::runtime_filter_schema_indices(&filter, self.right_table).is_some() {
             self.right_runtime_filters.push(filter);
             true
         } else {
@@ -5367,11 +5368,17 @@ impl super::plan::PlanStream for NativeInljPlanRowStream<'_> {
             } else {
                 super::plan::inlj_fanout_chunk_rows(
                     self.chunk_rows,
-                    &self.right_table,
-                    &self.right_index,
+                    self.right_table,
+                    self.right_index,
                     &self.lookup_plan,
                 )
             };
+            // Do not reserve a large MRR workspace at every level of a
+            // selective join chain. An underestimate affects one pull only.
+            let chunk_rows = self
+                .first_chunk
+                .take()
+                .map_or(chunk_rows, |n| chunk_rows.min(n));
             let (left_rows, chunk_charge) = if self.unique_bounded_output {
                 {
                     let (rows, charge) = pull_fused_inlj_left_chunk(
@@ -5401,8 +5408,8 @@ impl super::plan::PlanStream for NativeInljPlanRowStream<'_> {
                 self.txn,
                 self.left_plan,
                 &left_rows,
-                &self.right_table,
-                &self.right_index,
+                self.right_table,
+                self.right_index,
                 self.join_type,
                 &self.lookup_plan,
                 self.right_covering,
@@ -5703,10 +5710,8 @@ fn try_build_native_inlj_row_stream<'a>(
     db: &'a Arc<Database>,
     txn: TxnView,
     plan: &'a PhysicalPlan,
+    mut lookup_plan: super::plan::IndexLookupPlan,
 ) -> Result<Option<Box<dyn super::plan::PlanStream + 'a>>, QueryError> {
-    if !super::plan::inlj_chunk_stream_applicable(plan) {
-        return Ok(None);
-    }
     if super::plan::inlj_consecutive_semi_anti_fusion_applicable(plan) {
         let deepest_left = super::plan::inlj_consecutive_semi_anti_left(plan)
             .expect("fused SEMI/ANTI left input preflighted");
@@ -5717,17 +5722,7 @@ fn try_build_native_inlj_row_stream<'a>(
         else {
             return Ok(None);
         };
-        let PhysicalPlan::IndexNestedLoopJoin {
-            right_table,
-            right_index,
-            condition: Some(condition),
-            ..
-        } = plan
-        else {
-            unreachable!("fused INLJ preflighted");
-        };
-        let lookup = super::plan::compile_index_lookup_plan(condition, right_table, right_index)?;
-        request_inlj_key_locality(&lookup, stream.as_mut(), &template);
+        request_inlj_key_locality(&lookup_plan, stream.as_mut(), &template);
         return Ok(Some(Box::new(FusedInljPlanRowStream {
             db,
             txn,
@@ -5751,7 +5746,6 @@ fn try_build_native_inlj_row_stream<'a>(
         right_table,
         right_index,
         join_type,
-        condition,
         right_covering,
         right_projected_columns,
         right_runtime_filters,
@@ -5760,15 +5754,12 @@ fn try_build_native_inlj_row_stream<'a>(
     else {
         unreachable!("INLJ shape checked above")
     };
-    let mut lookup_plan = super::plan::compile_index_lookup_plan(
-        condition
-            .as_ref()
-            .expect("chunk-stream-applicable INLJ has a condition"),
-        right_table,
-        right_index,
-    )?;
     super::plan::prepare_index_lookup_residual(db, txn, left, right_table, &mut lookup_plan)?;
-    let left_stream = if let Some(stream) = try_build_native_inlj_row_stream(db, txn, left)? {
+    let native_left = match super::plan::streaming_index_lookup(left) {
+        Some(lookup) => try_build_native_inlj_row_stream(db, txn, left, lookup)?,
+        None => None,
+    };
+    let left_stream = if let Some(stream) = native_left {
         stream
     } else {
         let Some(VecBatchInput {
@@ -5802,8 +5793,8 @@ fn try_build_native_inlj_row_stream<'a>(
         txn,
         left_plan: left,
         left: left_stream,
-        right_table: right_table.clone(),
-        right_index: right_index.clone(),
+        right_table,
+        right_index,
         join_type: *join_type,
         lookup_plan,
         right_covering: *right_covering,
@@ -5814,6 +5805,7 @@ fn try_build_native_inlj_row_stream<'a>(
         current_charge: None,
         unique_bounded_output,
         left_finished: false,
+        first_chunk: (crate::planner::estimated_rows(left) <= 64.0).then_some(1024),
         chunk_rows: native_inlj_stream_chunk_rows(unique_bounded_output),
     })))
 }
@@ -5823,9 +5815,9 @@ fn try_build_inlj_batch_input<'a>(
     txn: TxnView,
     plan: &'a PhysicalPlan,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
-    if !super::plan::inlj_chunk_stream_applicable(plan) {
+    let Some(lookup) = super::plan::streaming_index_lookup(plan) else {
         return Ok(None);
-    }
+    };
     if let Some(input) = fused_inlj::try_build_fused_neq_batch_input(db, txn, plan)? {
         return Ok(Some(input));
     }
@@ -5838,7 +5830,7 @@ fn try_build_inlj_batch_input<'a>(
         .max(8)
         .min(batch_rows);
     let schema = template_to_batch_schema(&template);
-    if let Some(input) = try_build_native_inlj_row_stream(db, txn, plan)? {
+    if let Some(input) = try_build_native_inlj_row_stream(db, txn, plan, lookup)? {
         return Ok(Some(VecBatchInput {
             stream: Box::new(InljMrrBatchOperator {
                 input,

@@ -2520,6 +2520,18 @@ pub trait QueryEngine: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Prepare a text shape while allowing storage engines to share
+    /// immutable qualified syntax. Execution state stays handle-local.
+    fn prepare_text_template(
+        &self,
+        session: &mut SessionContext,
+        sql: &str,
+        parsed: &Statement,
+    ) -> Result<Arc<Statement>, QueryError> {
+        self.prepare_statement_template(session, sql, parsed.clone())
+            .map(Arc::new)
+    }
+
     fn prepare_statement_template(
         &self,
         _session: &mut SessionContext,

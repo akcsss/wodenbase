@@ -2329,10 +2329,11 @@ pub(super) fn estimate_index_nlj_probe_keys(
         return left_rows.max(1.0);
     };
     let conjuncts = expr_conjuncts(condition);
+    let types = PhysicalExprTypes::new(left);
     let mut outer_keys = Vec::with_capacity(eq_prefix_len);
     for pos in 0..eq_prefix_len {
         let Some(key) = conjuncts.iter().find_map(|expr| {
-            equality_between_index_part_and_left_plan(expr, right_table, right_index, pos, left)
+            equality_between_index_part_and_left_plan(expr, right_table, right_index, pos, &types)
         }) else {
             return left_rows.max(1.0);
         };
@@ -2584,13 +2585,14 @@ pub(super) fn estimate_index_nlj_operator_cost(
                 probe_key_locality: if eq_prefix_len == 1 {
                     condition
                         .and_then(|condition| {
+                            let types = PhysicalExprTypes::new(left);
                             expr_conjuncts(condition).into_iter().find_map(|expr| {
                                 equality_between_index_part_and_left_plan(
                                     expr,
                                     right_table,
                                     right_index,
                                     0,
-                                    left,
+                                    &types,
                                 )
                             })
                         })

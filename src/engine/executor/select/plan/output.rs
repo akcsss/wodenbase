@@ -801,20 +801,36 @@ pub(in crate::engine::executor::select) fn mark_outer_join_fields(
     }
 }
 
-pub(crate) fn physical_expr_type(
-    plan: &PhysicalPlan,
-    expr: &Expr,
-) -> crate::engine::expr_type::ExprType {
-    use crate::engine::expr_type::{infer_expr_type, ExprType, TypeContext};
-    let mut fields = Vec::new();
-    collect_plan_fields(plan, &mut fields);
-    let lookup = FieldLookup::build(&fields);
-    let resolve = |expr: &Expr| {
-        let index = resolve_hash_join_key_index(expr, &lookup)?;
-        let field = fields.get(index)?;
-        Some(ExprType::from_column_type(field.column_type, &field.source))
-    };
-    infer_expr_type(expr, &TypeContext::context_free(&resolve, &|_| None))
+/// Bind all expressions against one immutable operator output. Constants
+/// and rejected candidates never need to materialize any field metadata.
+pub(crate) struct PhysicalExprTypes<'a> {
+    pub(crate) plan: &'a PhysicalPlan,
+    fields: std::cell::OnceCell<(Vec<ColMeta>, FieldLookup)>,
+}
+
+impl<'a> PhysicalExprTypes<'a> {
+    pub(crate) fn new(plan: &'a PhysicalPlan) -> Self {
+        Self {
+            plan,
+            fields: Default::default(),
+        }
+    }
+
+    pub(crate) fn infer(&self, expr: &Expr) -> crate::engine::expr_type::ExprType {
+        use crate::engine::expr_type::{infer_expr_type, ExprType, TypeContext};
+        let resolve = |expr: &Expr| {
+            let (fields, lookup) = self.fields.get_or_init(|| {
+                let mut fields = Vec::new();
+                collect_plan_fields(self.plan, &mut fields);
+                let lookup = FieldLookup::build(&fields);
+                (fields, lookup)
+            });
+            let index = resolve_hash_join_key_index(expr, lookup)?;
+            let field = fields.get(index)?;
+            Some(ExprType::from_column_type(field.column_type, &field.source))
+        };
+        infer_expr_type(expr, &TypeContext::context_free(&resolve, &|_| None))
+    }
 }
 
 pub(in crate::engine::executor::select) fn collect_plan_fields(

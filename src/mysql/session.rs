@@ -16,6 +16,7 @@ use crate::engine::api::{
 };
 use crate::engine::auth::{AuthRequest, Privilege};
 use crate::engine::executor::spill_quota::ProtocolSpillFile;
+use crate::engine::executor::workload_execution::needs_derived_binding;
 use crate::engine::session_registry::{ProcessState, SessionHandle, SessionRegistry};
 use crate::mysql::connection_manager::{
     handshake_timeout, record_admin_reserve_rejection, record_handshake_failure,
@@ -4744,9 +4745,28 @@ where
             if exact.is_some() {
                 self.engine.record_select_parse_cache_hit();
             }
-            // For a joined derived source, admission intentionally keeps
-            // the exact AST. It has no compiled placeholder template. Reuse
-            // that syntax without scanning the literals a second time.
+            // Admission keeps exact syntax even when execution can later
+            // merge a derived source. Prefer a parser-proven filter template
+            // so changing a non-prefix search can reuse the physical plan.
+            let exact = exact.or_else(|| {
+                if needs_syntax
+                    || self.context.sysvars.wb_skip_corrupt_pages
+                    || crate::engine::auto_param::AutoParameterizeMode::from_env()
+                        == crate::engine::auto_param::AutoParameterizeMode::Off
+                {
+                    return None;
+                }
+                let (parsed, values, shape) = self
+                    .context
+                    .derived_text
+                    .as_ref()?
+                    .join_binding(&sql, parser_mode_bits)?;
+                let Statement::Select(select) = parsed.as_ref() else {
+                    return None;
+                };
+                let class = crate::engine::cache::SelectExecutionClass::from_select(select);
+                Some((parsed, Some(class), Some((values, shape))))
+            });
             let exact = exact.or_else(|| {
                 self.parsed_statement_l0
                     .as_ref()
@@ -4754,7 +4774,7 @@ where
                         memo.parser_mode_bits == parser_mode_bits
                             && memo.sql.as_ref() == sql.as_str()
                             && matches!(memo.statement.as_ref(), Statement::Select(select)
-                            if select.joins.iter().any(|j| j.derived.is_some()))
+                            if needs_derived_binding(select))
                     })
                     .map(|memo| (Arc::clone(&memo.statement), memo.execution_class, None))
             });
@@ -4765,13 +4785,28 @@ where
                 let Statement::Select(select) = source.as_ref() else {
                     return None;
                 };
-                if !select.joins.iter().any(|j| j.derived.is_some()) {
+                if !needs_derived_binding(select) {
                     return None;
                 }
                 let class = Some(crate::engine::cache::SelectExecutionClass::from_select(
                     select,
                 ));
                 Some((Arc::clone(source), class, None))
+            });
+            let exact = exact.map(|(parsed, class, mut bindings)| {
+                // No variable filter template is needed for an exact-text
+                // hit. Final eligibility is checked after binding on the worker.
+                if bindings.is_none()
+                    && !needs_syntax
+                    && !self.context.sysvars.wb_skip_corrupt_pages
+                    && crate::engine::auto_param::AutoParameterizeMode::from_env()
+                        != crate::engine::auto_param::AutoParameterizeMode::Off
+                    && matches!(parsed.as_ref(), Statement::Select(s)
+                        if crate::planner_decorrelate::derived::join_merge_candidate(s))
+                {
+                    bindings = Some((Vec::new(), Arc::from(sql.as_str())));
+                }
+                (parsed, class, bindings)
             });
             let shaped = exact.or_else(|| {
                 self.engine
@@ -9330,9 +9365,8 @@ where
         if memo.qualified_statement.is_none() {
             memo.qualified_statement = self
                 .engine
-                .prepare_statement_template(&mut self.context, sql, parsed.clone())
-                .ok()
-                .map(Arc::new);
+                .prepare_text_template(&mut self.context, sql, parsed)
+                .ok();
         }
     }
 
@@ -9539,9 +9573,15 @@ where
         Result<QueryResponse, QueryError>,
     ) {
         let engine = Arc::clone(&self.engine);
+        let affinity = self
+            .context
+            .derived_text
+            .as_ref()
+            .and_then(|shape| shape.affinity_for(&shape_sql))
+            .cloned();
         let mut context = self.park_context();
         let joined = crate::util::blocking_pool::spawn_session_observed(
-            self.blocking_affinity.as_ref(),
+            affinity.as_ref().or(self.blocking_affinity.as_ref()),
             self.handle.as_ref(),
             move || {
                 let result = crate::engine::api::with_shared_result_metadata(|| {

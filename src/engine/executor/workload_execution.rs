@@ -3,6 +3,28 @@
 use super::*;
 use crate::util::workload::{self, Priority, Ticket};
 
+/// These sources cannot enter the prepared physical planner directly.
+/// A join against a derived table needs binding, and the simple derived
+/// flattener also rejects an inner block with another derived source.
+/// Execution can still merge them after validating the original scopes.
+pub(crate) fn needs_derived_binding(select: &Select) -> bool {
+    select.joins.iter().any(|j| j.derived.is_some())
+        || select
+            .derived
+            .as_ref()
+            .and_then(|q| q.as_select())
+            .is_some_and(|inner| {
+                inner.derived.is_some() || inner.joins.iter().any(|j| j.derived.is_some())
+            })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DerivedSource {
+    ExactText,
+    FilterTemplate,
+    Prepared,
+}
+
 #[derive(Debug)]
 pub struct PreparedExecution {
     pub cost: Option<f64>,
@@ -13,6 +35,9 @@ pub struct PreparedExecution {
     pub(crate) sql: String,
     pub(crate) original_source: parking_lot::Mutex<Option<Arc<Statement>>>,
     pub(crate) select: Option<Arc<crate::engine::api::PreparedSelectMemo>>,
+    // A text-template ticket may be adopted only by the same qualified
+    // syntax. Literal dispatch must never execute its unbound operator tree.
+    pub(super) qualified_join: Option<Arc<Statement>>,
     select_bindings: Option<SelectAdmissionBindings>,
     // Single-use input decoded from this exact SQL during text admission.
     // Prepared parameters never populate this field.
@@ -322,25 +347,64 @@ impl StorageQueryEngine {
         self.cached_text_statement(session, sql)
     }
 
-    // A joined derived source cannot produce a compiled SELECT memo until
-    // the producer is bound. The residual cost estimator also declines these
-    // joins. Cost a proven single endpoint as a point read. Otherwise
-    // preserve the conservative admission class and deadline without
-    // cloning, auto-parameterizing and fingerprinting the whole query twice.
-    // This ticket carries syntax only. Dispatch still has to acquire MDL,
-    // authorize and bind the live tables after admission.
+    // Only a previously bound join can supply a complete physical cost.
+    // A cache miss keeps conservative admission without invoking the planner.
+    fn cached_join_admission(
+        &self,
+        session: &mut SessionContext,
+        sql: &str,
+    ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
+        let Some(shape) = session.derived_text.as_ref() else {
+            return Ok(None);
+        };
+        let bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
+        let Some((template, params, key)) = shape.join_binding(sql, bits) else {
+            return Ok(None);
+        };
+        let Some(qualified) = self.cached_qualified_text(session, &Arc::downgrade(&template))
+        else {
+            return Ok(None);
+        };
+        crate::engine::params::with_auto_params_slice(&params, || {
+            let previous = session.workload_spare.as_ref().and_then(|last| {
+                last.qualified_join
+                    .as_ref()
+                    .filter(|q| Arc::ptr_eq(q, &qualified))?;
+                last.select.clone()
+            });
+            let Some(memo) = previous.or_else(|| {
+                self.prepare_shortcuts.lookup(
+                    &self.db,
+                    self.plan_cache.current_epoch(),
+                    session,
+                    &key,
+                    &qualified,
+                )
+            }) else {
+                return Ok(None);
+            };
+            let mut ticket =
+                self.try_prepare_workload_from_select_memo(session, sql, &params, &memo)?;
+            if let Some(ticket) = &mut ticket {
+                Arc::get_mut(ticket).unwrap().qualified_join = Some(qualified);
+            }
+            Ok(ticket)
+        })
+    }
+
     fn derived_select_admission(
         &self,
         session: &mut SessionContext,
         sql: &str,
         source: &Arc<Statement>,
-        text: bool,
+        kind: DerivedSource,
     ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
         let Statement::Select(select) = source.as_ref() else {
             return Ok(None);
         };
-        if !select.joins.iter().any(|j| j.derived.is_some())
-            || !(text && tx::can_use_read_only_select(session, select)
+        if !needs_derived_binding(select)
+            || !((kind != DerivedSource::Prepared || select.derived.is_some())
+                && tx::can_use_read_only_select(session, select)
                 || select::extremum_join::candidate(select)
                     && tx::can_use_prepared_read(session, tx::select_has_locking_read(select)))
             || transaction_progress(session)
@@ -350,9 +414,25 @@ impl StorageQueryEngine {
         {
             return Ok(None);
         }
+        if kind != DerivedSource::Prepared
+            && self.plan_cache_enabled
+            && session.temp_tables.is_empty()
+            && !session.sysvars.wb_skip_corrupt_pages
+            && crate::engine::auto_param::AutoParameterizeMode::from_env()
+                != crate::engine::auto_param::AutoParameterizeMode::Off
+        {
+            if let Some(mut prepared) = self.cached_join_admission(session, sql)? {
+                let execution = Arc::get_mut(&mut prepared).unwrap();
+                execution.timeout_ms = dispatch::query_deadline_ms(source, session);
+                if kind == DerivedSource::ExactText {
+                    *execution.original_source.get_mut() = Some(Arc::clone(source));
+                }
+                return Ok(Some(prepared));
+            }
+        }
         // Client bindings are not active yet. Never use a previous binding
         // to prove a single endpoint or retain it in the admission ticket.
-        let endpoint = if text {
+        let endpoint = if kind == DerivedSource::ExactText {
             select::extremum_join::endpoint_table(&self.db, session, select)
         } else {
             None
@@ -371,7 +451,7 @@ impl StorageQueryEngine {
             execution.deps = vec![dep];
         }
         execution.timeout_ms = dispatch::query_deadline_ms(source, session);
-        if text {
+        if kind == DerivedSource::ExactText {
             *execution.original_source.get_mut() = Some(Arc::clone(source));
         }
         Ok(Some(prepared))
@@ -422,7 +502,9 @@ impl StorageQueryEngine {
                 .map(Some);
         }
         if let Some(source) = parsed {
-            if let Some(execution) = self.derived_select_admission(session, sql, source, false)? {
+            if let Some(execution) =
+                self.derived_select_admission(session, sql, source, DerivedSource::Prepared)?
+            {
                 return Ok(Some(execution));
             }
         }
@@ -447,14 +529,44 @@ impl StorageQueryEngine {
             && memchr::memchr_iter(b'(', sql.as_bytes())
                 .any(|i| select_keyword_prefix(&sql[i + 1..]))
         {
+            // Share only parser-proven syntax. Qualification, privileges,
+            // parameter tiers and dependencies remain execution-local checks.
+            if !session
+                .derived_text
+                .as_ref()
+                .is_some_and(|shape| shape.values(sql, mode).is_some())
+            {
+                let recent = self
+                    .recent_join_text
+                    .try_lock()
+                    .and_then(|slot| slot.clone());
+                if let Some(shape) = recent.filter(|shape| shape.values(sql, mode).is_some()) {
+                    session.derived_text = Some(shape);
+                }
+            }
             let key = crate::engine::cache::ParsedStatementKey::new(sql, mode);
-            let source = self.statement_cache.get(&key).or_else(|| {
-                let rebound = session.derived_text.as_ref()?.bind(sql, mode)?;
-                Some(self.statement_cache.insert(key, Arc::new(rebound)))
-            });
-            if let Some(source) = source {
+            let source = self
+                .statement_cache
+                .get(&key)
+                .map(|s| (s, DerivedSource::ExactText))
+                .or_else(|| {
+                    let shape = session.derived_text.as_ref()?;
+                    if shape.join_shape.is_some() {
+                        // Admission needs only the read class and deadline.
+                        // Never publish an unbound template as literal SQL or
+                        // fill the shared statement cache with one AST per value.
+                        shape.values(sql, mode)?;
+                        return Some((Arc::clone(&shape.template), DerivedSource::FilterTemplate));
+                    }
+                    let rebound = shape.bind(sql, mode)?;
+                    Some((
+                        self.statement_cache.insert(key, Arc::new(rebound)),
+                        DerivedSource::ExactText,
+                    ))
+                });
+            if let Some((source, kind)) = source {
                 if let Some(execution) =
-                    self.derived_select_admission(session, sql, &source, true)?
+                    self.derived_select_admission(session, sql, &source, kind)?
                 {
                     self.db.record_select_parse_cache_hit();
                     return Ok(Some(execution));
@@ -641,6 +753,7 @@ impl StorageQueryEngine {
                         value.sql.reserve_exact(sql.len());
                         value.sql.push_str(sql);
                         value.select = select;
+                        value.qualified_join = None;
                         value.select_bindings = None;
                         value.text_probe = None;
                         value.uncached = None;
@@ -674,6 +787,7 @@ impl StorageQueryEngine {
             sql: sql.to_owned(),
             original_source: parking_lot::Mutex::new(None),
             select,
+            qualified_join: None,
             select_bindings: None,
             text_probe: None,
             uncached: None,
@@ -763,9 +877,26 @@ impl StorageQueryEngine {
             }
         };
         if parsed.is_none() && params.is_empty() && owned_params.is_none() {
-            if let Some(execution) = self.derived_select_admission(session, sql, &source, true)? {
+            if let Some(execution) =
+                self.derived_select_admission(session, sql, &source, DerivedSource::ExactText)?
+            {
                 let bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
-                session.derived_text = DerivedText::compile(sql, &source, bits);
+                if let Some(shape) = DerivedText::compile(sql, &source, bits).or_else(|| {
+                    (self.plan_cache_enabled
+                        && crate::engine::auto_param::AutoParameterizeMode::from_env()
+                            != crate::engine::auto_param::AutoParameterizeMode::Off)
+                        .then(|| DerivedText::compile_join(sql, &source, bits))
+                        .flatten()
+                }) {
+                    if shape.join_shape.is_some() {
+                        if let Some(mut slot) = self.recent_join_text.try_lock() {
+                            let previous = slot.replace(Arc::clone(&shape));
+                            drop(slot);
+                            drop(previous);
+                        }
+                    }
+                    session.derived_text = Some(shape);
+                }
                 return Ok(Some(execution));
             }
         }
@@ -1020,6 +1151,7 @@ impl StorageQueryEngine {
                     .then(|| Arc::clone(&source)),
             ),
             select: memo,
+            qualified_join: None,
             select_bindings: None,
             text_probe: owned_params.and_then(|params| AdmittedProbe::capture(sql, params)),
             uncached,
@@ -1209,6 +1341,9 @@ pub(super) fn compiled_for_select(
         let prepared = slot.as_ref()?;
         if let Some((template, compiled)) = &prepared.uncached {
             return (template.select.as_ref() == select).then(|| Arc::clone(compiled));
+        }
+        if prepared.qualified_join.is_some() {
+            return None;
         }
         let memo = prepared.select.as_ref()?;
         (memo.presentation_select.as_ref() == select).then(|| Arc::clone(&memo.compiled))
@@ -1423,6 +1558,7 @@ impl ExecutionGuard {
             sql: sql.to_owned(),
             original_source: parking_lot::Mutex::new(None),
             select: None,
+            qualified_join: None,
             select_bindings: None,
             text_probe: None,
             uncached: None,
@@ -1952,15 +2088,23 @@ mod completion_tests {
     }
 }
 
-// Keep the parser's exact tree for a literal SELECT shape. Only equal-width
-// ASCII string payloads of simple equality predicates may vary. This keeps
-// source offsets, literal domains and every non-payload byte identical.
+// Equality templates restore equal-width ASCII literals for endpoint
+// selection. Filter templates retain placeholders for physical execution.
+// Both preserve all syntax outside the parser-proven payload ranges.
+#[derive(Clone, Copy)]
+enum FilterValue<'a> {
+    Text(&'a str),
+    Days(i64),
+}
+
 #[derive(Debug)]
 pub(crate) struct DerivedText {
     mode: u16,
     sql: Arc<str>,
     slots: Vec<std::ops::Range<usize>>,
-    template: Statement,
+    template: Arc<Statement>,
+    join_shape: Option<Arc<str>>,
+    affinity: Option<crate::util::blocking_pool::Affinity>,
     _charge: mem_budget::ControlledMemoryCharge,
 }
 
@@ -1994,7 +2138,164 @@ impl DerivedText {
         }
         text.push_str(&sql[last..]);
         let template = parse_statement(&text).ok()?;
+        Self::publish(sql, source, mode, slots, template, None)
+    }
+
+    // Leading wildcards cannot contribute a B-tree prefix. Calendar
+    // differences retain their original expression and statement clock.
+    // Require a round trip through the parser before publishing a template.
+    fn compile_join(sql: &str, source: &Statement, mode: u16) -> Option<Arc<Self>> {
+        use crate::sql_lex::{segments, SqlLexMode, SqlSegmentKind};
+        if sql.len() > TEXT_DML_SHAPE_MAX_BYTES
+            || sql.contains(['?', '@', '\\'])
+            || source_syntax_warning_scan_required(sql, mode)
+            || !matches!(source, Statement::Select(s) if crate::planner_decorrelate::derived::join_merge_candidate(s))
+        {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for segment in segments(
+            sql,
+            SqlLexMode::from_parser_bits(mode),
+            crate::parser::MYSQL_VERSION_ID,
+        ) {
+            let segment = segment.ok()?;
+            let part = sql.get(segment.range.clone())?;
+            match segment.kind {
+                SqlSegmentKind::Code if !part.contains(';') => {
+                    // Collect plain unsigned decimal tokens next to range
+                    // operators. The AST below decides which ones may vary.
+                    for (pos, _) in part.match_indices(['<', '>']) {
+                        let tail = &part[pos + 1..];
+                        let tail = tail.strip_prefix('=').unwrap_or(tail).trim_start();
+                        let n = tail.bytes().take_while(u8::is_ascii_digit).count();
+                        if n != 0 && tail[n..].starts_with([' ', '\t', '\r', '\n', ')']) {
+                            let start = segment.range.end - tail.len();
+                            candidates.push(start..start + n);
+                            if candidates.len() > 16 {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                SqlSegmentKind::Quoted { quote: b'\'' } if part.starts_with("'%") => {
+                    if candidates.len() == 16
+                        || !sql.as_bytes()[..segment.range.start]
+                            .last()?
+                            .is_ascii_whitespace()
+                    {
+                        return None;
+                    }
+                    candidates.push(segment.range);
+                }
+                SqlSegmentKind::Quoted { .. } => {}
+                _ => return None,
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let parse = |ranges: &[std::ops::Range<usize>]| {
+            let mut shape = String::with_capacity(sql.len());
+            let mut last = 0;
+            for range in ranges {
+                shape.push_str(sql.get(last..range.start)?);
+                shape.push('?');
+                last = range.end;
+            }
+            shape.push_str(&sql[last..]);
+            let ast = parse_statement(&shape).ok()?;
+            Some((shape, ast))
+        };
+        let (mut shape, mut template) = parse(&candidates)?;
+        let Statement::Select(s) = &template else {
+            return None;
+        };
+        let block = s
+            .derived
+            .as_ref()
+            .and_then(|query| query.as_select())
+            .unwrap_or(s);
+        // Never parameterize projected literals, unrelated comparisons,
+        // function arguments, or an ESCAPE character.
+        fn check(expr: &Expr, strings: u32, seen: &mut u32) {
+            match expr {
+                Expr::Binary {
+                    left,
+                    op: BinaryOp::And | BinaryOp::Or,
+                    right,
+                } => {
+                    check(left, strings, seen);
+                    check(right, strings, seen);
+                }
+                Expr::Like {
+                    expr,
+                    pattern,
+                    escape_char: None | Some('\\'),
+                    ..
+                } if matches!(expr.as_ref(), Expr::CompoundIdentifier(_)) => {
+                    if let Expr::Placeholder(i @ 0..=15) = pattern.as_ref() {
+                        *seen |= strings & (1 << *i);
+                    }
+                }
+                Expr::Binary { left, op, right } => {
+                    if let Some(test) =
+                        crate::planner::date_filter::comparison_shape(left, *op, right)
+                    {
+                        if let Expr::Placeholder(i @ 0..=15) = test.bound {
+                            *seen |= !strings & (1 << *i);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = 0;
+        let strings = candidates
+            .iter()
+            .enumerate()
+            .fold(0u32, |bits, (i, range)| {
+                bits | (u32::from(sql.as_bytes()[range.start] == b'\'') << i)
+            });
+        check(block.selection.as_ref()?, strings, &mut seen);
+        if seen == 0 {
+            return None;
+        }
+        if seen != (1 << candidates.len()) - 1 {
+            let mut i = 0;
+            candidates.retain(|_| {
+                i += 1;
+                seen & (1 << (i - 1)) != 0
+            });
+            (shape, template) = parse(&candidates)?;
+        }
+        for range in &mut candidates {
+            if sql.as_bytes()[range.start] == b'\'' {
+                range.start += 1;
+                range.end -= 1;
+            }
+        }
+        Self::publish(
+            sql,
+            source,
+            mode,
+            candidates,
+            template,
+            Some(Arc::from(shape)),
+        )
+    }
+
+    fn publish(
+        sql: &str,
+        source: &Statement,
+        mode: u16,
+        slots: Vec<std::ops::Range<usize>>,
+        template: Statement,
+        join_shape: Option<Arc<str>>,
+    ) -> Option<Arc<Self>> {
         let bytes = std::mem::size_of::<Self>()
+            + std::mem::size_of::<Statement>()
+            + join_shape.as_ref().map_or(0, |shape| shape.len())
             + format!("{template:?}").capacity()
             + sql.len()
             + slots.capacity() * std::mem::size_of::<std::ops::Range<usize>>();
@@ -2006,51 +2307,111 @@ impl DerivedText {
             mode,
             sql: Arc::from(sql),
             slots,
-            template,
+            template: Arc::new(template),
+            affinity: join_shape
+                .as_ref()
+                .and_then(|_| crate::util::blocking_pool::Affinity::configured()),
+            join_shape,
             _charge,
         });
         (memo.bind(sql, mode)? == *source).then_some(memo)
     }
 
-    fn bind(&self, sql: &str, mode: u16) -> Option<Statement> {
-        if self.mode != mode || self.sql.len() != sql.len() || !sql.is_ascii() {
+    fn values<'a>(
+        &self,
+        sql: &'a str,
+        mode: u16,
+    ) -> Option<smallvec::SmallVec<[FilterValue<'a>; 4]>> {
+        if self.mode != mode || sql.len() > TEXT_DML_SHAPE_MAX_BYTES {
             return None;
         }
+        let mut values = smallvec::SmallVec::new();
         let mut last = 0;
+        let mut rest = sql;
         for slot in &self.slots {
-            if self.sql[last..slot.start] != sql[last..slot.start]
-                || !sql[slot.clone()]
+            rest = rest.strip_prefix(&self.sql[last..slot.start])?;
+            if self.sql.as_bytes()[slot.start - 1] != b'\'' {
+                let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+                if n == 0 || n > 19 || (n > 1 && rest.starts_with('0')) {
+                    return None;
+                }
+                values.push(FilterValue::Days(rest[..n].parse().ok()?));
+                rest = &rest[n..];
+                last = slot.end;
+                continue;
+            }
+            let value = rest.get(..rest.find('\'')?)?;
+            if self.join_shape.is_some() {
+                if !value.starts_with('%') || value.contains(['\\', '\0']) {
+                    return None;
+                }
+            } else if value.len() != slot.len()
+                || !value
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'_')
             {
                 return None;
             }
+            values.push(FilterValue::Text(value));
+            rest = &rest[value.len()..];
             last = slot.end;
         }
-        if self.sql[last..] != sql[last..] {
-            return None;
-        }
+        (rest == &self.sql[last..]).then_some(values)
+    }
+
+    // A soft preference only: the pool can wake another worker when
+    // the last executor of this shape is busy or has already exited.
+    pub(crate) fn affinity_for(
+        &self,
+        shape: &Arc<str>,
+    ) -> Option<&crate::util::blocking_pool::Affinity> {
+        Arc::ptr_eq(self.join_shape.as_ref()?, shape).then_some(self.affinity.as_ref()?)
+    }
+
+    pub(super) fn source_for(&self, parsed: &Statement) -> Option<std::sync::Weak<Statement>> {
+        (self.join_shape.is_some() && std::ptr::eq(self.template.as_ref(), parsed))
+            .then(|| Arc::downgrade(&self.template))
+    }
+
+    pub(crate) fn join_binding(
+        &self,
+        sql: &str,
+        mode: u16,
+    ) -> Option<(Arc<Statement>, Vec<Value>, Arc<str>)> {
+        let shape = self.join_shape.as_ref()?;
+        let values = self
+            .values(sql, mode)?
+            .into_iter()
+            .map(|v| match v {
+                FilterValue::Text(s) => Value::String(s.into()),
+                FilterValue::Days(days) => Value::Int(days),
+            })
+            .collect();
+        Some((Arc::clone(&self.template), values, Arc::clone(shape)))
+    }
+
+    fn bind(&self, sql: &str, mode: u16) -> Option<Statement> {
+        let values = self.values(sql, mode)?;
         struct Bind<'a> {
-            sql: &'a str,
-            slots: &'a [std::ops::Range<usize>],
+            values: &'a [FilterValue<'a>],
             seen: u32,
         }
         impl crate::parser::visit::AstVisitorMut for Bind<'_> {
             fn enter_expr(&mut self, e: &mut Expr) {
                 if let Expr::Placeholder(i) = e {
-                    if let Some(slot) = self.slots.get(*i) {
+                    if let Some(value) = self.values.get(*i) {
                         self.seen |= 1 << *i;
-                        *e = Expr::Literal(crate::parser::Literal::String(
-                            self.sql[slot.clone()].to_owned(),
-                        ));
+                        *e = Expr::Literal(match value {
+                            FilterValue::Text(s) => crate::parser::Literal::String((*s).to_owned()),
+                            FilterValue::Days(days) => crate::parser::Literal::Int(*days),
+                        });
                     }
                 }
             }
         }
-        let mut bound = self.template.clone();
+        let mut bound = (*self.template).clone();
         let mut bind = Bind {
-            sql,
-            slots: &self.slots,
+            values: &values,
             seen: 0,
         };
         crate::parser::visit::visit_statement_mut(&mut bind, &mut bound);

@@ -666,9 +666,10 @@ pub(super) fn bind_slot_comparisons(
     input: &crate::planner::PhysicalPlan,
     data_dir: &std::path::Path,
 ) {
+    let types = super::plan::PhysicalExprTypes::new(input);
     for slot in slots {
         slot.bind_spill(data_dir);
-        slot.bind_input_domain(|arg| super::plan::physical_expr_type(input, arg));
+        slot.bind_input_domain(|arg| types.infer(arg));
     }
 }
 
