@@ -301,6 +301,27 @@ fn disposable(db: &Database, flat: &Select, items: &[SelectItem]) -> bool {
     })
 }
 
+/// Cheap structural gate only. The executable template must still pass
+/// normal binding and prove that every producer became a base relation.
+pub(crate) fn join_merge_candidate(stmt: &Select) -> bool {
+    if !ordinary(stmt) {
+        return false;
+    }
+    let source = count_input(stmt).unwrap_or(stmt);
+    !source.joins.is_empty() && local(source)
+}
+
+pub(crate) fn merged_base_join(db: &Database, stmt: &Select) -> bool {
+    !stmt.joins.is_empty()
+        && stmt.derived.is_none()
+        && stmt.joins.iter().all(|join| join.derived.is_none())
+        && stmt
+            .from
+            .iter()
+            .chain(stmt.joins.iter().map(|join| &join.table))
+            .all(|table| grouped::schema(db, table).is_some())
+}
+
 pub(crate) fn merge_join_inputs(db: &Database, stmt: &mut Select) {
     if (stmt.derived.is_none() && !stmt.joins.iter().any(|j| j.derived.is_some()))
         || !ordinary(stmt)

@@ -1621,6 +1621,20 @@ impl Database {
             return Ok(Vec::new());
         }
         let index_file = index_handle.read();
+        // A full inclusive equality can use the packed point reader.
+        // Partial keys (including INCLUDE payloads) still need a prefix
+        // range. Return all physical candidates for the usual MVCC check.
+        if let (Some(lo), Some(hi)) = (&low, &high) {
+            if lo.inclusive && hi.inclusive
+                && lo.key.0.len() == index.columns.len()
+                && index.included_columns.is_empty()
+                && !index.has_multi_valued_parts()
+                && !index.is_spatial()
+                && lo.key == hi.key
+            {
+                return index_file.get(&lo.key, !index.unique);
+            }
+        }
         index_file.range(low.as_ref(), high.as_ref(), !index.unique)
     }
 

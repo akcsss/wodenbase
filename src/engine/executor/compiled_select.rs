@@ -53,10 +53,8 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
     let Statement::Select(select) = statement else {
         return None;
     };
-    // An inline JOIN source has no catalog identity. Its producer must
-    // run first, so preparation of the unmaterialized statement would
-    // repeat binding and costing only to decline the physical template.
-    if select.joins.iter().any(|j| j.derived.is_some()) {
+    let bind_join = super::workload_execution::needs_derived_binding(select);
+    if bind_join && !crate::planner_decorrelate::derived::join_merge_candidate(select) {
         return None;
     }
     // Historical reads need statement preflight and retained snapshot guards.
@@ -125,6 +123,11 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
     }
     if super::graph::statement_has_table(statement) {
         return None;
+    }
+    // Preserve the unmerged scopes until prepare_select_for_planning
+    // has validated even the expressions removed by projection pruning.
+    if bind_join {
+        return Some(std::borrow::Cow::Borrowed(select));
     }
     // A derived table that execution would merge into its outer query is
     // compiled in merged form, so semantic preparation and planning happen
@@ -195,6 +198,10 @@ pub(super) fn compile_uncached_prepared_select(
 )> {
     let _objects = crate::engine::cache::PlanObjectDepsScope::enter();
     let select = eligible_select(parsed)?;
+    // Without a shared plan, use the ordinary materialization dispatcher.
+    if super::workload_execution::needs_derived_binding(&select) {
+        return None;
+    }
     if super::routines::statement_references_stored_function(db, session, parsed) {
         return None;
     }
@@ -358,22 +365,24 @@ pub(super) fn compile_prepared_select_from_memo(
         if statement_refs_temp_table(session, parsed) {
             return None;
         }
-        let table_name = select.table.as_deref()?;
-        // `information_schema` / `performance_schema` / `mysql` dictionary reads
-        // go through `execute_system_select`, not the physical executor.
-        if is_system_table_query(table_name) {
-            return None;
+        let merging = super::workload_execution::needs_derived_binding(&select);
+        if !merging {
+            let table_name = select.table.as_deref()?;
+            if is_system_table_query(table_name) {
+                return None;
+            }
+            // Unexpanded views require the ordinary dispatcher.
+            db.table(table_name).ok()?;
         }
-        // Guard the skipped view expansion: the prepared AST is qualified but not
-        // view-expanded, so a view reference (which is not a base table) must not
-        // take this path. A real base table resolves here.
-        db.table(table_name).ok()?;
-        // Normalize (predicate rewrite / decorrelation) once, exactly as
-        // `execute_select` does per execute, then plan. The placeholders are
-        // preserved as deferred `KeyPart::Param` parts in the resulting plan.
         let mut normalized = select.into_owned();
         super::dispatch::apply_sql_select_limit(session, &mut normalized);
         prepare_select_for_planning(db, &mut normalized).ok()?;
+        if merging {
+            eligible_base_select(&normalized)?;
+            if !crate::planner_decorrelate::derived::merged_base_join(db, &normalized) {
+                return None;
+            }
+        }
         let fingerprint = crate::engine::auto_param::structural_fingerprint(&normalized);
         (Arc::new(normalized), Arc::<str>::from(fingerprint))
     };
@@ -428,6 +437,25 @@ pub(super) fn compile_prepared_select_from_memo(
             plan_cache.insert(key, Arc::clone(&normalized), physical, deps, objects)
         })
     };
+    // A plan that elided an entire input cannot validate that input's
+    // original column references after DDL. Keep it on normal dispatch.
+    if matches!(parsed, Statement::Select(s) if super::workload_execution::needs_derived_binding(s))
+    {
+        for table in normalized
+            .from
+            .iter()
+            .chain(normalized.joins.iter().map(|join| &join.table))
+        {
+            let schema = db.table(&table.name).ok()?;
+            if !compiled
+                .deps
+                .iter()
+                .any(|(_, id, version)| *id == schema.id && *version == schema.schema_version)
+            {
+                return None;
+            }
+        }
+    }
     if let Some(previous) = previous {
         compiled.initialize_execution_envelope(
             previous.compiled.required_privileges().into(),
@@ -484,6 +512,7 @@ struct PrepareShortcut {
     cost: Option<f64>,
     fingerprint: Arc<str>,
     signature: Arc<str>,
+    static_selectivity: std::sync::OnceLock<bool>,
     _charge: super::mem_budget::ControlledMemoryCharge,
 }
 
@@ -537,6 +566,7 @@ impl PrepareShortcuts {
             cost: memo.workload_cost,
             fingerprint: Arc::clone(&memo.structural_fingerprint),
             signature: Arc::clone(&memo.parameter_plan_signature),
+            static_selectivity: memo.selectivity_static.clone(),
             _charge: charge,
         });
         if let Some(mut current) = slot.try_lock() {
@@ -558,7 +588,7 @@ impl PrepareShortcuts {
         // The identity inside semantics includes account, roles, RLS policy
         // and auth epoch. The qualified AST also pins database and aliases.
         if entry.sql.as_ref() != sql
-            || entry.parsed.as_ref() != parsed
+            || (!std::ptr::eq(entry.parsed.as_ref(), parsed) && entry.parsed.as_ref() != parsed)
             || !entry.semantics.matches_session(db, session)
         {
             return None;
@@ -578,7 +608,18 @@ impl PrepareShortcuts {
             selectivity_sample: Default::default(),
             selectivity_vector_dependency: Default::default(),
         };
-        memo_catalog_is_valid(db, &memo, epoch).then(|| Arc::new(memo))
+        if !memo_catalog_is_valid(db, &memo, epoch) {
+            return None;
+        }
+        // Only the descriptor-dependent proof is shared. Actual bindings
+        // and their selectivity samples stay private to the new handle.
+        if crate::engine::params::auto_parameterized_active() {
+            let fixed = entry.static_selectivity.get_or_init(|| {
+                crate::planner::parameter_selectivity_is_static(db, &entry.presentation)
+            });
+            let _ = memo.selectivity_static.set(*fixed);
+        }
+        Some(Arc::new(memo))
     }
 }
 
@@ -785,13 +826,14 @@ pub(super) fn run_compiled_select(
     db: &Arc<Database>,
     session: &SessionContext,
     rp: &PreparedSelectMemo,
+    source: &Statement,
     txn: TxnView,
     connection_id: u64,
 ) -> Result<QueryResponse, QueryError> {
     let _row_lock_timeout =
         super::tx::select_lock_wait_timeout_guard(session, &rp.presentation_select);
     let select = &rp.presentation_select;
-    authorize_prepared_select(db, session, rp)?;
+    authorize_prepared_select(db, session, rp, source)?;
     run_checked_compiled_select(
         db,
         session,
@@ -937,6 +979,7 @@ fn authorize_prepared_select(
     db: &Arc<Database>,
     session: &SessionContext,
     rp: &PreparedSelectMemo,
+    source: &Statement,
 ) -> Result<(), QueryError> {
     if super::dispatch::prepared_auth_cache_allowed(session)
         && rp.authorization_account == session.authenticated_as
@@ -948,10 +991,20 @@ fn authorize_prepared_select(
         }
     }
 
+    // Column grants must cover the original projection, including any
+    // columns discarded while merging a derived input.
+    let presentation;
+    let statement = if matches!(source, Statement::Select(s) if super::workload_execution::needs_derived_binding(s))
+    {
+        source
+    } else {
+        presentation = Statement::Select((*rp.presentation_select).clone());
+        &presentation
+    };
     let authorized_epoch = authorize_prepared_statement_with_epoch(
         db,
         session,
-        &Statement::Select((*rp.presentation_select).clone()),
+        statement,
         rp.compiled.required_privileges(),
     )?;
     if super::dispatch::prepared_auth_cache_allowed(session)

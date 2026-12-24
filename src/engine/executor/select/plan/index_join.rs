@@ -55,6 +55,51 @@ fn projected_inlj_schema(table: &PlanTable, columns: &[usize]) -> TableSchema {
     schema
 }
 
+// A fully qualified right predicate on a chain of distinct table names
+// does not require building a hash set of every left column. Decline
+// self-joins, unqualified names and any source with synthetic columns.
+fn qualified_right_residual(left: &PhysicalPlan, right: &PlanTable, predicate: &Expr) -> bool {
+    let alias = right.alias.as_deref().unwrap_or(&right.schema.name);
+    for conjunct in expr_conjuncts(predicate) {
+        let mut column = false;
+        if crate::parser::visit::any_expr(conjunct, |expr| match expr {
+            Expr::CompoundIdentifier(parts)
+                if parts.len() == 2
+                    && parts[0].eq_ignore_ascii_case(alias)
+                    && right.schema.live_column(&parts[1]).is_some() =>
+            {
+                column = true;
+                false
+            }
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Subquery(_)
+            | Expr::InSubquery { .. }
+            | Expr::QuantifiedComparison { .. }
+            | Expr::Exists { .. } => true,
+            _ => false,
+        }) || !column
+        {
+            return false;
+        }
+    }
+    !left.any(|node| {
+        let table = match node {
+            PhysicalPlan::IndexNestedLoopJoin { right_table, .. } => right_table,
+            PhysicalPlan::SeqScan { table, .. }
+            | PhysicalPlan::IndexRangeScan { table, .. }
+            | PhysicalPlan::ZoneMapScan { table, .. } => table,
+            PhysicalPlan::Filter { .. } => return false,
+            _ => return true,
+        };
+        table.schema.name.eq_ignore_ascii_case(alias)
+            || table
+                .alias
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(alias))
+    })
+}
+
 pub(in crate::engine::executor::select) fn prepare_index_lookup_residual(
     db: &Arc<Database>,
     txn: TxnView,
@@ -195,10 +240,9 @@ pub(in crate::engine::executor::select) fn compile_index_lookup_plan(
     right_table: &PlanTable,
     right_index: &IndexSchema,
 ) -> Result<IndexLookupPlan, QueryError> {
-    let conjunct_refs = expr_conjuncts(condition);
-    // Owned copies so the per-row hot path doesn't need to keep the
-    // condition AST alive separately.
-    let conjuncts: Vec<Expr> = conjunct_refs.into_iter().cloned().collect();
+    // Borrow predicates while matching the key. Only the retained bounds
+    // and residuals need to outlive the condition.
+    let conjuncts = expr_conjuncts(condition);
     let mut consumed = vec![false; conjuncts.len()];
 
     let mut eq_exprs = Vec::new();
@@ -461,7 +505,8 @@ pub(in crate::engine::executor::select) fn compile_index_lookup_plan(
     let residual_parts: Vec<Expr> = conjuncts
         .into_iter()
         .enumerate()
-        .filter_map(|(i, c)| if consumed[i] { None } else { Some(c) })
+        .filter(|(i, _)| !consumed[*i])
+        .map(|(_, c)| c.clone())
         .collect();
     let residual = crate::planner::combine_conjuncts(residual_parts);
 
@@ -831,16 +876,18 @@ pub(in crate::engine::executor::select) fn execute_index_nested_loop_join(
     )
 }
 
-/// S5 (WS-4): whether an INLJ can run chunk-streamed as the probe source of a
-/// chained streaming join. Pure shape check; the GUC gate (`WB_HASH_JOIN_STREAM_INLJ`) sits on the join_stream side.
-///
-/// Supports INNER/LEFT/SEMI/ANTI. SEMI/ANTI share the same chunked MRR source
-/// with the other types; existence semantics are handled by the generic INLJ
-/// kernel, so no separate fused executor is kept for Q21-style queries. A missing
-/// condition (the NLJ-fallback shape) or a condition containing subqueries still cannot be expressed by this source.
+/// The streaming route and the operator must accept the same lookup bounds.
 pub(in crate::engine::executor::select) fn inlj_chunk_stream_applicable(
     plan: &PhysicalPlan,
 ) -> bool {
+    streaming_index_lookup(plan).is_some()
+}
+
+/// Retain the preflight lookup for the operator opening this stream. Runtime
+/// clocks and scalar subqueries are still bound separately for each execution.
+pub(in crate::engine::executor::select) fn streaming_index_lookup(
+    plan: &PhysicalPlan,
+) -> Option<IndexLookupPlan> {
     let PhysicalPlan::IndexNestedLoopJoin {
         join_type,
         condition,
@@ -849,7 +896,7 @@ pub(in crate::engine::executor::select) fn inlj_chunk_stream_applicable(
         ..
     } = plan
     else {
-        return false;
+        return None;
     };
     if !matches!(
         join_type,
@@ -858,30 +905,25 @@ pub(in crate::engine::executor::select) fn inlj_chunk_stream_applicable(
             | crate::parser::JoinType::Semi
             | crate::parser::JoinType::Anti
     ) {
-        return false;
+        return None;
     }
-    let Some(condition) = condition else {
-        return false;
-    };
-    let Ok(lookup) = compile_index_lookup_plan(condition, right_table, right_index) else {
-        return false;
-    };
+    let lookup = compile_index_lookup_plan(condition.as_ref()?, right_table, right_index).ok()?;
     // Residual subqueries already run with (db, txn) and the captured CTE
     // context in serial and parallel probes. Rejecting them here forced
     // bounded INLJs to materialize the complete fact-table output.
     // Bounds still use a scalar evaluator, so subqueries in key/range
     // expressions retain the existing fallback.
-    lookup
-        .eq_exprs
-        .iter()
-        .all(|expr| !crate::engine::executor::select::simple::expr_has_subquery(expr))
-        && lookup.range.as_ref().is_none_or(|range| {
-            range
-                .low
-                .iter()
-                .chain(range.high.iter())
-                .all(|(expr, _)| !crate::engine::executor::select::simple::expr_has_subquery(expr))
-        })
+    let supported =
+        lookup
+            .eq_exprs
+            .iter()
+            .all(|expr| !crate::engine::executor::select::simple::expr_has_subquery(expr))
+            && lookup.range.as_ref().is_none_or(|range| {
+                range.low.iter().chain(range.high.iter()).all(|(expr, _)| {
+                    !crate::engine::executor::select::simple::expr_has_subquery(expr)
+                })
+            });
+    supported.then_some(lookup)
 }
 
 /// Whether the top two INLJ levels satisfy every metadata-only prerequisite
@@ -1600,8 +1642,12 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
     let split_residual;
     let (right_only_residual, joined_residual) = if let Some(prepared) = &plan.prepared_residual {
         (prepared.right_only.as_ref(), prepared.joined.as_ref())
-    } else if plan.residual.is_none() {
-        (None, None)
+    } else if plan
+        .residual
+        .as_ref()
+        .is_none_or(|expr| qualified_right_residual(left, right_table, expr))
+    {
+        (plan.residual.as_ref(), None)
     } else {
         let mut left_fields = Vec::new();
         collect_plan_fields(left, &mut left_fields);
@@ -1703,6 +1749,10 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
     };
     let entries_cache: &mut MrrBoundsCache<Arc<Vec<(IndexKey, RowId)>>> = &mut caches.entries;
     let ids_cache: &mut MrrBoundsCache<Arc<Vec<RowId>>> = &mut caches.ids;
+    // A selective outer input can be much smaller than the configured
+    // pull window. Reserve for that first chunk, retaining the full LRU cap.
+    entries_cache.limit_initial_reservation(left_rows.len());
+    ids_cache.limit_initial_reservation(left_rows.len());
     let covering_projector = right_covering
         .then(|| IndexEntryProjector::new(right_table, right_index, right_projected_columns));
     let mut residual_pre = LazyJoinedResidualPre::new();
@@ -2280,6 +2330,12 @@ impl<V> MrrBoundsCache<V> {
         }
     }
 
+    fn limit_initial_reservation(&mut self, rows: usize) {
+        if let MrrBoundsStorage::Deferred { initial, .. } = &mut self.storage {
+            *initial = (*initial).min(rows);
+        }
+    }
+
     pub(super) fn get(&mut self, key: &(Option<IndexBound>, Option<IndexBound>)) -> Option<&V> {
         let hit = match &mut self.storage {
             MrrBoundsStorage::Deferred { .. } => None,
@@ -2404,7 +2460,12 @@ fn mrr_bounds_cache_allocates_only_after_scalar_insert_and_keeps_policy() {
         )
     };
     for lru in [true, false] {
-        let mut cache = MrrBoundsCache::with_initial_capacity(4, lru, 1);
+        let mut cache = MrrBoundsCache::with_initial_capacity(4, lru, 4);
+        cache.limit_initial_reservation(1);
+        assert!(matches!(
+            cache.storage,
+            MrrBoundsStorage::Deferred { initial: 1, .. }
+        ));
         assert!(matches!(cache.storage, MrrBoundsStorage::Deferred { .. }));
         assert_eq!(cache.get(&key(0)), None);
         assert!(matches!(cache.storage, MrrBoundsStorage::Deferred { .. }));
@@ -7144,12 +7205,19 @@ pub(super) fn expr_refs_right_inner(
 /// lookup key for the index part `a`.
 fn expr_reads_plan_table(expr: &Expr, table: &PlanTable) -> bool {
     let reads_column = |node: &Expr| {
-        table
-            .schema
-            .columns
-            .iter()
-            .any(|column| expr_matches_plan_table_column(node, table, &column.name))
+        // Most probe keys are qualified outer columns. Resolve the owner
+        // once, before scanning any columns of a potentially wide inner row.
+        plan_table_column_name(node, table).is_some_and(|name| {
+            table
+                .schema
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(name))
+        })
     };
+    if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+        return reads_column(expr);
+    }
     let direct = crate::parser::visit::try_inspect_value_expr(expr, |node| {
         if matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) && reads_column(node) {
             Err(())
@@ -7176,32 +7244,22 @@ pub(in crate::engine::executor::select) fn expr_matches_plan_table_column(
     table: &PlanTable,
     column: &str,
 ) -> bool {
+    plan_table_column_name(expr, table).is_some_and(|name| name.eq_ignore_ascii_case(column))
+}
+
+fn plan_table_column_name<'a>(expr: &'a Expr, table: &PlanTable) -> Option<&'a str> {
     match expr {
-        Expr::Identifier(name) => name.eq_ignore_ascii_case(column),
+        Expr::Identifier(name) => Some(name),
         Expr::CompoundIdentifier(parts) => {
-            let Some(expr_column) = parts.last() else {
-                return false;
-            };
-            if !expr_column.eq_ignore_ascii_case(column) {
-                return false;
-            }
-            let qualifier = if parts.len() >= 2 {
-                Some(parts[parts.len() - 2].as_str())
-            } else {
-                None
-            };
-            qualifier.is_none_or(|qualifier| {
-                // An alias hides the base name. In a self join, accepting both
-                // can mistake the outer column for the indexed inner column
-                // and compile an inner-only expression as the outer probe key.
-                table
-                    .alias
-                    .as_deref()
-                    .unwrap_or(&table.schema.name)
-                    .eq_ignore_ascii_case(qualifier)
-            })
+            let (column, prefix) = parts.split_last()?;
+            // An alias hides the base name, including in a self join.
+            let owner = table.alias.as_deref().unwrap_or(&table.schema.name);
+            prefix
+                .last()
+                .is_none_or(|q| q.eq_ignore_ascii_case(owner))
+                .then_some(column)
         }
-        _ => false,
+        _ => None,
     }
 }
 

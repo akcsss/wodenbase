@@ -3051,12 +3051,23 @@ impl QueryLogMetadata {
     }
 }
 
+// This one-entry hint does not keep an evicted statement alive.
+#[derive(Debug)]
+struct QualifiedText {
+    source: std::sync::Weak<Statement>,
+    qualified: std::sync::Weak<Statement>,
+    database: String,
+    catalog_epoch: u64,
+}
+
 pub struct StorageQueryEngine {
+    qualified_text: parking_lot::Mutex<Option<QualifiedText>>,
     db: Arc<Database>,
     log_config: QueryLogConfig,
     sql_log: Arc<SqlLogService>,
     registry: Arc<SessionRegistry>,
     prepare_shortcuts: compiled_select::PrepareShortcuts,
+    recent_join_text: parking_lot::Mutex<Option<Arc<workload_execution::DerivedText>>>,
     statement_cache: Arc<crate::engine::cache::StatementCache>,
     plan_cache_enabled: bool,
     plan_cache: Arc<crate::engine::cache::PlanCache>,
@@ -3365,6 +3376,23 @@ pub(crate) fn prepared_sparse_batch_hits() -> u64 {
 }
 
 impl StorageQueryEngine {
+    fn cached_qualified_text(
+        &self,
+        session: &SessionContext,
+        source: &std::sync::Weak<Statement>,
+    ) -> Option<Arc<Statement>> {
+        let epoch = self.db.catalog_publication_epoch();
+        let slot = self.qualified_text.try_lock()?;
+        let entry = slot.as_ref()?;
+        if entry.catalog_epoch != epoch
+            || entry.database != session.current_database
+            || !entry.source.ptr_eq(source)
+        {
+            return None;
+        }
+        entry.qualified.upgrade()
+    }
+
     fn attach_expression_registry(&self, session: &mut SessionContext) {
         if session
             .expression_registry
@@ -3805,6 +3833,8 @@ impl StorageQueryEngine {
             sql_log,
             registry,
             prepare_shortcuts: Default::default(),
+            qualified_text: Default::default(),
+            recent_join_text: Default::default(),
             statement_cache,
             plan_cache_enabled,
             plan_cache,
@@ -3899,6 +3929,8 @@ impl StorageQueryEngine {
             sql_log,
             registry,
             prepare_shortcuts: Default::default(),
+            qualified_text: Default::default(),
+            recent_join_text: Default::default(),
             statement_cache,
             plan_cache_enabled,
             plan_cache,
@@ -4461,6 +4493,41 @@ impl QueryEngine for StorageQueryEngine {
             Some(statement) => prepared_numeric::refresh(&self.db, session, statement, context),
             None => Ok(None),
         }
+    }
+
+    fn prepare_text_template(
+        &self,
+        session: &mut SessionContext,
+        sql: &str,
+        parsed: &Statement,
+    ) -> Result<Arc<Statement>, QueryError> {
+        let source = session
+            .derived_text
+            .as_ref()
+            .and_then(|shape| shape.source_for(parsed))
+            .filter(|_| session.temp_tables.is_empty());
+        let Some(source) = source else {
+            return self
+                .prepare_statement_template(session, sql, parsed.clone())
+                .map(Arc::new);
+        };
+        // The source is immutable and parser-mode scoped. Only share the
+        // database qualification; execution still acquires MDL and checks
+        // the current account, grants and plan dependencies.
+        let catalog_epoch = self.db.catalog_publication_epoch();
+        if let Some(hit) = self.cached_qualified_text(session, &source) {
+            return Ok(hit);
+        }
+        let qualified = Arc::new(self.prepare_statement_template(session, sql, parsed.clone())?);
+        if let Some(mut slot) = self.qualified_text.try_lock() {
+            *slot = Some(QualifiedText {
+                source,
+                qualified: Arc::downgrade(&qualified),
+                database: session.current_database.clone(),
+                catalog_epoch,
+            });
+        }
+        Ok(qualified)
     }
 
     fn prepare_statement_template(
@@ -5741,6 +5808,36 @@ impl QueryEngine for StorageQueryEngine {
                 self.run_uncached_prepared_select(session, &template, &compiled, sql, params),
             );
         }
+        // Text joins share a weak physical artifact across connections.
+        // Match the qualified AST as well as the shape key, and always
+        // validate the new binding tier via reusable_memo below.
+        let text_join = matches!(state, PreparedSelectMemoState::Unknown)
+            && sql.len() <= TEXT_DML_SHAPE_MAX_BYTES
+            && crate::engine::params::auto_parameterized_active()
+            && matches!(parsed.as_ref(), Statement::Select(s) if workload_execution::needs_derived_binding(s));
+        let join_key = text_join.then(|| {
+            crate::engine::perf_events::statement_digest_override()
+                .unwrap_or_else(|| Arc::from(sql))
+        });
+        if let Some(key) = &join_key {
+            let admitted = session
+                .workload
+                .as_ref()
+                .filter(|w| {
+                    session.workload_external
+                        && w.sql == sql
+                        && w.qualified_join
+                            .as_ref()
+                            .is_some_and(|q| Arc::ptr_eq(q, parsed))
+                })
+                .and_then(|w| w.select.clone());
+            if let Some(memo) = admitted.or_else(|| {
+                self.prepare_shortcuts
+                    .lookup(&self.db, current_epoch, session, key, parsed)
+            }) {
+                *state = PreparedSelectMemoState::Ready(memo);
+            }
+        }
         // Resolve the memo: reuse a still-valid plan, recompile a stale one,
         // compile an unclassified one, short-circuit a known-ineligible one.
         let (reusable, workload_adopted) = match &*state {
@@ -5763,6 +5860,7 @@ impl QueryEngine for StorageQueryEngine {
             _ => {
                 let admitted = session.workload.as_ref().filter(|execution| {
                     execution.select.is_some()
+                        && execution.qualified_join.is_none()
                         && execution.sql == sql
                         && execution.is_current(self)
                         && (session.workload_external
@@ -5817,6 +5915,12 @@ impl QueryEngine for StorageQueryEngine {
                         if let PreparedSelectMemoState::Ready(previous) = &*state {
                             compiled_select::adopt_previous_memo(&plan, previous);
                         }
+                        if let Some(key) = &join_key {
+                            let bytes = key.len()
+                                + format!("{parsed:?}").capacity()
+                                + format!("{:?}", plan.presentation_select).capacity();
+                            self.prepare_shortcuts.remember(key, parsed, &plan, bytes);
+                        }
                         let arc = Arc::new(plan);
                         *state = PreparedSelectMemoState::Ready(Arc::clone(&arc));
                         arc
@@ -5856,7 +5960,7 @@ impl QueryEngine for StorageQueryEngine {
             // alternate access paths retain literal-sensitive planning.
             return None;
         }
-        Some(self.run_prepared_select(session, &rp, sql, params))
+        Some(self.run_prepared_select(session, &rp, parsed, sql, params))
     }
 
     fn try_execute_prepared_select_inline(
@@ -5941,7 +6045,8 @@ impl QueryEngine for StorageQueryEngine {
             select::aggregate::enter_group_concat_max_len(session.group_concat_max_len);
         let _reclaim_scope = mem_budget::ReclaimDatabaseScope::enter(&self.db);
         self.db.record_prepared_plan_reuse();
-        let result = self.run_admitted_prepared_select(session, memo, sql, params, &workload);
+        let result =
+            self.run_admitted_prepared_select(session, memo, parsed, sql, params, &workload);
         if result.as_ref().is_err_and(|error| {
             is_lock_wait_pending(error) || error.is(crate::error::catalog::ER_NEED_REPREPARE)
         }) {
@@ -6420,6 +6525,7 @@ impl StorageQueryEngine {
         &self,
         session: &mut SessionContext,
         rp: &crate::engine::api::PreparedSelectMemo,
+        parsed: &Statement,
         sql: &str,
         params: &[crate::types::Value],
     ) -> Result<QueryResponse, QueryError> {
@@ -6429,7 +6535,7 @@ impl StorageQueryEngine {
             sql,
             rp.workload_cost.unwrap_or(f64::INFINITY),
         )?;
-        self.run_admitted_prepared_select(session, rp, sql, params, &workload)
+        self.run_admitted_prepared_select(session, rp, parsed, sql, params, &workload)
     }
 
     /// Run the memo under either queued or immediate admission, using the
@@ -6438,6 +6544,7 @@ impl StorageQueryEngine {
         &self,
         session: &mut SessionContext,
         rp: &crate::engine::api::PreparedSelectMemo,
+        parsed: &Statement,
         sql: &str,
         params: &[crate::types::Value],
         workload: &workload_execution::ExecutionGuard,
@@ -6450,7 +6557,14 @@ impl StorageQueryEngine {
             params,
             workload,
             |session, txn, connection_id| {
-                compiled_select::run_compiled_select(&self.db, session, rp, txn, connection_id)
+                compiled_select::run_compiled_select(
+                    &self.db,
+                    session,
+                    rp,
+                    parsed,
+                    txn,
+                    connection_id,
+                )
             },
         )
     }

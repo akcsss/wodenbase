@@ -40,7 +40,11 @@ fn calendar_clock(expr: &Expr) -> bool {
         && matches!(args.as_slice(), [] | [Expr::Literal(Literal::Int(0..=6))])
 }
 
-fn comparison<'a>(left: &'a Expr, op: BinaryOp, right: &'a Expr) -> Option<DateComparison<'a>> {
+pub(crate) fn comparison_shape<'a>(
+    left: &'a Expr,
+    op: BinaryOp,
+    right: &'a Expr,
+) -> Option<DateComparison<'a>> {
     if !matches!(
         op,
         BinaryOp::Eq
@@ -80,7 +84,22 @@ fn comparison<'a>(left: &'a Expr, op: BinaryOp, right: &'a Expr) -> Option<DateC
     if !matches!(column, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
         return None;
     }
-    match bound {
+    Some(DateComparison {
+        column,
+        clock,
+        clock_first,
+        op,
+        bound,
+    })
+}
+
+pub(crate) fn comparison<'a>(
+    left: &'a Expr,
+    op: BinaryOp,
+    right: &'a Expr,
+) -> Option<DateComparison<'a>> {
+    let test = comparison_shape(left, op, right)?;
+    match test.bound {
         Expr::Literal(Literal::Int(_) | Literal::UInt(_))
         | Expr::BoundValue(Value::Int(_) | Value::UInt(_)) => (),
         Expr::Placeholder(i)
@@ -92,13 +111,7 @@ fn comparison<'a>(left: &'a Expr, op: BinaryOp, right: &'a Expr) -> Option<DateC
         }
         _ => return None,
     }
-    Some(DateComparison {
-        column,
-        clock,
-        clock_first,
-        op,
-        bound,
-    })
+    Some(test)
 }
 
 // Preserve the original residual for diagnostics and final truth. In

@@ -3487,15 +3487,11 @@ fn prepare_select_for_read(
             crate::parser::expr_to_sql(expr)
         )));
     }
-    if crate::engine::expr::session_only_full_group_by() {
-        planner::check_only_full_group_by(db, stmt)?;
-    }
-    if !select_references_system_table(stmt)
+    let check_columns = !select_references_system_table(stmt)
         && stmt.json_table.is_none()
-        && (stmt.table.is_some() || stmt.derived.is_some())
-    {
-        planner::validate_select_column_references(db, stmt)?;
-    } else if stmt.table.is_none()
+        && (stmt.table.is_some() || stmt.derived.is_some());
+    planner::validate_select_for_execution(db, stmt, check_columns)?;
+    if stmt.table.is_none()
         && stmt.from.is_empty()
         && stmt.derived.is_none()
         && stmt.values.is_none()

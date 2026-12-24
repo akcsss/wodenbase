@@ -6803,6 +6803,7 @@ fn partition_compiled_select_revalidates_definition_under_mdl() {
         &engine.db,
         &session,
         &memo,
+        &parsed,
         txn,
         session.connection_id as u64,
     );

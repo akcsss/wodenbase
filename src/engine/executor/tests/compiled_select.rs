@@ -2931,3 +2931,276 @@ fn reprepare_select_fresh_connection_only_borrows_the_physical_plan() {
         .unwrap();
     assert!(open(&mut a).is_none());
 }
+
+#[test]
+fn merged_join_rebinds_patterns_and_invalidates_discarded_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE driver(k INT, label VARCHAR(20))")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE detail(k INT, tag INT, extra INT, KEY ix(k,tag))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO driver VALUES (1,'west'),(2,NULL),(3,'east')")
+        .unwrap();
+    engine
+        .execute("INSERT INTO detail VALUES (1,1,5),(1,1,6),(2,1,7),(3,NULL,8)")
+        .unwrap();
+    let sql = "SELECT COUNT(1) FROM (SELECT d.k, v.extra FROM driver d
+        LEFT JOIN (SELECT * FROM detail WHERE tag=1) v ON d.k=v.k
+        WHERE d.label LIKE ? ORDER BY d.k) x";
+    let parsed = engine.prepare_cached(&mut session, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let mut first = None;
+    for (value, expected) in [("%es%", 2), ("%as%", 1), ("%absent%", 0), ("%st%", 3)] {
+        let params = [Value::String(value.into())];
+        let result = compiled(&engine, &mut session, &mut state, &parsed, sql, &params)
+            .expect("merged join should use a compiled plan")
+            .unwrap();
+        assert_eq!(rows_of(result), vec![vec![Value::Int(expected)]]);
+        let PreparedSelectMemoState::Ready(memo) = &state else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(
+            first.get_or_insert_with(|| Arc::clone(&memo.compiled)),
+            &memo.compiled
+        ));
+    }
+    let params = [Value::Null];
+    assert_eq!(
+        rows_of(
+            compiled(&engine, &mut session, &mut state, &parsed, sql, &params)
+                .unwrap()
+                .unwrap()
+        ),
+        vec![vec![Value::Int(0)]]
+    );
+    engine
+        .execute("ALTER TABLE detail DROP COLUMN extra")
+        .unwrap();
+    let params = [Value::String("%es%".into())];
+    assert!(compiled(&engine, &mut session, &mut state, &parsed, sql, &params).is_none());
+    assert!(legacy(&engine, &mut session, &parsed, sql, &params)
+        .unwrap_err()
+        .is(crate::error::catalog::ER_BAD_FIELD_ERROR));
+}
+
+#[test]
+fn merged_join_authorizes_discarded_input_columns_on_every_grant_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE driving(id INT, detail INT)",
+        "CREATE TABLE lookup_table(id INT, tag INT)",
+        "INSERT INTO driving VALUES(1,23)",
+        "INSERT INTO lookup_table VALUES(1,1)",
+        "CREATE USER 'reader'@'%' IDENTIFIED BY 'pw'",
+        "GRANT SELECT(id) ON test.driving TO 'reader'@'%'",
+        "GRANT SELECT ON test.lookup_table TO 'reader'@'%'",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT COUNT(*) FROM (SELECT a.detail FROM test.driving a
+        JOIN (SELECT * FROM test.lookup_table WHERE tag=1) b ON a.id=b.id) q";
+    let parsed = Arc::new(crate::parser::parse_statement(sql).unwrap());
+    let mut session = SessionContext::default();
+    session.user = "reader".into();
+    session.login_user = session.user.clone();
+    session.authenticated_as = crate::engine::auth::AccountKey::new("reader", "%");
+    session.auth_epoch = engine.db.auth_catalog().epoch;
+    let mut state = PreparedSelectMemoState::default();
+    let mut execute = || {
+        compiled(&engine, &mut session, &mut state, &parsed, sql, &[])
+            .expect("expected a merged physical join")
+    };
+    assert_eq!(execute().unwrap_err().code(), 1143);
+    engine
+        .execute("GRANT SELECT(detail) ON test.driving TO 'reader'@'%'")
+        .unwrap();
+    assert_eq!(rows_of(execute().unwrap()), vec![vec![Value::Int(1)]]);
+    engine
+        .execute("REVOKE SELECT(detail) ON test.driving FROM 'reader'@'%'")
+        .unwrap();
+    assert_eq!(execute().unwrap_err().code(), 1143);
+}
+
+#[test]
+fn merged_join_exact_text_revalidates_shortcut_on_new_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE keys_a(id INT, name VARCHAR(10))")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE keys_b(id INT, k INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO keys_a VALUES (1,'north'), (2,'south')")
+        .unwrap();
+    let sql = "SELECT COUNT(*) FROM (SELECT a.id, b.k FROM keys_a a
+      LEFT JOIN (SELECT * FROM keys_b WHERE k=4) b ON b.id=a.id
+      WHERE a.name LIKE '%or%') j";
+    let mut first = SessionContext::default();
+    let parsed = engine.prepare_cached(&mut first, sql, 0).unwrap();
+    let read = |session: &mut SessionContext| {
+        let mut state = PreparedSelectMemoState::default();
+        let rows = crate::engine::params::with_auto_params_slice(&[], || {
+            rows_of(
+                compiled(&engine, session, &mut state, &parsed, sql, &[])
+                    .unwrap()
+                    .unwrap(),
+            )
+        });
+        let PreparedSelectMemoState::Ready(memo) = state else {
+            panic!()
+        };
+        (rows, memo)
+    };
+    let (rows, old) = read(&mut first);
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+    let mut other = SessionContext::default();
+    let lookup = || {
+        engine.prepare_shortcuts.lookup(
+            &engine.db,
+            engine.plan_cache.current_epoch(),
+            &SessionContext::default(),
+            sql,
+            &parsed,
+        )
+    };
+    assert!(lookup().is_some());
+    engine
+        .execute("INSERT INTO keys_b VALUES (1,4),(1,4)")
+        .unwrap();
+    let (rows, fresh) = read(&mut other);
+    assert_eq!(rows, vec![vec![Value::Int(2)]]);
+    assert!(!Arc::ptr_eq(&old, &fresh));
+    assert!(Arc::ptr_eq(&old.compiled, &fresh.compiled));
+    engine.execute("ALTER TABLE keys_b DROP COLUMN k").unwrap();
+    assert!(lookup().is_none());
+}
+
+#[test]
+fn merged_join_date_ranges_rebind_across_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events(id INT PRIMARY KEY, created DATE, label VARCHAR(20))",
+        "CREATE TABLE tags(id INT, k INT, KEY ix(id,k))",
+        "INSERT INTO events VALUES (1,CURDATE(),'red'),(2,DATE_SUB(CURDATE(), INTERVAL 9 DAY),'blue'),(3,NULL,'red')",
+        "INSERT INTO tags VALUES (1,1),(1,1),(2,2),(3,1)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT COUNT(1) FROM (SELECT e.id, IF(t.k > 0, 1, 0) AS flag FROM events e
+        LEFT JOIN (SELECT * FROM tags WHERE k=1) t ON e.id=t.id
+        WHERE DATEDIFF(NOW(),e.created) <= 60 AND e.label LIKE '%e%') x";
+    let mut first = SessionContext::default();
+    engine
+        .prepare_execution(&mut first, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    let shape = first.derived_text.clone().unwrap();
+    let mode = crate::engine::api::parse_temporal_sql_mode_bits(&first.sql_mode);
+    let mut plan = None;
+    let mut qualified = None;
+    for (days, pattern, expected) in [
+        (60, "%e%", 3),
+        (0, "%e%", 2),
+        (8, "%blue%", 0),
+        (999, "%blue%", 1),
+    ] {
+        let query = sql
+            .replace("<= 60", &format!("<= {days}"))
+            .replace("%e%", pattern);
+        let mut session = SessionContext::default();
+        let ticket = engine
+            .try_prepare_execution(&mut session, &query, None, &[])
+            .unwrap()
+            .unwrap();
+        if plan.is_some() {
+            assert!(ticket.cost.is_some());
+            assert_eq!(
+                ticket.ticket.priority,
+                crate::util::workload::config().classify(ticket.cost)
+            );
+            assert!(Arc::ptr_eq(
+                ticket.qualified_join.as_ref().unwrap(),
+                qualified.as_ref().unwrap()
+            ));
+        }
+        assert!(Arc::ptr_eq(&shape, session.derived_text.as_ref().unwrap()));
+        let (template, params, key) = shape.join_binding(&query, mode).unwrap();
+        assert_eq!(params, [Value::Int(days), Value::String(pattern.into())]);
+        let parsed = engine
+            .prepare_text_template(&mut session, &query, &template)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            qualified.get_or_insert_with(|| Arc::clone(&parsed)),
+            &parsed
+        ));
+        let mut state = PreparedSelectMemoState::default();
+        let result = crate::engine::perf_events::with_statement_digest_sql_override(key, || {
+            crate::engine::params::with_auto_params_slice(&params, || {
+                compiled(&engine, &mut session, &mut state, &parsed, &query, &params)
+                    .unwrap()
+                    .unwrap()
+            })
+        });
+        assert_eq!(rows_of(result), vec![vec![Value::Int(expected)]]);
+        let PreparedSelectMemoState::Ready(memo) = state else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(
+            plan.get_or_insert_with(|| Arc::clone(&memo.compiled)),
+            &memo.compiled
+        ));
+    }
+    for value in [
+        "-1",
+        "1.0",
+        "5e0",
+        "01",
+        "9223372036854775808",
+        "NULL",
+        "0 OR TRUE",
+        "1/**/",
+    ] {
+        assert!(shape
+            .join_binding(&sql.replace("60", value), mode)
+            .is_none());
+    }
+    assert!(shape
+        .join_binding(&sql.replace("k > 0", "k > 7"), mode)
+        .is_none());
+    let (template, _, _) = shape.join_binding(sql, mode).unwrap();
+    let qualified = qualified.unwrap();
+    engine
+        .execute("ALTER TABLE events ADD COLUMN extra INT")
+        .unwrap();
+    let changed = engine
+        .prepare_text_template(&mut first, sql, &template)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&qualified, &changed));
+    let mut other = SessionContext::default();
+    other.current_database = "elsewhere".into();
+    other.derived_text = Some(Arc::clone(&shape));
+    let different = engine
+        .prepare_text_template(&mut other, sql, &template)
+        .unwrap();
+    assert_ne!(different, changed);
+    let date_only = sql.replace(" AND e.label LIKE '%e%'", "");
+    engine
+        .prepare_execution(&mut first, &date_only, None, &[])
+        .unwrap()
+        .unwrap();
+    let (_, params, _) = first
+        .derived_text
+        .unwrap()
+        .join_binding(&date_only.replace("60", "100"), mode)
+        .unwrap();
+    assert_eq!(params, [Value::Int(100)]);
+}
