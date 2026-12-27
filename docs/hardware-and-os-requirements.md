@@ -27,7 +27,7 @@ See [platforms and distribution](../README.md#platforms-and-distribution).
 | --- | --- | --- |
 | Linux x86_64 | Supported | The release archive targets glibc 2.17 or newer; see below for kernel and filesystem notes |
 | Linux aarch64 | Supported | Linux ARM64 release archive, source builds and Dockerfile support (`linux/arm64`) |
-| macOS (Apple Silicon and Intel) | Supported | Development and regression platform; CI runs a compile and release smoke pass on macOS |
+| macOS (Apple Silicon and Intel) | Supported | Supported for local development and regression testing. GitHub Actions runs CLI checks on Linux and Windows. |
 | Windows 11 x64 | Native foreground operation verified | Local NTFS, ordinary account; startup, TLS, SQL, process crash recovery, replication tests, and backup/restore verified |
 | Windows Server 2022 x64 | Native release package verified | Standard Evaluation Server Core 20348.587 in QEMU TCG, local NTFS, Visual C++ x64 runtime 14.44.35211.0, and POPCNT exposed; 1.0.9 startup, TLS, SQL, rollback, process crash recovery, indexes, offline WAL backup/restore, and guest reboot persistence passed |
 | Windows 10 x64 / Windows Server 2016, 2019, and 2025 x64 | Expected compatible; not individually verified | Within the toolchain baseline; require compatible runtimes, CPU instructions, and local NTFS; this is a static compatibility assessment, not native acceptance |
