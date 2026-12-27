@@ -191,6 +191,19 @@ clamped to 1 MiB–4 GiB per cache. Byte pressure evicts cached entries; an entr
 larger than its cache ceiling executes normally without being retained. Byte estimates
 include AST payloads and compiled-plan structures, so entry-count caps cannot
 retain an unbounded number of large SQL statements.
+Single-statement and batch DML caches each have the same independent byte
+ceiling. A batch pays for its arrays and shares the child plans' existing
+reservations. A child that did not obtain a reservation cannot enter a cached
+batch. An active reader or batch can keep a plan charged after LRU eviction.
+When space is scarce, admission samples up to 128 cold entries across shards.
+The byte-pressure path skips plans and parsed trees held by callers.
+If it cannot identify enough releasable space or obtain the process memory
+reservation, execution continues uncached without evicting the sampled entries.
+Multiple keys for the same DML plan share one resident payload estimate.
+Under pressure the governor can also trim shared expression programs and
+preparation shortcuts. Workers release local expression and governed function
+cache entries cooperatively on their next cache access.
+
 Large text-protocol DML payloads keep their raw AST within the current
 admission/execution lifecycle instead of retaining their rows in the parsed
 statement cache. Execution can consume those values without another deep copy;
@@ -640,6 +653,16 @@ can defer cleanup until a later reclamation pass or shutdown. Startup removes
 leftover files. They are never reopened as database state and do not change
 heap, WAL, backup or published storage formats. Immutable backup queries retain
 the memory-only cache path.
+
+Shrinking the pool trims resident projections to the new half-pool ceiling.
+The temporary backing rotates by segment so a long-lived reader can retain
+its own segment while unused segments are retired. A reduction below the
+current temporary allocation retires spilled projections as needed. Active
+readers may defer file removal until a subsequent reclamation pass.
+In `information_schema.WB_ENGINE_STATUS`, `scan_projection_resident_bytes`
+counts cached block reservations. `scan_projection_spill_reserved_bytes`
+includes unused extents in retained files. `scan_projection_spill_live_bytes`
+counts extents owned by blocks, including those still held by readers.
 
 Cold builds of paged HNSW default to `WB_HNSW_BULK_MODE=auto`, choosing among
 `full-memory → chunked-paged` for unquantized FLOAT32 indexes, based on the

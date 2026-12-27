@@ -3482,6 +3482,10 @@ impl BufferPool {
         let result = self.ensure_capacity(timeout, None);
         if result.is_err() {
             self.capacity_pages.store(old_capacity, Ordering::Release);
+        } else if new_capacity < old_capacity {
+            if let Some(cache) = self.scan_cache.get() {
+                cache.shrink(new_capacity);
+            }
         }
         self.trim_recycled_raw_pages();
         result

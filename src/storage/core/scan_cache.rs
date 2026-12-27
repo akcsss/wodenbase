@@ -25,6 +25,9 @@ pub(super) struct ScanCache {
     // protects a whole pread. Collisions only reject a concurrent fill.
     epochs: [CachePadded<AtomicU64>; SHARDS],
     reset: AtomicU64,
+    // Only publication and resize use this gate. Lookups and invalidation
+    // under frame latches continue to acquire just one shard.
+    publication: parking_lot::RwLock<()>,
     sweep: AtomicUsize,
     used: AtomicUsize,
     spill: spill::SpillCache,
@@ -131,8 +134,30 @@ impl ProjectionBuilder {
     }
 }
 
+pub(super) fn path_hash(path: &Path) -> u64 {
+    let mut h = DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
 fn key(file: &BufferPageFileKey, page: u64) -> Key {
-    (file.hash, page / PAGES as u64)
+    (file.projection_hash, page / PAGES as u64)
+}
+
+fn projection_limit(pages: u64) -> usize {
+    (pages as usize).saturating_mul(PAGE_SIZE) / 2
+}
+
+impl Database {
+    pub(crate) fn scan_projection_usage(&self) -> (usize, u64, u64) {
+        self.buffer_pool
+            .scan_cache
+            .get()
+            .map_or((0, 0, 0), |cache| {
+                let (reserved, live) = cache.spill.usage();
+                (cache.used.load(Ordering::Relaxed), reserved, live)
+            })
+    }
 }
 
 impl ScanCache {
@@ -195,23 +220,77 @@ impl ScanCache {
     }
 
     pub(super) fn discard(&self, path: &Path) {
+        const BATCH: usize = 64;
+        let hash = path_hash(path);
+        self.reset.fetch_add(1, Ordering::Release);
         for shard in &self.shards {
-            self.reset.fetch_add(1, Ordering::Release);
+            let mut start = 0;
             loop {
+                let mut retired = smallvec::SmallVec::<[Arc<Block>; BATCH]>::new();
                 let mut entries = shard.lock();
-                let Some(key) = entries
-                    .iter()
-                    .find_map(|(key, block)| (block.file.path == path).then_some(*key))
-                else {
+                let keys = entries
+                    .range((hash, start)..=(hash, u64::MAX))
+                    .take(BATCH)
+                    .map(|(&key, block)| (key, block.file.path == path))
+                    .collect::<smallvec::SmallVec<[_; BATCH]>>();
+                for &(k, matched) in &keys {
+                    if matched {
+                        let old = entries.remove(&k).unwrap();
+                        self.used.fetch_sub(old.charge.bytes(), Ordering::Relaxed);
+                        retired.push(old);
+                    }
+                }
+                drop(entries);
+                drop(retired);
+                if keys.len() < BATCH {
+                    break;
+                }
+                let ((_, last), _) = keys[BATCH - 1];
+                let Some(next) = last.checked_add(1) else {
                     break;
                 };
-                let old = entries.remove(&key).expect("entry found under lock");
-                self.used.fetch_sub(old.charge.bytes(), Ordering::Relaxed);
-                drop(entries);
-                drop(old);
+                start = next;
             }
         }
         self.spill.reap();
+    }
+
+    pub(super) fn shrink(&self, pages: u64) {
+        let cap = projection_limit(pages);
+        let disk = spill::SpillCache::limit((cap as u64).saturating_mul(32));
+        // A pre-resize fill must not republish using an obsolete limit.
+        // Active readers keep their own immutable blocks and charges.
+        let publication = self.publication.write();
+        self.reset.fetch_add(1, Ordering::AcqRel);
+        let excess = self.used.load(Ordering::Acquire).saturating_sub(cap);
+        if excess != 0 {
+            self.reclaim(excess);
+        }
+        drop(publication);
+        self.spill.reap();
+        if self.spill.usage().0 > disk {
+            // A segment may contain many unrelated pages. Retire spilled
+            // owners while preserving unrelated memory-only projections.
+            for shard in &self.shards {
+                let mut retired = Vec::new();
+                let mut entries = shard.lock();
+                entries.retain(|_, block| {
+                    if matches!(block.rows, RowBytes::Spilled { .. }) {
+                        self.used.fetch_sub(block.charge.bytes(), Ordering::Relaxed);
+                        retired.push(block.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                drop(entries);
+                drop(retired);
+                self.spill.reap();
+                if self.spill.usage().0 <= disk {
+                    break;
+                }
+            }
+        }
     }
 
     // Under raw page pressure, sample one end of one shard. Repeated
@@ -296,7 +375,7 @@ impl ScanCache {
     }
 
     pub(super) fn remember(&self, heap: &HeapFile, start: u64, bytes: &[u8], stamp: (u64, u64)) {
-        let cap = (heap.buffer_pool.capacity_pages() as usize).saturating_mul(PAGE_SIZE) / 2;
+        let cap = projection_limit(heap.buffer_pool.capacity_pages());
         let skip = (PAGES - start as usize % PAGES) % PAGES;
         let Some(full) = bytes.get(skip * PAGE_SIZE..) else {
             return;
@@ -319,18 +398,24 @@ impl ScanCache {
             if heap.page_count_relaxed() > heap.buffer_pool.capacity_pages().saturating_mul(2) {
                 block.spill(&self.spill, cap.saturating_mul(32) as u64);
             }
+            let publication = self.publication.read();
             let mut entries = self.shard(k).lock();
-            if self.stamp(&heap.file_key) != stamp {
-                return;
-            }
             let n = block.charge.bytes();
-            if self
-                .used
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(n).filter(|&total| total <= cap)
-                })
-                .is_err()
+            if self.stamp(&heap.file_key) != stamp
+                || cap > projection_limit(heap.buffer_pool.capacity_pages())
+                || self
+                    .used
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        used.checked_add(n).filter(|&total| total <= cap)
+                    })
+                    .is_err()
             {
+                drop(entries);
+                drop(publication);
+                if matches!(block.rows, RowBytes::Spilled { .. }) {
+                    drop(block);
+                    self.spill.reap();
+                }
                 return;
             }
             let old = entries.insert(k, Arc::new(block));
@@ -338,6 +423,7 @@ impl ScanCache {
                 self.used.fetch_sub(old.charge.bytes(), Ordering::Relaxed);
             }
             drop(entries);
+            drop(publication);
             drop(old);
         }
     }
@@ -886,5 +972,99 @@ impl HeapFile {
             self.scan_mvcc_payloads_direct_range_reusing_until(columns, miss, hi, scratch, visit)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed(cache: &ScanCache, file: &Arc<BufferPageFileKey>, index: u64, bytes: usize) {
+        let k = key(file, index * PAGES as u64);
+        let block = Block {
+            file: file.clone(),
+            header: RowHeader::visible(1),
+            last_used: AtomicU64::new(0),
+            ends: [0; PAGES],
+            template: [0; WIDTH],
+            positions: Box::default(),
+            fixed_end: 0,
+            covered_vars: 0,
+            dictionary: Box::default(),
+            rows: RowBytes::Memory(Box::default()),
+            charge: ControlledMemoryCharge::try_buffer_page(bytes, false).unwrap(),
+        };
+        cache.used.fetch_add(bytes, Ordering::Relaxed);
+        assert!(cache.shard(k).lock().insert(k, Arc::new(block)).is_none());
+    }
+
+    #[test]
+    fn cache_review_spill_shrink_keeps_live_reader() {
+        let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let cache = ScanCache::with_spill_root(root.path());
+        let file = Arc::new(BufferPool::heap_file_key(root.path().join("heap"), 1));
+        let k = key(&file, 0);
+        seed(&cache, &file, 0, 1024);
+        // Fit the resident metadata in one page's projection budget while
+        // exceeding the corresponding temporary-file limit.
+        let bytes = vec![7u8; PAGE_SIZE * 17];
+        let data = cache
+            .spill
+            .store(file.hash, &bytes, (PAGE_SIZE * 32) as u64)
+            .unwrap();
+        let reader = {
+            let mut entries = cache.shard(k).lock();
+            let block = entries.get_mut(&k).unwrap();
+            Arc::get_mut(block).unwrap().rows = RowBytes::Spilled {
+                data,
+                checksums: [0; PAGES],
+                valid: AtomicBool::new(true),
+            };
+            block.clone()
+        };
+        cache.shrink(1);
+        assert_eq!(cache.used.load(Ordering::Acquire), 0);
+        assert_eq!(
+            cache.spill.usage(),
+            (bytes.len() as u64, bytes.len() as u64)
+        );
+        let RowBytes::Spilled { data, .. } = &reader.rows else {
+            unreachable!()
+        };
+        let mut scratch = ProjectionScratch::default();
+        assert_eq!(data.read(0..4, &mut scratch).unwrap(), &[7; 4]);
+        drop(reader);
+        assert_eq!(cache.spill.usage().1, 0);
+        cache.reclaim(usize::MAX);
+        assert_eq!(cache.spill.usage(), (0, 0));
+    }
+
+    #[test]
+    fn cache_review_projection_shrink_and_discard() {
+        let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let log = Arc::new(parking_lot::Mutex::new(
+            LogManager::open(root.path()).unwrap(),
+        ));
+        let pool = BufferPool::new(256, log, DurabilityMode::Strict, Duration::ZERO);
+        pool.shutdown_flusher();
+        let cache = pool.scan_cache.get_or_init(ScanCache::default);
+        let file = Arc::new(BufferPool::heap_file_key(root.path().join("one"), 1));
+        let other = Arc::new(BufferPool::heap_file_key(root.path().join("two"), 2));
+        for index in 0..48 {
+            seed(cache, &file, index, PAGE_SIZE);
+        }
+        let before = cache.stamp(&file);
+        pool.set_capacity(64, Duration::ZERO).unwrap();
+        assert!(cache.used.load(Ordering::Acquire) <= 32 * PAGE_SIZE);
+        assert_ne!(before, cache.stamp(&file));
+        pool.set_capacity(2048, Duration::ZERO).unwrap();
+        for i in 0..140 {
+            seed(cache, &file, (i + 2) * SHARDS as u64, 2048);
+            seed(cache, &other, i * SHARDS as u64, 2048);
+        }
+        cache.discard(&file.path);
+        assert_eq!(cache.used.load(Ordering::Acquire), 140 * 2048);
+        cache.discard(&other.path);
+        assert_eq!(cache.used.load(Ordering::Acquire), 0);
     }
 }

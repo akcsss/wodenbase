@@ -500,7 +500,7 @@ pub(super) fn compile_prepared_select_from_memo(
 /// parameter values, sample, authorization decision or mutable handle state.
 /// A weak reference lets ordinary plan eviction reclaim the operator tree.
 #[derive(Default)]
-pub(super) struct PrepareShortcuts {
+pub(crate) struct PrepareShortcuts {
     slots: [parking_lot::Mutex<Option<Arc<PrepareShortcut>>>; 16],
 }
 
@@ -518,6 +518,19 @@ struct PrepareShortcut {
 }
 
 impl PrepareShortcuts {
+    pub(crate) fn reclaim(&self, target: Option<usize>) {
+        for slot in &self.slots {
+            let old = if let Some(target) = target {
+                if super::mem_budget::controlled_bytes() <= target {
+                    break;
+                }
+                slot.try_lock().and_then(|mut guard| guard.take())
+            } else {
+                slot.lock().take()
+            };
+            drop(old);
+        }
+    }
     fn slot(&self, sql: &str) -> &parking_lot::Mutex<Option<Arc<PrepareShortcut>>> {
         use std::hash::Hasher;
         let mut hash = ahash::AHasher::default();

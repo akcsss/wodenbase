@@ -41,6 +41,88 @@ pub(crate) const JSON_SCHEMA_CACHE_CAPACITY: usize = 64;
 /// out to one classify per unique pattern.
 pub(crate) const LIKE_PLAN_CACHE_CAPACITY: usize = 128;
 
+// Only visit initialized thread-local caches on the pressure path.
+const GTID_POPULATED: u8 = 1 << 0;
+const REGEX_POPULATED: u8 = 1 << 1;
+const PATH_POPULATED: u8 = 1 << 2;
+const LIKE_POPULATED: u8 = 1 << 3;
+const SCHEMA_POPULATED: u8 = 1 << 4;
+const SCHEMA_TEXT_POPULATED: u8 = 1 << 5;
+const SCHEMA_BINARY_POPULATED: u8 = 1 << 6;
+static PRESSURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static POPULATED: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
+    static SEEN_PRESSURE: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+}
+pub(crate) static REGEX_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LIKE_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PATH_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SCHEMA_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GTID_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TZ_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn request_reclaim() {
+    PRESSURE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    observe_pressure();
+}
+
+/// Workers drop optional owners cooperatively. Statistics never initialize
+/// cleanup or wait for another worker to exit a borrowed cache operation.
+#[inline]
+pub(crate) fn observe_pressure() {
+    let now = PRESSURE_EPOCH.load(Ordering::Acquire);
+    if SEEN_PRESSURE.with(|seen| seen.get() != now) {
+        reclaim_local(now);
+    }
+}
+
+#[cold]
+fn reclaim_local(now: u64) {
+    let populated = POPULATED.with(|m| m.get());
+    let mut complete = true;
+    macro_rules! clear {
+        ($cache:ident,$counter:expr) => {
+            $cache.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    let count = guard.len();
+                    guard.clear();
+                    if let Some(counter) = $counter {
+                        counter.fetch_add(count as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    complete = false;
+                }
+            });
+        };
+    }
+    if populated & GTID_POPULATED != 0 {
+        clear!(GTID_SET_CACHE, Some(&GTID_EVICTIONS));
+    }
+    if populated & REGEX_POPULATED != 0 {
+        clear!(REGEX_CACHE, Some(&REGEX_EVICTIONS));
+    }
+    if populated & PATH_POPULATED != 0 {
+        clear!(JSON_PATH_CACHE, Some(&PATH_EVICTIONS));
+    }
+    if populated & LIKE_POPULATED != 0 {
+        clear!(LIKE_PLAN_CACHE, Some(&LIKE_EVICTIONS));
+    }
+    if populated & SCHEMA_POPULATED != 0 {
+        clear!(JSON_SCHEMA_CACHE, Some(&SCHEMA_EVICTIONS));
+    }
+    if populated & SCHEMA_TEXT_POPULATED != 0 {
+        clear!(JSON_SCHEMA_TEXT_CACHE, None::<&AtomicU64>);
+    }
+    if populated & SCHEMA_BINARY_POPULATED != 0 {
+        clear!(JSON_SCHEMA_BINARY_CACHE, None::<&AtomicU64>);
+    }
+    crate::engine::expr_program::reclaim_program_l1();
+    if complete {
+        POPULATED.with(|m| m.set(0));
+        SEEN_PRESSURE.with(|seen| seen.set(now));
+    }
+}
+
 static REGEX_HITS: AtomicU64 = AtomicU64::new(0);
 static GTID_SET_HITS: AtomicU64 = AtomicU64::new(0);
 static GTID_SET_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -181,6 +263,7 @@ thread_local! {
 pub(crate) fn cached_gtid_set(
     text: &str,
 ) -> Result<Arc<Governed<crate::engine::expr::GtidSet>>, QueryError> {
+    observe_pressure();
     GTID_SET_CACHE.with(|cache| {
         if let Some(value) = cache.borrow_mut().get(text) {
             GTID_SET_HITS.fetch_add(1, Ordering::Relaxed);
@@ -203,7 +286,14 @@ pub(crate) fn cached_gtid_set(
         );
         let value = Arc::new(Governed::new(parsed, bytes));
         if value.admitted() {
-            cache.borrow_mut().put(text.to_owned(), Arc::clone(&value));
+            POPULATED.with(|m| m.set(m.get() | GTID_POPULATED));
+            if cache
+                .borrow_mut()
+                .push(text.to_owned(), Arc::clone(&value))
+                .is_some()
+            {
+                GTID_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(value)
     })
@@ -219,6 +309,7 @@ pub(crate) fn cached_regex(
     pattern: &str,
     match_type: &str,
 ) -> Result<Arc<Governed<crate::engine::mysql_regex::Regex>>, QueryError> {
+    observe_pressure();
     REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         // A repeated constant is already most recent. Check its full key
@@ -254,7 +345,10 @@ pub(crate) fn cached_regex(
             };
             // A hash collision replaces the old candidate. Equality above
             // still guards reuse, and each bucket owns at most one entry.
-            cache.put(hash, entry);
+            POPULATED.with(|m| m.set(m.get() | REGEX_POPULATED));
+            if cache.push(hash, entry).is_some() {
+                REGEX_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(re)
     })
@@ -395,6 +489,7 @@ pub(crate) fn cached_like_plan(
     escape: Option<char>,
     collation_id: Option<u16>,
 ) -> Arc<Governed<crate::engine::expr_program::LikePlan>> {
+    observe_pressure();
     LIKE_PLAN_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         // A repeated constant is already most recent. Check its full key
@@ -429,7 +524,10 @@ pub(crate) fn cached_like_plan(
             };
             // A hash collision replaces the old candidate. Equality above
             // still guards reuse, and each bucket owns at most one entry.
-            cache.put(hash, entry);
+            POPULATED.with(|m| m.set(m.get() | LIKE_POPULATED));
+            if cache.push(hash, entry).is_some() {
+                LIKE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         plan
     })
@@ -437,6 +535,7 @@ pub(crate) fn cached_like_plan(
 
 /// Parse (or fetch) a MySQL JSON path for the binary jsonb engine.
 pub(crate) fn cached_json_path(path: &str) -> Result<Arc<Governed<JsonPath>>, QueryError> {
+    observe_pressure();
     JSON_PATH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((_, parsed)) = cache.peek_mru().filter(|(key, _)| key.as_str() == path) {
@@ -453,7 +552,10 @@ pub(crate) fn cached_json_path(path: &str) -> Result<Arc<Governed<JsonPath>>, Qu
             .saturating_add(256);
         let parsed = Arc::new(Governed::new(JsonPath::parse(path)?, bytes));
         if parsed.admitted() {
-            cache.put(path.to_string(), Arc::clone(&parsed));
+            POPULATED.with(|m| m.set(m.get() | PATH_POPULATED));
+            if cache.push(path.to_string(), Arc::clone(&parsed)).is_some() {
+                PATH_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(parsed)
     })
@@ -474,6 +576,7 @@ pub(crate) fn cached_json_schema(
 pub(crate) fn lookup_json_schema_input(
     input: JsonSchemaInput<'_>,
 ) -> Option<Arc<Governed<jsonschema::Validator>>> {
+    observe_pressure();
     if input.len() > MAX_SCHEMA_INPUT_KEY_BYTES {
         return None;
     }
@@ -508,6 +611,7 @@ pub(crate) fn cached_json_schema_with_input(
         crate::error::catalog::ER_INVALID_JSON_TYPE
             .error(format!("Invalid JSON Schema document: {err}"))
     })?;
+    observe_pressure();
     let validator = JSON_SCHEMA_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(validator) = cache.get(&key) {
@@ -536,7 +640,10 @@ pub(crate) fn cached_json_schema_with_input(
             .saturating_add(64 * 1_024);
         let validator = Arc::new(Governed::new(validator, bytes));
         if validator.admitted() {
-            cache.put(key.clone(), Arc::clone(&validator));
+            POPULATED.with(|m| m.set(m.get() | SCHEMA_POPULATED));
+            if cache.push(key.clone(), Arc::clone(&validator)).is_some() {
+                SCHEMA_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(validator)
     })?;
@@ -557,9 +664,11 @@ pub(crate) fn cached_json_schema_with_input(
         if entry.admitted() {
             match input {
                 JsonSchemaInput::Text(text) => JSON_SCHEMA_TEXT_CACHE.with(|cache| {
+                    POPULATED.with(|m| m.set(m.get() | SCHEMA_TEXT_POPULATED));
                     cache.borrow_mut().put(text.to_owned(), entry);
                 }),
                 JsonSchemaInput::Binary(bytes) => JSON_SCHEMA_BINARY_CACHE.with(|cache| {
+                    POPULATED.with(|m| m.set(m.get() | SCHEMA_BINARY_POPULATED));
                     cache.borrow_mut().put(bytes.to_vec(), entry);
                 }),
             }
@@ -872,6 +981,37 @@ mod tests {
         assert!(Arc::ptr_eq(&new, &cached_like_plan("new%", None, None)));
         LIKE_PLAN_CACHE
             .with(|cache| assert_eq!(cache.borrow().peek(&hash).unwrap().pattern, "new%"));
+    }
+
+    #[test]
+    fn cache_review_function_evictions_and_pressure() {
+        for i in 0..JSON_PATH_CACHE_CAPACITY + 5 {
+            cached_json_path(&format!("$.key{i}")).unwrap();
+        }
+        let row = crate::engine::cache_registry::collect()
+            .into_iter()
+            .find(|r| r.name == "json_path_compile")
+            .unwrap();
+        assert_eq!(row.evictions, 5);
+        crate::engine::cache::reclaim_global_caches(0);
+        assert_eq!(stats().json_path_entries, 0);
+    }
+
+    #[test]
+    fn cache_review_remote_pressure_releases_on_use() {
+        let active = cached_regex("hello", "").unwrap();
+        let first = stats();
+        crate::util::thread_spawn::spawn(|| {
+            assert_eq!(stats().regex_entries, 0);
+            crate::engine::cache::reclaim_global_caches(0);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(stats().regex_entries, first.regex_entries);
+        let replacement = cached_regex("hello", "").unwrap();
+        assert!(!Arc::ptr_eq(&active, &replacement));
+        assert!(active.admitted());
+        assert!(stats().regex_misses > first.regex_misses);
     }
 
     #[test]

@@ -1794,6 +1794,15 @@ const WB_CACHES_COLUMNS: &[SystemColumn] = &[
     i64c!("EVICTIONS").comment("Evictions."),
     i64c!("INVALIDATIONS").comment("Invalidations."),
     i64c!("APPROX_BYTES").comment("Estimated bytes retained by the cache or entry."),
+    v!("COUNTER_SCOPE").comment("Scope of cumulative counters. SCOPE describes residency."),
+    i64c!("BYTE_LIMIT").comment("SQL cache admission ceiling in bytes."),
+    i64c!("NONRESIDENT_BYTES")
+        .comment("Quota still reserved outside resident entries, including active owners."),
+    i64c!("OVERSIZE_SKIPS").comment("Admissions skipped because one entry exceeds the ceiling."),
+    i64c!("CAPACITY_SKIPS").comment("Admissions skipped after bounded reclamation."),
+    i64c!("ADMISSION_DENIALS")
+        .comment("Admissions denied by memory control or missing child reservations."),
+    i64c!("FALLBACKS").comment("Fallbacks to uncached storage."),
 ];
 
 /// One row per resident entry of the cross-session physical-plan cache.
@@ -1809,6 +1818,7 @@ const WB_PLAN_CACHE_ENTRIES_COLUMNS: &[SystemColumn] = &[
     i64c!("TABLE_DEPENDENCY_COUNT").comment("Number of table dependencies of the cached plan."),
     i64c!("APPROX_BYTES").comment("Estimated bytes retained by the cache or entry."),
     i64c!("CACHE_EPOCH").comment("Cache epoch."),
+    v!("KEY_KIND").comment("SQL_TEXT contains SQL or a typed FINGERPRINT."),
 ];
 
 const WB_MEMORY_ADVISOR_COLUMNS: &[SystemColumn] = &[
@@ -8038,6 +8048,10 @@ fn wb_caches_rows(db: &Database) -> Vec<Vec<Value>> {
         .into_iter()
         .map(|row| {
             let hit_pct = row.hit_pct().round() as i64;
+            let optional = |n: Option<u64>| {
+                n.map(|v| Value::Int(saturating_i64(v)))
+                    .unwrap_or(Value::Null)
+            };
             vec![
                 Value::String(row.name.to_string()),
                 Value::String(row.kind.to_string()),
@@ -8049,9 +8063,14 @@ fn wb_caches_rows(db: &Database) -> Vec<Vec<Value>> {
                 Value::Int(row.capacity_entries.min(i64::MAX as u64) as i64),
                 Value::Int(row.evictions.min(i64::MAX as u64) as i64),
                 Value::Int(row.invalidations.min(i64::MAX as u64) as i64),
-                row.bytes
-                    .map(|bytes| Value::Int(bytes.min(i64::MAX as u64) as i64))
-                    .unwrap_or(Value::Null),
+                optional(row.bytes),
+                Value::String("process".into()),
+                optional(row.budget.map(|b| b.limit)),
+                optional(row.budget.map(|b| b.nonresident)),
+                optional(row.budget.map(|b| b.too_large)),
+                optional(row.budget.map(|b| b.no_space)),
+                optional(row.budget.map(|b| b.denied)),
+                optional(row.fallbacks),
             ]
         })
         .collect()
@@ -8078,6 +8097,14 @@ fn wb_plan_cache_entries_rows(db: &Database) -> Vec<Vec<Value>> {
                 Value::Int(e.deps as i64),
                 Value::Int(e.approx_bytes.min(i64::MAX as u64) as i64),
                 Value::Int(e.epoch.min(i64::MAX as u64) as i64),
+                Value::String(
+                    if e.sql.starts_with("ap:") || e.sql.starts_with("ts:") {
+                        "FINGERPRINT"
+                    } else {
+                        "SQL"
+                    }
+                    .into(),
+                ),
             ]
         })
         .collect();

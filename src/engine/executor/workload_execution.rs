@@ -373,7 +373,7 @@ impl StorageQueryEngine {
                 last.select.clone()
             });
             let Some(memo) = previous.or_else(|| {
-                self.prepare_shortcuts.lookup(
+                self.plan_cache.prepare_shortcuts.lookup(
                     &self.db,
                     self.plan_cache.current_epoch(),
                     session,

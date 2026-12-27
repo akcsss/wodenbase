@@ -2,7 +2,7 @@
 
 ## Description
 
-Clears the statement, plan, view resolution, prepared DML (single and batch), and expression compilation caches.
+Clears parsed statements, shared execution plans, prepared DML plans and batches, preparation shortcuts, and compiled expression programs.
 
 ## Syntax
 
@@ -12,7 +12,8 @@ Clears the statement, plan, view resolution, prepared DML (single and batch), an
 
 ## Behavior, Privileges, and Limitations
 
-- The shared expression L2 cache is cleared immediately; each worker thread's L1 cache is cleared via an invalidation generation on the next access or statistics read.
+- The caller drops its expression L1 and clears the shared L2. Other workers discard old L1 programs on their next expression cache access. Reading statistics leaves stale entries and their charges intact. A compilation started before the flush cannot repopulate the new L2 generation.
+- Plans that use views are invalidated with other plans. View definitions remain in the catalog. Function caches such as compiled regular expressions and JSON paths have independent lifetimes and can be reclaimed under memory pressure.
 - Prepared statement definitions and user data are not deleted; subsequent executions re-parse/re-plan on demand.
 - This is for the wodenbase SQL cache, not the deprecated MySQL query cache commands.
 
