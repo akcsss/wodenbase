@@ -3242,6 +3242,10 @@ pub fn column_definition_packet_full_into_with_fallback(
         } else {
             fallback_collation
         }
+    } else if column_type == ColumnType::Geometry {
+        // Grouped expressions can inherit the session's text collation.
+        // Geometry always carries binary SRID + WKB, even with an alias.
+        BINARY_COLLATION
     } else if matches!(column_type, ColumnType::Json) {
         if source.org_table.is_empty() {
             DEFAULT_UTF8MB4_COLLATION
@@ -4687,6 +4691,34 @@ mod tests {
             assert!(parse_stmt_execute_params(&flagged, 0, None, None, attributes).is_err());
             payload.extend_from_slice(b"GARBAGE");
             assert!(parse_stmt_execute_params(&payload, 0, None, None, attributes).is_err());
+        }
+    }
+
+    #[test]
+    fn spatial_geometry_metadata_stays_binary_with_inherited_text_collation() {
+        let source = crate::types::ColumnSource {
+            collation_id: Some(DEFAULT_UTF8MB4_COLLATION),
+            ..Default::default()
+        };
+        for fallback in [
+            0,
+            DEFAULT_UTF8MB4_COLLATION,
+            crate::charset::collation_id("latin1_swedish_ci"),
+        ] {
+            let payload = column_definition_packet_full_with_fallback(
+                "result",
+                ColumnType::Geometry,
+                &source,
+                fallback,
+            );
+            let mut cursor = Cursor::new(&payload);
+            for _ in 0..6 {
+                cursor.read_lenenc_bytes().unwrap();
+            }
+            assert_eq!(cursor.read_u8().unwrap(), 0x0c);
+            assert_eq!(cursor.read_u16_le().unwrap(), BINARY_COLLATION);
+            cursor.read_u32_le().unwrap();
+            assert_eq!(cursor.read_u8().unwrap(), MYSQL_TYPE_GEOMETRY);
         }
     }
 

@@ -8279,3 +8279,78 @@ fn spatial_measure_spheroid_multi_member_order_and_radius() {
         }
     }
 }
+
+#[test]
+fn spatial_extension_sql_results_and_library_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let check = |sql: &str, expected: &str, available: bool| {
+        if !available {
+            let error = engine.execute(sql).unwrap_err();
+            assert_eq!(error.code(), 3704, "{sql}: {error:?}");
+            assert!(error.message().contains("_LIBRARY"), "{sql}: {error:?}");
+            return;
+        }
+        let values = rows(&engine, sql)
+            .into_iter()
+            .map(|row| {
+                assert_eq!(row.len(), 1, "{sql}");
+                row[0].to_display_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values.join(","), expected, "{sql}");
+    };
+
+    for (sql, expected) in [
+        ("SELECT ABS(ST_Azimuth(POINT(0,0),POINT(1,0))-PI()/2)<0.000001", "1"),
+        ("SELECT ST_CoordDim(POINT(1,2))", "2"),
+        ("SELECT ST_Length2D(ST_GeomFromText('LINESTRING(0 0,3 4)'))", "5"),
+        ("SELECT ST_IsRing(ST_GeomFromText('LINESTRING(0 0,3 0,3 4,0 0)'))", "1"),
+        ("SELECT ST_Area(ST_MakePolygon(ST_GeomFromText('LINESTRING(0 0,3 0,3 4,0 0)')))", "6"),
+        ("SELECT ST_Perimeter2D(ST_GeomFromText('POLYGON((0 0,3 0,3 4,0 0))'))", "12"),
+        ("SELECT ST_NRings(ST_GeomFromText('POLYGON((0 0,3 0,3 4,0 0))'))", "1"),
+        ("SELECT ST_NPoints(ST_Hexagon(1,-1,1))", "7"),
+        ("SELECT ST_X(ST_StartPoint(ST_Reverse(ST_GeomFromText('LINESTRING(0 0,3 4)'))))", "3"),
+        ("SELECT ST_Y(ST_Project(POINT(0,0),2,0))", "2"),
+        ("SELECT ST_Within(ST_PointOnSurface(ST_MakeEnvelope(0,0,2,2)),ST_MakeEnvelope(0,0,2,2))", "1"),
+        ("SELECT ST_NumGeometries(ST_ForceCollection(POINT(1,2)))", "1"),
+        ("SELECT ST_NumGeometries(ST_CollectionHomogenize(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(0 0),POINT(1 2))')))", "2"),
+        ("SELECT ST_Length(ST_CollectionExtract(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(0 0,3 0))'),2))", "3"),
+        ("SELECT ST_Area(d.geom) FROM ST_DumpRings(ST_GeomFromText('POLYGON((0 0,3 0,3 4,0 0))')) d", "6"),
+        ("SELECT ST_Area(d.geom) FROM ST_SubdivideRows(ST_GeomFromText('POLYGON((0 0,3 0,3 4,0 0))'),5) d", "6"),
+        ("SELECT JSON_UNQUOTE(JSON_EXTRACT(ST_MVTFeature(POINT(1,2),'roads',4096,10,JSON_OBJECT('kind','road')),'$[0]'))", "roads"),
+        ("SELECT ST_ClusterRelateWin(POINT(n,0),'T********') OVER(ORDER BY n) FROM generate_series(1,3) s(n) ORDER BY n", "0,1,2"),
+    ] {
+        check(sql, expected, true);
+    }
+
+    let geos = std::env::var_os("WB_GEOS_LIBRARY").is_some();
+    for (sql, expected) in [
+        ("SELECT ST_X(ST_ClosestPoint(ST_GeomFromText('LINESTRING(0 0,3 0,3 4)'),POINT(3,2)))", "3"),
+        ("SELECT ST_Length(ST_ShortestLine(ST_GeomFromText('LINESTRING(0 0,3 0)'),POINT(1,2)))", "2"),
+        ("SELECT ST_NumGeometries(ST_UnionAgg(POINT(1,1))) FROM generate_series(1,3) s(n)", "1"),
+        ("SELECT ST_NumGeometries(ST_ClusterIntersecting(POINT(n,0))) FROM generate_series(1,3) s(n)", "3"),
+        ("SELECT ST_NumGeometries(ST_ClusterWithin(POINT(n,0),1.1)) FROM generate_series(1,3) s(n)", "1"),
+        ("SELECT ST_ClusterDBSCAN(POINT(n,0),1.1,2) OVER(ORDER BY n) FROM generate_series(1,3) s(n) ORDER BY n", "0,0,0"),
+        ("SELECT ST_ClusterIntersectingWin(POINT(n,0)) OVER(ORDER BY n) FROM generate_series(1,3) s(n) ORDER BY n", "0,1,2"),
+        ("SELECT ST_ClusterWithinWin(POINT(n,0),1.1) OVER(ORDER BY n) FROM generate_series(1,3) s(n) ORDER BY n", "0,0,0"),
+        ("SELECT ST_NumGeometries(ST_CoverageClean(ST_MakeEnvelope(0,0,2,2),0))", "1"),
+        ("SELECT ST_Length(ST_CoverageEdges(ST_MakeEnvelope(0,0,2,2),0))", "8"),
+        ("SELECT ST_CoverageInvalidEdges(ST_MakeEnvelope(0,0,2,2),0) IS NULL", "1"),
+        ("SELECT ST_NumGeometries(ST_CoverageSimplify(ST_MakeEnvelope(0,0,2,2),0.1,1))", "1"),
+        ("SELECT ST_Area(ST_CoverageUnion(ST_MakeEnvelope(0,0,2,2)))", "4"),
+        ("SELECT JSON_UNQUOTE(JSON_EXTRACT(ST_IsSimpleDetail(ST_GeomFromText('LINESTRING(0 0,3 0,3 4)')),'$.simple'))", "true"),
+        ("SELECT JSON_UNQUOTE(JSON_EXTRACT(ST_IsValidDetail(ST_MakeEnvelope(0,0,2,2)),'$.valid'))", "true"),
+        ("SELECT ST_Length(ST_LineMerge(ST_GeomFromText('MULTILINESTRING((0 0,3 0),(3 0,3 4))')))", "7"),
+        ("SELECT ST_NumGeometries(ST_Node(ST_GeomFromText('LINESTRING(0 0,2 2)')))", "1"),
+        ("SELECT ST_NumGeometries(ST_Polygonize(ST_GeomFromText('LINESTRING(0 0,0 2,2 2,2 0,0 0)')))", "1"),
+        ("SELECT ST_Area(ST_ReducePrecision(ST_MakeEnvelope(0,0,2.01,2),0.1))", "4"),
+        ("SELECT ST_NPoints(ST_RemoveRepeatedPoints(ST_GeomFromText('LINESTRING(0 0,0 0,3 4)')))", "2"),
+        ("SELECT ST_Area(ST_SimplifyPreserveTopology(ST_MakeEnvelope(0,0,2,2),0.2))", "4"),
+        ("SELECT ST_Intersects(ST_Snap(ST_GeomFromText('LINESTRING(0 0,3 0,3 4)'),POINT(3,0.1),0.2),POINT(3,0.1))", "1"),
+        ("SELECT ST_NumGeometries(ST_Split(ST_GeomFromText('LINESTRING(0 0,2 2)'),POINT(1,1)))", "2"),
+    ] {
+        check(sql, expected, geos);
+    }
+    check("SELECT ST_SRID(ST_IntersectionSpheroid(ST_GeomFromEWKT('SRID=4326;POLYGON((2 48,3 48,3 49,2 49,2 48))'),ST_Point(2.5,48.5,4326)))", "4326", geos && std::env::var_os("WB_PROJ_LIBRARY").is_some());
+}
