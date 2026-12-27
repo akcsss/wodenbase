@@ -22,8 +22,9 @@ rows scanned or probed. A scan can read a million rows and return only one
 hundred. Join fanout, skew, stale statistics, and missing correlation information
 can make estimates differ from observations.
 
-When statistics are missing for a materialized derived table, the optimizer
-can use a projected primary key, unique key, or complete grouping key to
+When statistics are missing for a materialized derived table or a nonrecursive
+CTE, including a shared aggregate, the optimizer can use a projected
+primary key, unique key, or complete grouping key to
 estimate equality join fanout. Matching just part of a composite key does
 not establish uniqueness. These estimates affect plan costs only. The
 executor still checks each match and preserves duplicates.
@@ -150,6 +151,12 @@ when predicates are safe to reorder and the inner join is expected to
 eliminate most rows from a large input. Wildcard columns follow the original
 SQL scope and column order, including when the physical join order changes.
 
+An inner equijoin can propagate a constant between keys in the same
+comparison domain. For collated text keys the optimizer checks the bound
+as well. A numeric filter can distinguish strings that compare equal under
+the join collation, so the filter stays on its original input. A table alias
+hides its base name during this check.
+
 A correlated `EXISTS` or `NOT EXISTS` can become a semi or anti join even
 when an inner table reuses an outer alias. For eligible equality predicates
 the optimizer resolves references in their original scopes and assigns
@@ -212,6 +219,13 @@ join nodes on its own.
 ## Aggregation, DISTINCT, Sorting, and Windows
 
 ### Aggregation Selection
+
+A redundant GROUP BY expression can be removed when its evaluation is
+safe to omit. For example, pruning `x + 1` alongside a signed INT grouping
+key `x` requires the same bound column and a safe signed range at every
+arithmetic step. A same-named catalog table cannot establish this for a
+CTE. An implicit aggregate can omit its final sort after binding the ORDER BY
+expressions, so unknown columns still raise an error.
 
 An ordinary GROUP BY compares Hash Aggregate against Sort + Streaming
 Aggregate; if the input is already ordered by the group key, Streaming can be
@@ -453,12 +467,28 @@ memory grants, file limits and actual input widths determine runtime spill.
 | `Projection` | Computes SELECT columns, aliases, and optional hash DISTINCT |
 | `Filter` | Applies genuine post-scan/post-join WHERE/HAVING filtering to the input result |
 | `Apply` | Executes correlated subquery predicates that could not be decorrelated, with batched reuse by correlation key |
-| `WindowAgg` | Groups window specifications by shared `(PARTITION BY, ORDER BY)`, reusing a single sort |
+| `WindowAgg` | Groups deterministic window specifications by shared `(PARTITION BY, ORDER BY)`, reusing a single sort |
 
 `ROW_NUMBER`, `RANK`, and `DENSE_RANK` can carry per-partition Top-N
 information when a provable upper-bound predicate holds, retaining only the
 necessary prefix. Window frame, peer, NULL, and ordering semantics are still
-validated by the full window implementation.
+validated by the full window implementation. A computed ORDER BY key
+is evaluated once per input row within a window and reused for ranking
+and frame boundaries. Eligible moving frames reuse cached arguments for
+COUNT and for SUM or AVG over uniform exact integers or compact decimals.
+DISTINCT, exclusions and nonmonotone bounds retain the general evaluator.
+
+For general batch windows, a soft memory limit can trigger a temporary
+input spool. Multiple window groups can share a single replay of their
+fixed-width input columns when the projection fits the budget. Otherwise,
+each group reads its own inputs. The executor merges results in original
+input order. Result slots, variable-length results and a complete
+projected partition still require memory. Computed
+partition keys can require all projected rows for a window group so each
+key is evaluated only once. In EXPLAIN ANALYZE,
+`window_spill_bytes` counts bytes written by the window node, including
+its sort runs. JSON reports zero for a resident window and TREE omits the
+zero counter. The generic spill counter includes these same writes.
 
 ## Set Operations, CTEs, and Materialization Boundaries
 

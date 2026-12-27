@@ -50,7 +50,7 @@ fn evaluate(name: &str, values: &[Value], frame: WindowFrame, ordered: bool) -> 
     evaluate_window_per_partition(
         &expr,
         &frame,
-        &[(0..values.len()).collect()],
+        &WindowPartitions::presorted((0..values.len()).collect()),
         &columns,
         &rows,
     )

@@ -13,7 +13,7 @@ use crate::types::{Column, QueryError, Value};
 
 pub(super) trait WindowAggregate: Default {
     const COUNT_STAR: bool = false;
-    const FLOAT_SLIDE: Option<WindowFn> = None;
+    const SLIDE: Option<WindowFn> = None;
     fn update(&mut self, value: Value) -> Result<(), QueryError>;
     fn value(&self) -> Value;
     fn finish(self) -> Value {
@@ -41,6 +41,7 @@ pub(super) fn prefix_values<A: WindowAggregate>(
 pub(super) struct Count<const STAR: bool>(u64);
 impl<const STAR: bool> WindowAggregate for Count<STAR> {
     const COUNT_STAR: bool = STAR;
+    const SLIDE: Option<WindowFn> = Some(WindowFn::Count);
     #[inline]
     fn update(&mut self, value: Value) -> Result<(), QueryError> {
         if STAR || !matches!(value, Value::Null) {
@@ -59,7 +60,7 @@ pub(super) struct Numeric<const AVERAGE: bool> {
     count: u64,
 }
 impl<const AVERAGE: bool> WindowAggregate for Numeric<AVERAGE> {
-    const FLOAT_SLIDE: Option<WindowFn> = Some(if AVERAGE {
+    const SLIDE: Option<WindowFn> = Some(if AVERAGE {
         WindowFn::Avg
     } else {
         WindowFn::Sum

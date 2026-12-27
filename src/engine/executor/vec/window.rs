@@ -150,6 +150,21 @@ pub fn run_window_partition_with_collations(
     Ok(out)
 }
 
+/// Inverse updates must not carry the scale of a departed row to a
+/// later frame. Wider decimals keep the ordinary accumulator path.
+pub(crate) fn uniform_exact_partition(values: &[Value]) -> bool {
+    let mut scale = None;
+    values.iter().all(|value| {
+        let current = match value {
+            Value::Null => return true,
+            Value::Int(_) | Value::UInt(_) => 0,
+            Value::DecimalCompact(_, scale) => *scale,
+            _ => return false,
+        };
+        *scale.get_or_insert(current) == current
+    })
+}
+
 pub(crate) fn float_partition(values: &[Value]) -> bool {
     values
         .iter()

@@ -1170,22 +1170,36 @@ where
     // set this query's count; the clone shares the underlying `Arc<CteStore>`
     // (and its build cache), preserving cross-reference reuse.
     let consumer_counts = compute_cte_consumer_counts(ctes, body, &cte_keys);
-    for (key, result) in accum.iter_mut() {
-        let count = consumer_counts.get(key).copied().unwrap_or(1).max(1);
-        if result.consumer_count == count {
+    for ((cte, key), deps) in ctes.iter().zip(&cte_keys).zip(&dependencies) {
+        let Some(result) = accum.get_mut(key) else {
             continue;
-        }
-        match Arc::get_mut(result) {
-            Some(r) => r.consumer_count = count,
-            None => {
-                let mut cloned = (**result).clone();
-                cloned.consumer_count = count;
-                *result = Arc::new(cloned);
-            }
+        };
+        let count = consumer_counts.get(key).copied().unwrap_or(1).max(1);
+        // Only a base-table producer can prove keys. A referenced CTE may
+        // shadow a catalog table when the temporary registry is no longer installed.
+        let keys = if deps.is_empty() {
+            cte_join_keys(db, cte, result.columns.len())
+        } else {
+            Vec::new()
+        };
+        if result.consumer_count != count || result.join_keys != keys {
+            let result = Arc::make_mut(result);
+            result.consumer_count = count;
+            result.join_keys = keys;
         }
     }
 
     Ok(accum)
+}
+
+/// Estimation metadata only. Never use it to eliminate rows or joins.
+pub(super) fn cte_join_keys(db: &Database, cte: &CteDef, width: usize) -> Vec<Vec<usize>> {
+    match &cte.query {
+        crate::parser::QueryExpr::Select(query) if !cte.is_recursive => {
+            crate::planner::derived_join_keys(db, query, width)
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Count how many times each CTE is referenced across the enclosing query

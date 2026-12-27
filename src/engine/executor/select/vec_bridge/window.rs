@@ -2,28 +2,47 @@
 
 use super::*;
 
-/// Admit each input row before cloning it or requesting another batch.
-/// The soft miss selects the canonical spill evaluator; the retained input
-/// and its conversion remain governed until that evaluator is externalized.
+use super::super::plan::{
+    window_group_input, window_group_values_spilled, window_spill_disabled, WindowRows,
+};
+use crate::engine::executor::row_spool::{RowSpool, RowSpoolBatches, RowSpoolBuilder};
+
+enum WindowInput {
+    Resident(Vec<Vec<Value>>, mem_budget::ScopedCharge),
+    Spilled(Arc<RowSpool>),
+}
+
+/// Spill the admitted prefix on the first soft miss, then write subsequent
+/// rows directly. The upstream may contain observable expressions.
 fn collect_window_value_rows(
     upstream: &mut dyn BatchOperator,
-) -> Result<(Vec<Vec<Value>>, mem_budget::ScopedCharge, bool), QueryError> {
-    let mut rows = Vec::new();
+    data_dir: &std::path::Path,
+) -> Result<WindowInput, QueryError> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut charge = mem_budget::ScopedCharge::new(0);
-    let mut spill = false;
+    let mut spool = None;
     while let Some(batch) = upstream.next_batch()? {
         crate::engine::cancel::check_cancelled()?;
         for row in batch.visible_indices() {
             let bytes = batch.columns().iter().fold(0usize, |n, column| {
                 n.saturating_add(column.owned_value_bytes(row))
             });
-            if spill {
-                charge.add_force(bytes)?;
-            } else if charge.add(bytes).is_err() {
-                spill = true;
-                charge.add_force(bytes)?;
+            if spool.is_none() {
+                if let Err(err) = charge.add(bytes) {
+                    if window_spill_disabled() {
+                        return Err(err);
+                    }
+                    let mut writer = RowSpoolBuilder::new(data_dir, batch.columns().len())?;
+                    for values in std::mem::take(&mut rows) {
+                        writer.append(&values)?;
+                    }
+                    charge.release_bytes(charge.charged());
+                    spool = Some(writer);
+                }
             }
-            if rows.len() == rows.capacity() {
+            if spool.is_some() {
+                charge.add_force(bytes)?;
+            } else if rows.len() == rows.capacity() {
                 let additional = rows.capacity().max(batch.visible_rows()).max(1);
                 mem_budget::try_reserve_vec_hard(
                     &mut rows,
@@ -37,10 +56,88 @@ fn collect_window_value_rows(
             for column in batch.columns() {
                 values.push(column.try_value_at(row)?);
             }
-            rows.push(values);
+            if let Some(writer) = spool.as_mut() {
+                writer.append(&values)?;
+                drop(values);
+                charge.release_bytes(bytes);
+            } else {
+                rows.push(values);
+            }
         }
     }
-    Ok((rows, charge, spill))
+    match spool {
+        Some(writer) => Ok(WindowInput::Spilled(writer.finish()?)),
+        None => Ok(WindowInput::Resident(rows, charge)),
+    }
+}
+
+struct SpoolProjection {
+    rows: Vec<Vec<Value>>,
+    memory: mem_budget::ScopedCharge,
+}
+
+/// Share one replay when the union of window inputs is narrow. Admission
+/// precedes expression evaluation, so a miss can safely reopen the spool.
+fn try_spool_projection(
+    spool: &Arc<RowSpool>,
+    count: usize,
+    positions: &[usize],
+) -> Result<Option<SpoolProjection>, QueryError> {
+    use crate::engine::executor::memory_footprint::AllocatedBytes;
+    let row_bytes = positions.len().saturating_mul(std::mem::size_of::<Value>());
+    let bytes = count.saturating_mul(std::mem::size_of::<Vec<Value>>().saturating_add(row_bytes));
+    let mut memory = mem_budget::ScopedCharge::new(0);
+    if memory.add(bytes).is_err() {
+        return Ok(None);
+    }
+    let mut rows = mem_budget::try_vec_with_capacity(count, "window spool projection")?;
+    let mut input = WindowRows::Spilled(Box::new(spool.reader()?));
+    while let Some(values) = input.next_projected(positions, 0, |_, v| v)? {
+        let extra = values.allocated_bytes().saturating_sub(row_bytes);
+        if extra > 0 && memory.add(extra).is_err() {
+            return Ok(None);
+        }
+        rows.push(values);
+    }
+    Ok(Some(SpoolProjection { rows, memory }))
+}
+
+/// Merge result slots with the original input in bounded batches.
+struct SpilledWindowOutput {
+    input: RowSpoolBatches,
+    schema: Arc<BatchSchema>,
+    values: Vec<std::vec::IntoIter<Value>>,
+    slots: mem_budget::ScopedCharge,
+}
+impl BatchOperator for SpilledWindowOutput {
+    fn schema(&self) -> &Arc<BatchSchema> {
+        &self.schema
+    }
+    fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
+        let Some(batch) = self.input.next_batch()? else {
+            return Ok(None);
+        };
+        let count = batch.visible_rows();
+        let mut columns = batch.into_columns()?;
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        let mut extra = self.slots.sibling();
+        extra.add_force(self.values.len().saturating_mul(
+            count.saturating_mul(std::mem::size_of::<Value>())
+                + std::mem::size_of::<ColumnVector>(),
+        ))?;
+        for values in &mut self.values {
+            let values = values.by_ref().take(count).collect::<Vec<_>>();
+            // The iterator keeps its slot capacity. Only the nested allocations
+            // move into the output batch, along with their reservation.
+            let payload = values.iter().map(AllocatedBytes::allocated_bytes).sum();
+            extra.absorb(&mut self.slots.split(payload));
+            columns.push(ColumnVector::Generic { values });
+        }
+        Ok(Some(Batch::from_owned_columns(
+            self.schema.clone(),
+            columns.with_reconciled_charge(extra)?,
+        )))
+    }
 }
 
 /// Blocking window operator inside the common batch graph. The ordinary path
@@ -67,6 +164,25 @@ pub(super) struct WindowBatchOperator<'a> {
 }
 
 impl WindowBatchOperator<'_> {
+    fn install_spool_output(
+        &mut self,
+        spool: &Arc<RowSpool>,
+        values: Vec<Vec<Value>>,
+        slots: mem_budget::ScopedCharge,
+        peak: u64,
+    ) -> Result<Option<Batch>, QueryError> {
+        analyze_stats::add_window_runtime(self.plan, "partition_spool", peak);
+        let mut output = SpilledWindowOutput {
+            input: RowSpoolBatches::new(spool, template_to_batch_schema(&self.input_template))?,
+            schema: self.schema.clone(),
+            values: values.into_iter().map(Vec::into_iter).collect(),
+            slots,
+        };
+        let first = output.next_batch()?;
+        self.prefix_output = Some(Box::new(output));
+        Ok(first)
+    }
+
     fn install_output(
         &mut self,
         batches: Vec<Batch>,
@@ -212,13 +328,9 @@ impl BatchOperator for WindowBatchOperator<'_> {
                 compute_window_partitions, evaluate_window_with_partitions, RankKind,
             };
 
-            let (mut value_rows, mut charge, requires_spill) =
-                collect_window_value_rows(upstream.as_mut())?;
-            if value_rows.is_empty() {
-                return Ok(None);
-            }
-
-            let columns: Vec<crate::types::Column> = self
+            let input = collect_window_value_rows(upstream.as_mut(), self.db.data_dir())?;
+            drop(upstream);
+            let mut columns: Vec<crate::types::Column> = self
                 .input_template
                 .iter()
                 .map(|field| crate::types::Column {
@@ -227,56 +339,64 @@ impl BatchOperator for WindowBatchOperator<'_> {
                     column_type: field.column_type,
                 })
                 .collect();
-            if requires_spill {
-                charge.add_force(
-                    value_rows.len().saturating_mul(
-                        std::mem::size_of::<PlanRow>()
-                            + self
-                                .input_template
-                                .len()
-                                .saturating_mul(std::mem::size_of::<PlanField>()),
-                    ),
-                )?;
-                let metas = template_metas(&self.input_template);
-                let rows: Vec<PlanRow> = value_rows
-                    .into_iter()
-                    .map(|values| PlanRow {
-                        fields: metas
+            let group_members = super::super::plan::window_groups(self.windows)?;
+            let (mut value_rows, mut charge, replay) = match input {
+                WindowInput::Resident(rows, charge) => (rows, charge, None),
+                WindowInput::Spilled(spool) => {
+                    analyze_stats::add_spill_bytes(self.plan, spool.bytes());
+                    let count = usize::try_from(spool.len()).map_err(|_| {
+                        crate::error::catalog::ER_OUT_OF_RESOURCES.error("window input too large")
+                    })?;
+                    let mut slots = mem_budget::force_charge_scoped(
+                        count
+                            .saturating_mul(self.windows.len())
+                            .saturating_mul(std::mem::size_of::<Value>()),
+                    )?;
+                    let all: Vec<_> = (0..self.windows.len()).collect();
+                    let projection = window_group_input(&columns, self.windows, &all);
+                    // Variable-width columns can exceed the workspace partway
+                    // through a pass. Keep those on the partition path.
+                    let shared = if group_members.len() > 1
+                        && projection.positions.len() < columns.len()
+                        && projection
+                            .columns
                             .iter()
-                            .cloned()
-                            .zip(values)
-                            .map(|(meta, value)| PlanField { meta, value })
-                            .collect(),
-                        ..Default::default()
-                    })
-                    .collect();
-                analyze_stats::add_pending_conversion_rows(rows.len() as u64);
-                let rows = crate::engine::executor::select::plan::execute_window_agg(
-                    self.db,
-                    rows,
-                    self.windows,
-                    self.plan,
-                )?;
-                let values = rows
-                    .into_iter()
-                    .map(|row| row.fields.into_iter().map(|field| field.value).collect())
-                    .collect();
-                let batches = value_rows_into_batches(self.schema.clone(), values);
-                self.install_output(batches, charge)?;
-                return Ok(self.output.next());
+                            .all(|c| compact_window::fixed_width(c.column_type).is_some())
+                    {
+                        try_spool_projection(&spool, count, &projection.positions)?
+                    } else {
+                        None
+                    };
+                    if let Some(projected) = shared {
+                        columns = projection.columns;
+                        (projected.rows, slots, Some((spool, projected.memory)))
+                    } else {
+                        let mut values = vec![vec![Value::Null; count]; self.windows.len()];
+                        let mut peak = 0;
+                        for members in &group_members {
+                            let group = window_group_input(&columns, self.windows, members);
+                            let rows = WindowRows::Spilled(Box::new(spool.reader()?));
+                            peak = peak.max(window_group_values_spilled(
+                                self.db,
+                                self.plan,
+                                rows,
+                                &group.columns,
+                                &group.positions,
+                                &self.windows[members[0]],
+                                members,
+                                self.windows,
+                                &mut values,
+                                Some(&mut slots),
+                            )?);
+                        }
+                        return self.install_spool_output(&spool, values, slots, peak);
+                    }
+                }
+            };
+            if value_rows.is_empty() {
+                return Ok(None);
             }
 
-            let mut group_keys: Vec<String> = Vec::new();
-            let mut group_members: Vec<Vec<usize>> = Vec::new();
-            for (index, window) in self.windows.iter().enumerate() {
-                let key = format!("{:?}|{:?}", window.partition_by, window.order_by);
-                if let Some(position) = group_keys.iter().position(|candidate| candidate == &key) {
-                    group_members[position].push(index);
-                } else {
-                    group_keys.push(key);
-                    group_members.push(vec![index]);
-                }
-            }
             let top_k = if self.windows.len() == 1 {
                 self.windows[0]
                     .top_k
@@ -323,10 +443,32 @@ impl BatchOperator for WindowBatchOperator<'_> {
                         &value_rows,
                     )?;
                     use crate::engine::executor::memory_footprint::AllocatedBytes;
-                    charge.add_force(window_values[window_index].allocated_bytes())?;
+                    // Spilled inputs have already reserved all inline result slots.
+                    let reserved = if replay.is_some() {
+                        value_rows
+                            .len()
+                            .saturating_mul(std::mem::size_of::<Value>())
+                    } else {
+                        0
+                    };
+                    charge.add_force(
+                        window_values[window_index]
+                            .allocated_bytes()
+                            .saturating_sub(reserved),
+                    )?;
                 }
             }
 
+            if let Some((spool, projection_memory)) = replay {
+                drop(value_rows);
+                drop(projection_memory);
+                return self.install_spool_output(
+                    &spool,
+                    window_values,
+                    charge,
+                    peak_partition_rows,
+                );
+            }
             if let Some(kept) = kept_indices {
                 let mut keep = vec![false; value_rows.len()];
                 for index in kept {
@@ -357,7 +499,6 @@ impl BatchOperator for WindowBatchOperator<'_> {
             analyze_stats::add_window_runtime(
                 self.plan,
                 "batch_partition_state",
-                value_rows.len() as u64,
                 peak_partition_rows,
             );
             charge.add_force(
@@ -509,7 +650,8 @@ mod input_memory_tests {
                 schema,
                 yielded: false,
             };
-            let result = collect_window_value_rows(&mut input).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let result = collect_window_value_rows(&mut input, dir.path()).unwrap();
             drop(result);
             assert_eq!(budget.used(), 0);
         });

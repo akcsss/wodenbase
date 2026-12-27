@@ -2987,31 +2987,6 @@ fn group_by_selected_column(
     target
 }
 
-fn integer_affine_group_offset(expr: &Expr, base: &str) -> Option<i128> {
-    if expr_column_name(expr).is_some_and(|name| name.eq_ignore_ascii_case(base)) {
-        return Some(0);
-    }
-    let Expr::Binary { left, op, right } = expr else {
-        return None;
-    };
-    let literal = |expr: &Expr| match expr {
-        Expr::Literal(crate::parser::Literal::Int(value)) => Some(i128::from(*value)),
-        Expr::Literal(crate::parser::Literal::UInt(value)) => Some(i128::from(*value)),
-        _ => None,
-    };
-    match op {
-        BinaryOp::Add => integer_affine_group_offset(left, base)
-            .and_then(|offset| offset.checked_add(literal(right)?))
-            .or_else(|| {
-                integer_affine_group_offset(right, base)
-                    .and_then(|offset| offset.checked_add(literal(left)?))
-            }),
-        BinaryOp::Sub => integer_affine_group_offset(left, base)
-            .and_then(|offset| offset.checked_sub(literal(right)?)),
-        _ => None,
-    }
-}
-
 /// Wildcard widths are only known after binding. Expand the original list
 /// once so resolved constant expressions cannot be mistaken for ordinals on
 /// a second planning pass.
@@ -29441,16 +29416,25 @@ fn propagate_equivalence_constraints(db: &Database, select: &mut Select) {
                 .filter(|join| join.derived.is_none())
                 .map(|j| &j.table),
         )
-        .filter(|table| !crate::engine::executor::cte::has_cte(&table.name))
-        .filter_map(|t| db.table(&t.name).ok().map(|schema| (t.clone(), schema)))
+        .filter(|table| {
+            !table.has_table_function()
+                && table.system_time.is_none()
+                && table.sample.is_none()
+                && !crate::engine::executor::cte::has_cte(&table.name)
+        })
+        .filter_map(|t| db.table(&t.name).ok().map(|schema| (t, schema)))
         .collect();
     let column = |key: &EqColumnKey| {
+        // An unresolved sibling may own an unqualified reference.
+        if key.0.is_none() && sources.len() != select.from.len() + select.joins.len() {
+            return None;
+        }
         let mut matches = sources
             .iter()
-            .filter(|(t, _)| {
+            .filter(|(t, schema)| {
                 key.0
                     .as_ref()
-                    .is_none_or(|q| matches_table(q, &t.name, t.alias.as_deref()))
+                    .is_none_or(|q| matches_table(q, &schema.name, t.alias.as_deref()))
             })
             .filter_map(|(_, schema)| schema.column_index(&key.1).ok().map(|i| &schema.columns[i]));
         let c = matches.next()?;
@@ -29466,6 +29450,30 @@ fn propagate_equivalence_constraints(db: &Database, select: &mut Select) {
             c.unsigned,
             c.collation.as_deref(),
         ))
+    };
+    let compatible_bound = |key: &EqColumnKey, bound: &Expr| {
+        column(key).is_some_and(|column| match column.data_type {
+            crate::storage::schema::DataTypeKind::Enum { .. }
+            | crate::storage::schema::DataTypeKind::Set { .. }
+            | crate::storage::schema::DataTypeKind::Json
+            | crate::storage::schema::DataTypeKind::Geometry { .. }
+            | crate::storage::schema::DataTypeKind::Vector { .. } => false,
+            crate::storage::schema::DataTypeKind::Char { .. }
+            | crate::storage::schema::DataTypeKind::VarChar { .. }
+            | crate::storage::schema::DataTypeKind::Text { .. } => {
+                // Collation equality need not imply numeric or binary
+                // equality (for example full-width digits). Only ordinary
+                // text bounds retain the columns' comparison collation.
+                // Unbound parameters and explicit COLLATE/charset casts
+                // keep their original predicate until their domain is known.
+                matches!(
+                    bound,
+                    Expr::Literal(crate::parser::Literal::String(_))
+                        | Expr::BoundValue(Value::String(_))
+                )
+            }
+            _ => true,
+        })
     };
     let mut where_conjuncts: Vec<Expr> = Vec::new();
     if let Some(e) = select.selection.take() {
@@ -29515,10 +29523,10 @@ fn propagate_equivalence_constraints(db: &Database, select: &mut Select) {
                 existing_eq_pairs.insert((lk.clone(), rk.clone()));
                 existing_eq_pairs.insert((rk, lk));
             }
-            (Some(lk), None, _, Some(v)) => {
+            (Some(lk), None, _, Some(v)) if compatible_bound(&lk, right) => {
                 direct.entry(lk).or_insert(v);
             }
-            (None, Some(rk), Some(v), _) => {
+            (None, Some(rk), Some(v), _) if compatible_bound(&rk, left) => {
                 direct.entry(rk).or_insert(v);
             }
             _ => {}
@@ -29578,31 +29586,12 @@ fn propagate_equivalence_constraints(db: &Database, select: &mut Select) {
                     && !crate::engine::executor::cte::has_cte(&table.name)
             })
     {
-        let ordered = |key: &EqColumnKey, bound: &Expr| {
-            column(key).is_some_and(|column| match column.data_type {
-                crate::storage::schema::DataTypeKind::Enum { .. }
-                | crate::storage::schema::DataTypeKind::Set { .. }
-                | crate::storage::schema::DataTypeKind::Json
-                | crate::storage::schema::DataTypeKind::Geometry { .. }
-                | crate::storage::schema::DataTypeKind::Vector { .. } => false,
-                crate::storage::schema::DataTypeKind::Char { .. }
-                | crate::storage::schema::DataTypeKind::VarChar { .. }
-                | crate::storage::schema::DataTypeKind::Text { .. } => {
-                    // Collation equality need not imply numeric or binary
-                    // equality (for example full-width digits). Only ordinary
-                    // text bounds retain the columns' comparison collation.
-                    // Unbound parameters and explicit COLLATE/charset casts
-                    // keep their original predicate until their domain is known.
-                    matches!(
-                        bound,
-                        Expr::Literal(crate::parser::Literal::String(_))
-                            | Expr::BoundValue(Value::String(_))
-                    )
-                }
-                _ => true,
-            })
-        };
-        propagate_equivalence_ranges(&adj, &join_conjunct_storage, &mut where_conjuncts, ordered);
+        propagate_equivalence_ranges(
+            &adj,
+            &join_conjunct_storage,
+            &mut where_conjuncts,
+            compatible_bound,
+        );
     }
 
     // ---- Transitive `col = col` closure synthesis ----

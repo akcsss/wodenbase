@@ -168,10 +168,18 @@ pub(super) fn result(mut rows: Vec<planner::ExplainRow>, format: ExplainFormat) 
 /// Only one dependent input may contribute to this counter. Keep complex
 /// sources and observable expressions on the static diagnostics path.
 pub(super) fn can_measure_derived(db: &Database, select: &Select) -> bool {
-    let [join] = select.joins.as_slice() else {
+    let base = |t: &crate::parser::TableRef| {
+        !t.has_table_function() && !super::super::cte::has_cte(&t.name) && db.table(&t.name).is_ok()
+    };
+    let mut dependent = select.joins.iter().filter(|j| j.lateral);
+    let Some(join) = dependent.next() else {
         return false;
     };
-    if !join.lateral
+    if dependent.next().is_some()
+        || select
+            .joins
+            .iter()
+            .any(|j| !j.lateral && (j.derived.is_some() || !base(&j.table)))
         || !matches!(
             join.join_type,
             crate::parser::JoinType::Inner
@@ -180,16 +188,19 @@ pub(super) fn can_measure_derived(db: &Database, select: &Select) -> bool {
         )
         || select.derived.is_some()
         || select.from.len() != 1
-        || db.table(&select.from[0].name).is_err()
+        || !base(&select.from[0])
     {
         return false;
     }
     let Some(body) = join.derived.as_ref().and_then(|d| d.as_select()) else {
         return false;
     };
-    if !body.joins.is_empty()
+    if body
+        .joins
+        .iter()
+        .any(|j| j.lateral || j.derived.is_some() || !base(&j.table))
         || body.from.len() > 1
-        || body.from.iter().any(|t| db.table(&t.name).is_err())
+        || !body.from.iter().all(base)
     {
         return false;
     }
@@ -241,12 +252,29 @@ pub(super) fn analyze_bindings(
     } else {
         ("lateral_derived", "dependent_derived", "derived table")
     };
-    let plan=match format {
-        ExplainFormat::Json=>serde_json::json!({"query_block":{
-            "plan_kind":kind,"actual_rows":returned,"actual_time_ms":ms,
-            (key):{"loops":stats.loops,"rows_consumed":stats.rows,"max_rows_per_loop":stats.maximum}
-        }}).to_string(),
-        _=>format!("-> LATERAL join (actual time={ms:.3} rows={returned} loops=1)\n    -> Dependent {label} (rows_consumed={} loops={} max_rows_per_loop={})",stats.rows,stats.loops,stats.maximum)
+    let dependent_ms = stats.elapsed.as_secs_f64() * 1000.0;
+    let plan = match format {
+        ExplainFormat::Json => serde_json::json!({
+            "query_block": {
+                "plan_kind": kind,
+                "actual_rows": returned,
+                "actual_time_ms": ms,
+                (key): {
+                    "loops": stats.loops,
+                    "rows_consumed": stats.rows,
+                    "max_rows_per_loop": stats.maximum,
+                    "rows_matched": stats.matched,
+                    "actual_time_ms": dependent_ms,
+                }
+            }
+        })
+        .to_string(),
+        _ => format!(
+            "-> LATERAL join (actual time={ms:.3} rows={returned} loops=1)\n    \
+             -> Dependent {label} (rows_consumed={} loops={} max_rows_per_loop={} \
+             rows_matched={} actual time={dependent_ms:.3})",
+            stats.rows, stats.loops, stats.maximum, stats.matched,
+        ),
     };
     Ok(QueryResponse::ResultSet(ResultSet {
         memory: Default::default(),

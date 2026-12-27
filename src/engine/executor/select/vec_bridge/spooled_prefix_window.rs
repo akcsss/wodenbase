@@ -85,7 +85,6 @@ struct PrefixPartitions<'a> {
     position: usize,
     partition_rows: u64,
     peak_partition_rows: u64,
-    total_rows: u64,
     charge: Option<mem_budget::ScopedCharge>,
     finished: bool,
 }
@@ -109,7 +108,6 @@ impl BatchOperator for PrefixPartitions<'_> {
                 analyze_stats::add_window_runtime(
                     self.plan,
                     "columnar_prefix_spool",
-                    self.total_rows,
                     self.peak_partition_rows,
                 );
                 return Ok(None);
@@ -157,7 +155,6 @@ impl BatchOperator for PrefixPartitions<'_> {
             }
             self.partition_rows += 1;
             self.peak_partition_rows = self.peak_partition_rows.max(self.partition_rows);
-            self.total_rows += 1;
             for (((state, argument), scale), values) in self
                 .states
                 .iter_mut()
@@ -362,7 +359,6 @@ fn prepare_sorted_prefix<'a>(
         position: 0,
         partition_rows: 0,
         peak_partition_rows: 0,
-        total_rows: 0,
         charge: None,
         finished: false,
     };

@@ -8,6 +8,7 @@ mod partition;
 use super::*;
 use crate::engine::executor::dispatch::{
     cancellable_window_sort, evaluate_window_prefix_values, evaluate_window_with_partitions,
+    WindowPartitions,
 };
 use crate::engine::expr::ValueKey;
 use std::collections::VecDeque;
@@ -1067,7 +1068,7 @@ pub(super) fn prepare_with_limit<'a>(
                                 .collect::<Vec<_>>()
                         })
                         .collect::<Vec<_>>();
-                    let ordered = vec![(0..rows.len()).collect::<Vec<_>>()];
+                    let ordered = WindowPartitions::presorted((0..rows.len()).collect());
                     evaluate_window_with_partitions(&expression, &ordered, &columns, &rows)?
                 };
                 for ((batch, row), value) in partition.iter().copied().zip(values) {
@@ -1129,7 +1130,7 @@ pub(super) fn prepare_with_limit<'a>(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    analyze_stats::add_window_runtime(plan, "columnar_partitions", 0, peak_partition as u64);
+    analyze_stats::add_window_runtime(plan, "columnar_partitions", peak_partition as u64);
     trace_layout("columnar_partitions", slots, input_bytes, actual_output);
     super::COMPACT_WINDOW_BATCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Preparation::Ready(result, input_charge))

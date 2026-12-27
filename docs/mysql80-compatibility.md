@@ -595,10 +595,13 @@ structural dependent blocks. Inner access paths are chosen during execution,
 so these blocks do not advertise a fixed index or row estimate.
 Direct EXPLAIN ANALYZE reports actual bindings and expansion counts for
 [dependent series](generate-series.md) and eligible single INNER, CROSS or
-LEFT LATERAL SELECT joins over a base table. The derived body may read one
-base table or have no FROM. TREE and JSON report loops, rows consumed before
-ON filtering and maximum rows per binding. An empty outer input has zero
-loops. Complex sources, nested queries, locking reads and unsupported
+LEFT LATERAL SELECT joins. Ordinary base-table joins can precede or follow
+the dependent source and can also occur inside its SELECT. A source-free
+body is eligible too. TREE and JSON report binding count, rows consumed,
+maximum rows consumed per binding, matches after ON filtering and total
+time spent in the dependent calls including ON evaluation. Match counts
+exclude NULL padding and precede subsequent joins. An empty outer input
+has zero loops. Multiple dependent sources, nested queries, locking reads and unsupported
 expressions retain the static EXPLAIN path and return 1235 for ANALYZE.
 LATERAL inside materialized CTE definitions continues to use the CTE ANALYZE path.
 

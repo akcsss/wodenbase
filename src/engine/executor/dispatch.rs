@@ -77,7 +77,8 @@ pub(super) use session::{
 mod window;
 pub(crate) use window::{
     cancellable_window_sort, compute_window_partitions, evaluate_window_prefix_values,
-    evaluate_window_with_partitions, window_parallel_degree, RankKind, WindowPrefixState,
+    evaluate_window_with_partitions, window_parallel_degree, window_partition_collations, RankKind,
+    WindowPartitions, WindowPrefixState,
 };
 use window::{
     eval_expr_against_columns, execute_select_with_window, expr_column_position, window_const_i64,
@@ -12734,9 +12735,14 @@ mod window_cancellation_tests {
         };
         let rows = vec![vec![Value::Int(1)]; 1024];
         assert_eq!(
-            evaluate_window_with_partitions(&expr, &[(0..1024).collect()], &[], &rows)
-                .unwrap_err()
-                .code(),
+            evaluate_window_with_partitions(
+                &expr,
+                &WindowPartitions::presorted((0..1024).collect()),
+                &[],
+                &rows
+            )
+            .unwrap_err()
+            .code(),
             1317
         );
         assert_eq!(

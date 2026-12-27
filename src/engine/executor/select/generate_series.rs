@@ -192,14 +192,28 @@ pub(super) struct InvocationStats {
     pub(super) loops: u64,
     pub(super) rows: u64,
     pub(super) maximum: u64,
+    pub(super) matched: u64,
+    pub(super) elapsed: std::time::Duration,
 }
 thread_local! {
     static LATERAL_STATS:std::cell::Cell<Option<InvocationStats>>=const {std::cell::Cell::new(None)};
 }
 
+pub(super) fn start_invocation() -> Option<std::time::Instant> {
+    LATERAL_STATS.get().map(|_| std::time::Instant::now())
+}
+
 pub(super) fn record_invocation(consumed: u64) {
+    record_binding(None, consumed, 0);
+}
+
+pub(super) fn record_binding(started: Option<std::time::Instant>, consumed: u64, matched: u64) {
     if let Some(mut stats) = LATERAL_STATS.get() {
         stats.loops += 1;
+        if let Some(started) = started {
+            stats.elapsed += started.elapsed();
+        }
+        stats.matched = stats.matched.saturating_add(matched);
         stats.rows = stats.rows.saturating_add(consumed);
         stats.maximum = stats.maximum.max(consumed);
         LATERAL_STATS.set(Some(stats));
@@ -304,6 +318,8 @@ pub(super) fn lateral_join(
     }
     let mut out = Vec::new();
     for left in left_rows {
+        let started = start_invocation();
+        let mut matches = 0;
         crate::engine::cancel::check_cancelled()?;
         let series = match &independent {
             Some(series) => series.clone(),
@@ -337,6 +353,7 @@ pub(super) fn lateral_join(
                     .transpose()?
                     .unwrap_or(true)
                 {
+                    matches += 1;
                     matched = true;
                     if matches!(join_type, JoinType::Semi | JoinType::Anti) {
                         break 'batches;
@@ -346,7 +363,7 @@ pub(super) fn lateral_join(
                 }
             }
         }
-        record_invocation(consumed);
+        record_binding(started, consumed, matches);
         if (join_type == JoinType::Left && !matched)
             || (join_type == JoinType::Semi && matched)
             || (join_type == JoinType::Anti && !matched)
