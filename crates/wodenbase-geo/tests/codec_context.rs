@@ -61,7 +61,15 @@ fn malformed_internal_geometry_is_rejected_before_context_lookup() {
     trailing.push(0);
     let mut nonfinite = valid;
     nonfinite[9..17].copy_from_slice(&f64::NAN.to_le_bytes());
-    for bytes in [vec![], vec![0; 4], trailing, nonfinite] {
+    // Complete nested WKB, but the last coordinate no longer closes the ring.
+    let polygon = Geometry::new(
+        4326,
+        parse_wkt("GEOMETRYCOLLECTION(POLYGON((0 0,2 0,2 2,0 0)))").unwrap(),
+    );
+    let mut unclosed = write_geometry(&polygon, |_| Ok::<_, ()>(false)).unwrap();
+    let last = unclosed.len() - 8;
+    unclosed[last..].copy_from_slice(&1.0f64.to_le_bytes());
+    for bytes in [vec![], vec![0; 4], trailing, nonfinite, unclosed] {
         let result = read_geometry(&bytes, |_| -> Result<bool, ()> {
             panic!("malformed WKB must not trigger registry lookup")
         });
