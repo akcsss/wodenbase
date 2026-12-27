@@ -6665,12 +6665,23 @@ fn execute_checksum_table(
     db: &Arc<Database>,
     session: &mut SessionContext,
     tables: &[String],
+    wb_digest: bool,
+    ranges: Option<crate::parser::DigestRanges>,
 ) -> Result<QueryResponse, QueryError> {
     use crate::storage::TxnView;
-    let columns = vec![
-        col("Table", crate::types::ColumnType::VarString),
-        col("Checksum", crate::types::ColumnType::LongLong),
-    ];
+    let mut columns = vec![col("Table", ColumnType::VarString)];
+    if wb_digest {
+        columns.extend([
+            col("Rows", ColumnType::LongLong),
+            col("WB_DIGEST_V1", ColumnType::VarString),
+            col("Workers", ColumnType::LongLong),
+        ]);
+        if ranges.is_some() {
+            columns.push(col("Bucket", ColumnType::LongLong));
+        }
+    } else {
+        columns.push(col("Checksum", ColumnType::LongLong));
+    }
     let mut rows = Vec::with_capacity(tables.len());
     // Capture the view lazily for the first existing table and keep its undo
     // guard until the entire list is consumed. Even at READ COMMITTED, every
@@ -6681,7 +6692,7 @@ fn execute_checksum_table(
         let qualified = format!("{db_name}.{name}");
         // Missing tables: surface a NULL row instead of erroring out.
         let resolved = qualify_table_name(session, tbl);
-        if db.table(&resolved).is_err() {
+        if !wb_digest && db.table(&resolved).is_err() {
             rows.push(vec![Value::String(qualified), Value::Null]);
             continue;
         }
@@ -6709,6 +6720,24 @@ fn execute_checksum_table(
             txn
         };
         let table = db.table(&resolved)?;
+        if wb_digest {
+            // An incomplete digest must never be presented as a successful
+            // migration check. Propagate errors instead of producing NULL.
+            let digest = super::select::parallel::digest::compute(db, txn, &table, ranges)?;
+            for (i, part) in digest.parts.iter().enumerate() {
+                let mut row = vec![
+                    Value::String(qualified.clone()),
+                    Value::UInt(part.rows),
+                    Value::String(format!("{:032x}", part.hash)),
+                    Value::Int(i64::from(digest.workers)),
+                ];
+                if ranges.is_some() {
+                    row.push(Value::Int(i as i64));
+                }
+                rows.push(row);
+            }
+            continue;
+        }
         let mut checksum = TableChecksum::new();
         match db.scan_rows_ordered_streaming(&resolved, txn, |values| {
             if crate::engine::rls::row_allowed(
@@ -11170,18 +11199,12 @@ fn execute_qualified_command(
             );
             execute_table_maintenance_status(db, session, &tables, "optimize", false)
         }
-        Statement::ChecksumTable { tables, quick } => {
-            // CHECKSUM TABLE — compute a CRC32 rollup over each row's
-            // wire-format serialization. Provides the SQL surface that
-            // pt-table-checksum and the in-tree wodenbase-replica-diff tool
-            // build on to compare master/replica state without dumping
-            // the full data set. Returns two columns: Table / Checksum.
-            // QUICK is honoured per MySQL: tables not declared with the
-            // CHECKSUM=1 option may return NULL (we conservatively still
-            // run the scan, matching MySQL's actual InnoDB behavior).
-            let _ = quick;
-            execute_checksum_table(db, session, &tables)
-        }
+        Statement::ChecksumTable {
+            tables,
+            wb_digest,
+            ranges,
+            ..
+        } => execute_checksum_table(db, session, &tables, wb_digest, ranges),
         Statement::CreateTablespace { .. }
         | Statement::DropTablespace { .. }
         | Statement::AlterTablespace { .. } => Err(error(

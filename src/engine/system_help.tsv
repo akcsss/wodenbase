@@ -2192,7 +2192,7 @@ relation	690	719
 keyword	720	CHECK TABLE
 relation	690	720
 relation	690	714
-topic	691	CHECKSUM TABLE	19	Computes a stable checksum digest over the binary serialization of table rows.	CHECKSUM TABLE orders EXTENDED;\nCHECKSUM TABLE customer QUICK;	docs/statement/admin/checksum-table.md
+topic	691	CHECKSUM TABLE	19	Computes a table checksum or a versioned logical row digest over a consistent read of each named table.	CHECKSUM TABLE orders EXTENDED;\nCHECKSUM TABLE customer QUICK;\nCHECKSUM TABLE orders, customer WB_DIGEST_V1;\nCHECKSUM TABLE orders WB_DIGEST_V1 RANGES 1 0 10000 64;	docs/statement/admin/checksum-table.md
 keyword	721	CHECKSUM
 relation	691	721
 keyword	722	CHECKSUM TABLE

@@ -6,6 +6,12 @@ use std::{path::PathBuf, time::Duration};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Command {
+    /// Stream MySQL databases directly into Wodenbase.
+    Copy,
+    /// Compare live MySQL and Wodenbase data. Write a JSON difference report.
+    Diff,
+    /// Insert, update and delete Wodenbase rows to match live MySQL.
+    Repair,
     Dump,
     Load,
     /// Read back restored data, definitions, dependencies and selected grants.
@@ -51,16 +57,16 @@ where
 #[derive(Default, Parser, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct Settings {
-    #[arg(short = 'h', long)]
+    #[arg(short = 'h', long, alias = "source-host")]
     host: Option<String>,
-    #[arg(short = 'P', long)]
+    #[arg(short = 'P', long, alias = "source-port")]
     port: Option<u16>,
-    #[arg(short = 'u', long)]
+    #[arg(short = 'u', long, alias = "source-user")]
     user: Option<String>,
-    /// Prompt without echo. Otherwise use WB_REPLICATION_PASSWORD.
+    /// Prompt without echo. For copy, diff and repair, prompt for each endpoint separately.
     #[arg(short = 'p', long)]
     password: bool,
-    /// Source database. Repeat once per dump directory, in the same order.
+    /// Source database. Repeat for a group (one --dir each for dump).
     #[arg(short = 'D', long)]
     #[serde(deserialize_with = "one_or_many")]
     database: Option<Vec<String>>,
@@ -80,14 +86,14 @@ struct Settings {
     /// Load conflict policy (default error). Drop and truncate destroy data.
     #[arg(long)]
     on_existing: Option<Existing>,
-    /// related, all, none, or comma-separated user@host names (dump).
+    /// related, all, none, or comma-separated user@host names (dump or copy).
     #[arg(long)]
     users: Option<String>,
     /// Disable TLS only for trusted local connections.
-    #[arg(long)]
+    #[arg(long, alias = "source-no-tls")]
     no_tls: bool,
     /// Verify server certificate and host with this CA.
-    #[arg(long)]
+    #[arg(long, alias = "source-ssl-ca")]
     ssl_ca: Option<PathBuf>,
     /// Temporarily switch database defaults for historical stored objects (load only).
     #[arg(long)]
@@ -110,6 +116,49 @@ struct Cli {
     config: Option<PathBuf>,
     #[command(flatten)]
     settings: Settings,
+    #[command(flatten)]
+    target: TargetArgs,
+}
+
+#[derive(Default, PartialEq, clap::Args)]
+#[group(skip)]
+struct TargetArgs {
+    /// Wodenbase host for copy, diff and repair (default 127.0.0.1).
+    #[arg(long)]
+    target_host: Option<String>,
+    /// Wodenbase port for copy, diff and repair (default 8738).
+    #[arg(long)]
+    target_port: Option<u16>,
+    /// Wodenbase user for copy, diff and repair (default root).
+    #[arg(long)]
+    target_user: Option<String>,
+    /// CA for the Wodenbase connection during copy, diff or repair.
+    #[arg(long)]
+    target_ssl_ca: Option<PathBuf>,
+    /// Disable TLS on the Wodenbase connection only.
+    #[arg(long)]
+    target_no_tls: bool,
+    /// Force client-side readback for live comparisons.
+    #[arg(long)]
+    client_verify: bool,
+    /// New JSON report file (default: stdout). No dump files are used.
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Limit reported differences, still count all of them.
+    #[arg(long)]
+    max_diffs: Option<u64>,
+    /// Repair only: use a complete diff JSON report. Otherwise compare live.
+    #[arg(long, alias = "report", alias = "diff")]
+    input: Option<PathBuf>,
+    /// Repair only: check the live repair plan without writing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Repair only: parallel writers with separate commits (bounded by --threads).
+    #[arg(long)]
+    parallel: bool,
+    /// Compare or repair only this source table (repeatable).
+    #[arg(long, short = 't')]
+    table: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -118,13 +167,16 @@ struct FileConfig {
     #[serde(deserialize_with = "one_or_many")]
     dir: Option<Vec<PathBuf>>,
     threads: Option<usize>,
+    #[serde(alias = "source")]
     dump: Settings,
+    #[serde(alias = "target")]
     load: Settings,
 }
 
 #[derive(Clone)]
 pub struct Config {
     pub command: Command,
+    pub source: Option<Box<Config>>,
     pub database: String,
     pub dir: PathBuf,
     pub threads: usize,
@@ -133,6 +185,13 @@ pub struct Config {
     pub existing: Existing,
     pub users: String,
     pub local: bool,
+    pub client_verify: bool,
+    pub output: Option<PathBuf>,
+    pub max_diffs: Option<u64>,
+    pub tables: Vec<String>,
+    pub input: Option<PathBuf>,
+    pub dry_run: bool,
+    pub parallel: bool,
     pub restore_database_collations: bool,
     pub create_missing_srs: bool,
     opts: mysql::Opts,
@@ -142,7 +201,13 @@ pub const RESET_SQL_MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUT
 
 impl Config {
     pub fn read() -> Result<Vec<Self>> {
-        let cli = Cli::parse();
+        // Reserve status 2 for a completed comparison with differences.
+        // Clap otherwise uses the same status for invalid arguments.
+        let cli = Cli::try_parse().unwrap_or_else(|e| {
+            let status = if e.use_stderr() { 1 } else { 0 };
+            let _ = e.print();
+            std::process::exit(status);
+        });
         let file: FileConfig = if let Some(path) = cli.config {
             let text =
                 std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
@@ -150,26 +215,141 @@ impl Config {
         } else {
             FileConfig::default()
         };
+        let repair = matches!(cli.command, Command::Repair);
+        ensure!(
+            repair || (cli.target.input.is_none() && !cli.target.dry_run && !cli.target.parallel),
+            "--input, --parallel and --dry-run apply to repair"
+        );
+        ensure!(
+            !repair || cli.target.max_diffs.is_none(),
+            "repair requires all differences"
+        );
+        if matches!(cli.command, Command::Copy | Command::Diff | Command::Repair) {
+            let diff = matches!(cli.command, Command::Diff | Command::Repair);
+            ensure!(
+                diff || cli.target.table.is_empty(),
+                "--table applies to diff or repair"
+            );
+            if diff {
+                ensure!(
+                    cli.settings.users.is_none()
+                        && cli.settings.on_existing.is_none()
+                        && !cli.settings.no_local_infile
+                        && !cli.settings.restore_database_collations,
+                    "diff and repair accept no restore or account options"
+                );
+            }
+            if let Some(path) = &cli.target.output {
+                ensure!(
+                    !path.try_exists()?,
+                    "report already exists: {}",
+                    path.display()
+                );
+            }
+            let mut configs = Self::copy(cli.settings, cli.target, file)?;
+            for cfg in &mut configs {
+                cfg.command = cli.command;
+            }
+            return Ok(configs);
+        }
+        ensure!(
+            cli.target == TargetArgs::default(),
+            "target and difference options apply to copy, diff or repair"
+        );
         Self::merge(cli.command, cli.settings, file)
     }
-    fn merge(command: Command, a: Settings, file: FileConfig) -> Result<Vec<Self>> {
-        let b = match command {
+    fn merge(command: Command, mut a: Settings, file: FileConfig) -> Result<Vec<Self>> {
+        let mut b = match command {
             Command::Dump => file.dump,
             Command::Load | Command::Verify => file.load,
+            Command::Copy | Command::Diff | Command::Repair => bail!("copy requires two endpoints"),
         };
         let dirs = a
             .dir
-            .or(b.dir)
+            .take()
+            .or(b.dir.take())
             .or(file.dir)
             .context("provide --dir or dir in TOML")?;
         ensure!(
             !dirs.is_empty() && dirs.iter().all(|p| !p.as_os_str().is_empty()),
             "provide a nonempty --dir"
         );
-        let threads =
-            a.threads.or(b.threads).or(file.threads).unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(4, |n| n.get().min(16))
-            });
+        Self::resolve(command, a, b, file.threads, dirs, false)
+    }
+
+    fn copy(mut a: Settings, target: TargetArgs, file: FileConfig) -> Result<Vec<Self>> {
+        ensure!(
+            a.dir.is_none() && a.format.is_none() && a.chunk_rows.is_none(),
+            "copy, diff and repair do not use --dir, --format or --chunk-rows"
+        );
+        ensure!(
+            a.on_existing
+                .or(file.load.on_existing)
+                .unwrap_or(Existing::Error)
+                == Existing::Error,
+            "copy requires --on-existing error; use a fresh destination"
+        );
+        ensure!(
+            !a.create_missing_srs && !file.load.create_missing_srs,
+            "--create-missing-srs is not supported on Wodenbase"
+        );
+        let count = a
+            .database
+            .as_ref()
+            .or(file.dump.database.as_ref())
+            .map_or(0, Vec::len);
+        ensure!(count > 0, "provide -D DATABASE or [source].database");
+        let threads = a
+            .threads
+            .or(file.load.threads)
+            .or(file.dump.threads)
+            .or(file.threads);
+        let dest = Settings {
+            host: target.target_host,
+            port: target.target_port,
+            user: target.target_user,
+            password: a.password,
+            ssl_ca: target.target_ssl_ca,
+            no_tls: target.target_no_tls,
+            no_local_infile: std::mem::take(&mut a.no_local_infile),
+            restore_database_collations: std::mem::take(&mut a.restore_database_collations),
+            on_existing: a.on_existing.take(),
+            threads,
+            ..Default::default()
+        };
+        a.threads = threads;
+        if a.users.is_none() && file.dump.users.is_none() {
+            a.users = Some("none".into());
+        }
+        let dirs = vec![PathBuf::new(); count];
+        let sources = Self::resolve(Command::Dump, a, file.dump, threads, dirs.clone(), true)?;
+        let mut targets = Self::resolve(Command::Load, dest, file.load, threads, dirs, true)?;
+        for (dest, source) in targets.iter_mut().zip(sources) {
+            dest.source = Some(Box::new(source));
+            dest.client_verify = target.client_verify;
+            dest.output = target.output.clone();
+            dest.max_diffs = target.max_diffs;
+            dest.tables = target.table.clone();
+            dest.input = target.input.clone();
+            dest.dry_run = target.dry_run;
+            dest.parallel = target.parallel;
+        }
+        Ok(targets)
+    }
+
+    fn resolve(
+        command: Command,
+        a: Settings,
+        b: Settings,
+        shared_threads: Option<usize>,
+        dirs: Vec<PathBuf>,
+        direct: bool,
+    ) -> Result<Vec<Self>> {
+        let threads = a
+            .threads
+            .or(b.threads)
+            .or(shared_threads)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().min(16)));
         let chunk_rows = a.chunk_rows.or(b.chunk_rows).unwrap_or(250_000);
         ensure!(
             (1..=256).contains(&threads) && chunk_rows > 0,
@@ -180,6 +360,9 @@ impl Config {
         let format = a.format.or(b.format);
         let existing = a.on_existing.or(b.on_existing);
         match command {
+            Command::Copy | Command::Diff | Command::Repair => {
+                bail!("expected source or destination settings")
+            }
             Command::Dump => {
                 ensure!(
                     databases.len() == dirs.len(),
@@ -234,16 +417,21 @@ impl Config {
         );
         let create_missing_srs =
             matches!(command, Command::Load) && (a.create_missing_srs || b.create_missing_srs);
+        let (prompt, variable, port) = match (direct, command) {
+            (true, Command::Dump) => ("Source password: ", "WB_REPLICATION_SOURCE_PASSWORD", 3306),
+            (true, Command::Load) => ("Target password: ", "WB_REPLICATION_TARGET_PASSWORD", 8738),
+            _ => ("Password: ", "WB_REPLICATION_PASSWORD", 3306),
+        };
         let pass = if a.password || b.password {
-            Some(rpassword::prompt_password("Password: ")?)
+            Some(rpassword::prompt_password(prompt)?)
         } else {
-            std::env::var("WB_REPLICATION_PASSWORD").ok()
+            std::env::var(variable).ok()
         };
         let mut opts = OptsBuilder::new()
             .ip_or_hostname(Some(
                 a.host.or(b.host).unwrap_or_else(|| "127.0.0.1".into()),
             ))
-            .tcp_port(a.port.or(b.port).unwrap_or(3306))
+            .tcp_port(a.port.or(b.port).unwrap_or(port))
             .prefer_socket(false)
             .user(Some(a.user.or(b.user).unwrap_or_else(|| "root".into())))
             .pass(pass)
@@ -268,7 +456,8 @@ impl Config {
             .into_iter()
             .zip(databases)
             .map(|(dir, database)| Self {
-                command,
+                command: if direct { Command::Copy } else { command },
+                source: None,
                 dir,
                 database,
                 threads,
@@ -278,6 +467,13 @@ impl Config {
                 existing: existing.unwrap_or(Existing::Error),
                 restore_database_collations,
                 create_missing_srs,
+                input: None,
+                dry_run: false,
+                parallel: false,
+                client_verify: false,
+                output: None,
+                max_diffs: None,
+                tables: Vec::new(),
                 local: !a.no_local_infile && !b.no_local_infile,
                 opts: opts.clone(),
             })
@@ -380,5 +576,64 @@ fn database_collation_changes_require_load_opt_in() -> Result<()> {
         "--restore-database-collations",
     ])?;
     assert!(Config::merge(cli.command, cli.settings, FileConfig::default()).is_err());
+    Ok(())
+}
+
+#[test]
+fn direct_copy_pairs_sources_and_targets_without_paths() -> Result<()> {
+    let cli = Cli::try_parse_from([
+        "wr",
+        "copy",
+        "--source-port",
+        "3308",
+        "--target-host",
+        "dest",
+        "--target-user",
+        "writer",
+        "--threads",
+        "4",
+        "--no-local-infile",
+    ])?;
+    let cfg = Config::copy(cli.settings, cli.target, toml::from_str(
+        "threads=2\n[source]\nhost='src'\nuser='reader'\ndatabase=['a','b']\n[target]\nport=9876")?)?;
+    assert_eq!(cfg.len(), 2);
+    for (target, db) in cfg.iter().zip(["a", "b"]) {
+        let source = target.source.as_ref().unwrap();
+        assert_eq!(source.database, db);
+        assert_eq!(source.opts.get_ip_or_hostname(), "src");
+        assert_eq!(source.opts.get_tcp_port(), 3308);
+        assert_eq!(source.opts.get_user(), Some("reader"));
+        assert_eq!(source.users, "none");
+        assert_eq!(target.opts.get_ip_or_hostname(), "dest");
+        assert_eq!(target.opts.get_tcp_port(), 9876);
+        assert_eq!(target.opts.get_user(), Some("writer"));
+        assert_eq!(target.threads, 4);
+        assert!(!target.local);
+        assert_eq!(target.existing, Existing::Error);
+        let sql = storage::Artifact::sql(source, "ddl.sql".into(), "SELECT 1;")?;
+        assert_eq!(sql.statement(&target.dir)?, "SELECT 1");
+        assert!(sql.inline.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_copy_rejects_file_options_and_unsafe_destinations() -> Result<()> {
+    for args in [
+        vec![],
+        vec!["-D", "mysql"],
+        vec!["-D", "a", "-D", "a"],
+        vec!["-D", "a", "--dir", "ignored"],
+        vec!["-D", "a", "--format", "parquet"],
+        vec!["-D", "a", "--on-existing", "drop"],
+        vec!["-D", "a", "--on-existing", "append"],
+    ] {
+        let cli = Cli::try_parse_from(["wr", "copy"].into_iter().chain(args))?;
+        assert!(Config::copy(cli.settings, cli.target, FileConfig::default()).is_err());
+    }
+    let file = toml::from_str(include_str!("../replication.example.toml"))?;
+    let target = Config::copy(Settings::default(), TargetArgs::default(), file)?.remove(0);
+    assert_eq!(target.opts.get_tcp_port(), 8738);
+    assert_eq!(target.source.unwrap().database, "app");
     Ok(())
 }

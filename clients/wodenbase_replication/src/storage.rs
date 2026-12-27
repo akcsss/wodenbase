@@ -43,10 +43,12 @@ pub struct Manifest {
     pub parts: Vec<Part>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Artifact {
     pub path: String,
     pub blake3: String,
+    #[serde(skip)]
+    pub inline: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,7 +160,17 @@ impl Manifest {
 }
 
 impl Artifact {
-    pub fn sql(root: &Path, path: String, sql: &str) -> Result<Self> {
+    pub fn sql(cfg: &Config, path: String, sql: &str) -> Result<Self> {
+        if matches!(cfg.command, config::Command::Copy) {
+            return Ok(Self {
+                path,
+                blake3: String::new(),
+                inline: Some(sql.trim().trim_end_matches(';').to_owned()),
+            });
+        }
+        Self::write_sql(&cfg.dir, path, sql)
+    }
+    fn write_sql(root: &Path, path: String, sql: &str) -> Result<Self> {
         let mut w = Output::new(root, path)?;
         writeln!(w, "{};", sql.trim().trim_end_matches(';'))?;
         w.finish()
@@ -181,6 +193,9 @@ impl Artifact {
         Ok(File::open(full)?)
     }
     pub fn statement(&self, root: &Path) -> Result<String> {
+        if let Some(sql) = &self.inline {
+            return Ok(sql.clone());
+        }
         let mut s = String::new();
         self.open(root)?.read_to_string(&mut s)?;
         Ok(s.trim_end().trim_end_matches(';').to_owned())
@@ -229,6 +244,7 @@ impl Output {
         self.flush()?;
         self.file.persist_noclobber(&self.target)?;
         Ok(Artifact {
+            inline: None,
             path: self.path,
             blake3: self.hash.finalize().to_hex().to_string(),
         })
@@ -251,9 +267,9 @@ mod tests {
     #[test]
     fn checksum_and_no_overwrite() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let a = Artifact::sql(d.path(), "schema/1.sql".into(), "SELECT 1")?;
+        let a = Artifact::write_sql(d.path(), "schema/1.sql".into(), "SELECT 1")?;
         a.verify(d.path())?;
-        assert!(Artifact::sql(d.path(), a.path.clone(), "SELECT 2").is_err());
+        assert!(Artifact::write_sql(d.path(), a.path.clone(), "SELECT 2").is_err());
         fs::write(d.path().join(&a.path), "bad")?;
         assert!(a.verify(d.path()).is_err());
         Ok(())

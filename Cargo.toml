@@ -74,6 +74,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 openssl = { version = "0.10.81", features = ["vendored"] }
 crc32fast = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Pure-Rust LZ4 with no C bindings and no unsafe. safe-encode/safe-decode
 # disable its unsafe paths, honoring this repository's no-unsafe constraint.
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }

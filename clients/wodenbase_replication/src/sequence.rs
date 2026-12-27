@@ -52,7 +52,7 @@ fn definition(c: &mut Conn, db: &str, name: &str) -> Result<String> {
 
 pub fn export(c: &mut Conn, cfg: &Config, name: String, id: usize) -> Result<Object> {
     let sql = definition(c, &cfg.database, &name)?;
-    let ddl = Artifact::sql(&cfg.dir, format!("schema/SEQUENCE/{id:06}.sql"), &sql)?;
+    let ddl = Artifact::sql(cfg, format!("schema/SEQUENCE/{id:06}.sql"), &sql)?;
     Ok(Object {
         kind: KIND.into(),
         name,

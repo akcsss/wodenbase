@@ -150,6 +150,15 @@ fn links(c: &mut Conn, key: &Key, ddl: &str) -> Result<BTreeSet<Key>> {
 }
 
 fn relation(c: &mut Conn, database: String, name: String) -> Result<Key> {
+    // INFORMATION_SCHEMA is owned by the server. Its system views are
+    // external relations, not user views to traverse or recreate.
+    if database.eq_ignore_ascii_case("information_schema") {
+        return Ok(Key {
+            database: "information_schema".into(),
+            name: name.to_ascii_lowercase(),
+            kind: Kind::Table,
+        });
+    }
     let ty: Option<String> = c.query_first(format!(
         "SELECT TABLE_TYPE FROM information_schema.tables WHERE TABLE_SCHEMA={} AND TABLE_NAME={}",
         lit(&database),
@@ -184,6 +193,37 @@ fn inspect(
 ) -> Result<Node> {
     let db = &key.database;
     let name = &key.name;
+    if key.kind == Kind::Table && db.eq_ignore_ascii_case("information_schema") {
+        // MySQL exposes uppercase catalog names even on case-sensitive
+        // hosts. Compare the ordered public projection, not the server's
+        // internal SQL or inferred nullability of its metadata expressions.
+        let filter = format!(
+            "LOWER(TABLE_SCHEMA)='information_schema' AND LOWER(TABLE_NAME)={}",
+            lit(&name.to_ascii_lowercase())
+        );
+        let ty: Option<String> = c.query_first(format!(
+            "SELECT TABLE_TYPE FROM information_schema.tables WHERE {filter}"
+        ))?;
+        ensure!(
+            ty.as_deref() == Some("SYSTEM VIEW"),
+            "missing or unsupported system view {db}.{name}"
+        );
+        let columns: Vec<(String, String)> = c.query(format!(
+            "SELECT COLUMN_NAME,COLUMN_TYPE FROM information_schema.columns WHERE {filter} ORDER BY ORDINAL_POSITION"
+        ))?;
+        ensure!(
+            !columns.is_empty(),
+            "system view columns unavailable: {db}.{name}"
+        );
+        return Ok(Node {
+            signature: digest(&("SYSTEM VIEW", columns))?,
+            folded_signature: None,
+            view: None,
+            links: BTreeSet::new(),
+            runtime_sql: false,
+            prepared: Default::default(),
+        });
+    }
     // Select the defining schema so SHOW CREATE does not qualify the
     // object's own name differently depending on the previous statement.
     c.query_drop(format!("USE {}", ident(db)))?;

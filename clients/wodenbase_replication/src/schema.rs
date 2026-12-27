@@ -12,7 +12,7 @@ pub struct Column {
     pub charset: Option<String>,
 }
 impl Column {
-    fn base_type(&self) -> &str {
+    pub(crate) fn base_type(&self) -> &str {
         self.sql_type.split(['(', ' ']).next().unwrap_or("")
     }
     fn text(&self) -> bool {
@@ -55,7 +55,7 @@ impl Column {
     pub fn float(&self) -> bool {
         self.base_type().eq_ignore_ascii_case("float")
     }
-    fn projection(&self) -> String {
+    pub(crate) fn projection(&self) -> String {
         let name = ident(&self.name);
         if domain::numeric(self) {
             format!("CAST({name} AS UNSIGNED)")
@@ -79,7 +79,7 @@ impl Column {
 }
 
 // Index name, key position, column (None for expressions), non-unique flag.
-type KeyPart = (String, u64, Option<String>, u8);
+pub(crate) type KeyPart = (String, u64, Option<String>, u8);
 pub fn indexes(c: &mut Conn, db: &str) -> Result<BTreeMap<String, Vec<KeyPart>>> {
     let mut by_table = BTreeMap::<String, Vec<KeyPart>>::new();
     let sql = format!(
@@ -221,7 +221,20 @@ impl Table {
             .collect::<Vec<_>>()
             .join(",")
     }
+    // V1 hashes native text rows in catalog order. Fall back whenever
+    // our SELECT adds expressions, extra fields, or a different order.
+    pub fn native_digest(&self) -> bool {
+        self.generated.is_empty()
+            && self
+                .columns
+                .iter()
+                .all(|c| !c.json() && c.projection() == ident(&c.name))
+    }
+
     pub fn select(&self, db: &str) -> String {
+        self.select_named(db, &self.name)
+    }
+    pub fn select_named(&self, db: &str, name: &str) -> String {
         let mut fields = vec![];
         for col in self.read_columns() {
             fields.push(col.projection());
@@ -245,11 +258,7 @@ impl Table {
         } else {
             ""
         };
-        format!(
-            "SELECT {fields} FROM {}.{}{alias}",
-            ident(db),
-            ident(&self.name)
-        )
+        format!("SELECT {fields} FROM {}.{}{alias}", ident(db), ident(name))
     }
 }
 
@@ -450,7 +459,7 @@ pub fn tables(c: &mut Conn, cfg: &Config) -> Result<Vec<Table>> {
             );
         }
         let ddl = Artifact::sql(
-            &cfg.dir,
+            cfg,
             format!("schema/tables/{:06}.sql", tables.len()),
             &definition,
         )?;
@@ -538,11 +547,7 @@ pub fn objects(c: &mut Conn, cfg: &Config) -> Result<Vec<Object>> {
             .encode(&ddl)
             .with_context(|| format!("encoding {kind} {name}"))?;
         let enabled = kind == "EVENT" && event_status(&ddl)?.1;
-        let ddl = Artifact::sql(
-            &cfg.dir,
-            format!("schema/{kind}/{:06}.sql", out.len()),
-            &ddl,
-        )?;
+        let ddl = Artifact::sql(cfg, format!("schema/{kind}/{:06}.sql", out.len()), &ddl)?;
         out.push(Object {
             kind,
             name,

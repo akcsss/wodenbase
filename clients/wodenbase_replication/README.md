@@ -1,9 +1,10 @@
 # wodenbase_replication
 
 `wodenbase_replication` transfers one or more databases between MySQL and
-Wodenbase. Both servers can be sources or targets. The standalone Rust program
-uses the MySQL protocol. It writes one directory per database, so the
-two commands can run on different machines.
+Wodenbase over the MySQL protocol. Use `copy` to stream directly from
+MySQL to Wodenbase, `diff` to compare live databases and `repair` to apply
+row differences to Wodenbase. For file transfers in either direction,
+`dump` and `load` can run on different machines.
 
 ## Offline migration
 
@@ -12,11 +13,276 @@ before starting. Keep the source frozen through verification and cutover.
 Keep other writers and scheduled events off the target. The client does not
 lock the whole server, coordinate online snapshots or replay the binlog.
 
-Build from this directory and use an empty or new output directory.
+Build the client from this directory.
 
 ```sh
 cargo build --release --locked
 WR=./target/release/wodenbase_replication
+```
+
+### Direct copy from MySQL
+
+Run the client on a machine that can reach both servers. This example
+creates `app` on Wodenbase and verifies it before returning success.
+
+```sh
+"$WR" copy -h 127.0.0.1 -P 3306 -u reader -D app \
+  --target-host 127.0.0.1 --target-port 8738 --target-user writer -p
+```
+
+The source uses `-h`, `-P`, `-u` and `--ssl-ca`. The target uses
+`--target-host`, `--target-port`, `--target-user` and `--target-ssl-ca`.
+The default ports are 3306 and 8738. Use both CA options to verify each
+server's identity. With `-p` the client prompts for the source password
+first, then the target password. For automation set
+`WB_REPLICATION_SOURCE_PASSWORD` and `WB_REPLICATION_TARGET_PASSWORD`
+separately. Copy ignores `WB_REPLICATION_PASSWORD`.
+
+Repeat `-D` for related databases. Alternatively, run
+`"$WR" copy --config copy.toml -p` with the following settings.
+
+```toml
+threads = 8
+
+[source]
+host = "127.0.0.1"
+port = 3306
+user = "reader"
+database = "app"
+
+[target]
+host = "127.0.0.1"
+port = 8738
+user = "writer"
+```
+
+The existing `[dump]` and `[load]` sections also work as source and target.
+Use one section per endpoint. File paths and output formats in the TOML
+file are unused. Omit `--dir`, `--chunk-rows` and `--format` on the command
+line. `--threads` sets a shared worker budget for the group. For copy,
+each active worker may use a connection on each server, in addition to
+the coordinator. Large tables with an integer primary key prefix can
+use multiple readers feeding one target statement through a bounded queue.
+
+The client keeps definitions in memory and streams rows through a
+`LOAD DATA LOCAL INFILE` callback. It uses batched INSERT for types that
+need SQL expressions, when the target disables LOCAL, or with
+`--no-local-infile`. No client-side data, DDL or manifest files are written.
+Database servers still use their own storage, logs and temporary space.
+
+- Copy defaults to `--users none`. Use `--users related` to include related
+  grants. Missing definers can still require locked accounts.
+- Use a fresh destination. Only `--on-existing error` is supported. A table
+  or object conflict stops the group before target changes. Database names
+  follow the target's identifier case rules.
+- Copy checks actual row counts and content digests against a full target
+  scan, then verifies definitions and selected grants. A failed copy
+  can leave committed tables and other objects. Inspect the target before
+  retrying. There is no resume file or standalone `verify` input.
+
+#### Full verification during copy
+
+After data and indexes are ready, `copy` runs the same live comparison as
+[`diff`](#compare-live-databases) on the copied tables. It reads MySQL
+again while Wodenbase scans the target. The digest accumulated during
+transfer is an additional check. Each endpoint may use up to `--threads`
+workers plus a metadata connection. Allow time for the second MySQL scan.
+
+When a range differs, `copy` automatically rereads the affected rows on both
+sides and emits a JSON report. It exits with status 2 and does not repair
+the differences. The data check precedes late object restoration. A write
+error, a connection failure or a failed DDL check is an operational error
+and may prevent a data comparison. Use `diff` on the available tables to
+inspect a partial migration. A matching data report alone does not establish
+that object restoration succeeded.
+
+The verifier shares the `--threads` budget across concurrent tables and
+page-range workers. It schedules the largest tables first using actual
+source row counts. When a scan finishes, its slots become available to
+the remaining tables. To divide the free slots, the scheduler considers
+large tables individually and smaller tables as a group. It assigns each
+extra slot to the group or table with the most rows per worker. A table's
+degree stays fixed during its statement, so it keeps a single read snapshot.
+The log shows actual workers and elapsed time for each table assigned
+multiple slots. The server can use fewer workers for small heaps.
+
+Older Wodenbase releases and tables needing a different projection use
+a full SELECT with client-side hashing. This includes generated columns,
+JSON, spatial data, non-UTF-8 text, binary data, ENUM, SET and FLOAT. The
+verification log reports how many tables used each path and the maximum
+workers used for a single table. The `readback` timer covers target
+metadata checks and data verification for both paths.
+
+Use `--client-verify` on `copy` or `diff` to force the full SELECT path.
+Both modes verify all rows. File-based `load` and standalone `verify`
+continue to use their existing manifest-based checks.
+
+### Compare live databases
+
+`diff` is read-only. It compares base tables from MySQL and Wodenbase
+without a dump directory, a previous copy, or a saved checksum. Use the
+same endpoint options, prompts and environment variables as `copy`. Both
+accounts need SELECT and metadata visibility on the entire selected scope.
+
+```sh
+"$WR" diff --config copy.toml -p
+"$WR" diff -h 127.0.0.1 -P 3306 -u reader -D app \
+  --target-host 127.0.0.1 --target-port 8738 --target-user reader -p \
+  --threads 8 --table orders --table items --output changes.json
+```
+
+- Repeat `-D` for multiple databases. A repeated `-t` or `--table` restricts
+  each selected database to those names. By default all visible base tables
+  on both sides participate. Views, programs, grants and index definitions
+  are outside the standalone data comparison.
+- `diff` writes one JSON document to stdout. `copy` writes it on data
+  differences. With `--output PATH`, either command writes the data report
+  to a **new** file, even if the data matches. A report may contain sensitive
+  values. Only use a complete report from exit status 0 or 2. Diagnostics
+  and timings go to stderr.
+- `--max-diffs N` limits detail objects while still counting all differences.
+  Use zero for a summary only. The default includes all differences.
+- Exit status 0 means success, 2 means differences, 1 means an operational
+  failure. Keep both endpoints quiescent through all comparison passes.
+  Parallel reads do not share a cross-server snapshot. If a detail scan
+  disagrees with its first-pass digest, comparison fails rather than
+  presenting an inconsistent result as complete.
+
+The JSON contains `differences` and a `summary` with row and range counts,
+numbers of missing, extra and modified rows, changed fields, other issues,
+reported detail objects and a truncation flag.
+
+| Kind | Detail |
+| --- | --- |
+| `MISSING` | Only in MySQL. Includes the source row and excess count. |
+| `EXTRA` | Only in Wodenbase. Includes the target row and excess count. |
+| `MODIFIED` | Equal key. Each entry in `changes` gives `column`, `source` and `target`. |
+| `MISSING_TABLE`, `EXTRA_TABLE`, `COLUMN_MISMATCH` | Missing table or incompatible column layout. The table is excluded from compared row totals. |
+| `SOURCE_TABLE_DISAPPEARED`, `CHANGED_SINCE_COPY` | A copied table disappeared, or both live sides agree but differ from the transferred rows. |
+
+The preferred identity is a common primary key, followed by a common
+unique index with non-null columns. Composite keys use every component.
+Matching uses exact projected bytes, including case. A key change appears
+as a missing row and an extra row. Without a reliable shared key, rows are
+compared as a multiset. Repeated differences have a `count` and a null
+`key`. A changed unkeyed row cannot be paired unambiguously.
+
+SQL NULL is JSON null. Numeric and temporal values are strings to preserve
+precision. Binary values use `hex`, non-UTF-8 text includes its native hex
+and decoded text, ENUM/SET use ordinals or masks, geometry uses SRID/WKB,
+and JSON uses the transfer codec's canonical text and scalar type tags.
+
+#### Range comparison
+
+The verifier uses the [versioned Wodenbase digest](../../docs/statement/admin/checksum-table.md)
+for compatible tables. Large tables with a leading integer key are divided
+into up to 4096 disjoint ranges. Source statistics size the ranges. Open
+ends catch target keys outside the source bounds. The server accumulates
+the range counts and order-independent XXH3-128 sums in one parallel scan.
+MySQL readers stream disjoint groups of ranges. Small tables and other
+key types start with a table-wide comparison.
+
+Only unequal ranges require a detail pass. Oversized groups are split by
+successive bits of the key hash, or the full row hash without a key.
+The detail map targets about 96 MiB plus buffers and individual large
+rows. Hash subdivision can reread an entire range. Many differences or
+a highly skewed key can cost more than a sparse comparison. This is a
+non-cryptographic consistency check, and hash collisions are possible.
+
+### Repair Wodenbase rows
+
+**Pause writes, DDL and scheduled jobs on both servers.** MySQL is authoritative.
+`repair` inserts missing rows, updates rows with matching keys and **deletes
+rows found only on Wodenbase**. Check the endpoint names and back up the
+target first. Use the same connection options as `diff`. Both accounts need
+complete data and metadata visibility, including target triggers and foreign
+keys. The target account also needs the corresponding DML privileges and
+temporary table privileges for some typed JSON values.
+
+Run each step separately. Inspect the differences and preview before applying.
+A completed `diff` with differences exits with status 2.
+
+```sh
+"$WR" diff --config copy.toml -p --output changes.json
+"$WR" repair --config copy.toml -p --input changes.json --dry-run
+"$WR" repair --config copy.toml -p --input changes.json --output applied.json
+"$WR" diff --config copy.toml -p
+```
+
+Without `--input`, the command runs a fresh live comparison and repairs its
+results in the same invocation. Use `--dry-run` to preview this mode too.
+
+```sh
+"$WR" repair --config copy.toml -p --table orders --table items
+```
+
+- A complete data report from `diff` or `copy` restricts work to its listed
+  identities. Only use reports from the intended endpoints. The JSON has no
+  server identity. If `--table` is specified, all reported tables must be
+  selected. Unlisted changes are outside this repair. Run a separate full
+  `diff` to check for them.
+- Each worker reads MySQL in a read-only consistent snapshot and checks
+  the current Wodenbase rows before writing. Values come from MySQL.
+  Already equal entries are skipped. Changed differences, truncated reports,
+  schema or transfer issues and inconsistent totals stop the operation.
+  Schema, grants and remaining copy phases require separate handling.
+- Common keys permit targeted reads. Tables without a reliable key require
+  full scans to compare duplicate counts. Deletions use freshly locked
+  Wodenbase `ROWID` values. A real column shadowing `ROWID` prevents these
+  deletions. Generated fields are compared and recomputed by Wodenbase.
+- By default the client uses one Wodenbase transaction, keeps foreign keys enabled,
+  deletes children first, writes parents first and verifies the affected
+  identities and multiplicities before commit. It rejects target triggers,
+  potentially cascading actions and cycles between affected tables. An
+  immediate constraint conflict, ambiguous key or verification failure
+  rolls back the transaction. If commit confirmation is lost, rerun `diff`
+  before retrying. A preview issues no DML and cannot predict every SQL error.
+- Success exits with status 0 and writes a JSON summary to stdout or a new
+  `--output` file. `planned` and `applied` count rows by operation.
+  `already_equal` counts skipped report entries. `workers` and `batches`
+  report the writer count and initial batch count. Timings separate discovery,
+  preflight, writes and verification. Errors exit with status 1. A failure
+  writing the summary after commit does not undo the changes.
+
+#### Parallel repair and large reports
+
+```sh
+"$WR" repair --config copy.toml -p --input changes.json --parallel --threads 8 --dry-run
+"$WR" repair --config copy.toml -p --input changes.json --parallel --threads 8
+"$WR" diff --config copy.toml -p
+```
+
+`--parallel` enables concurrent writers for both saved reports and fresh
+comparisons. `--threads` bounds concurrency. Each worker needs one connection
+per endpoint. Independent batches of the same table can run concurrently.
+The command uses one worker if the plan includes a table without a common
+key, a self-reference or a foreign key linking two selected repair tables.
+
+**Parallel workers commit separately.** All workers must finish preflight
+before any writes, and all must verify their changes before the first commit.
+A failure before commit rolls back all workers. An interrupted commit can
+leave some transactions committed. Keep other writers and readers that need
+an atomic view offline, run a fresh `diff` and repair any remaining differences.
+Omit `--parallel` to keep a single atomic commit. MySQL snapshots on different
+connections are independent, so both endpoints must stay quiescent.
+
+The client streams events and groups keyed changes into batches of up to
+512 entries or about 2 MiB. Wide live rows can split a batch further.
+Target reads, updates and deletes share network packets while retaining
+per-statement row counts and warning checks. There is no fixed total row
+or report size limit. Large plans and preflight row images spill to private
+temporary files in the system temporary directory, removed when closed.
+These may contain sensitive data. Choose a secure temporary volume with free
+space for the report and the affected rows. Memory use includes per-identity
+fingerprints, batch offsets, active workers and individual large values.
+Server packet, lock, transaction and storage limits still apply. Each batch
+on a keyless table requires full scans to compare multiplicities.
+
+### Transfer through files
+
+Use an empty or new output directory for each database.
+
+```sh
 "$WR" dump -h 127.0.0.1 -P 3306 -u migrator -p -D app --dir ./dump
 "$WR" load -h 127.0.0.1 -P 8738 -u migrator -p --dir ./dump
 ```
@@ -127,7 +393,7 @@ Edit [replication.example.toml](replication.example.toml) to use your endpoints.
 "$WR" load --config replication.example.toml -p
 ```
 
-The current command reads its own section. Command-line values override
+For file transfers, the current command reads its own section. Command-line values override
 section values, then shared `dir` and `threads`, then defaults. TOML keys
 use flag names without the leading dashes. Unknown fields are rejected.
 Run `--help` to list the options.
@@ -450,6 +716,11 @@ of each dependency's definition or column layout, including text collations.
 It stores no executable definition or data for a dependency outside the selected
 databases. The view metadata checksum helps detect accidental edits.
 
+For references to `information_schema`, the client checks that the system
+view exists on both servers and compares its ordered column names and
+types. It does not copy catalog rows or compare server-inferred nullability.
+Queries against those views reflect the destination's own catalog.
+
 For a grouped load, include each referenced database in the same command or
 restore it first. Before replacing existing objects the client compares
 dependencies with the other dumps in the group and with objects already
@@ -576,8 +847,10 @@ MySQL 8.0 has no native equivalent for Wodenbase VECTOR or SEQUENCE.
 The loader rejects those targets before writes. Wodenbase default FULLTEXT
 index options translate to MySQL engine defaults. Compare tokenization and
 search results for the application. Custom index options require review.
-Warnings for recognized deprecated declarations and Wodenbase descending
-index storage are logged. Unexpected data or conversion warnings fail the load.
+The client logs recognized deprecation and descending index notices.
+It also reports the Wodenbase notice that `ROW_FORMAT=DYNAMIC` is retained
+as metadata because the database uses its own physical row layout.
+Unexpected data or conversion warnings fail the load.
 Review engine-specific DDL and cross-schema views before importing. A server can
 hide metadata from a restricted account, so give the exporter visibility into
 all selected objects, including routines, events, views and triggers.
@@ -764,12 +1037,20 @@ cargo clippy --locked --release --all-targets --no-deps -- -D warnings
 Use two **disposable** local servers for the Python suites. They create and
 remove randomly named databases, users and roles. Set `WR_MYSQL_PASSWORD`
 and `WR_WB_PASSWORD` for their local root accounts and `MYSQL` for the mysql
-client path. For the temporal suite, both servers must resolve the named
+client path. Enable LOCAL INFILE on Wodenbase for the direct copy suite.
+It interrupts a SELECT on its own MySQL fixture to check that a failed
+stream exits promptly and leaves no rows from the aborted LOAD.
+For the temporal suite, both servers must resolve the named
 time zone `America/New_York`. Run the spatial suite with clean matching
 SRS catalogs on disposable instances. It creates and drops temporary test
 definitions in the server-wide MySQL catalog. The benchmark also requires mydumper and myloader on PATH.
 
 ```sh
+python3 tests/direct_copy.py --mysql 3306 --wb 8738
+python3 tests/server_digest.py --mysql 3306 --wb 8738
+python3 tests/live_diff.py --mysql 3306 --wb 8738
+python3 tests/repair.py --mysql 3306 --wb 8738
+python3 tests/parallel_repair.py --mysql 3306 --wb 8738 --large
 python3 tests/roundtrip.py --mysql 3306 --wb 8738
 python3 tests/coverage.py --mysql 3306 --wb 8738
 python3 tests/temporal.py --mysql 3306 --wb 8738

@@ -342,6 +342,7 @@ mod tests {
             ddl: storage::Artifact {
                 path: "schema/FUNCTION/000000.sql".into(),
                 blake3: String::new(),
+                inline: None,
             },
             creation: Some(Creation {
                 character_set_client: "utf8mb4".into(),

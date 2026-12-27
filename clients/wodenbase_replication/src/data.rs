@@ -106,6 +106,16 @@ impl Decoder {
             canonical: vec![],
         }
     }
+    // This is the exact payload used by consume for the row digest. JSON
+    // projections can contain auxiliary scalar type fields on the wire.
+    pub fn canonical_row<'a>(&'a self, packet: &'a [u8]) -> &'a [u8] {
+        if self.json {
+            &self.canonical
+        } else {
+            packet
+        }
+    }
+
     pub fn consume(
         &mut self,
         packet: &[u8],
@@ -114,6 +124,11 @@ impl Decoder {
     ) -> Result<u128> {
         use mysql_common::io::{BufMutExt, ParseBuf};
         if !self.json && !self.encoded_text && self.spatial.is_empty() && t.generated.is_empty() {
+            if let Some(Writer::Local(block)) = &mut writer {
+                if csv_scan::plain_row(block, packet, t.columns.len()) {
+                    return Ok(xxhash_rust::xxh3::xxh3_128(packet));
+                }
+            }
             if let Some(Writer::Csv(w, block)) = &mut writer {
                 if csv_scan::plain_row(block, packet, t.columns.len()) {
                     if block.len() >= MAX_BATCH {
@@ -194,6 +209,12 @@ impl Decoder {
                 }
                 let value = alias.as_deref().or(value);
                 match &mut writer {
+                    Some(Writer::Local(block)) => {
+                        if i != 0 {
+                            block.push(b',');
+                        }
+                        local_field(block, value);
+                    }
                     Some(Writer::Csv(_, line)) => {
                         if i != 0 {
                             line.push(b',')
@@ -216,15 +237,37 @@ impl Decoder {
                         line.clear();
                     }
                 }
+                Some(Writer::Local(block)) => block.push(b'\n'),
                 Some(w) => w.push(t, values)?,
                 None => (),
             }
         }
-        Ok(xxhash_rust::xxh3::xxh3_128(if self.json {
-            &self.canonical
-        } else {
-            packet
-        }))
+        Ok(xxhash_rust::xxh3::xxh3_128(self.canonical_row(packet)))
+    }
+}
+
+// Direct LOAD uses no enclosure. A literal NULL and an empty string
+// remain text, while only the unescaped marker represents SQL NULL.
+fn local_field(out: &mut Vec<u8>, field: Option<&[u8]>) {
+    let Some(bytes) = field else {
+        out.extend_from_slice(br"\N");
+        return;
+    };
+    if !csv_scan::special(bytes) {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    for &b in bytes {
+        match b {
+            b'\n' => out.extend_from_slice(br"\n"),
+            b'\r' => out.extend_from_slice(br"\r"),
+            0 => out.extend_from_slice(br"\0"),
+            b'\\' | b',' => {
+                out.push(b'\\');
+                out.push(b);
+            }
+            _ => out.push(b),
+        }
     }
 }
 
@@ -310,6 +353,127 @@ fn geometry(raw: &[u8]) -> Result<(u32, &[u8])> {
     let colon = memchr::memchr(b':', raw).context("missing geometry SRID")?;
     let srid = std::str::from_utf8(&raw[..colon])?.parse::<u32>()?;
     Ok((srid, &raw[colon + 1..]))
+}
+
+fn write_cell(
+    sql: &mut String,
+    col: &schema::Column,
+    v: &Value,
+    spatial: bool,
+    domains: bool,
+    expressions: &mut std::slice::Iter<'_, String>,
+) -> Result<()> {
+    if domains && domain::numeric(col) && *v != Value::NULL {
+        let raw = std::str::from_utf8(bytes(v).context("missing numeric domain value")?)?;
+        let n = raw
+            .parse::<u64>()
+            .context("invalid ENUM ordinal or SET mask")?;
+        ensure!(
+            raw == n.to_string() && (!domain::is_enum(col) || n <= 65535),
+            "invalid numeric domain for {}",
+            col.name
+        );
+        sql.push_str(raw);
+    } else if col.json() && bytes(v).is_some_and(|b| b.starts_with(b"!")) {
+        sql.push_str(expressions.next().context("missing JSON expression")?);
+    } else if spatial && *v != Value::NULL {
+        let raw = bytes(v).context("expected geometry bytes")?;
+        let (srid, wkb) = geometry(raw)?;
+        ensure!(
+            wkb.len() >= 10 && wkb.len().is_multiple_of(2) && wkb.iter().all(u8::is_ascii_hexdigit),
+            "invalid WKB hex for {}",
+            col.name
+        );
+        sql.push_str("ST_GeomFromWKB(UNHEX('");
+        sql.push_str(std::str::from_utf8(wkb)?);
+        sql.push_str("'),");
+        sql.push_str(&srid.to_string());
+        sql.push(')');
+    } else if col.encoded_text() && bytes(v).is_some_and(|v| v.starts_with(b"!")) {
+        let cs = col.charset.as_deref().context("missing alias charset")?;
+        sql.push_str(&alias_value(cs, bytes(v).context("invalid alias")?)?.as_sql(false));
+    } else if col.hex_input() && *v != Value::NULL {
+        sql.push_str("UNHEX(");
+        sql.push_str(&v.as_sql(false));
+        sql.push(')');
+    } else {
+        sql.push_str(&v.as_sql(false))
+    }
+    Ok(())
+}
+
+pub(crate) fn repair_insert(c: &mut Conn, t: &Table, rows: &[(Vec<Value>, u64)]) -> Result<u64> {
+    with_inserts(c, t, |mut emit| {
+        let mut batch = Inserts::new(t);
+        for (values, count) in rows {
+            for _ in 0..*count {
+                batch.add(t, values, &mut emit)?;
+            }
+        }
+        batch.flush(emit)
+    })
+}
+
+// Reuse the dump/insert value codec, including WKB and typed JSON. Explicit
+// assignments also preserve ON UPDATE timestamps when another column changes.
+pub(crate) fn repair_update(
+    c: &mut Conn,
+    t: &Table,
+    key: &[usize],
+    values: &[Value],
+    predicate: &str,
+    changed: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
+    ensure!(
+        values.len() == t.columns.len() && !key.is_empty() && !predicate.is_empty(),
+        "invalid update layout"
+    );
+    let mut helpers = Vec::new();
+    let mut fields = vec![];
+    for (i, (col, v)) in t.columns.iter().zip(values).enumerate() {
+        let preserve_time = col.base_type().eq_ignore_ascii_case("timestamp")
+            || col.base_type().eq_ignore_ascii_case("datetime");
+        if key.contains(&i) || (!preserve_time && !changed(&col.name)) {
+            continue;
+        }
+        let mut field = format!("{}=", ident(&col.name));
+        let mut expressions = vec![];
+        if col.json() {
+            if let Some(raw) = bytes(v).filter(|b| b.starts_with(b"!")) {
+                expressions.push(json::expression(raw, i, t, &mut helpers)?);
+            }
+        }
+        write_cell(
+            &mut field,
+            col,
+            v,
+            col.spatial(),
+            true,
+            &mut expressions.iter(),
+        )?;
+        fields.push(field);
+    }
+    ensure!(!fields.is_empty(), "no writable columns to repair");
+    let sql = format!(
+        "UPDATE {} SET {} WHERE {predicate}",
+        ident(&t.name),
+        fields.join(",")
+    );
+    if helpers.is_empty() {
+        return Ok(Some(sql));
+    }
+    let count = with_inserts(c, t, |mut emit| {
+        for helper in &helpers {
+            helper.setup(&mut emit)?;
+        }
+        emit(&sql)?;
+        for helper in helpers {
+            emit(&helper.drop_sql())?;
+        }
+        Ok(())
+    })?;
+    ensure!(count == 1, "update count mismatch on {}", t.name);
+    Ok(None)
 }
 
 pub(crate) struct Inserts {
@@ -400,46 +564,14 @@ impl Inserts {
             if i != 0 {
                 self.sql.push(',')
             }
-            if self.domains && domain::numeric(col) && *v != Value::NULL {
-                let raw = std::str::from_utf8(bytes(v).context("missing numeric domain value")?)?;
-                let n = raw
-                    .parse::<u64>()
-                    .context("invalid ENUM ordinal or SET mask")?;
-                ensure!(
-                    raw == n.to_string() && (!domain::is_enum(col) || n <= 65535),
-                    "invalid numeric domain for {}",
-                    col.name
-                );
-                self.sql.push_str(raw);
-            } else if col.json() && bytes(v).is_some_and(|b| b.starts_with(b"!")) {
-                self.sql
-                    .push_str(expressions.next().context("missing JSON expression")?);
-            } else if self.spatial[i] && *v != Value::NULL {
-                let raw = bytes(v).context("expected geometry bytes")?;
-                let (srid, wkb) = geometry(raw)?;
-                ensure!(
-                    wkb.len() >= 10
-                        && wkb.len().is_multiple_of(2)
-                        && wkb.iter().all(u8::is_ascii_hexdigit),
-                    "invalid WKB hex for {}",
-                    col.name
-                );
-                self.sql.push_str("ST_GeomFromWKB(UNHEX('");
-                self.sql.push_str(std::str::from_utf8(wkb)?);
-                self.sql.push_str("'),");
-                self.sql.push_str(&srid.to_string());
-                self.sql.push(')');
-            } else if col.encoded_text() && bytes(v).is_some_and(|v| v.starts_with(b"!")) {
-                let cs = col.charset.as_deref().context("missing alias charset")?;
-                self.sql
-                    .push_str(&alias_value(cs, bytes(v).context("invalid alias")?)?.as_sql(false));
-            } else if col.hex_input() && *v != Value::NULL {
-                self.sql.push_str("UNHEX(");
-                self.sql.push_str(&v.as_sql(false));
-                self.sql.push(')');
-            } else {
-                self.sql.push_str(&v.as_sql(false))
-            }
+            write_cell(
+                &mut self.sql,
+                col,
+                v,
+                self.spatial[i],
+                self.domains,
+                &mut expressions,
+            )?;
         }
         self.sql.push(')');
         self.count += 1;
@@ -518,6 +650,8 @@ impl Parquet {
 }
 
 pub enum Writer {
+    Local(Vec<u8>),
+    Row(Values),
     Csv(Output, Vec<u8>),
     Sql(BufWriter<Output>, Box<Inserts>),
     Parquet(Box<Parquet>),
@@ -533,7 +667,8 @@ impl Writer {
     }
     pub fn push(&mut self, t: &Table, values: Values) -> Result<()> {
         match self {
-            Self::Csv(..) => unreachable!("CSV consumes borrowed fields"),
+            Self::Csv(..) | Self::Local(..) => unreachable!("CSV consumes borrowed fields"),
+            Self::Row(row) => *row = values,
             Self::Sql(w, b) => {
                 b.add(t, &values, |sql| Ok(writeln!(w, "{sql};")?))?;
             }
@@ -557,6 +692,7 @@ impl Writer {
     }
     pub fn finish(self) -> Result<Artifact> {
         let out = match self {
+            Self::Local(..) | Self::Row(..) => bail!("direct streams have no file"),
             Self::Csv(mut w, b) => {
                 w.write_all(&b)?;
                 w
@@ -587,6 +723,109 @@ pub fn insert_file_named(
     file: File,
     source: &str,
 ) -> Result<u64> {
+    with_inserts(c, t, |mut insert| {
+        let mut batch = Inserts::new(t);
+        if format == Format::Parquet {
+            let reader = SerializedFileReader::new(file)?;
+            for row in reader.get_row_iter(None)? {
+                let values = row?
+                    .into_columns()
+                    .into_iter()
+                    .map(|(_, field)| match field {
+                        Field::Null => Ok(Value::NULL),
+                        Field::Bytes(b) => Ok(Value::Bytes(b.data().to_vec())),
+                        _ => bail!("unexpected Parquet physical type"),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                batch.file_row(t, &values, &mut insert)?;
+            }
+        } else {
+            let mut reader = BufReader::with_capacity(MAX_BATCH, file);
+            let mut line = vec![];
+            while reader.read_until(b'\n', &mut line)? > 0 {
+                if format == Format::Sql {
+                    let sql = std::str::from_utf8(&line)?
+                        .strip_suffix(";\n")
+                        .context("unterminated INSERT")?;
+                    if !t.json_paths.is_empty() && json::helper_sql(sql).is_some() {
+                        insert(sql)?;
+                        line.clear();
+                        continue;
+                    }
+                    let rewritten;
+                    let sql = if source == t.name {
+                        sql
+                    } else {
+                        let op = if sql.starts_with("INSERT IGNORE ") {
+                            "INSERT IGNORE"
+                        } else {
+                            "INSERT"
+                        };
+                        let prefix = format!("{op} INTO {} ({}) VALUES ", ident(source), t.names());
+                        let values = sql
+                            .strip_prefix(&prefix)
+                            .context("unexpected SQL header during preflight")?;
+                        rewritten = format!(
+                            "{op} INTO {} ({}) VALUES {values}",
+                            ident(&t.name),
+                            t.names()
+                        );
+                        &rewritten
+                    };
+                    ensure!(
+                        sql.starts_with(&batch.prefix)
+                            || (batch.domains && sql.starts_with("INSERT IGNORE ")),
+                        "invalid SQL file for {}",
+                        t.name
+                    );
+                    insert(sql)?;
+                } else {
+                    batch.file_row(t, &csv_parse(&line)?, &mut insert)?;
+                }
+                line.clear();
+            }
+        }
+        batch.flush(&mut insert)?;
+        Ok(())
+    })
+}
+
+pub fn insert_stream(
+    c: &mut Conn,
+    t: &Table,
+    source: &mut Conn,
+    query: &str,
+) -> Result<(u64, u128)> {
+    let mut decoder = Decoder::new(t);
+    let mut writer = Writer::Row(Vec::new());
+    let mut rows = 0;
+    let mut digest = 0u128;
+    let loaded = with_inserts(c, t, |mut insert| {
+        let mut batch = Inserts::new(t);
+        let mut result = source.query_iter(query)?;
+        while let Some(row) =
+            result.next_text_packet(|packet| decoder.consume(packet, t, Some(&mut writer)))
+        {
+            digest = digest.wrapping_add(row??);
+            rows += 1;
+            let Writer::Row(values) = &writer else {
+                unreachable!()
+            };
+            batch.add(t, values, &mut insert)?;
+        }
+        drop(result);
+        ensure!(source.warnings() == 0, "warnings while reading {}", t.name);
+        batch.flush(insert)
+    })?;
+    ensure!(loaded == rows, "expected {rows} rows, inserted {loaded}");
+    Ok((rows, digest))
+}
+
+fn with_inserts(
+    c: &mut Conn,
+    t: &Table,
+    write: impl FnOnce(&mut dyn FnMut(&str) -> Result<()>) -> Result<()>,
+) -> Result<u64> {
     let mut total = 0;
     let mut helpers = json::Helpers::default();
     let mut insert = |sql: &str| -> Result<()> {
@@ -604,68 +843,7 @@ pub fn insert_file_named(
         };
         Ok(())
     };
-    let mut batch = Inserts::new(t);
-    if format == Format::Parquet {
-        let reader = SerializedFileReader::new(file)?;
-        for row in reader.get_row_iter(None)? {
-            let values = row?
-                .into_columns()
-                .into_iter()
-                .map(|(_, field)| match field {
-                    Field::Null => Ok(Value::NULL),
-                    Field::Bytes(b) => Ok(Value::Bytes(b.data().to_vec())),
-                    _ => bail!("unexpected Parquet physical type"),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            batch.file_row(t, &values, &mut insert)?;
-        }
-    } else {
-        let mut reader = BufReader::with_capacity(MAX_BATCH, file);
-        let mut line = vec![];
-        while reader.read_until(b'\n', &mut line)? > 0 {
-            if format == Format::Sql {
-                let sql = std::str::from_utf8(&line)?
-                    .strip_suffix(";\n")
-                    .context("unterminated INSERT")?;
-                if !t.json_paths.is_empty() && json::helper_sql(sql).is_some() {
-                    insert(sql)?;
-                    line.clear();
-                    continue;
-                }
-                let rewritten;
-                let sql = if source == t.name {
-                    sql
-                } else {
-                    let op = if sql.starts_with("INSERT IGNORE ") {
-                        "INSERT IGNORE"
-                    } else {
-                        "INSERT"
-                    };
-                    let prefix = format!("{op} INTO {} ({}) VALUES ", ident(source), t.names());
-                    let values = sql
-                        .strip_prefix(&prefix)
-                        .context("unexpected SQL header during preflight")?;
-                    rewritten = format!(
-                        "{op} INTO {} ({}) VALUES {values}",
-                        ident(&t.name),
-                        t.names()
-                    );
-                    &rewritten
-                };
-                ensure!(
-                    sql.starts_with(&batch.prefix)
-                        || (batch.domains && sql.starts_with("INSERT IGNORE ")),
-                    "invalid SQL file for {}",
-                    t.name
-                );
-                insert(sql)?;
-            } else {
-                batch.file_row(t, &csv_parse(&line)?, &mut insert)?;
-            }
-            line.clear();
-        }
-    }
-    batch.flush(&mut insert)?;
+    write(&mut insert)?;
     helpers.finish()?;
     Ok(total)
 }
@@ -712,6 +890,7 @@ fn malformed_packets_do_not_create_empty_fields() {
         ddl: Artifact {
             path: String::new(),
             blake3: String::new(),
+            inline: None,
         },
         columns: vec![schema::Column {
             name: "j".into(),
@@ -753,6 +932,7 @@ mod generated_tests {
             ddl: Artifact {
                 path: String::new(),
                 blake3: String::new(),
+                inline: None,
             },
             columns: if writable {
                 vec![col("a", "int")]

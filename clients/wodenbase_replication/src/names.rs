@@ -100,36 +100,40 @@ fn check(group: &[Manifest], configs: &[Config], target: Target) -> Result<()> {
     // A reference outside this restore can otherwise bind to a selected
     // table (or database) and silently follow a destructive replacement.
     let mut seen = Namespace::default();
+    // Under lower_case_table_names=2 the catalog can retain mixed case
+    // while a view uses lowercase. Normalize both sides for a folded
+    // source. Distinct declarations must still fail on duplicate keys.
+    let mut record = |m: &Manifest, db: &str, table: Option<&str>, reference| {
+        if m.folded_source {
+            seen.record(
+                target,
+                &db.to_ascii_lowercase(),
+                table.map(str::to_ascii_lowercase).as_deref(),
+                reference,
+            )
+        } else {
+            seen.record(target, db, table, reference)
+        }
+    };
     for m in group {
-        seen.record(target, &m.database, None, false)?;
+        record(m, &m.database, None, false)?;
         for name in m.tables.iter().map(|t| &t.name).chain(
             m.objects
                 .iter()
                 .filter(|o| o.kind == "VIEW")
                 .map(|o| &o.name),
         ) {
-            seen.record(target, &m.database, Some(name), false)?;
+            record(m, &m.database, Some(name), false)?;
         }
     }
     for (m, cfg) in group.iter().zip(configs) {
         for t in &m.tables {
             for key in foreign::parse(&m.database, &t.ddl.statement(&cfg.dir)?)?.values() {
-                seen.record(target, &key.database, Some(&key.parent), true)?;
+                record(m, &key.database, Some(&key.parent), true)?;
             }
         }
         for (db, table) in views::references(m) {
-            // Stored SQL can use aliases differing from the source catalog
-            // spelling even though they resolve to the same folded object.
-            if m.folded_source {
-                seen.record(
-                    target,
-                    &db.to_ascii_lowercase(),
-                    table.map(str::to_ascii_lowercase).as_deref(),
-                    true,
-                )?;
-            } else {
-                seen.record(target, db, table, true)?;
-            }
+            record(m, db, table, true)?;
         }
     }
     Ok(())

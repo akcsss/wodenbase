@@ -219,7 +219,7 @@ pub fn export(c: &mut Conn, cfg: &Config) -> Result<Auth> {
     statements.sort_by_key(|s| s.0);
     for (stage, account, stmt) in statements {
         let path = format!("auth/{:06}.sql", result.statements.len());
-        let sql = Artifact::sql(&cfg.dir, path, &stmt)?;
+        let sql = Artifact::sql(cfg, path, &stmt)?;
         result.statements.push(Statement {
             account,
             identity: stage == 0,
