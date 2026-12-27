@@ -109,7 +109,9 @@ impl<'a> LocalInfile<'a> {
         io::Write::flush(self)?;
         let limit = self.conn.stream_mut().codec_mut().max_allowed_packet;
         for mut block in data.chunks(limit.clamp(1, 256 * 1024)) {
-            self.conn.write_packet(&mut block).map_err(io::Error::other)?;
+            self.conn
+                .write_packet(&mut block)
+                .map_err(io::Error::other)?;
         }
         Ok(())
     }

@@ -660,10 +660,7 @@ impl Conn {
         }
     }
 
-    fn handle_ok<'a, T: OkPacketKind>(
-        &mut self,
-        buffer: &'a [u8],
-    ) -> crate::Result<OkPacket<'a>> {
+    fn handle_ok<'a, T: OkPacketKind>(&mut self, buffer: &'a [u8]) -> crate::Result<OkPacket<'a>> {
         let ok = ParseBuf(buffer)
             .parse::<OkPacketDeserializer<T>>(self.0.capability_flags)?
             .into_inner();
