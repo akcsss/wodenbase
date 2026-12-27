@@ -3124,6 +3124,10 @@ fn zone_map_review_runtime_domains_are_exact_and_scoped() {
             vec![Value::UInt(2), Value::UInt(1999), Value::UInt(u64::MAX)],
         ),
         (
+            "u",
+            (1..=32).chain(1969..=2000).rev().map(Value::UInt).collect(),
+        ),
+        (
             "d",
             vec![
                 Value::Decimal("2.000".into()),
@@ -3723,4 +3727,327 @@ fn zone_map_diagnostics_separate_costs_and_unsupported_columns() {
         .len(),
         1
     );
+}
+
+#[test]
+fn zone_map_revision_null_like_keeps_unknown_before_residual() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE zm_like(id INT, v VARCHAR(16), pad VARCHAR(720)) ZONE_SIZE=64K")
+        .unwrap();
+    for rows in [1, 500] {
+        e.execute(&format!("INSERT INTO zm_like SELECT n,'abc',REPEAT('p',700) FROM generate_series(1,{rows}) AS gs(n)")).unwrap();
+        e.execute("ANALYZE TABLE zm_like").unwrap();
+        for pattern in ["NULL", "NULLIF('a','a')", "CONCAT(NULL,'xyz')"] {
+            for hint in ["NO_ZONE_MAP(zm_like)", "", "ZONE_MAP(zm_like)"] {
+                let sql = format!("SELECT /*+ NO_PARALLEL {hint} */ id FROM zm_like WHERE v LIKE {pattern} AND EXP(id*1000)>0");
+                let err = e.execute(&sql).and_then(|r| r.materialize()).unwrap_err();
+                assert_eq!(err.code(), 1690, "{sql}");
+            }
+        }
+        for pattern in ["'NULL'", "''"] {
+            assert!(review_rows(&e, &format!("SELECT /*+ ZONE_MAP(zm_like) */ id FROM zm_like WHERE v LIKE {pattern} AND EXP(id*1000)>0")).is_empty());
+        }
+    }
+}
+
+#[test]
+fn zone_map_revision_calendar_diagnostics_follow_short_circuit_order() {
+    use super::support::result_rows;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let mut run = |sql: &str| {
+        e.execute_with_session(&mut s, sql)
+            .unwrap()
+            .materialize()
+            .unwrap()
+    };
+    run("SET sql_mode='ALLOW_INVALID_DATES'");
+    run("CREATE TABLE zm_warn(id INT, dt DATETIME(6),pad VARCHAR(720)) ZONE_SIZE=64K");
+    for n in [1, 400] {
+        run(&format!("INSERT INTO zm_warn SELECT n,'0000-00-00 00:00:00',REPEAT('p',700) FROM generate_series(1,{n}) AS gs(n)"));
+        run("ANALYZE TABLE zm_warn");
+        for (fmt, day) in [
+            ("%Y-%m-%d", "2026-11-01"),
+            ("%Y-%m-%d %H:%i:%s", "2026-11-01 00:00:00"),
+        ] {
+            let term = format!("DATE_FORMAT(dt,'{fmt}')=STR_TO_DATE('{day}','{fmt}')");
+            for (pred, warns) in [
+                (format!("{term} AND id=999"), true),
+                (format!("({term} OR id=998) AND id=999"), true),
+                (format!("id=999 AND {term}"), false),
+            ] {
+                let mut query = |hint: &str| {
+                    let rows = result_rows(run(&format!(
+                        "SELECT /*+ NO_PARALLEL {hint} */ id FROM zm_warn WHERE {pred}"
+                    )));
+                    (
+                        rows,
+                        result_rows(run("SHOW WARNINGS"))
+                            .into_iter()
+                            .filter(|r| r[1].to_display_string() == "1292")
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let oracle = query("NO_ZONE_MAP(zm_warn)");
+                assert_eq!(!oracle.1.is_empty(), warns);
+                assert_eq!(query(""), oracle, "{pred}");
+                assert_eq!(query("ZONE_MAP(zm_warn)"), oracle, "{pred}");
+            }
+        }
+    }
+}
+
+#[test]
+fn zone_map_revision_disjoint_repair_confirms_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("SET GLOBAL wb_zone_map_maintenance=OFF").unwrap();
+    e.execute("CREATE TABLE zm_parts(id INT,pad VARCHAR(720)) ZONE_SIZE=64K")
+        .unwrap();
+    e.execute(
+        "INSERT INTO zm_parts SELECT n,REPEAT('p',700) FROM generate_series(1,6000) AS gs(n)",
+    )
+    .unwrap();
+    e.execute("ANALYZE TABLE zm_parts").unwrap();
+    e.execute("SET GLOBAL wb_zone_map_enabled=OFF").unwrap();
+    e.execute("UPDATE zm_parts SET id=id+1000").unwrap();
+    e.execute("SET GLOBAL wb_zone_map_enabled=ON").unwrap();
+    let state = || {
+        review_rows(
+            &e,
+            "SELECT state FROM information_schema.wb_zone_map_storage WHERE table_name='zm_parts'",
+        )[0][0]
+            .to_display_string()
+    };
+    let last = e
+        .database()
+        .heap_page_count_for_storage(e.database().table("test.zm_parts").unwrap().id)
+        .unwrap()
+        .div_ceil(4)
+        - 1;
+    assert!(last > 64);
+    for (lo, hi) in [(2, last), (0, 0), (2, 3)] {
+        e.execute(&format!("REPAIR ZONE MAP zm_parts ZONES {lo} TO {hi}"))
+            .unwrap();
+        assert_eq!(state(), "PENDING");
+    }
+    e.execute("REPAIR ZONE MAP zm_parts ZONES 1 TO 1").unwrap();
+    assert_eq!(state(), "READY");
+    assert_eq!(
+        review_rows(
+            &e,
+            "SELECT /*+ ZONE_MAP(zm_parts) */ COUNT(*) FROM zm_parts WHERE id>1000"
+        )[0][0]
+            .to_display_string(),
+        "6000"
+    );
+}
+
+#[test]
+fn zone_map_revision_plain_scan_teaches_missing_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let cols = (0..34)
+        .map(|i| format!("v{i} INT"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let vals = vec!["(n%2)*2"; 34].join(",");
+    e.execute(&format!(
+        "CREATE TABLE zm_learn(id INT PRIMARY KEY,{cols}) ZONE_SIZE=64K"
+    ))
+    .unwrap();
+    e.execute(&format!(
+        "INSERT INTO zm_learn SELECT n,{vals} FROM generate_series(1,2048) AS gs(n)"
+    ))
+    .unwrap();
+    let layout = || {
+        review_rows(&e,"SELECT membership_selected FROM information_schema.wb_zone_maps WHERE table_name='zm_learn' AND column_name='v33' AND zone_id=1")[0][0].to_display_string()
+    };
+    e.execute("ANALYZE TABLE zm_learn").unwrap();
+    let sql = "SELECT /*+ NO_PARALLEL */ COUNT(*) FROM zm_learn WHERE v33=1";
+    for _ in 0..12 {
+        review_rows(&e, &format!("EXPLAIN {sql}"));
+        review_rows(
+            &e,
+            &sql.replace("NO_PARALLEL", "NO_PARALLEL NO_ZONE_MAP(zm_learn)"),
+        );
+    }
+    e.execute("ANALYZE TABLE zm_learn").unwrap();
+    assert_eq!(layout(), "0");
+    for _ in 0..12 {
+        assert_eq!(review_rows(&e, sql)[0][0].to_display_string(), "0");
+    }
+    e.execute("ANALYZE TABLE zm_learn").unwrap();
+    assert_eq!(layout(), "1");
+    let plan = review_rows(&e, &format!("EXPLAIN FORMAT=TREE {sql}"));
+    assert!(format!("{plan:?}").contains("pages=0/"), "{plan:?}");
+}
+
+#[test]
+fn zone_map_revision_long_list_bounds_cost_and_residuals() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE zm_list(id INT, v INT,pad VARCHAR(720)) ZONE_SIZE=64K")
+        .unwrap();
+    engine.execute("INSERT INTO zm_list SELECT n,(n%2)*200000,REPEAT('p',700) FROM generate_series(1,800) AS gs(n)").unwrap();
+    engine.execute("ANALYZE TABLE zm_list").unwrap();
+    let db = engine.db_for_tests();
+    let table = db.table("test.zm_list").unwrap();
+    let cost = |pred: &str| {
+        let Statement::Select(s) =
+            parse_statement(&format!("SELECT id FROM zm_list WHERE {pred}")).unwrap()
+        else {
+            panic!("select")
+        };
+        db.zone_map_cost_details_forced(&table, s.selection.as_ref().unwrap())
+    };
+    let list = (1..=1024)
+        .rev()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let miss = format!("v IN ({list})");
+    let long = cost(&miss).unwrap();
+    assert_eq!(long.surviving_pages, 0);
+    assert!(long.execution_list_work > cost("v IN (1,2)").unwrap().execution_list_work);
+    assert!(long.execution_list_work < 40 * long.execution_zones);
+    assert!(cost(&format!("v IN ({list},1025)")).is_none());
+    assert_eq!(
+        cost("v IN (1,2) AND EXP(id*1000)>0")
+            .unwrap()
+            .surviving_pages,
+        0
+    );
+    assert!(cost("v IN (1,NULL) AND EXP(id*1000)>0").is_none());
+    for (pred, n) in [
+        (miss, 0),
+        (
+            format!("v IN (0,{})", &list[..list.rfind(',').unwrap()]),
+            400,
+        ),
+        (format!("v IN ({list},200000)"), 400),
+    ] {
+        for hint in ["NO_ZONE_MAP(zm_list)", "ZONE_MAP(zm_list)", ""] {
+            let sql =
+                format!("SELECT /*+ NO_PARALLEL {hint} */ COUNT(*) FROM zm_list WHERE {pred}");
+            assert_eq!(
+                review_rows(&engine, &sql)[0][0].to_display_string(),
+                n.to_string()
+            );
+        }
+    }
+    engine
+        .execute("INSERT INTO zm_list VALUES(999,NULL,'x')")
+        .unwrap();
+    for pred in ["v IN (1,2)", "v IN (1,NULL)", "(v IN (1,2) OR v=3)"] {
+        for hint in ["NO_ZONE_MAP(zm_list)", "ZONE_MAP(zm_list)"] {
+            let sql = format!(
+                "SELECT /*+ NO_PARALLEL {hint} */ id FROM zm_list WHERE {pred} AND EXP(id*1000)>0"
+            );
+            assert_eq!(
+                engine
+                    .execute(&sql)
+                    .and_then(|r| r.materialize())
+                    .unwrap_err()
+                    .code(),
+                1690
+            );
+        }
+    }
+}
+
+#[test]
+fn zone_map_revision_diagnostic_pushdown_preserves_error_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE zm_order(id INT)").unwrap();
+    engine.execute("INSERT INTO zm_order VALUES (1)").unwrap();
+    engine.execute("ANALYZE TABLE zm_order").unwrap();
+    let base = "SELECT zone_id FROM information_schema.wb_zone_maps WHERE table_name='zm_order'";
+    for absent in ["zone_id BETWEEN 400 AND 402", "zone_id=400", "storage_id=0"] {
+        let sql = format!("{base} AND EXP(zone_id+1000)>0 AND {absent}");
+        let err = engine
+            .execute(&sql)
+            .and_then(|r| r.materialize())
+            .unwrap_err();
+        assert_eq!(err.code(), 1690, "{sql}");
+        let sql = format!("{base} AND {absent} AND EXP(zone_id+1000)>0");
+        assert!(review_rows(&engine, &sql).is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn zone_map_revision_diagnostic_ranges_residency_and_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE zm_diag(id INT,pad VARCHAR(720)) ZONE_SIZE=64K")
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO zm_diag SELECT n,REPEAT('p',700) FROM generate_series(1,800) AS gs(n)",
+        )
+        .unwrap();
+    engine.execute("ANALYZE TABLE zm_diag").unwrap();
+    let zones = |pred: &str| {
+        review_rows(&engine,&format!("SELECT zone_id FROM information_schema.wb_zone_maps WHERE table_name='zm_diag' AND column_name='id' AND ({pred}) ORDER BY zone_id"))
+    };
+    assert_eq!(
+        zones("zone_id BETWEEN 2 AND 4"),
+        zones("zone_id IN (2,3,4)")
+    );
+    assert_eq!(zones("zone_id BETWEEN 2 AND 4 OR zone_id=7").len(), 4);
+    assert_eq!(zones("zone_id BETWEEN -1 AND 2").len(), 3);
+    assert!(zones("zone_id BETWEEN 4 AND 1").is_empty());
+    let storage = |fields: &str, extra: &str| {
+        review_rows(&engine,&format!("SELECT {fields} FROM information_schema.wb_zone_map_storage WHERE table_name='zm_diag' {extra}"))
+    };
+    let full = storage(
+        "state,cached_bytes,dirty_overlay_bytes,governor_charged_bytes",
+        "",
+    );
+    assert_eq!(full[0][0].to_display_string(), "READY");
+    assert!(full[0][1].to_display_string().parse::<u64>().unwrap() > 0);
+    assert_eq!(
+        storage(
+            "state",
+            "AND cached_bytes>0 AND governor_charged_bytes>=cached_bytes"
+        ),
+        storage("state", "")
+    );
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(&mut session, "SET optimizer_trace='enabled=on'")
+        .unwrap();
+    for (hint, reason) in [
+        ("NO_ZONE_MAP(zm_diag)", "disabled"),
+        ("ZONE_MAP(zm_diag)", "forced"),
+    ] {
+        engine
+            .execute_with_session(
+                &mut session,
+                &format!("SELECT /*+ NO_PARALLEL {hint} */ id FROM zm_diag WHERE id=501"),
+            )
+            .unwrap()
+            .materialize()
+            .unwrap();
+        let rows = super::support::result_rows(
+            engine
+                .execute_with_session(
+                    &mut session,
+                    "SELECT TRACE FROM information_schema.optimizer_trace",
+                )
+                .unwrap()
+                .materialize()
+                .unwrap(),
+        );
+        let trace = rows[0][0].to_display_string();
+        assert!(
+            trace.contains("zone_map_candidate") && trace.contains(reason),
+            "{trace}"
+        );
+    }
 }

@@ -125,6 +125,7 @@ static ZONE_MAP_FALLBACK_CORRUPT: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_FALLBACK_INVALID_RANGE: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_CANDIDATE_GENERATIONS: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_MERGES: AtomicU64 = AtomicU64::new(0);
+static ZONE_MAP_FUSED_ANALYSES: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_REBUILDS: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_REBUILD_SHRINK_ZONES: AtomicU64 = AtomicU64::new(0);
 static ZONE_MAP_REBUILD_UNION_ZONES: AtomicU64 = AtomicU64::new(0);
@@ -319,6 +320,8 @@ pub(crate) struct ZoneMapCostEstimate {
     /// Full execution work extrapolated per heap, independent of sample cost.
     pub execution_zones: u64,
     pub execution_metadata_bytes: u64,
+    pub execution_list_work: u64,
+    pub sampled_snapshot_zones: u64,
     /// Logical summary record bytes inspected by the bounded sample.
     pub metadata_read_bytes: u64,
     /// Estimated cold physical pages needed by the sampled predicate.
@@ -508,6 +511,25 @@ fn zone_sample_ids(total: u64) -> impl Iterator<Item = u64> {
 fn zone_heap_sample_cap(heaps: usize) -> Option<u64> {
     let groups = ZONE_SAMPLE_CAP / 4 / heaps.max(1) as u64;
     (groups != 0).then_some(groups * 4)
+}
+
+// Water-fill the shared budget. The floor calculation may still use the
+// cheaper equal split, which never overstates work after redistribution.
+fn zone_balanced_cap(pages: &[u64], zone_pages: u64, mut lo: u64) -> u64 {
+    if pages.len() <= 1 {
+        return lo;
+    }
+    let mut hi = ZONE_SAMPLE_CAP;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let used: u64 = pages.iter().map(|p| p.div_ceil(zone_pages).min(mid)).sum();
+        if used <= ZONE_SAMPLE_CAP {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
 }
 
 fn zone_sample_ids_with_cap(total: u64, cap: u64, storage_id: u64) -> impl Iterator<Item = u64> {
@@ -2159,10 +2181,29 @@ impl ChargedZoneBatch {
     }
 }
 
+// Explicit jobs may exit after publishing only a prefix. Invalidate once
+// on every exit, including cancellation, instead of once per window.
+struct ZonePlanRefresh(u64);
+
+impl Drop for ZonePlanRefresh {
+    fn drop(&mut self) {
+        if let Some(cache) = crate::engine::cache::global_plan_cache() {
+            cache.invalidate_table(self.0);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoneRebuildSource {
+    Maintenance,
+    Analyze,
+}
+
 /// One bounded rebuild batch captured before its heap scan. Publication
 /// revalidates every captured epoch and the snapshot horizon, so a batch may
 /// publish while the next batch is already scanning.
 struct ZoneRebuildBatch<G> {
+    source: ZoneRebuildSource,
     map: Arc<ZoneMap>,
     requested_zones: BTreeSet<u64>,
     progress: Option<(u64, u64)>,
@@ -4310,11 +4351,10 @@ impl std::fmt::Debug for ZoneMap {
 
 /// Snapshot and publication guard for an explicit ANALYZE whose statistics
 /// workers share page ownership and decoding with the zone image builder.
-struct AnalyzeZoneBuildContext {
-    storage_id: u64,
-    map: Arc<ZoneMap>,
-    txn: TxnView,
-    build_scn: u64,
+struct AnalyzeZoneBuildContext<'a> {
+    batch: ZoneRebuildBatch<StorageReadSnapshot<'a>>,
+    pages: u64,
+    _lease: ZoneScratchLease,
 }
 
 impl ZoneMap {
@@ -4842,7 +4882,7 @@ impl ZoneMap {
             .iter()
             .map(|(id, zone)| (*id, zone))
             .collect::<Vec<_>>();
-        let encoders = (crate::planner::default_parallel_degree() as usize)
+        let encoders = (zone_rebuild_threads() as usize)
             .min(ENCODE_WINDOW.min(zones.len()) / MIN_ZONES_PER_ENCODER)
             .max(1);
         let mut pending: Option<ChargedZoneEntries> = None;
@@ -6933,12 +6973,15 @@ fn worker_state_into_summary(state: WorkerColumnState) -> ZoneColumnSummary {
 /// The maintenance-specific override remains available; both paths are
 /// capped by the number of zone-aligned chunks in the bounded scan batch.
 fn rebuild_parallel_degree(page_count: u64, zone_pages: u64) -> u32 {
-    let configured = crate::util::env::var("WB_ZONE_MAP_REBUILD_THREADS")
+    rebuild_parallel_degree_with_threads(page_count, zone_pages, zone_rebuild_threads())
+}
+
+fn zone_rebuild_threads() -> u32 {
+    crate::util::env::var("WB_ZONE_MAP_REBUILD_THREADS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|d| *d >= 1)
-        .unwrap_or_else(crate::planner::default_parallel_degree);
-    rebuild_parallel_degree_with_threads(page_count, zone_pages, configured)
+        .unwrap_or_else(crate::planner::default_parallel_degree)
 }
 
 fn rebuild_parallel_degree_with_threads(page_count: u64, zone_pages: u64, configured: u32) -> u32 {
@@ -7782,9 +7825,14 @@ pub(crate) struct ZoneMapProbe<'a> {
     table: &'a TableSchema,
     program: ZonePredicateProgram,
     storage_ids: smallvec::SmallVec<[u64; 1]>,
+    horizon: std::sync::OnceLock<u64>,
 }
 
 impl ZoneMapProbe<'_> {
+    pub(crate) fn within_sample_budget(&self) -> bool {
+        zone_heap_sample_cap(self.storage_ids.len()).is_some()
+    }
+
     pub(crate) fn column_names(&self) -> Arc<str> {
         let mut ids = BTreeSet::new();
         self.program.collect_columns(&mut ids);
@@ -7800,6 +7848,46 @@ impl ZoneMapProbe<'_> {
         } else {
             names.join(",").into()
         }
+    }
+}
+
+// Keep the optional reverse index charged for the lifetime of the probe.
+// Only homogeneous integer fingerprints can share the first domain check.
+struct ZoneExactLookup {
+    hashes: Vec<u64>,
+    _lease: ZoneScratchLease,
+}
+
+impl std::fmt::Debug for ZoneExactLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ZoneExactLookup")
+            .field(&self.hashes.len())
+            .finish()
+    }
+}
+
+impl ZoneExactLookup {
+    fn build(values: &[ZoneScalar], hashes: &[Option<u64>]) -> Option<Arc<Self>> {
+        if values.len() <= ZONE_MEMBERSHIP_EXACT_LIMIT
+            || zone_integer(&values[0]).is_none()
+            || !values
+                .iter()
+                .all(|v| std::mem::discriminant(v) == std::mem::discriminant(&values[0]))
+        {
+            return None;
+        }
+        let mut lease = ZoneScratchLease::default();
+        lease.reserve_unreported(hashes.len() * 8 + 128).ok()?;
+        let mut sorted = Vec::with_capacity(hashes.len());
+        for &hash in hashes {
+            sorted.push(hash?);
+        }
+        sorted.sort_unstable();
+        sorted.dedup();
+        Some(Arc::new(Self {
+            hashes: sorted,
+            _lease: lease,
+        }))
     }
 }
 
@@ -7834,6 +7922,9 @@ enum ZonePredicateProgram {
         column_id: u32,
         values: Vec<ZoneScalar>,
         membership_hashes: Vec<Option<u64>>,
+        exact_lookup: Option<Arc<ZoneExactLookup>>,
+        // Only plain, total comparisons can disprove a leading AND term.
+        residual_safe: bool,
     },
     LikePrefix {
         column_id: u32,
@@ -7985,6 +8076,7 @@ impl ZonePredicateProgram {
                 membership_hashes,
                 ..
             } => values.iter().enumerate().any(|(index, value)| {
+                zone_map_page::charge_list_work(1);
                 equality_may_match_with(
                     summary,
                     value,
@@ -8100,6 +8192,8 @@ fn compile_zone_member_comparison(
     } else {
         ZonePredicateProgram::InList {
             column_id: column.column_id,
+            exact_lookup: None,
+            residual_safe: false,
             membership_hashes: values
                 .iter()
                 .map(|v| Some(zone_membership_hash(v)))
@@ -8185,7 +8279,11 @@ fn compile_zone_predicate(table: &TableSchema, expr: &Expr) -> Option<ZonePredic
 fn zone_prefix_may_not_be_false(node: ZonePredicateProgram) -> Option<ZonePredicateProgram> {
     use ZonePredicateProgram::*;
     match node {
-        Never | InList { .. } => None,
+        Never
+        | InList {
+            residual_safe: false,
+            ..
+        } => None,
         IsNull { .. }
         | NullSafeNull { .. }
         | Compare {
@@ -8206,6 +8304,7 @@ fn zone_prefix_may_not_be_false(node: ZonePredicateProgram) -> Option<ZonePredic
         Compare { column_id, .. }
         | Between { column_id, .. }
         | LikePrefix { column_id, .. }
+        | InList { column_id, .. }
         | NotInList { column_id, .. } => Some(Or(
             Box::new(node),
             Box::new(IsNull {
@@ -8259,14 +8358,23 @@ fn compile_zone_prefix(table: &TableSchema, expr: &Expr) -> (Option<ZonePredicat
             )
         }
         _ => {
-            let node = crate::engine::api::try_silent_conversion(|| compile_zone_node(table, expr));
-            let full = node.is_some();
+            // A warning-bearing calendar bound protects zero dates locally.
+            // Later conjuncts cannot intersect away that protection.
+            let mut diagnostic = false;
+            let node = crate::engine::api::try_silent_conversion(|| {
+                compile_zone_node(table, expr, &mut diagnostic)
+            });
+            let full = node.is_some() && !diagnostic;
             (node, full)
         }
     }
 }
 
-fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicateProgram> {
+fn compile_zone_node(
+    table: &TableSchema,
+    expr: &Expr,
+    diagnostic: &mut bool,
+) -> Option<ZonePredicateProgram> {
     use crate::parser::BinaryOp;
     match expr {
         Expr::Function { name, args, .. }
@@ -8312,6 +8420,7 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
                 };
                 // Tagged temporal columns have no order summary. Also
                 // retain zones that may contain a warning-producing zero.
+                *diagnostic = bounds.warning_zero.is_some();
                 return Some(match bounds.warning_zero {
                     Some(zero) => ZonePredicateProgram::Or(
                         Box::new(range),
@@ -8499,6 +8608,7 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
             if !zone_comparison_compatible(table, column, &operands) {
                 return None;
             }
+            let mut residual_safe = column.data_type.is_integer();
             let mut dedup_charge = ZoneScratchLease::default();
             let dedup = !*negated
                 && list.len() > 8
@@ -8511,6 +8621,7 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
             let mut membership_hashes = Vec::with_capacity(if *negated { 0 } else { list.len() });
             for item in list {
                 let value = zone_bound_value(table, column, item, literal_value(item)?)?;
+                residual_safe &= matches!(value, Value::Int(_) | Value::UInt(_));
                 if *negated {
                     // A NULL or an inexact conversion retains the SQL path.
                     values.push(zone_scalar_physical(column, &value)?);
@@ -8544,8 +8655,10 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
             } else {
                 ZonePredicateProgram::InList {
                     column_id,
+                    exact_lookup: ZoneExactLookup::build(&values, &membership_hashes),
                     values,
                     membership_hashes,
+                    residual_safe,
                 }
             })
         }
@@ -8572,6 +8685,8 @@ fn compile_zone_node(table: &TableSchema, expr: &Expr) -> Option<ZonePredicatePr
             }
             let value = zone_bound_value(table, column, pattern, literal_value(pattern)?)?;
             let pattern = match value {
+                // LIKE NULL is UNKNOWN even on a non-nullable column.
+                Value::Null => return None,
                 Value::String(s) | Value::Decimal(s) => s,
                 Value::Bytes(bytes) => String::from_utf8(bytes).ok()?,
                 other => other.to_display_string(),
@@ -9289,6 +9404,7 @@ impl Database {
                 && map.schema_fingerprint == zone_schema_fingerprint(table)
             {
                 map.bind_table_schema(table);
+                ZONE_MAP_CACHE_HITS.add(1);
                 if !map.cache_admitted.load(Ordering::Acquire) {
                     map.sync_derived_charge();
                 }
@@ -9785,7 +9901,7 @@ impl Database {
             return None;
         }
         let probe = self.zone_map_probe(table, filter, None, false)?;
-        self.zone_map_probe_ranges(&probe, table.id, false, Some((ids, min_rejection)))
+        self.zone_map_probe_ranges(None, &probe, table.id, false, Some((ids, min_rejection)))
             .ranges()
     }
 
@@ -9861,6 +9977,7 @@ impl Database {
             storage_ids.retain(|id| selected.binary_search(id).is_ok());
         }
         Some(ZoneMapProbe {
+            horizon: Default::default(),
             table,
             program,
             storage_ids,
@@ -9880,7 +9997,7 @@ impl Database {
         }
         let started = Instant::now();
         let ranges = self
-            .zone_map_probe_ranges(probe, storage_id, false, None)
+            .zone_map_probe_ranges(Some(txn), probe, storage_id, false, None)
             .ranges();
         let elapsed = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         ZONE_DYNAMIC_NS.fetch_add(elapsed, Ordering::Relaxed);
@@ -9928,7 +10045,7 @@ impl Database {
         if txn.dirty_read {
             return None;
         }
-        self.zone_map_probe_ranges(probe, storage_id, true, None)
+        self.zone_map_probe_ranges(Some(txn), probe, storage_id, true, None)
             .ranges()
     }
 
@@ -9942,11 +10059,17 @@ impl Database {
         let Some(probe) = self.zone_map_probe(table, filter, None, force) else {
             return ZoneMapCandidateResult::Fallback(ZoneMapFallbackReason::Unsupported);
         };
-        self.zone_map_probe_ranges(&probe, storage_id, force, None)
+        self.zone_map_probe_ranges(None, &probe, storage_id, force, None)
+    }
+
+    fn zone_safe_read_scn(&self) -> u64 {
+        let (oldest, visible) = self.snapshot_visibility_horizon();
+        oldest.unwrap_or(visible).min(visible)
     }
 
     fn zone_map_probe_ranges(
         &self,
+        txn: Option<TxnView>,
         probe: &ZoneMapProbe<'_>,
         storage_id: u64,
         force: bool,
@@ -10012,12 +10135,17 @@ impl Database {
             return ZoneMapCandidateResult::Fallback(ZoneMapFallbackReason::MemoryPressure);
         };
         let total_zones = page_count.div_ceil(map.zone_pages as u64);
-        ZONE_MAP_CACHE_HITS.add(1);
         // SQL RR guards remain registered for the transaction's lifetime;
         // statement and historical guards share this atomic horizon sample.
         // Using the oldest registered view is conservative for newer readers.
-        let (oldest_reader, visible_scn) = self.snapshot_visibility_horizon();
-        let safe_read_scn = oldest_reader.unwrap_or(visible_scn).min(visible_scn);
+        let safe_read_scn = match txn {
+            Some(view) if view.snapshot_registered && !view.historical => {
+                // A probe belongs to one execution. Even if reused, never
+                // permit a watermark newer than this registered reader.
+                (*probe.horizon.get_or_init(|| self.zone_safe_read_scn())).min(view.snapshot_scn)
+            }
+            _ => self.zone_safe_read_scn(),
+        };
         let mut ranges = Vec::new();
         let feedback = std::cell::RefCell::new(ZoneProbeSample::default());
         let read_result = (|| -> Result<bool, QueryError> {
@@ -10230,6 +10358,8 @@ impl Database {
         let mut zones_examined = 0u64;
         let mut execution_zones = 0u64;
         let mut execution_metadata_bytes = 0u64;
+        let mut execution_list_work = 0u64;
+        let mut sampled_snapshot_zones = 0u64;
         // Share a fixed budget of four-zone windows across physical heaps.
         // For more heaps than windows skip optional costing altogether.
         let cap = zone_heap_sample_cap(probe.storage_ids.len())?;
@@ -10238,8 +10368,18 @@ impl Database {
         let mut storage_objects = 0u64;
         let mut saw_trusted_map = false;
         let mut exact = true;
-        for &storage_id in &probe.storage_ids {
-            let page_count = self.heap_page_count_for_storage(storage_id).ok()?;
+        let mut pages = smallvec::SmallVec::<[u64; 1]>::new();
+        let mut lease = ZoneScratchLease::default();
+        if probe.storage_ids.len() > 1 {
+            lease.reserve_unreported(probe.storage_ids.len() * 8).ok()?;
+            pages.reserve_exact(probe.storage_ids.len());
+        }
+        for &id in &probe.storage_ids {
+            pages.push(self.heap_page_count_for_storage(id).ok()?);
+        }
+        let cap = zone_balanced_cap(&pages, u64::from(table.zone_pages()), cap);
+        let safe_read_scn = self.zone_safe_read_scn();
+        for (&storage_id, &page_count) in probe.storage_ids.iter().zip(&pages) {
             total_pages = total_pages.saturating_add(page_count);
             storage_objects = storage_objects.saturating_add(1);
             let Some(estimate) = self.zone_map_cost_estimate_for_storage(
@@ -10248,6 +10388,7 @@ impl Database {
                 &probe.program,
                 page_count,
                 cap,
+                safe_read_scn,
             ) else {
                 exact = false;
                 // A missing/untrusted partition is conservatively costed as
@@ -10261,6 +10402,8 @@ impl Database {
             surviving_pages = surviving_pages.saturating_add(estimate.surviving_pages);
             total_ranges = total_ranges.saturating_add(estimate.ranges);
             execution_zones = execution_zones.saturating_add(estimate.execution_zones);
+            sampled_snapshot_zones += estimate.sampled_snapshot_zones;
+            execution_list_work = execution_list_work.saturating_add(estimate.execution_list_work);
             execution_metadata_bytes =
                 execution_metadata_bytes.saturating_add(estimate.execution_metadata_bytes);
             zones_examined = zones_examined.saturating_add(estimate.zones_examined);
@@ -10274,6 +10417,8 @@ impl Database {
             ranges: total_ranges,
             execution_zones,
             execution_metadata_bytes,
+            execution_list_work,
+            sampled_snapshot_zones,
             zones_examined,
             metadata_read_bytes,
             metadata_cache_misses,
@@ -10289,6 +10434,7 @@ impl Database {
         program: &ZonePredicateProgram,
         page_count: u64,
         cap: u64,
+        safe_read_scn: u64,
     ) -> Option<ZoneMapCostEstimate> {
         let map = self.zone_map_for(storage_id, table)?;
         let _data = map.data_gate.read().ok()?;
@@ -10306,6 +10452,8 @@ impl Database {
                 zones_examined: 0,
                 execution_zones: 0,
                 execution_metadata_bytes: 0,
+                execution_list_work: 0,
+                sampled_snapshot_zones: 0,
                 metadata_read_bytes: 0,
                 metadata_cache_misses: 0,
                 storage_objects: 1,
@@ -10320,8 +10468,7 @@ impl Database {
         // cold and repeatedly evicted pages without a per-page tracking set.
         let cost_probe = map.cost_probe_scope();
         let mut metadata_read_bytes = 0u64;
-        let (oldest_reader, visible_scn) = self.snapshot_visibility_horizon();
-        let safe_read_scn = oldest_reader.unwrap_or(visible_scn).min(visible_scn);
+
         let mut sampled = 0u64;
         let mut surviving = 0u64;
         let mut exact_pages = 0u64;
@@ -10371,6 +10518,10 @@ impl Database {
             ranges,
             zones_examined: sampled,
             execution_zones: total_zones,
+            sampled_snapshot_zones: cost_probe.snapshot_zones(),
+            execution_list_work: (u128::from(cost_probe.list_work()) * u128::from(total_zones))
+                .div_ceil(u128::from(sampled))
+                .min(u128::from(u64::MAX)) as u64,
             execution_metadata_bytes: (u128::from(metadata_read_bytes) * u128::from(total_zones))
                 .div_ceil(u128::from(sampled))
                 .min(u128::from(u64::MAX)) as u64,
@@ -10407,7 +10558,7 @@ impl Database {
         table_name: Option<&str>,
         storage_filter: Option<u64>,
         column_filter: Option<&str>,
-        zone_filter: Option<u64>,
+        zone_filter: Option<(u64, u64)>,
         mut visible: impl FnMut(&TableSchema, &ColumnSchema) -> bool,
         mut emit: impl FnMut(Vec<Value>) -> Result<bool, QueryError>,
     ) -> Result<(), QueryError> {
@@ -10486,9 +10637,8 @@ impl Database {
                 let feedback = map.feedback_snapshot();
                 let (oldest, visible) = self.snapshot_visibility_horizon();
                 let safe_scn = oldest.unwrap_or(visible).min(visible);
-                let first = zone_filter.unwrap_or(0);
-                let end =
-                    zone_filter.map_or(total_zones, |id| id.saturating_add(1).min(total_zones));
+                let first = zone_filter.map_or(0, |(lo, _)| lo);
+                let end = zone_filter.map_or(total_zones, |(_, hi)| hi.min(total_zones));
                 for zone_id in first..end {
                     crate::engine::cancel::check_cancelled()?;
                     // Revocation is a normal state. Never probe an untrusted
@@ -10608,7 +10758,7 @@ impl Database {
     }
 
     pub fn zone_map_storage_rows(&self) -> Vec<Vec<Value>> {
-        self.zone_map_storage_rows_filtered(None, None, None)
+        self.zone_map_storage_rows_filtered(None, None, None, true)
             .unwrap_or_default()
     }
 
@@ -10617,6 +10767,7 @@ impl Database {
         schema: Option<&str>,
         name: Option<&str>,
         storage: Option<u64>,
+        include_residency: bool,
     ) -> Result<Vec<Vec<Value>>, QueryError> {
         let Some(_zone_operation) = self.zone_map_operation() else {
             return Ok(Vec::new());
@@ -10661,7 +10812,11 @@ impl Database {
                 // Metadata-only snapshot: showing storage state must not
                 // read every zone, bounds or membership page into the pool.
                 if residency.is_none() {
-                    residency = Some(self.buffer_pool.zone_file_residency()?);
+                    residency = Some(if include_residency {
+                        self.buffer_pool.zone_file_residency()?
+                    } else {
+                        ZoneFileResidency::default()
+                    });
                 }
                 let snapshot = map.storage_snapshot_with_residency(residency.as_ref().unwrap());
                 let mut job = *map.repair.lock();
@@ -10758,34 +10913,128 @@ impl Database {
         Ok(rows)
     }
 
+    // Reuse only a bounded, complete typed scan with an established layout.
+    // Capture mutation evidence before reading any rows. Never use statistics
+    // estimates or a sampled page list as proof of zone contents.
     fn begin_analyze_zone_build(
         &self,
-        _table: &TableSchema,
-    ) -> Result<Option<AnalyzeZoneBuildContext>, QueryError> {
-        // Statistics workers previously retained every zone and deferred row
-        // until publication. The paged builder scans bounded ranges after
-        // statistics publication so its working set is independent of table size.
-        Ok(None)
-    }
-
-    fn cancel_analyze_zone_build(&self, context: AnalyzeZoneBuildContext) {
-        context.map.rebuild_state.store(3, Ordering::Release);
-        context
-            .map
-            .rebuild_finished_ms
-            .store(now_unix_ms(), Ordering::Release);
-        let _ = self.commit_txn(context.txn.txn_id);
+        table: &TableSchema,
+        txn: TxnView,
+    ) -> Option<AnalyzeZoneBuildContext<'_>> {
+        if !self.zone_map_enabled()
+            || !table.zone_map_enabled()
+            || table.is_partitioned()
+            || self
+                .oldest_active_snapshot_scn()
+                .is_some_and(|oldest| oldest < txn.snapshot_scn)
+            || table.stats.heap_page_count < STATS_FORCE_FULL_PAGE_LIST_PAGES
+            || table.columns.len() > ZONE_MEMBERSHIP_MAX_COLUMNS
+            || crate::planner::default_parallel_degree() <= 1
+            || table.columns.iter().enumerate().any(|(i, c)| {
+                c.generated_expr.is_some()
+                    || c.state == ColumnState::Dropped
+                    || c.physical_pos as usize != i
+                    || !(c.data_type.is_integer()
+                        || matches!(c.data_type, DataTypeKind::VarChar { .. }))
+            })
+        {
+            return None;
+        }
+        let pages = self.heap_page_count_for_storage(table.id).ok()?;
+        let zones = pages.div_ceil(u64::from(table.zone_pages()));
+        if pages < STATS_FORCE_FULL_PAGE_LIST_PAGES
+            || zones > zone_map_maintenance_window(table.zone_pages())
+            || pages.saturating_mul(PAGE_SIZE as u64) > ZONE_MAP_MAINTENANCE_SCAN_BYTES
+        {
+            return None;
+        }
+        // Each chunk may split a zone. Bound all worker states, maps and
+        // summary envelopes up front. Membership and text have separate leases.
+        let workers = collect_stats_parallel_degree(pages) as usize;
+        let mut lease = ZoneScratchLease::default();
+        lease
+            .reserve_unreported(
+                (zones as usize + 2 * workers)
+                    .saturating_mul(table.columns.len() + 1)
+                    .saturating_mul(2048),
+            )
+            .ok()?;
+        let requested = (0..zones).collect();
+        let PreparedZoneRebuild::Batch(batch) = self
+            .capture_zone_rebuild_batch(
+                table,
+                table.id,
+                &requested,
+                &|| false,
+                None,
+                ZoneRebuildSource::Analyze,
+            )
+            .ok()?
+        else {
+            return None;
+        };
+        if !batch.was_trusted
+            || !batch.map.missing_is_empty.load(Ordering::Acquire)
+            || batch.build_scn != txn.snapshot_scn
+        {
+            return None;
+        }
+        Some(AnalyzeZoneBuildContext {
+            batch,
+            pages,
+            _lease: lease,
+        })
     }
 
     fn publish_analyze_zone_build(
         &self,
         table: &TableSchema,
-        context: AnalyzeZoneBuildContext,
-        partial: AnalyzeZonePartial,
-    ) -> Result<(), QueryError> {
-        self.cancel_analyze_zone_build(context);
-        drop(partial);
-        self.rebuild_zone_map_for_table(table)
+        context: AnalyzeZoneBuildContext<'_>,
+        mut partial: AnalyzeZonePartial,
+    ) -> Result<bool, QueryError> {
+        let Some(_operation) = self.zone_map_operation() else {
+            return Ok(false);
+        };
+        let Some(map) = self.zone_map_for(table.id, table) else {
+            return Ok(false);
+        };
+        let Some(_maintenance) = map.maintenance.try_lock() else {
+            return Ok(false);
+        };
+        let batch = context.batch;
+        let layout = map.rebuild_membership_layout(table);
+        if !Arc::ptr_eq(&map, &batch.map)
+            || !partial.membership_complete
+            || partial.deferred
+            || !map.store.trusted()
+            || !map.missing_is_empty.load(Ordering::Acquire)
+            || map.cached_membership_columns().as_ref() != layout.as_ref()
+            || !zone_map_membership_columns(table)
+                .into_iter()
+                .eq(layout.iter().copied())
+            || self.heap_page_count_for_storage(table.id)? != context.pages
+            || self.physical_replica_mode()
+            || self.is_snapshot_read_only()
+        {
+            return Ok(false);
+        }
+        compact_rebuilt_memberships(&mut partial.batch);
+        let total = batch.requested_zones.len() as u64;
+        let error_epoch = map.error_epoch.load(Ordering::Acquire);
+        let scanned = ScannedZoneRebuild {
+            fresh: partial.batch,
+            deferred_zones: BTreeSet::new(),
+            _scan_charges: vec![context._lease],
+        };
+        let replaced = self.publish_zone_rebuild_batch(table, batch, Ok(Some(scanned)), &|| {
+            crate::engine::cancel::check_cancelled().is_err() || self.physical_replica_mode()
+        })?;
+        if replaced != Some(total) {
+            return Ok(false);
+        }
+        map.acknowledge_repair(error_epoch);
+        ZONE_MAP_FUSED_ANALYSES.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Populate missing/building summaries from a normal MVCC scan.  A fresh
@@ -11241,6 +11490,7 @@ impl Database {
         layout_lease.reserve(table.columns.len().saturating_mul(256))?;
         let membership = map.rebuild_membership_layout(table);
         let error_epoch = map.error_epoch.load(Ordering::Acquire);
+        let _refresh = ZonePlanRefresh(table.id);
         // Missing records in a freshly reset tree mean Unknown. Publishing
         // that conservative base avoids a table-sized set of explicit Unknown
         // records and lets each successfully rebuilt range survive cancellation.
@@ -11304,6 +11554,7 @@ impl Database {
                 )> = None;
                 // Cap the heap footprint of each of the two pipeline stages.
                 let window = zone_map_maintenance_window(map.zone_pages);
+                let serial = zone_rebuild_threads() == 1;
                 let ranges = (0..total)
                     .step_by(window as usize)
                     .map(|first| Some((first, first.saturating_add(window).min(total))))
@@ -11325,6 +11576,26 @@ impl Database {
                             PreparedZoneRebuild::Finished(None) => return Ok(None),
                             PreparedZoneRebuild::Finished(Some(replaced)) => {
                                 fully_replaced &= replaced == end - first;
+                            }
+                            PreparedZoneRebuild::Batch(batch) if serial => {
+                                let scanned = self.scan_zone_rebuild_batch(
+                                    table,
+                                    storage_id,
+                                    &batch,
+                                    should_cancel,
+                                );
+                                let Some(replaced) = self.publish_zone_rebuild_batch(
+                                    table,
+                                    batch,
+                                    scanned,
+                                    should_cancel,
+                                )?
+                                else {
+                                    return Ok(None);
+                                };
+                                fully_replaced &= replaced == end - first;
+                                map.maintenance_cursor
+                                    .store(end % total.max(1), Ordering::Release);
                             }
                             PreparedZoneRebuild::Batch(batch) => {
                                 let reclaim_database = reclaim_database.as_ref();
@@ -11404,9 +11675,6 @@ impl Database {
         map.rebuild_state.store(2, Ordering::Release);
         map.rebuild_finished_ms
             .store(now_unix_ms(), Ordering::Release);
-        if let Some(cache) = crate::engine::cache::global_plan_cache() {
-            cache.invalidate_table(table.id);
-        }
         Ok(true)
     }
 
@@ -11450,6 +11718,28 @@ impl Database {
         should_cancel: &F,
         progress: Option<(u64, u64)>,
     ) -> Result<PreparedZoneRebuild<impl Drop + '_>, QueryError>
+    where
+        F: Fn() -> bool + Sync + ?Sized,
+    {
+        self.capture_zone_rebuild_batch(
+            table,
+            storage_id,
+            requested_zones,
+            should_cancel,
+            progress,
+            ZoneRebuildSource::Maintenance,
+        )
+    }
+
+    fn capture_zone_rebuild_batch<F>(
+        &self,
+        table: &TableSchema,
+        storage_id: u64,
+        requested_zones: &BTreeSet<u64>,
+        should_cancel: &F,
+        progress: Option<(u64, u64)>,
+        source: ZoneRebuildSource,
+    ) -> Result<PreparedZoneRebuild<StorageReadSnapshot<'_>>, QueryError>
     where
         F: Fn() -> bool + Sync + ?Sized,
     {
@@ -11499,24 +11789,27 @@ impl Database {
         let snapshot = StorageReadSnapshot::with_isolation(self, IsolationLevel::ReadCommitted);
         let txn = snapshot.txn;
         let build_scn = txn.snapshot_scn;
-        #[cfg(test)]
-        if let Some(barrier) = ZONE_MAP_REBUILD_SCAN_BARRIER.lock().unwrap().clone() {
-            barrier.wait();
-            barrier.wait();
+        if source == ZoneRebuildSource::Maintenance {
+            #[cfg(test)]
+            if let Some(barrier) = ZONE_MAP_REBUILD_SCAN_BARRIER.lock().unwrap().clone() {
+                barrier.wait();
+                barrier.wait();
+            }
+            map.rebuild_state.store(1, Ordering::Release);
+            if progress.is_none() {
+                map.rebuild_started_ms
+                    .store(now_unix_ms(), Ordering::Release);
+            }
+            map.rebuild_finished_ms.store(0, Ordering::Release);
+            map.rebuild_zones_total.store(
+                progress.map_or(requested_zones.len() as u64, |(_, total)| total),
+                Ordering::Release,
+            );
+            map.rebuild_zones_done
+                .store(progress.map_or(0, |(first, _)| first), Ordering::Release);
         }
-        map.rebuild_state.store(1, Ordering::Release);
-        if progress.is_none() {
-            map.rebuild_started_ms
-                .store(now_unix_ms(), Ordering::Release);
-        }
-        map.rebuild_finished_ms.store(0, Ordering::Release);
-        map.rebuild_zones_total.store(
-            progress.map_or(requested_zones.len() as u64, |(_, total)| total),
-            Ordering::Release,
-        );
-        map.rebuild_zones_done
-            .store(progress.map_or(0, |(first, _)| first), Ordering::Release);
         Ok(PreparedZoneRebuild::Batch(ZoneRebuildBatch {
+            source,
             map,
             requested_zones: requested_zones.clone(),
             progress,
@@ -11673,10 +11966,11 @@ impl Database {
         F: Fn() -> bool + Sync + ?Sized,
     {
         let ZoneRebuildBatch {
+            source,
             map,
             requested_zones,
             progress,
-            invalidation_epoch,
+            mut invalidation_epoch,
             was_trusted,
             neutral_overflow_before,
             epoch_before,
@@ -11742,12 +12036,32 @@ impl Database {
                     && !deferred_zones.contains(zone_id)
                 {
                     replaceable.insert(*zone_id);
+                } else if source == ZoneRebuildSource::Analyze {
+                    // The caller retries with a fresh scan. Publishing even
+                    // one zone here would count it twice during that retry.
+                    return Ok(None);
                 } else if let Some(zone) = fresh.zones.get(zone_id) {
                     fallback.clone_zone(*zone_id, zone)?;
                 }
             }
 
             let replaced = replaceable.len() as u64;
+            if source == ZoneRebuildSource::Analyze {
+                if map.retired.load(Ordering::Acquire)
+                    || !map.trusted_base.load(Ordering::Acquire)
+                    || !map.missing_is_empty.load(Ordering::Acquire)
+                {
+                    return Ok(None);
+                }
+                invalidation_epoch = map.invalidation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                map.generation.fetch_add(1, Ordering::AcqRel);
+                map.rebuild_started_ms
+                    .store(now_unix_ms(), Ordering::Release);
+                map.rebuild_finished_ms.store(0, Ordering::Release);
+                map.rebuild_state.store(1, Ordering::Release);
+                map.rebuild_zones_total.store(replaced, Ordering::Release);
+                map.rebuild_zones_done.store(0, Ordering::Release);
+            }
             ZONE_MAP_REBUILD_SHRINK_ZONES.fetch_add(replaced, Ordering::Relaxed);
             ZONE_MAP_REBUILD_UNION_ZONES.fetch_add(fallback.zones.len() as u64, Ordering::Relaxed);
             if !replaceable.is_empty() {
@@ -11793,6 +12107,9 @@ impl Database {
             Ok(Some(replaced))
         })();
 
+        if source == ZoneRebuildSource::Analyze && matches!(result, Ok(None)) {
+            return result;
+        }
         if matches!(result, Ok(Some(_))) {
             map.sync_derived_charge();
             let _gate = map.data_gate.write().unwrap_or_else(|e| e.into_inner());
@@ -11806,8 +12123,8 @@ impl Database {
             .is_ok_and(|count| count.is_some_and(|count| count > 0))
         {
             ZONE_MAP_REBUILDS.fetch_add(1, Ordering::Relaxed);
-            if let Some(cache) = crate::engine::cache::global_plan_cache() {
-                cache.invalidate_table(table.id);
+            if progress.is_none() {
+                drop(ZonePlanRefresh(table.id));
             }
         }
         map.rebuild_state.store(
@@ -12535,6 +12852,10 @@ impl Database {
                     .to_string(),
             ),
             (
+                "zone_map_fused_analyses",
+                ZONE_MAP_FUSED_ANALYSES.load(Ordering::Relaxed).to_string(),
+            ),
+            (
                 "zone_map_memory_fallbacks",
                 ZONE_MAP_MEMORY_FALLBACKS
                     .load(Ordering::Relaxed)
@@ -12617,6 +12938,17 @@ mod zone_map_tests {
             }
         }
         assert!(zone_heap_sample_cap(1025).is_none());
+        let mut pages = vec![1; 100];
+        pages[0] = 40_000;
+        assert_eq!(
+            zone_balanced_cap(&pages, 4, zone_heap_sample_cap(100).unwrap()),
+            3997
+        );
+        pages[1] = 40_000;
+        assert_eq!(
+            zone_balanced_cap(&pages, 4, zone_heap_sample_cap(100).unwrap()),
+            1999
+        );
         for cap in (4..=128).step_by(4) {
             for n in [cap + 1, cap + 19, cap * 2, cap * 2 + 1, u64::MAX] {
                 let ids = zone_sample_ids_with_cap(n, cap, u64::MAX).collect::<Vec<_>>();
@@ -15747,6 +16079,151 @@ mod zone_map_tests {
     }
 
     #[test]
+    fn zone_map_revision_status_projection_skips_residency_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let e =
+            crate::engine::StorageQueryEngine::open_with_storage_config_without_background_workers(
+                dir.path(),
+                StorageConfig::from_env(),
+            )
+            .unwrap();
+        e.execute("CREATE TABLE zres(id INT)").unwrap();
+        e.execute("INSERT INTO zres VALUES(1)").unwrap();
+        e.execute("ANALYZE TABLE zres").unwrap();
+        let query = |fields: &str, condition: &str| {
+            e.execute(&format!(
+                "SELECT {fields} FROM information_schema.wb_zone_map_storage WHERE table_name='zres' {condition}"
+            )).and_then(|r| r.materialize())
+        };
+        query("cached_bytes", "").unwrap();
+        let _deny = ZoneScratchLimitGuard::install(0);
+        query("state,heap_pages,repair_state,rebuild_state", "").unwrap();
+        for (fields, condition) in [
+            ("cached_bytes", ""),
+            ("dirty_overlay_bytes", ""),
+            ("governor_charged_bytes", ""),
+            ("state", "AND cached_bytes>0"),
+        ] {
+            let err = query(fields, condition).unwrap_err();
+            assert!(err.is(crate::error::catalog::ER_OUTOFMEMORY));
+        }
+    }
+
+    #[test]
+    fn zone_map_revision_one_counter_per_handle_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let e =
+            crate::engine::StorageQueryEngine::open_with_storage_config_without_background_workers(
+                dir.path(),
+                StorageConfig::from_env(),
+            )
+            .unwrap();
+        e.execute("CREATE TABLE handles(id INT)").unwrap();
+        e.execute("INSERT INTO handles VALUES(1)").unwrap();
+        e.execute("ANALYZE TABLE handles").unwrap();
+        let db = e.db_for_tests();
+        let table = db.table("test.handles").unwrap();
+        db.forget_zone_map(table.id).unwrap();
+        let counters = || {
+            (
+                ZONE_MAP_CACHE_HITS.sum(),
+                ZONE_MAP_CACHE_MISSES.load(Ordering::Relaxed),
+            )
+        };
+        let (hits, misses) = counters();
+        let cold = db.zone_map_for(table.id, &table).unwrap();
+        assert_eq!(counters(), (hits, misses + 1));
+        let hot = db.zone_map_for(table.id, &table).unwrap();
+        assert!(Arc::ptr_eq(&cold, &hot));
+        assert_eq!(counters(), (hits + 1, misses + 1));
+        let mut refreshed = (*table).clone();
+        refreshed.schema_version += 1;
+        let rebound = db.zone_map_for(table.id, &refreshed).unwrap();
+        assert!(Arc::ptr_eq(&cold, &rebound));
+        assert_eq!(counters(), (hits + 2, misses + 1));
+    }
+
+    #[test]
+    fn zone_map_revision_fused_full_scan_and_racing_commit() {
+        if crate::planner::default_parallel_degree() <= 1 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e =
+            crate::engine::StorageQueryEngine::open_with_storage_config_without_background_workers(
+                dir.path(),
+                StorageConfig::from_env(),
+            )
+            .unwrap();
+        e.execute("CREATE TABLE fused(id INT, v INT,pad VARCHAR(720)) ZONE_SIZE=256K")
+            .unwrap();
+        e.execute("INSERT INTO fused SELECT n,(n%2)*2,REPEAT('p',700) FROM generate_series(1,8000) AS gs(n)").unwrap();
+        e.execute("ANALYZE TABLE fused").unwrap();
+        let db = e.db_for_tests();
+        let before = ZONE_MAP_FUSED_ANALYSES.load(Ordering::Relaxed);
+        e.execute("ANALYZE TABLE fused").unwrap();
+        assert_eq!(ZONE_MAP_FUSED_ANALYSES.load(Ordering::Relaxed), before + 1);
+        let table = db.table("test.fused").unwrap();
+        let filter = Expr::Binary {
+            left: Box::new(Expr::Identifier("v".into())),
+            op: crate::parser::BinaryOp::Eq,
+            right: Box::new(Expr::BoundValue(Value::Int(1))),
+        };
+        let probe = db.zone_map_probe(&table, &filter, None, true).unwrap();
+        let txn = TxnView::read_only(db.visible_scn(), IsolationLevel::ReadCommitted);
+        let hits = ZONE_MAP_CACHE_HITS.sum();
+        assert!(db
+            .zone_map_ranges_for_probe(txn, &probe, table.id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(ZONE_MAP_CACHE_HITS.sum(), hits + 1);
+        // An older snapshot precludes shrinking. Reusing the scan and
+        // then rebuilding would merge each row into the envelope twice.
+        let old = StorageReadSnapshot::new(db);
+        e.execute("CREATE TABLE other_epoch(id INT)").unwrap();
+        e.execute("INSERT INTO other_epoch VALUES (1)").unwrap();
+        assert!(old.txn.snapshot_scn < db.visible_scn());
+        let zones = db
+            .heap_page_count_for_storage(table.id)
+            .unwrap()
+            .div_ceil(u64::from(table.zone_pages()));
+        let unions = ZONE_MAP_REBUILD_UNION_ZONES.load(Ordering::Relaxed);
+        e.execute("ANALYZE TABLE fused").unwrap();
+        assert_eq!(
+            ZONE_MAP_REBUILD_UNION_ZONES.load(Ordering::Relaxed) - unions,
+            zones
+        );
+        drop(old);
+
+        let shrinks = ZONE_MAP_REBUILD_SHRINK_ZONES.load(Ordering::Relaxed);
+        let hook = db.install_analyze_test_hook();
+        let worker = Arc::clone(db);
+        let analyze = crate::util::thread_spawn::spawn(move || worker.analyze_table("test.fused"));
+        let reached = hook.wait_until_reached(std::time::Duration::from_secs(10));
+        let commit = e.execute("UPDATE fused SET v=1 WHERE id=4000");
+        hook.release();
+        analyze.join().unwrap().unwrap();
+        assert!(reached);
+        commit.unwrap();
+        // A raced zone invalidates the optional batch before any other
+        // zone is replaced. The ordinary scan publishes exactly once.
+        assert_eq!(
+            ZONE_MAP_REBUILD_SHRINK_ZONES.load(Ordering::Relaxed) - shrinks,
+            zones
+        );
+        assert_eq!(ZONE_MAP_FUSED_ANALYSES.load(Ordering::Relaxed), before + 1);
+        let result = e
+            .execute("SELECT /*+ ZONE_MAP(fused) */ id FROM fused WHERE v=1")
+            .unwrap()
+            .materialize()
+            .unwrap();
+        let crate::engine::QueryResponse::ResultSet(rows) = result else {
+            panic!("result")
+        };
+        assert_eq!(rows.rows, vec![vec![Value::Int(4000)]]);
+    }
+
+    #[test]
     fn analyze_zone_rebuild_releases_its_statistics_snapshot() {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
         let engine =
@@ -15987,7 +16464,7 @@ mod zone_map_tests {
     fn zone_map_retry_after_scratch_pressure_recovers_without_a_rebuild() {
         with_ready_zone_map(|db, map| {
             let status = || {
-                db.zone_map_storage_rows_filtered(None, None, Some(map.storage_id))
+                db.zone_map_storage_rows_filtered(None, None, Some(map.storage_id), true)
                     .unwrap()
                     .pop()
                     .unwrap()

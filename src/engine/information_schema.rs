@@ -166,6 +166,8 @@ struct InformationSchemaRegistration {
 /// use these fields to avoid visiting unrelated catalog objects.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SystemScanRequest {
+    pub skip_zone_residency: bool,
+    pub zone_range: Option<(u64, u64)>,
     /// The scan consumes only the five column identity fields.
     pub column_identity_only: bool,
     /// The physical scan consumes only the catalog, schema, name and type.
@@ -1935,6 +1937,17 @@ const ZONE_MAPS_COLUMNS: &[SystemColumn] = &[
         .comment("Current bounds or membership limitation for this physical zone and column."),
 ];
 
+pub(crate) fn zone_storage_needs_residency(projected: &[usize]) -> bool {
+    projected.iter().any(|&index| {
+        ZONE_MAP_STORAGE_COLUMNS.get(index).is_none_or(|column| {
+            matches!(
+                column.name,
+                "CACHED_BYTES" | "DIRTY_OVERLAY_BYTES" | "GOVERNOR_CHARGED_BYTES"
+            )
+        })
+    })
+}
+
 const ZONE_MAP_STORAGE_COLUMNS: &[SystemColumn] = &[
     v!("TABLE_SCHEMA").comment("Schema containing the table."),
     v!("TABLE_NAME").comment("Table name."),
@@ -2957,6 +2970,7 @@ fn rows(
                 zone_text_constraint(request,"table_schema",request.table_schema.as_deref()),
                 zone_text_constraint(request,"table_name",request.table_name.as_deref()),
                 request.storage_id,
+                !request.skip_zone_residency,
             )?, 0, 1,
         )),
         ("mysql", table) if find_system_table("mysql", table).is_some() => {
@@ -5956,7 +5970,9 @@ fn zone_map_rows(
         zone_text_constraint(request, "table_name", request.table_name.as_deref()),
         request.storage_id,
         zone_text_constraint(request, "column_name", request.column_name.as_deref()),
-        zone_id,
+        zone_id
+            .map(|id| (id, id.saturating_add(1)))
+            .or(request.zone_range),
         |table, column| {
             visibility.rls_values_visible(db, table)
                 && visibility.has_privilege(

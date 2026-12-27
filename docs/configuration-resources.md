@@ -1269,10 +1269,12 @@ diagnostic views are empty while it is off.
   of 64 changes remains. Maintenance replacement of a stable zone resets the
   estimate to the visible scanned row count; conservative merges never shrink the
   estimate.
-- `WB_ZONE_MAP_REBUILD_THREADS` is a startup environment variable; when unset it
-  follows `WB_PARALLEL_DEGREE` (which defaults to 4). The actual rebuild
-  parallelism is chosen from the page count and the memory budget; changing the
-  environment variable at runtime has no effect.
+- `WB_ZONE_MAP_REBUILD_THREADS` defaults to `WB_PARALLEL_DEGREE` (normally 4).
+  It limits the scan and encoding stages individually. With a value of 1,
+  a dedicated full rebuild processes batches serially. With larger values,
+  scanning the next batch can overlap encoding the previous batch. Page count
+  and memory limits may reduce concurrency. Statistics workers remain subject
+  to the ANALYZE settings. Set this environment variable before startup.
 - `wb_zone_map_maintenance_quiet_ms` and `wb_zone_map_maintenance_retry_ms`
   are dynamic GLOBAL variables controlling the quiet window and the failure retry
   interval respectively; both default to 30000 ms with a range of `0..86400000`.

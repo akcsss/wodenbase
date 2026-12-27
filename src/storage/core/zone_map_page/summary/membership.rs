@@ -614,6 +614,16 @@ impl<'a> MembershipView<'a> {
         self.probe_cached(hash, &mut None)
     }
 
+    pub(super) fn exact_intersects(&self, hashes: &[u64]) -> Option<bool> {
+        if self.kind != 1 {
+            return None;
+        }
+        Some((0..self.count).any(|i| {
+            charge_list_work(u64::from(hashes.len().ilog2()) + 1);
+            record_membership_result(hashes.binary_search(&self.word(i)).is_ok())
+        }))
+    }
+
     pub(super) fn probe_cached(
         &self,
         hash: u64,

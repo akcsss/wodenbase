@@ -125,6 +125,82 @@ impl ZoneFeedback {
     }
 }
 
+impl Database {
+    // A plain scan is evidence of demand, not a measured rejection. Never
+    // create a handle, probe metadata, or learn from EXPLAIN for this.
+    pub(crate) fn observe_plain_zone_scan(&self, table: &TableSchema, filter: &Expr, ids: &[u64]) {
+        if table.columns.len() <= ZONE_MEMBERSHIP_MAX_COLUMNS
+            || !self.zone_map_enabled()
+            || !table.zone_map_enabled()
+            || !crate::storage::schema::zone_map_optimizer_enabled()
+        {
+            return;
+        }
+        let column = match filter {
+            Expr::Binary {
+                left,
+                op: crate::parser::BinaryOp::Eq | crate::parser::BinaryOp::NullSafeEq,
+                right,
+            } => expr_column(table, left).or_else(|| expr_column(table, right)),
+            Expr::InList {
+                expr,
+                negated: false,
+                ..
+            } => expr_column(table, expr),
+            _ => None,
+        };
+        let Some(column) = column else {
+            return;
+        };
+        let column_id = column.column_id;
+        let mut supported = None;
+        for id in ids {
+            let Some(map) = self
+                .zone_maps
+                .try_read()
+                .ok()
+                .and_then(|maps| maps.get(id).cloned())
+            else {
+                continue;
+            };
+            if map.retired.load(Ordering::Acquire) || !map.matches_bound_table_schema(table) {
+                continue;
+            }
+            // Only compile a potentially long list when a live, full
+            // layout actually lacks this column. Never wait for a refresh
+            // or hold the layout lock during binding and scratch admission.
+            let Ok(layout) = map.membership_columns.try_read() else {
+                continue;
+            };
+            if layout.len() != ZONE_MEMBERSHIP_MAX_COLUMNS
+                || cached_membership_layout(&layout, column_id).is_some()
+            {
+                continue;
+            }
+            drop(layout);
+            if *supported.get_or_insert_with(|| {
+                zone_map_membership_candidate_ndv(table, column).is_some()
+                    && matches!(
+                        compile_zone_predicate(table, filter),
+                        Some(
+                            ZonePredicateProgram::Compare {
+                                column_id: id,
+                                op: crate::parser::BinaryOp::Eq | crate::parser::BinaryOp::NullSafeEq,
+                                ..
+                            }
+                            | ZonePredicateProgram::InList { column_id: id, .. },
+                        ) if id == column_id
+                    )
+            }) {
+                let mut sample = ZoneProbeSample::default();
+                sample.add(column_id, 1, 0, 0, 0);
+                // Half the weight of an observed missing membership record.
+                map.observe_zone_probes(sample, 2);
+            }
+        }
+    }
+}
+
 impl ZoneMap {
     fn observe_zone_probes(&self, sample: ZoneProbeSample, zones: u64) {
         if sample.columns[0].requested != 0 {

@@ -116,6 +116,34 @@ fn validate_bounds(summary: &ZoneColumnSummary) -> Result<(), QueryError> {
 
 mod membership;
 use membership::MembershipView;
+
+// Called only after a domain-compatible bounds hit on this same leaf.
+// Intersecting the complete query set may retain extra zones on a hash
+// collision, which is safe because SQL equality is still evaluated.
+fn probe_membership(
+    predicate: &ZonePredicateProgram,
+    summary: &ZoneColumnSummary,
+    view: &MembershipView<'_>,
+    verified: &mut bool,
+) -> bool {
+    if let ZonePredicateProgram::InList {
+        exact_lookup: Some(index),
+        ..
+    } = predicate
+    {
+        if let Some(hit) = view.exact_intersects(&index.hashes) {
+            *verified = true;
+            return hit;
+        }
+    }
+    let mut block = None;
+    predicate.after_bounds(summary, |hash| {
+        let result = view.probe_cached(hash, &mut block);
+        *verified |= result.is_some();
+        result
+    })
+}
+
 pub(in crate::storage::core) use membership::{
     decode_membership, encode_membership, membership_owned_bytes, membership_present,
     merge_membership_record_foreground,
@@ -429,6 +457,9 @@ impl<'a> Reader<'a> {
     }
 
     fn record_unavailable(&self, unknown: u64, snapshot: u64) {
+        if snapshot != 0 {
+            charge_snapshot_zones(snapshot);
+        }
         if let Some(io) = &self.observer {
             if unknown > 0 {
                 io.zone.unknown_zones.fetch_add(unknown, Ordering::Relaxed);
@@ -601,20 +632,19 @@ impl<'a> Reader<'a> {
                     bytes[index] += value.len() as u64;
                     read_bytes += value.len() as u64;
                     let view = MembershipView::open(value)?;
-                    let mut block = None;
-                    if !predicate.after_bounds(
+                    let mut checked = false;
+                    if !probe_membership(
+                        predicate,
                         bounds[index]
                             .as_ref()
                             .expect("membership requested for decoded bounds"),
-                        |hash| {
-                            let result = view.probe_cached(hash, &mut block);
-                            if result.is_some() {
-                                verified |= bit;
-                            }
-                            result
-                        },
+                        &view,
+                        &mut checked,
                     ) {
                         retained &= !bit;
+                    }
+                    if checked {
+                        verified |= bit;
                     }
                     Ok(true)
                 },
@@ -704,12 +734,7 @@ impl<'a> Reader<'a> {
                             .set(inspected_bytes.get().saturating_add(bytes.len() as u64));
                         let view = MembershipView::open(bytes)?;
                         read_bytes = bytes.len() as u64;
-                        let mut block = None;
-                        Ok(leaf.after_bounds(&summary, |hash| {
-                            let result = view.probe_cached(hash, &mut block);
-                            verified |= result.is_some();
-                            result
-                        }))
+                        Ok(probe_membership(leaf, &summary, &view, &mut verified))
                     }) {
                         Ok(result) => {
                             if let Some(sample) = self.feedback {
@@ -1108,6 +1133,8 @@ mod tests {
             ZonePredicateProgram::NullSafeNull { column_id: 0 },
             ZonePredicateProgram::InList {
                 membership_hashes: vec![None; 3],
+                exact_lookup: None,
+                residual_safe: false,
                 column_id: 0,
                 values: vec![
                     ZoneScalar::Signed(-1),

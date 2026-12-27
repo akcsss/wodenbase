@@ -37,8 +37,12 @@ comparison, and a decimal number compared with `TIME` can use numeric order.
 These cases retain the ordinary row comparison. An expression such as
 `RAND(1)` varies across rows and cannot supply a single bound. A safe leading
 conjunct can prune pages only when it proves FALSE before a residual.
-An UNKNOWN result can still require residual evaluation. Once an expression cannot be proved safe, later
-conjuncts cannot suppress its warnings or errors. Both branches of an
+An UNKNOWN result can still require residual evaluation. For example,
+`LIKE NULL` does not short-circuit a following `AND` expression. An integer
+`IN` prefix with compatible non-NULL integer bounds can reject a zone before
+a residual only if NULL input is also ruled out. A calendar comparison that
+can warn on zero dates prevents later terms from suppressing that warning.
+Both branches of an
 `OR` must be supported. INSTANT DROP removes a column from new summaries
 and diagnostics. Adding the name again uses only the new physical ID.
 
@@ -55,7 +59,10 @@ persisted bounds. A declared non-nullable large object can disprove
 Runtime join pruning accepts exact integer domains and small exact DECIMAL
 sets. Eligible composite filters can use up to eight independent key
 projections. For native integer tuples a vector hash build can retain up
-to 32 rows under its memory budget. A NULL-safe projection includes NULL
+to 32 rows under its memory budget. When an exact integer filter already
+exposes 33 to 256 keys, gap analysis can reduce the enclosing range to at
+most four intervals if the gaps remove at least half the span.
+A NULL-safe projection includes NULL
 when the build contains it or its absence is uncertain. A bitmap alone
 provides no such evidence. The join still checks complete tuples.
 Each partition is probed independently. A bare row ID has no partition
@@ -65,12 +72,17 @@ the extra tasks exceed the budget.
 
 The optimizer prices statically selected partitions and explicit
 `PARTITION(...)` lists. One estimate shares 4,096 zone observations across
-the selected heaps. Sparse samples use groups of four. Dense samples use
+the selected heaps. Unused shares from small heaps increase the sample
+available to larger heaps. This affects estimates only. Sparse samples use groups of four. Dense samples use
 up to 32 adjacent zones per window and stagger offsets across heaps.
 More than 1,024 heaps exceed the
 optional cost sample. The planner estimates evaluation and logical byte
 costs over each whole heap and accounts for observed cold page misses
-separately. Cached costs can track the combined mutation epochs of up to
+separately. For positive `IN`, the estimate also includes list comparisons.
+For a long list of compatible integer values and an exact zone filter,
+the reader can search the query fingerprints for each zone fingerprint.
+A collision retains the zone for SQL evaluation. Bloom filters and unsupported
+domains keep the ordinary per-value checks. Cached costs can track the combined mutation epochs of up to
 256 resident leaves. Execution always recomputes candidates from the
 current bindings and visible snapshot.
 
@@ -135,6 +147,16 @@ layout requires a conservative reset. Background rounds revisit unfinished
 heaps first after their initial complete pass. Review the storage view
 before retrying.
 
+A repeated full `ANALYZE TABLE` can reuse a complete typed statistics scan
+of an unpartitioned heap that fits one maintenance batch. This applies to
+plain integer and VARCHAR columns with a stable membership layout. It
+requires a matching registered snapshot, complete page coverage, sufficient
+scratch memory and successful validation of zone mutations. Sampled scans,
+older snapshots, deferred rows and layout changes use the independent rebuild
+path. A conflicting mutation discards the shared batch before any of its
+zones are published.
+`zone_map_fused_analyses` counts successful publications using the shared scan.
+
 The node switch `wb_zone_map_enabled` defaults to ON and supports GLOBAL and
 persistence operations. `wb_zone_map_maintenance` controls automatic
 maintenance separately. Turning off the master switch preserves stored files
@@ -158,7 +180,10 @@ count, and a constant column are ineligible. The target budget per zone is
 the larger of 8 KiB and one sixteenth of the zone size.
 
 Actual equality and IN probes that reach membership tests provide feedback.
-After eight such scans for a column, the next full rebuild can prefer a
+When all 32 slots are occupied, an ordinary unhinted heap scan on an
+eligible unselected column can also supply a weaker demand signal for
+a simple equality or positive IN. This requires a resident handle.
+After eight observations for a column, the next full rebuild can prefer a
 frequently useful filter or replace a filter that never rejects a zone.
 Missing filters get partial credit for in-range opportunities. Selection
 accounts for filter bytes and favors the current layout in close decisions.
@@ -213,7 +238,9 @@ restart, eviction, table replacement or full rebuild, check the current
 storage ID and zone extent and start a fresh range. The logical binary log
 omits all forms of `REPAIR ZONE MAP` because zone IDs and cursors depend
 on the local heap. Published summaries use the existing WAL, recovery
-and native replication paths.
+and native replication paths. Independent repairs can fill holes in any
+order. A coverage check verifies the contiguous prefix and rechecks the
+whole heap size, generation and writer state before clearing missing coverage.
 
 ### Preview and batch repair
 
@@ -227,7 +254,8 @@ python3 scripts/zone_map_repair.py test events --user operator --storage 123 --f
 ```
 
 The default preview reads only metadata visible to the caller. It interleaves
-leaves, counts visible reasons per column and reports nominal heap pages
+leaves when assigning the inspection budget, reads up to 16 adjacent zones
+per metadata query, counts visible reasons per column and reports nominal heap pages
 for the inspected targets. Use `--first` to advance each leaf's starting
 zone and repeat `--storage` to select leaves. Page estimates exclude undo,
 concurrent changes and repeated reads. Restricted visibility may hide work.
@@ -257,6 +285,22 @@ aggregate or DISTINCT must see its required input before that limit applies.
 Inspect `WB_ZONE_MAP_STORAGE.LAST_ERROR` and the maintenance settings before
 assuming a table has useful pruning. Metadata queries are diagnostic snapshots,
 not catch-up barriers.
+
+A storage status query can avoid buffer pool enumeration when neither the
+output nor a predicate needs `CACHED_BYTES`, `DIRTY_OVERLAY_BYTES` or
+`GOVERNOR_CHARGED_BYTES`. A non-negated `ZONE_ID BETWEEN low AND high`
+with nonnegative integer bounds below 2^53 can restrict the metadata walk
+in `WB_ZONE_MAPS`. Only leading safe conditions are pushed down so that
+later filters cannot suppress earlier errors or warnings. SQL still
+evaluates the complete filter.
+
+When optimizer tracing is enabled, `zone_map_candidate` records the
+candidate decision and, when available, page counts, estimate precision,
+sampled zones retained for older snapshots and estimated list work.
+Reasons distinguish a disabled path, unsupported predicate, missing metadata,
+budget or cost cutoff, retained pages and competing access costs.
+The event describes candidate comparison. Use the final plan to identify
+the chosen access path.
 
 Compare identical ordered results with and without eligible pruning, then
 compare EXPLAIN ANALYZE and counter deltas under equivalent cache conditions.
@@ -296,6 +340,9 @@ maintenance lock, cancellation or a deferred hot zone does not count as a
 successful check. The previous error and its timestamp remain in
 `ERROR_HISTORY` and `LAST_ERROR_UNIX_MS`.
 
+`zone_map_handle_hits` counts successful handle lookups, including schema
+rebindings. A nonempty result adds no extra hit. For reverse exact-set
+intersection, a membership check counts one zone fingerprint lookup.
 The engine status counters remain process-wide. Legacy membership check
 and rejection counters include planning. Use `zone_map_plan_membership_checks`,
 `zone_map_execution_membership_checks` and the corresponding `_rejections`

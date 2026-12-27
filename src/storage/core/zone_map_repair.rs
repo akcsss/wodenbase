@@ -249,7 +249,8 @@ impl Database {
             .store(now_unix_ms(), Ordering::Release);
         drop(operation);
         let check_coverage = progress.first == 0 && progress.end == total;
-        let result = self.run_zone_repair(&table, &map, stop, check_coverage);
+        let _refresh = ZonePlanRefresh(table.id);
+        let result = self.run_zone_repair(&table, &map, stop, total);
         let mut job = map.repair.lock();
         if result.is_err() {
             job.state = if job.current(&map) { Failed } else { Stale };
@@ -282,7 +283,7 @@ impl Database {
         table: &TableSchema,
         map: &Arc<ZoneMap>,
         stop: u64,
-        check_coverage: bool,
+        total: u64,
     ) -> Result<(), QueryError> {
         use ZoneRepairState::*;
         let should_cancel = || crate::engine::cancel::check_cancelled().is_err();
@@ -351,10 +352,24 @@ impl Database {
                     "zone-map repair publication interrupted",
                 ));
             };
-            if check_coverage && !map.missing_is_empty.load(Ordering::Acquire) {
+            if !map.missing_is_empty.load(Ordering::Acquire) {
                 // Verify presence through the same bounded prefix check and
                 // final heap watermark used by background maintenance.
-                self.advance_zone_map_coverage(map.storage_id, map, job.end, &should_cancel)?;
+                // Independent ranges can close a hole in any order. Only the
+                // whole heap watermark, never the requested end, proves coverage.
+                while self.advance_zone_map_coverage(map.storage_id, map, total, &should_cancel)?
+                    && end == stop
+                    && map.maintenance_coverage_cursor.load(Ordering::Relaxed) < total
+                    && !should_cancel()
+                    && map.repair.lock().state == Running
+                {
+                    // A previously repaired suffix can span multiple windows.
+                    // Drop the data gate between windows and honor interrupts.
+                }
+                map.rebuild_zones_total
+                    .store(job.end - job.first, Ordering::Release);
+                map.rebuild_zones_done
+                    .store(end - job.first, Ordering::Release);
             }
             // Advance only after publication. A racing PAUSE or CANCEL is
             // acknowledged at the next boundary, without losing this batch.

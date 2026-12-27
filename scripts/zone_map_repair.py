@@ -4,7 +4,6 @@
 import argparse
 from collections import Counter, defaultdict
 from getpass import getpass
-from itertools import groupby
 import json
 import os
 import time
@@ -38,21 +37,30 @@ def inspect_storage(cursor, schema, table):
     return {int(row[2]): row for row in cursor if row[:2] == (schema, table)}
 
 
-def inspect_zone(cursor, schema, table, storage, zone):
+def inspect_zones(cursor, schema, table, storage, lo, hi):
     cursor.execute(
-        "SELECT column_name,coverage_reason FROM information_schema.wb_zone_maps "
-        "WHERE table_schema=%s AND table_name=%s AND storage_id=%s AND zone_id=%s",
-        (schema, table, storage, zone),
+        "SELECT zone_id,column_name,coverage_reason FROM information_schema.wb_zone_maps "
+        "WHERE table_schema=%s AND table_name=%s AND storage_id=%s "
+        "AND zone_id BETWEEN %s AND %s",
+        (schema, table, storage, lo, hi),
     )
-    return list(cursor)
+    evidence = defaultdict(list)
+    for zone, name, reason in cursor:
+        evidence[int(zone)].append((name, reason))
+    return evidence
 
 
 def ranges(zones, batch):
-    for _, group in groupby(enumerate(zones), lambda pair: pair[1] - pair[0]):
-        contiguous = [zone for _, zone in group]
-        for start in range(0, len(contiguous), batch):
-            window = contiguous[start:start + batch]
-            yield window[0], window[-1]
+    lo = hi = None
+    for zone in zones:
+        if lo is None:
+            lo = zone
+        elif zone != hi + 1 or zone - lo >= batch:
+            yield lo, hi
+            lo = zone
+        hi = zone
+    if lo is not None:
+        yield lo, hi
 
 
 def run(cursor, schema, table, first, budget, batch, rate, apply, selected=None):
@@ -61,7 +69,7 @@ def run(cursor, schema, table, first, budget, batch, rate, apply, selected=None)
         heaps = {key: row for key, row in heaps.items() if key in selected}
     if not heaps or (selected and set(heaps) != set(selected)):
         raise ValueError("No matching visible heap. Check exact names and storage IDs.")
-    # One diagnostic equality probe per inspected zone. Interleave leaves
+    # Allocate the inspection budget before batching. Interleave leaves
     # so a large first partition cannot consume the whole sample.
     todo = defaultdict(list)
     reasons = defaultdict(Counter)
@@ -77,17 +85,21 @@ def run(cursor, schema, table, first, budget, batch, rate, apply, selected=None)
                 continue
             if row[7] in BUSY or row[9] == "RUNNING":
                 deferred[sid] = (row[7], row[8], row[9])
-            evidence = inspect_zone(cursor, schema, table, sid, zone)
-            if not evidence:
-                raise ValueError("Zone metadata unavailable or hidden. Restart preview.")
-            for name, reason in evidence:
-                reasons[sid][name, reason] += 1
-            if any(reason in REPAIRABLE for _, reason in evidence):
-                todo[sid].append(zone)
             checked[sid] += 1
             budget -= 1
             if not budget:
                 break
+
+    for sid, count in checked.items():
+        for lo, hi in ranges(range(first, first + count), 16):
+            window = inspect_zones(cursor, schema, table, sid, lo, hi)
+            for zone in range(lo, hi + 1):
+                evidence = window.get(zone)
+                if not evidence:
+                    raise ValueError("Zone metadata unavailable or hidden. Restart preview.")
+                reasons[sid].update(evidence)
+                if any(reason in REPAIRABLE for _, reason in evidence):
+                    todo[sid].append(zone)
 
     order = sorted(heaps, key=lambda sid: (-len(todo[sid]), sid))
     for sid in order:

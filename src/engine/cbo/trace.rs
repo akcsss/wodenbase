@@ -92,6 +92,10 @@ fn enabled_connection() -> Option<u32> {
         .or_else(|| ACTIVE_CONNECTION.with(Cell::get))
 }
 
+pub(crate) fn active() -> bool {
+    enabled_connection().is_some()
+}
+
 fn event_connection() -> Option<u32> {
     enabled_connection()
 }

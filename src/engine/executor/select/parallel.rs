@@ -370,6 +370,16 @@ pub(super) fn scan_tasks(
     storage_ids.sort_unstable();
     storage_ids.dedup();
 
+    if !use_zone_map
+        && table.zone_map_hint.is_none()
+        && table.system_time.is_none()
+        && !txn.dirty_read
+        && !txn.historical
+    {
+        if let Some(filter) = filter {
+            db.observe_plain_zone_scan(&table.schema, filter, &storage_ids);
+        }
+    }
     let mut tasks = ScanTasks::new(use_zone_map);
     let probe = filter
         .filter(|_| use_zone_map && !txn.dirty_read)

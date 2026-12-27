@@ -91,6 +91,8 @@ fn runtime_zone_term(
     // Discrete keys preserve gaps which a single min/max would erase.
     // Bound both the temporary predicate and the number of membership probes.
     const MAX_DISCRETE: usize = 32;
+    const MAX_CLUSTER_KEYS: usize = 256;
+    let mut candidates = smallvec::SmallVec::<[i128; MAX_CLUSTER_KEYS]>::new();
     let mut exact = Vec::new();
     let mut bounds: Option<(i128, i128)> = None;
     match runtime_filter {
@@ -105,6 +107,9 @@ fn runtime_zone_term(
                 }
             } else {
                 bounds = Some((lo, hi));
+                if filter.len() <= MAX_CLUSTER_KEYS && hi - lo + 1 > filter.len() as i128 {
+                    filter.for_each_key(|n| candidates.push(n));
+                }
             }
         }
         RuntimeFilter::KeySet { .. } | RuntimeFilter::BloomKey { .. } => {
@@ -148,6 +153,9 @@ fn runtime_zone_term(
                 if values.len() <= MAX_DISCRETE {
                     exact.push(Expr::BoundValue(integer(n)?));
                 } else {
+                    if values.len() <= MAX_CLUSTER_KEYS {
+                        candidates.push(n);
+                    }
                     bounds = Some(bounds.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
                 }
             }
@@ -156,11 +164,48 @@ fn runtime_zone_term(
     }
     let null_test = include_null.then(|| Expr::IsNull(expr.clone()));
     let predicate = if let Some((lo, hi)) = bounds {
-        Expr::Between {
-            expr,
-            low: Box::new(Expr::BoundValue(integer(lo)?)),
-            high: Box::new(Expr::BoundValue(integer(hi)?)),
-            negated: false,
+        let between = |a, b| {
+            Some(Expr::Between {
+                expr: expr.clone(),
+                low: Box::new(Expr::BoundValue(integer(a)?)),
+                high: Box::new(Expr::BoundValue(integer(b)?)),
+                negated: false,
+            })
+        };
+        // At most four intervals. Pay for extra leaves only when the
+        // largest gaps remove at least half of the original key span.
+        candidates.sort_unstable();
+        let mut gaps = [(0i128, 0usize); 3];
+        for (i, pair) in candidates.windows(2).enumerate() {
+            let gap = pair[1] - pair[0] - 1;
+            if gap > gaps[0].0 {
+                gaps[0] = (gap, i + 1);
+                gaps.sort_unstable();
+            }
+        }
+        if gaps.iter().map(|g| g.0).sum::<i128>() * 2 >= hi - lo + 1 {
+            gaps.sort_unstable_by_key(|g| g.1);
+            let mut start = lo;
+            let mut term = None;
+            for (_, i) in gaps.into_iter().filter(|g| g.1 > 0) {
+                let part = between(start, candidates[i - 1])?;
+                term = Some(match term {
+                    None => part,
+                    Some(prev) => Expr::Binary {
+                        left: Box::new(prev),
+                        op: crate::parser::BinaryOp::Or,
+                        right: Box::new(part),
+                    },
+                });
+                start = candidates[i];
+            }
+            Expr::Binary {
+                left: Box::new(term?),
+                op: crate::parser::BinaryOp::Or,
+                right: Box::new(between(start, hi)?),
+            }
+        } else {
+            between(lo, hi)?
         }
     } else if !exact.is_empty() {
         Expr::InList {

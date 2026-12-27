@@ -375,6 +375,8 @@ pub(super) fn encode(
 
 #[derive(Clone, Copy)]
 struct CostProbeState {
+    list_work: u64,
+    snapshot_zones: u64,
     file_hash: u64,
     misses: u64,
 }
@@ -422,7 +424,35 @@ pub(in crate::storage::core) struct CostProbeScope {
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+pub(super) fn charge_list_work(units: u64) {
+    if let Some(mut state) = COST_PROBE.get() {
+        state.list_work = state.list_work.saturating_add(units);
+        COST_PROBE.set(Some(state));
+    }
+}
+
+pub(super) fn charge_snapshot_zones(zones: u64) {
+    if let Some(mut state) = COST_PROBE.get() {
+        state.snapshot_zones = state.snapshot_zones.saturating_add(zones);
+        COST_PROBE.set(Some(state));
+    }
+}
+
 impl CostProbeScope {
+    pub fn snapshot_zones(&self) -> u64 {
+        COST_PROBE
+            .get()
+            .filter(|s| s.file_hash == self.file_hash)
+            .map_or(0, |s| s.snapshot_zones)
+    }
+
+    pub fn list_work(&self) -> u64 {
+        COST_PROBE
+            .get()
+            .filter(|s| s.file_hash == self.file_hash)
+            .map_or(0, |s| s.list_work)
+    }
+
     pub fn misses(&self) -> u64 {
         COST_PROBE.with(|slot| {
             slot.get()
@@ -479,6 +509,8 @@ impl PageFile {
         let file_hash = self.key.hash;
         let previous = COST_PROBE.with(|slot| {
             slot.replace(Some(CostProbeState {
+                list_work: 0,
+                snapshot_zones: 0,
                 file_hash,
                 misses: 0,
             }))

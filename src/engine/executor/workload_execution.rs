@@ -1671,7 +1671,7 @@ fn columns_probe_cost(db: &Database, select: &Select) -> Option<f64> {
     if !narrow(filter, 0) {
         return None;
     }
-    let request = select::diagnostic_scan_request(Some(filter));
+    let request = select::diagnostic_scan_request(&source.name, Some(filter));
     let schema = request.table_schema.as_deref()?;
     if let Some(name) = request.table_name.as_deref() {
         // Only immutable system definitions have a known width at admission.

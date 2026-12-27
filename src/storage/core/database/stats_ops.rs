@@ -216,7 +216,7 @@ impl Drop for AnalyzeScanGuard<'_> {
 
 struct AnalyzeZonePartial {
     batch: ZoneMapDeltaBatch,
-    deferred: Vec<RowId>,
+    deferred: bool,
     membership_complete: bool,
     _membership_charges: Vec<crate::engine::executor::mem_budget::ControlledMemoryCharge>,
 }
@@ -232,7 +232,7 @@ struct AnalyzeZoneAccumulator<'a> {
     zone_pages: u64,
     build_scn: u64,
     batch: ZoneMapDeltaBatch,
-    deferred: Vec<RowId>,
+    deferred: bool,
     current_zone: Option<u64>,
     current_rows: u64,
     running: Vec<WorkerColumnState>,
@@ -266,8 +266,8 @@ impl<'a> AnalyzeZoneAccumulator<'a> {
             .collect::<Vec<_>>();
         let mut membership_columns = zone_map_provisional_membership_columns(table);
         let zone_count = if page_hi > page_lo {
-            (page_hi - 1) / u64::from(context.map.zone_pages)
-                - page_lo / u64::from(context.map.zone_pages)
+            (page_hi - 1) / u64::from(context.batch.map.zone_pages)
+                - page_lo / u64::from(context.batch.map.zone_pages)
                 + 1
         } else {
             0
@@ -309,15 +309,15 @@ impl<'a> AnalyzeZoneAccumulator<'a> {
             relevant_columns,
             column_slots,
             collation_ids,
-            zone_pages: u64::from(context.map.zone_pages),
-            build_scn: context.build_scn,
+            zone_pages: u64::from(context.batch.map.zone_pages),
+            build_scn: context.batch.build_scn,
             batch: ZoneMapDeltaBatch {
-                storage_id: context.storage_id,
-                zone_pages: context.map.zone_pages,
-                schema_fingerprint: context.map.schema_fingerprint,
+                storage_id: table.id,
+                zone_pages: context.batch.map.zone_pages,
+                schema_fingerprint: context.batch.map.schema_fingerprint,
                 zones: BTreeMap::new(),
             },
-            deferred: Vec::new(),
+            deferred: false,
             current_zone: None,
             current_rows: 0,
             running,
@@ -339,8 +339,8 @@ impl<'a> AnalyzeZoneAccumulator<'a> {
     }
 
     #[inline]
-    fn defer(&mut self, row_id: RowId) {
-        self.deferred.push(row_id);
+    fn defer(&mut self) {
+        self.deferred = true;
     }
 
     #[inline]
@@ -415,6 +415,7 @@ impl<'a> AnalyzeZoneAccumulator<'a> {
         };
         let zone = self.batch.zones.entry(zone_id).or_default();
         zone.row_count_estimate = zone.row_count_estimate.saturating_add(self.current_rows);
+        zone.state = Some(ZoneMapState::Ready);
         zone.rebuild_scn = self.build_scn;
         for (slot, (_, column_id)) in self.relevant_columns.iter().enumerate() {
             let summary = worker_state_into_summary(std::mem::take(&mut self.running[slot]));
@@ -455,7 +456,7 @@ fn merge_analyze_zone_partials(
         *target = Some(incoming);
         return;
     };
-    target.deferred.append(&mut incoming.deferred);
+    target.deferred |= incoming.deferred;
     target.membership_complete &= incoming.membership_complete;
     target
         ._membership_charges
@@ -1430,7 +1431,7 @@ impl Database {
             // Zone publication remains best-effort. Failure to acquire its
             // snapshot must never turn a successful statistics refresh into
             // an ANALYZE error.
-            self.begin_analyze_zone_build(&table).ok().flatten()
+            self.begin_analyze_zone_build(&table, snapshot.txn)
         } else {
             None
         };
@@ -1452,15 +1453,7 @@ impl Database {
         // Otherwise an unrelated commit can make this finished scan the old
         // reader that prevents every subsequent batch from replacing Unknown.
         drop(snapshot);
-        let (mut stats, zone_partial) = match collected {
-            Ok(collected) => collected,
-            Err(err) => {
-                if let Some(context) = zone_context {
-                    self.cancel_analyze_zone_build(context);
-                }
-                return Err(err);
-            }
-        };
+        let (mut stats, zone_partial) = collected?;
         let publication = (|| {
             if !is_explicit_analyze && self.catalog.online_pinned_ids.read().contains(&table.id) {
                 return Ok(false);
@@ -1492,20 +1485,8 @@ impl Database {
             candidate.bind_statistics_definitions();
             self.publish_stats_candidate_checked(&table, candidate, !is_explicit_analyze)
         })();
-        match publication {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Some(context) = zone_context {
-                    self.cancel_analyze_zone_build(context);
-                }
-                return Ok(false);
-            }
-            Err(err) => {
-                if let Some(context) = zone_context {
-                    self.cancel_analyze_zone_build(context);
-                }
-                return Err(err);
-            }
+        if !publication? {
+            return Ok(false);
         }
 
         if is_explicit_analyze {
@@ -1514,19 +1495,17 @@ impl Database {
             // Force a GC pass so the watermark reflects all currently
             // committable transactions before we rebuild the zone map.
             self.advance_min_retained_txn_id();
-            let zone_result = match (zone_context, zone_partial) {
-                (Some(context), Some(partial)) if partial.membership_complete => self
-                    .publish_analyze_zone_build(zone_table, context, partial)
-                    .or_else(|_| self.rebuild_zone_map_for_table(zone_table)),
-                (Some(context), Some(_)) => {
-                    self.cancel_analyze_zone_build(context);
-                    self.rebuild_zone_map_for_table(zone_table)
-                }
-                (Some(context), None) => {
-                    self.cancel_analyze_zone_build(context);
-                    self.rebuild_zone_map_for_table(zone_table)
-                }
-                (None, _) => self.rebuild_zone_map_for_table(zone_table),
+            // Drop the optional pinned batch before starting a fallback scan.
+            let reused = zone_context
+                .zip(zone_partial)
+                .is_some_and(|(context, partial)| {
+                    self.publish_analyze_zone_build(zone_table, context, partial)
+                        .unwrap_or(false)
+                });
+            let zone_result = if reused {
+                Ok(())
+            } else {
+                self.rebuild_zone_map_for_table(zone_table)
             };
             if require_zone_success {
                 zone_result?;
@@ -1830,10 +1809,11 @@ impl Database {
             // sampling keeps its existing page-selection semantics and falls back
             // to the independent full zone rebuild until the all-page/sample-page
             // dual traversal is selected below.
-            let fused_zone_context = zone_context.filter(|_| {
-                scan_pages.is_some_and(|pages| {
-                    pages.len() as u64 == page_count && pages.iter().copied().eq(0..page_count)
-                })
+            let fused_zone_context = zone_context.filter(|context| {
+                context.pages == page_count
+                    && scan_pages.is_some_and(|pages| {
+                        pages.len() as u64 == page_count && pages.iter().copied().eq(0..page_count)
+                    })
             });
 
             // Choose degree. Only sampled mode parallelizes: in unsampled
@@ -2269,7 +2249,6 @@ impl Database {
             let mut value_scratch = Vec::with_capacity(table.columns.len());
             let mut zone_accumulator = zone_context
                 .map(|context| AnalyzeZoneAccumulator::new(table, context, page_lo, page_hi));
-            let mut visibility_cache = ScanVisibilityCache::new();
             let mut stats_visibility = ScanVisibilityCache::new();
             // Align interior reads so neighbouring batches never split a
             // projection block. Keep the original per-worker bounds and
@@ -2291,34 +2270,18 @@ impl Database {
                             )? {
                                 deferred_stats.push(row.row_id);
                                 if let Some(zone) = zone_accumulator.as_mut() {
-                                    zone.defer(row.row_id);
+                                    zone.defer();
                                 }
                                 return Ok(false);
                             }
                             if row.header.is_deleted() {
                                 return Ok(false);
                             }
-                            let zone_visible = if let Some(context) = zone_context {
-                                let visible = self.row_version_visible_cached(
-                                    &mut visibility_cache,
-                                    row.header,
-                                    context.txn,
-                                )?;
-                                if visible {
-                                    zone_accumulator
-                                        .as_mut()
-                                        .expect("analyze zone accumulator")
-                                        .begin_row(row.row_id);
-                                } else {
-                                    zone_accumulator
-                                        .as_mut()
-                                        .expect("analyze zone accumulator")
-                                        .defer(row.row_id);
-                                }
-                                visible
-                            } else {
-                                false
-                            };
+                            // The optional batch owns a registration at the same SCN.
+                            let zone_visible = zone_accumulator.is_some();
+                            if let Some(zone) = zone_accumulator.as_mut() {
+                                zone.begin_row(row.row_id);
+                            }
                             sampled_row_count = sampled_row_count.saturating_add(1);
                             conditional_values.fill(None);
                             let fast = {

@@ -14645,7 +14645,20 @@ fn choose_scan_checked(
     // annotation so every executor bridge continues to share the established
     // MVCC/row-predicate oracle.  The actual ranges are regenerated at
     // execution (important for prepared parameters and concurrent merges).
-    if db.zone_map_enabled() && table.system_time.is_none() && zone_hint != Some(false) {
+    let zone_enabled = db.zone_map_enabled() && zone_hint != Some(false);
+    let zone_eligible = zone_enabled
+        && table.schema.zone_map_enabled()
+        && (zone_hint == Some(true) || crate::storage::schema::zone_map_optimizer_enabled());
+    let trace_zones = crate::engine::cbo::trace::active();
+    let mut zone_reason = if !zone_eligible {
+        "disabled"
+    } else if table.system_time.is_some() {
+        "historical"
+    } else {
+        "unsupported_predicate"
+    };
+    let mut zone_evidence = None;
+    if zone_enabled && table.system_time.is_none() {
         if let Some(expr) = zone_predicate.as_ref() {
             let forced = zone_hint == Some(true);
             let mut frontier = AccessPathFrontier::new(seq_cost.weighted_total());
@@ -14655,15 +14668,23 @@ fn choose_scan_checked(
             if let Some(choice) = &global_choice {
                 frontier.consider(choice.cost.weighted_total());
             }
-            let probe = if !forced
+            let probe = if !zone_eligible {
+                None
+            } else if !forced
                 && zone_map_sampling_cpu_floor_from_stats(&table.schema)
                     .is_some_and(|floor| !frontier.should_expand(floor, false))
             {
+                zone_reason = "cost_floor";
                 None
             } else {
                 db.zone_map_probe(&table.schema, expr, static_storage_ids.as_deref(), forced)
             };
             let estimate = probe.as_ref().and_then(|probe| {
+                if !probe.within_sample_budget() {
+                    zone_reason = "sampling_budget";
+                    return None;
+                }
+                zone_reason = "metadata_unavailable";
                 if forced {
                     return db.zone_map_probe_cost(probe);
                 }
@@ -14693,12 +14714,21 @@ fn choose_scan_checked(
                 } else {
                     0.0
                 };
-                frontier
-                    .should_expand(scan_floor + metadata_cpu, false)
-                    .then(|| db.zone_map_probe_cost(probe))
-                    .flatten()
+                if !frontier.should_expand(scan_floor + metadata_cpu, false) {
+                    zone_reason = "cost_floor";
+                    return None;
+                }
+                db.zone_map_probe_cost(probe)
             });
             if let (Some(estimate), Some(probe)) = (estimate, probe.as_ref()) {
+                if trace_zones {
+                    zone_evidence = Some(estimate);
+                }
+                zone_reason = if estimate.sampled_snapshot_zones > 0 {
+                    "snapshot_retained"
+                } else {
+                    "all_pages_retained"
+                };
                 let physical_surviving_pages = estimate.surviving_pages as f64;
                 let physical_total_pages = estimate.total_pages as f64;
                 let surviving_fraction = if physical_total_pages > 0.0 {
@@ -14712,6 +14742,7 @@ fn choose_scan_checked(
                 // remain on the same scale.
                 let costed_surviving_pages = seq_pages * surviving_fraction;
                 if surviving_fraction < 1.0 || zone_hint == Some(true) {
+                    zone_reason = "sequential_cheaper";
                     let zone_consts = crate::engine::cbo::cbo_consts();
                     let range_jumps = crate::engine::cbo::cache_model::page_io_cost(
                         crate::engine::cbo::cache_model::AccessKind::Random,
@@ -14721,7 +14752,8 @@ fn choose_scan_checked(
                     );
                     // Borrowed summary evaluation touches logical records;
                     // a warm page is not another disk read per sampled zone.
-                    let metadata_cpu = estimate.execution_zones as f64
+                    let metadata_cpu = (estimate.execution_zones as f64
+                        + estimate.execution_list_work as f64)
                         * zone_consts.cpu_operator_cost()
                         + estimate.execution_metadata_bytes as f64
                             * zone_consts.cpu_byte_decode_cost();
@@ -14777,6 +14809,34 @@ fn choose_scan_checked(
                 hints.table_name
             ));
         }
+    }
+    if trace_zones {
+        if selected_zone_map.is_some() {
+            zone_reason = if zone_hint == Some(true) {
+                "forced"
+            } else if index_choice
+                .as_ref()
+                .is_some_and(|(_, cost)| *cost < seq_cost.weighted_total())
+                || global_choice
+                    .as_ref()
+                    .is_some_and(|c| c.cost.weighted_total() < seq_cost.weighted_total())
+            {
+                "index_cheaper"
+            } else {
+                "preferred_scan_candidate"
+            };
+        }
+        crate::engine::cbo::trace::event(
+            "zone_map_candidate",
+            serde_json::json!({
+                "reason": zone_reason,
+                "candidate_pages": zone_evidence.as_ref().map(|e| e.surviving_pages),
+                "total_pages": zone_evidence.as_ref().map(|e| e.total_pages),
+                "exact": zone_evidence.as_ref().map(|e| e.exact),
+                "sampled_snapshot_zones": zone_evidence.as_ref().map(|e| e.sampled_snapshot_zones),
+                "estimated_list_work": zone_evidence.as_ref().map(|e| e.execution_list_work),
+            }),
+        );
     }
     if selected_zone_map.is_some() {
         if filter.as_ref().is_some_and(expr_has_positive_like) {
@@ -31154,6 +31214,13 @@ fn collect_scan_targets(
         }
     };
     match plan {
+        // The storage view can omit its buffer-pool walk only after the
+        // projection pass accounts for both output and predicate columns.
+        PhysicalPlan::SystemScan { name, .. }
+            if name.eq_ignore_ascii_case("information_schema.wb_zone_map_storage") =>
+        {
+            collect_physical_plan_tables_into(plan, out);
+        }
         PhysicalPlan::CteScan {
             name,
             alias,

@@ -458,7 +458,10 @@ pub(in crate::engine::executor::select) fn system_scan_request(
     filter: Option<&Expr>,
     projected: &[usize],
 ) -> crate::engine::information_schema::SystemScanRequest {
-    let mut request = crate::engine::executor::select::diagnostic_scan_request(filter);
+    let mut request = crate::engine::executor::select::diagnostic_scan_request(name, filter);
+    request.skip_zone_residency = name
+        .eq_ignore_ascii_case("information_schema.wb_zone_map_storage")
+        && !crate::engine::information_schema::zone_storage_needs_residency(projected);
     request.column_identity_only =
         name.eq_ignore_ascii_case("information_schema.columns") && projected.iter().all(|&i| i < 5);
     request.table_identity_only =

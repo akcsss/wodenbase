@@ -8940,7 +8940,7 @@ pub(super) fn execute_system_select(
             }
         })
         .collect();
-    let scan_request = diagnostic_scan_request(stmt.selection.as_ref());
+    let scan_request = diagnostic_scan_request(&table_ref.name, stmt.selection.as_ref());
     if system_count_star_fast_path(&stmt)
         && stmt
             .selection
@@ -9160,12 +9160,17 @@ pub(crate) fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
 }
 
 pub(super) fn diagnostic_scan_request(
+    table: &str,
     filter: Option<&Expr>,
 ) -> crate::engine::information_schema::SystemScanRequest {
+    let zone_view = table.eq_ignore_ascii_case("information_schema.wb_zone_maps")
+        || table.eq_ignore_ascii_case("information_schema.wb_zone_map_storage");
     let filter = filter
-        .and_then(zone_map_diagnostic_filter)
+        .and_then(|expr| zone_map_diagnostic_filter(expr, zone_view))
         .unwrap_or_default();
     crate::engine::information_schema::SystemScanRequest {
+        skip_zone_residency: false,
+        zone_range: filter.zone_range,
         column_identity_only: false,
         table_identity_only: false,
         table_schema: filter.table_schema,
@@ -9179,6 +9184,7 @@ pub(super) fn diagnostic_scan_request(
 
 #[derive(Debug, Default)]
 struct ZoneMapDiagnosticFilter {
+    zone_range: Option<(u64, u64)>,
     table_schema: Option<String>,
     table_name: Option<String>,
     storage_id: Option<u64>,
@@ -9187,7 +9193,7 @@ struct ZoneMapDiagnosticFilter {
     equalities: Vec<(String, Value)>,
 }
 
-fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
+fn zone_map_diagnostic_filter(expr: &Expr, zone_view: bool) -> Option<ZoneMapDiagnosticFilter> {
     fn identifier(expr: &Expr) -> Option<&str> {
         match expr {
             Expr::Identifier(name) => Some(name),
@@ -9207,13 +9213,34 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
             _ => None,
         }
     }
-    fn collect(expr: &Expr, filter: &mut ZoneMapDiagnosticFilter) -> bool {
+    fn zone_bound(expr: &Expr) -> Option<u64> {
+        let n = match literal(expr)? {
+            Value::UInt(n) => n,
+            Value::Int(n) => u64::try_from(n).ok()?,
+            _ => return None,
+        };
+        (n < (1 << 53)).then_some(n)
+    }
+    fn collect(expr: &Expr, filter: &mut ZoneMapDiagnosticFilter, zone_view: bool) -> bool {
         match expr {
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } if identifier(expr).is_some_and(|s| s.eq_ignore_ascii_case("zone_id")) => {
+                if let (Some(lo), Some(hi)) = (zone_bound(low), zone_bound(high)) {
+                    filter.zone_range = Some((lo, hi + 1));
+                    true
+                } else {
+                    !zone_view
+                }
+            }
             Expr::Binary {
                 left,
                 op: crate::parser::BinaryOp::And,
                 right,
-            } => collect(left, filter) && collect(right, filter),
+            } => collect(left, filter, zone_view) && collect(right, filter, zone_view),
             Expr::Binary {
                 left,
                 op: crate::parser::BinaryOp::Eq,
@@ -9223,7 +9250,7 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                     .zip(literal(right))
                     .or_else(|| identifier(right).zip(literal(left)));
                 let Some((name, value)) = pair else {
-                    return true;
+                    return !zone_view;
                 };
                 let normalized = name.trim_matches('`').to_ascii_lowercase();
                 // Numeric equality against a name is coercive (e.g. "01" = 1).
@@ -9233,7 +9260,15 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                     "table_schema" | "table_name" | "column_name" | "variable_name"
                 ) && !matches!(value, Value::String(_) | Value::SmallString(_))
                 {
-                    return true;
+                    return !zone_view;
+                }
+                if zone_view {
+                    match normalized.as_str() {
+                        "table_schema" | "table_name" | "column_name" => {}
+                        "storage_id" | "zone_id"
+                            if matches!(value, Value::Int(_) | Value::UInt(_)) => {}
+                        _ => return false,
+                    }
                 }
                 filter.equalities.push((normalized.clone(), value.clone()));
                 match normalized.as_str() {
@@ -9275,8 +9310,10 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                     .collect();
                 if let Some(names) = names {
                     filter.column_candidates = names;
+                    true
+                } else {
+                    !zone_view
                 }
-                true
             }
             // Do not derive constraints through OR/NOT/expressions. The
             // ordinary predicate evaluator below remains the correctness
@@ -9289,12 +9326,15 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                 op: crate::parser::UnaryOp::Not,
                 ..
             } => false,
-            _ => true,
+            _ => !zone_view,
         }
     }
 
     let mut filter = ZoneMapDiagnosticFilter::default();
-    collect(expr, &mut filter).then_some(filter)
+    // A later key must not hide errors or warnings in an earlier conjunct.
+    // On zone views use only the safe leading AND prefix, retaining every
+    // residual for ordinary SQL evaluation.
+    (collect(expr, &mut filter, zone_view) || zone_view).then_some(filter)
 }
 
 fn system_result_columns(stmt: &Select, fields: &[PlanField]) -> Result<Vec<Column>, QueryError> {
