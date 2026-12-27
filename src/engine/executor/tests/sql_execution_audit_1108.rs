@@ -1947,6 +1947,51 @@ fn audit1108_json_integer_generated_indexes_survive_restart() {
 }
 
 #[test]
+fn json_blob_family_survives_direct_values_and_replacement() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+    let (_dir, engine) = fixture(&[
+        "CREATE TABLE j_blob(a TINYBLOB,b MEDIUMBLOB,c LONGBLOB,d BLOB)",
+        "INSERT INTO j_blob VALUES(X'31',X'32',X'33',X'34')",
+    ]);
+    let expected = r#"["base64:type249:MQ==", "base64:type250:Mg==", "base64:type251:Mw==", "base64:type252:NA=="]"#;
+    for mode in [VecMode::Off, VecMode::On] {
+        with_vec_mode(mode, || {
+            for query in [
+                "SELECT JSON_ARRAY(a,b,c,d) FROM j_blob",
+                "SELECT JSON_REPLACE('[0,0,0,0]','$[0]',a,'$[1]',b,'$[2]',c,'$[3]',d) FROM j_blob",
+            ] {
+                assert_eq!(rows(&engine, query), vec![vec![expected]]);
+            }
+            assert_eq!(
+                rows(
+                    &engine,
+                    "SELECT JSON_ARRAY(a) FROM (SELECT a FROM j_blob) d"
+                ),
+                vec![vec![r#"["base64:type252:MQ=="]"#]]
+            );
+            assert_eq!(
+                rows(
+                    &engine,
+                    "WITH d AS (SELECT a FROM j_blob) SELECT JSON_ARRAY(a) FROM d"
+                ),
+                vec![vec![r#"["base64:type252:MQ=="]"#]]
+            );
+            assert_eq!(
+                rows(
+                    &engine,
+                    "SELECT JSON_ARRAY(a) FROM (SELECT a FROM j_blob LIMIT 1) d"
+                ),
+                vec![vec![r#"["base64:type249:MQ=="]"#]]
+            );
+            assert_eq!(
+                rows(&engine, "SELECT JSON_ARRAY(MIN(a),MAX(c)) FROM j_blob"),
+                vec![vec![r#"["base64:type252:MQ==", "base64:type252:Mw=="]"#]]
+            );
+        });
+    }
+}
+
+#[test]
 fn audit1108_json_sql_scalar_sources_and_nulls_are_preserved() {
     use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
     let (_dir,engine)=fixture(&[

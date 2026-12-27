@@ -474,6 +474,15 @@ fn fixed_ai_vector_result() -> ExprType {
 // argument-dependent inference stays in the type algebra.
 crate::engine::builtin_catalog::declare_builtin_spec!();
 
+fn json_blob_type(max_len: u32) -> u8 {
+    match max_len {
+        crate::storage::schema::TINY_LOB_MAX => 249,
+        crate::storage::schema::MEDIUM_LOB_MAX => 250,
+        crate::storage::schema::LONG_LOB_MAX => 251,
+        _ => 252,
+    }
+}
+
 impl ExprType {
     pub(crate) const fn new(kind: ExprTypeKind, nullable: bool) -> Self {
         Self {
@@ -592,6 +601,15 @@ impl ExprType {
                     kind: StringKind::Binary | StringKind::Blob,
                 } => Some(match source.wire_type {
                     Some(254) => 254,
+                    Some(252)
+                        if !source.org_table.is_empty()
+                            && source
+                                .derived_origin
+                                .as_ref()
+                                .is_none_or(|origin| !origin.merged) =>
+                    {
+                        source.length.map_or(252, json_blob_type)
+                    }
                     Some(252) => 252,
                     _ if matches!(
                         kind,
@@ -717,7 +735,9 @@ impl ExprType {
             json_opaque_type: match data_type {
                 DataTypeKind::Binary { .. } => Some(254),
                 DataTypeKind::VarBinary { .. } => Some(15),
-                DataTypeKind::Blob { .. } => Some(252),
+                // Direct JSON values retain the declared BLOB family.
+                // Column definitions on the wire still use MYSQL_TYPE_BLOB.
+                DataTypeKind::Blob { max_len } => Some(json_blob_type(*max_len)),
                 _ => None,
             },
             dynamic_parameter: false,
@@ -2004,6 +2024,12 @@ pub(crate) fn aggregate_result_type(
         "MIN" | "MAX" | "__HIDDEN_FIRST_VALUE" => {
             let mut result = argument.unwrap_or_else(|| ExprType::new(ExprTypeKind::Unknown, true));
             result.nullable = true;
+            if matches!(normalized.as_str(), "MIN" | "MAX")
+                && matches!(result.json_opaque_type, Some(249..=251))
+            {
+                // MySQL materializes binary LOB extrema as ordinary BLOBs.
+                result.json_opaque_type = Some(252);
+            }
             result
         }
         "SUM" | "AVG" => {

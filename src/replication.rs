@@ -6078,7 +6078,13 @@ fn mysql_value_to_wodenbase(
                 for (i, b) in bytes.iter().take(8).enumerate() {
                     mask |= (*b as u64) << (i * 8);
                 }
-                Value::String(set_mask_to_csv(mask, values))
+                if values.iter().any(String::is_empty) {
+                    // A leading selected empty member is invisible in the
+                    // display text. Preserve the numeric assignment.
+                    Value::UInt(mask)
+                } else {
+                    Value::String(set_mask_to_csv(mask, values))
+                }
             }
             // TIMESTAMP: mysql_common surfaces TIMESTAMP2 as the text
             // form `"<unix_secs>[.<frac>]"` (an artefact of its single
@@ -11916,6 +11922,20 @@ mod tests {
             let err = runner.convert_rows_event(rows, &map).unwrap_err();
             assert_eq!(err.code(), 1235);
             assert!(err.message().contains("legacy pre-MySQL-5.6"));
+        }
+    }
+
+    #[test]
+    fn enum_set_row_input_keeps_masks_with_empty_members() {
+        let target = DataTypeKind::Set {
+            values: vec![String::new(), "x".into()],
+        };
+        for mask in 0..4u8 {
+            let wire = mysql::Value::Bytes(vec![mask]);
+            assert_eq!(
+                mysql_value_to_wodenbase(&wire, &target, false, None).unwrap(),
+                Value::UInt(u64::from(mask))
+            );
         }
     }
 

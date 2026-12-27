@@ -1396,6 +1396,71 @@ fn validate_text_encoding(charset: &str, value: &str) -> Result<(), Error> {
     }
 }
 
+// MySQL's sjis and cp932 disagree on six reversible JIS punctuation
+// mappings. encoding_rs uses the Windows spelling for both names. Keep
+// the two mappings separate, including on the validation/encoding path.
+// The ambiguous backslash is deliberately excluded: changing its canonical
+// byte would reinterpret existing ASCII data.
+const SJIS_PUNCTUATION: [(char, char); 6] = [
+    ('〜', '～'),
+    ('‖', '∥'),
+    ('−', '－'),
+    ('¢', '￠'),
+    ('£', '￡'),
+    ('¬', '￢'),
+];
+
+fn sjis_punctuation(text: &str, encode: bool) -> Option<String> {
+    let translate = |ch| {
+        SJIS_PUNCTUATION.iter().find_map(|&(jis, windows)| {
+            let (from, to) = if encode {
+                (jis, windows)
+            } else {
+                (windows, jis)
+            };
+            (from == ch).then_some(to)
+        })
+    };
+    if text.is_ascii() || !text.chars().any(|ch| translate(ch).is_some()) {
+        return None;
+    }
+    Some(text.chars().map(|ch| translate(ch).unwrap_or(ch)).collect())
+}
+
+// The Shift-JIS decoder accepts the CP932 user-defined block, but its
+// encoder has no reverse mapping for those private-use scalars. Retry
+// only failed encodes, leaving ordinary strings on the borrowed fast path.
+fn encode_cp932_private(encoding: &'static Encoding, text: &str) -> Option<Vec<u8>> {
+    fn append(out: &mut Vec<u8>, encoding: &'static Encoding, text: &str) -> Option<()> {
+        if !text.is_empty() {
+            let (bytes, _, errors) = encoding.encode(text);
+            if errors {
+                return None;
+            }
+            out.extend_from_slice(&bytes);
+        }
+        Some(())
+    }
+    let mut result = Vec::with_capacity(text.len());
+    let mut start = 0;
+    for (pos, ch) in text.char_indices() {
+        if ('\u{e000}'..='\u{e757}').contains(&ch) {
+            append(&mut result, encoding, &text[start..pos])?;
+            // Ten lead bytes F0..F9 and 188 trails per lead, skipping 7F.
+            let index = u32::from(ch) - 0xe000;
+            let trail = 0x40 + (index % 188) as u8;
+            result.push(0xf0 + (index / 188) as u8);
+            result.push(trail + u8::from(trail >= 0x7f));
+            start = pos + ch.len_utf8();
+        }
+    }
+    if start == 0 {
+        return None;
+    }
+    append(&mut result, encoding, &text[start..])?;
+    Some(result)
+}
+
 pub fn decode_bytes(charset: &str, bytes: &[u8]) -> Result<String, Error> {
     let charset = resolve_charset(charset)?;
     if charset.name == "utf8mb4" {
@@ -1454,6 +1519,11 @@ pub fn decode_bytes(charset: &str, bytes: &[u8]) -> Result<String, Error> {
             let (decoded, had_errors) = encoding.decode_without_bom_handling(bytes);
             if had_errors {
                 return Err(incorrect_string_value(charset.name));
+            }
+            if other == "sjis" {
+                if let Some(jis) = sjis_punctuation(&decoded, false) {
+                    return Ok(jis);
+                }
             }
             Ok(decoded.into_owned())
         }
@@ -1706,8 +1776,23 @@ fn encode_string_as<'a, T, E>(
         }
         other => {
             if let Some(encoding) = encoding_for_charset(other) {
+                if other == "sjis" {
+                    if let Some(windows) = sjis_punctuation(value, true) {
+                        let (bytes, _, had_errors) = encoding.encode(&windows);
+                        return if had_errors {
+                            Err(invalid())
+                        } else {
+                            Ok(owned(bytes.into_owned()))
+                        };
+                    }
+                }
                 let (encoded, _encoding, had_errors) = encoding.encode(value);
                 if had_errors {
+                    if other == "cp932" {
+                        return encode_cp932_private(encoding, value)
+                            .map(owned)
+                            .ok_or_else(invalid);
+                    }
                     return Err(invalid());
                 }
                 // `encoding_rs::encode` returns `Cow<[u8]>` already —
@@ -3410,6 +3495,57 @@ fn unknown_collation(name: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cp932_user_defined_block_round_trips_without_replacing_neighbors() {
+        let mut codepoint = 0xe000;
+        for lead in 0xf0..=0xf9 {
+            for trail in (0x40..=0x7e).chain(0x80..=0xfc) {
+                let text = char::from_u32(codepoint).unwrap().to_string();
+                let bytes = [lead, trail];
+                assert_eq!(decode_bytes("cp932", &bytes).unwrap(), text);
+                assert_eq!(encode_string("cp932", &text).unwrap(), bytes);
+                codepoint += 1;
+            }
+        }
+        assert_eq!(codepoint, 0xe758);
+        let mixed = "a\u{e000}日\u{e757}b";
+        let bytes = encode_string("cp932", mixed).unwrap();
+        assert_eq!(decode_bytes("cp932", &bytes).unwrap(), mixed);
+        assert!(encode_string("cp932", "\u{e000}😀").is_err());
+        assert!(encode_string("cp932", "😀\u{e757}").is_err());
+        assert!(encode_string("sjis", "\u{e000}").is_err());
+        assert_eq!(
+            encode_string_with_replacement("cp932", "\u{e000}😀").unwrap(),
+            [0xf0, 0x40, b'?']
+        );
+    }
+
+    #[test]
+    fn sjis_and_cp932_keep_distinct_punctuation() {
+        let bytes = [
+            0x81, 0x60, 0x81, 0x61, 0x81, 0x7c, 0x81, 0x91, 0x81, 0x92, 0x81, 0xca,
+        ];
+        for (charset, expected) in [("sjis", "〜‖−¢£¬"), ("cp932", "～∥－￠￡￢")] {
+            assert_eq!(decode_bytes(charset, &bytes).unwrap(), expected);
+            assert_eq!(encode_string(charset, expected).unwrap(), bytes);
+            assert_eq!(
+                encode_string_with_replacement(charset, expected).unwrap(),
+                bytes
+            );
+            validate_text_for_charset(charset, expected).unwrap();
+            assert!(decode_bytes(charset, &[0x81]).is_err());
+            assert!(encode_string(charset, "〜😀").is_err());
+        }
+        // Existing values written with the Windows spelling remain encodable.
+        assert_eq!(encode_string("sjis", "～∥－￠￡￢").unwrap(), bytes);
+        assert_eq!(encode_string("sjis", r"a\b").unwrap(), br"a\b");
+        let mixed = "日本語 A〜B￠";
+        assert_eq!(
+            decode_bytes("sjis", &encode_string("sjis", mixed).unwrap()).unwrap(),
+            "日本語 A〜B¢"
+        );
+    }
 
     #[test]
     fn exposes_mysql80_charset_surface() {

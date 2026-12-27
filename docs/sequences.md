@@ -108,6 +108,8 @@ SHOW GLOBAL STATUS LIKE 'Wb_sequence%';
 SHOW SESSION STATUS LIKE 'Wb_sequence%';
 ```
 
+Each row in `WB_SEQUENCES` uses the definition and counter of a single published sequence generation. A concurrent CREATE may first appear on the next query. A concurrent DROP or rename can remove a row during the scan. The rows do not form a database-wide snapshot. For an offline logical export, stop DDL and sequence allocations in the databases being migrated.
+
 ALLOCATED_VALUE includes unused values allocated to session CACHE ranges; RESUME_VALUE is a safe recovery position and may be ahead of it. A replica cannot know the last value actually returned by the primary, so ALLOCATED_VALUE is NULL there. Direct access to the raw DD tables is prohibited.
 
 Full backups, incremental recovery, WAL archiving, and LSN- and time-based recovery include the state table and dedicated records. Reserved windows may be ahead of the values actually used at the target time, so recovery may leave gaps. Recovery to earlier history or cloning does not guarantee freedom from conflicts with all IDs already consumed by external systems.

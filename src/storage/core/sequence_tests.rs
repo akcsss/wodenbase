@@ -267,6 +267,8 @@ fn sequence_catalog_missing_state_is_corruption_not_restart() {
     );
     txn.commit().unwrap();
     db.sequences.remove(def.id);
+    let err = db.sequence_diagnostic_row(&def).unwrap_err();
+    assert!(err.message().contains("missing state"));
     let err = db.sequence_alloc(&def, 1).unwrap_err();
     assert!(err.message().contains("missing state"));
 }
