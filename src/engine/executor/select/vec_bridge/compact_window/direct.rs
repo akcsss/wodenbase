@@ -324,7 +324,9 @@ mod tests {
                             .collect::<Vec<_>>();
                         let expected = evaluate_window_with_partitions(
                             &expression,
-                            &[ordered.clone()],
+                            &crate::engine::executor::dispatch::WindowPartitions::presorted(
+                                ordered.clone(),
+                            ),
                             &columns,
                             &rows,
                         )

@@ -1568,6 +1568,7 @@ fn nested_loop_lateral_join(
     let mut compiled_right_metas = None;
     for left in &left_rows {
         crate::engine::cancel::check_cancelled()?;
+        let started = generate_series::start_invocation();
         let right_source = if let Some((columns, program)) = &scalar_projection {
             let values = program.project_row_values(left)?;
             MaterializedSource {
@@ -1633,7 +1634,7 @@ fn nested_loop_lateral_join(
         } else {
             source_to_plan_rows(&right_source)?
         };
-        generate_series::record_invocation(right_rows.len() as u64);
+        let mut matches = 0;
         let mut left_matched = false;
         for (offset, right_row) in right_rows.iter().enumerate() {
             if offset % 1024 == 0 {
@@ -1652,6 +1653,7 @@ fn nested_loop_lateral_join(
                 None => true,
             };
             if pass {
+                matches += 1;
                 left_matched = true;
                 match join_type {
                     JoinType::Semi => {
@@ -1663,6 +1665,7 @@ fn nested_loop_lateral_join(
                 }
             }
         }
+        generate_series::record_binding(started, right_rows.len() as u64, matches);
         if matches!(join_type, JoinType::Anti) && !left_matched {
             push_join_row(output_charge, &mut out, left.clone())?;
         }
@@ -3553,14 +3556,11 @@ fn prepare_select_for_read(
     // single projected column instead of raising 1052.
     planner::resolve_order_by_output_refs(db, stmt)?;
     planner::resolve_having_aliases(stmt);
-    if stmt.group_by.is_empty() && stmt.grouping_sets.is_empty() {
-        if planner::select_has_aggregate(db, stmt) {
-            // An implicit group has one row. Its input columns need not
-            // survive aggregation merely to sort that row.
-            stmt.order_by.clear();
-        } else {
-            validate_nonaggregate_order(db, stmt)?;
-        }
+    let implicit_group = stmt.group_by.is_empty()
+        && stmt.grouping_sets.is_empty()
+        && planner::select_has_aggregate(db, stmt);
+    if !implicit_group && stmt.group_by.is_empty() && stmt.grouping_sets.is_empty() {
+        validate_nonaggregate_order(db, stmt)?;
     }
     planner::bind_rollup_select_for_execution(db, stmt)?;
     // Enforce grouping legality before generic column validation. MySQL gives
@@ -3577,17 +3577,19 @@ fn prepare_select_for_read(
             crate::parser::expr_to_sql(expr)
         )));
     }
-    let check_columns = !select_references_system_table(stmt)
-        && stmt.json_table.is_none()
-        && (stmt.table.is_some() || stmt.derived.is_some());
-    planner::validate_select_for_execution(db, stmt, check_columns)?;
-    if stmt.table.is_none()
+    let no_source = stmt.table.is_none()
         && stmt.from.is_empty()
         && stmt.derived.is_none()
         && stmt.values.is_none()
         && stmt.json_table.is_none()
-        && stmt.joins.is_empty()
-    {
+        && stmt.joins.is_empty();
+    let check_columns = !select_references_system_table(stmt)
+        && stmt.json_table.is_none()
+        && (stmt.table.is_some()
+            || stmt.derived.is_some()
+            || (no_source && implicit_group && !stmt.order_by.is_empty()));
+    planner::validate_select_for_execution(db, stmt, check_columns)?;
+    if no_source {
         // A constant predicate may disappear during normalization. Bind its names first.
         if let Some(column) = stmt.selection.as_ref().and_then(first_column_ref) {
             return Err(error(
@@ -3619,6 +3621,11 @@ fn prepare_select_for_read(
     // before constant folding can replace value-equivalent subtrees with
     // untyped BoundValue nodes.
     validate_select_static_collations(stmt)?;
+    // The one-row input needs no sort, but its original sort expressions
+    // still participate in name, grouping and collation validation.
+    if implicit_group {
+        stmt.order_by.clear();
+    }
     // WHERE aggregate legality is query-block scoped, so it cannot be decided
     // in the syntax converter. Perform it here after binding and deterministic
     // argument/type validation: this preserves MySQL's error precedence while
@@ -3805,16 +3812,16 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
     let sources = stmt
         .from
         .iter()
-        .map(|table| (table, stmt.derived.as_ref()))
+        .map(|table| (table, stmt.derived.as_ref(), false))
         .chain(
             stmt.joins
                 .iter()
-                .map(|join| (&join.table, join.derived.as_ref())),
+                .map(|join| (&join.table, join.derived.as_ref(), join.lateral)),
         );
     // A constant-only projection such as COUNT(1) has no source types
     // to resolve. Still run the literal validators below, without costing
     // every derived input just to build an unused column descriptor.
-    for (source, derived) in sources.filter(|_| needs_columns.get()) {
+    for (source, derived, lateral) in sources.filter(|_| needs_columns.get()) {
         // A CTE shadows a catalog table with the same name.
         let cte = derived
             .is_none()
@@ -3829,7 +3836,20 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
             }
         }
         let mut columns = if let Some(derived) = derived {
-            describe_subquery_columns(db, derived)?
+            if lateral {
+                // Describing a joined body validates its column references.
+                // Bind against the preceding schemas, just as PREPARE does.
+                // This is metadata only, even when the left input is empty.
+                let mut metadata = Vec::new();
+                for (preceding, schema) in &scopes {
+                    let table =
+                        planner::PlanTable::new(schema.id, schema.clone(), preceding.alias.clone());
+                    plan::push_table_fields(&mut metadata, &table, None);
+                }
+                describe_subquery_columns(db, &bind_lateral_metadata(db, derived, metadata))?
+            } else {
+                describe_subquery_columns(db, derived)?
+            }
         } else if let Some(cte) = cte {
             cte.columns.clone()
         } else if let Ok(table) = db.table(&source.name) {
@@ -5978,17 +5998,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                         let plan = planner::plan_select(db, &preceding)?;
                         let mut metadata = Vec::new();
                         plan::collect_plan_fields(&plan.physical, &mut metadata);
-                        let row = PlanRow {
-                            fields: metadata
-                                .into_iter()
-                                .map(|meta| PlanField {
-                                    meta: plan::intern_col_meta(meta),
-                                    value: Value::Null,
-                                })
-                                .collect(),
-                            ..Default::default()
-                        };
-                        let bound = self::eval::bind_correlated_subquery_tree(db, &subquery, &row);
+                        let bound = bind_lateral_metadata(db, &subquery, metadata);
                         describe_subquery_columns(db, &bound)
                     } else {
                         describe_subquery_columns(db, &subquery)
@@ -6208,6 +6218,20 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
     empty_result_columns(stmt, &planned.physical)
 }
 
+fn bind_lateral_metadata(db: &Database, query: &SubQuery, metadata: Vec<ColMeta>) -> SubQuery {
+    let preceding = PlanRow {
+        fields: metadata
+            .into_iter()
+            .map(|meta| PlanField {
+                meta: plan::intern_col_meta(meta),
+                value: Value::Null,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    eval::bind_correlated_subquery_tree(db, query, &preceding)
+}
+
 fn describe_nested_join_columns(db: &Database, stmt: &Select) -> Result<Vec<Column>, QueryError> {
     use crate::parser::JoinType;
     fn describe_source(
@@ -6248,17 +6272,7 @@ fn describe_nested_join_columns(db: &Database, stmt: &Select) -> Result<Vec<Colu
         let bound;
         let mut derived = join.derived.as_ref();
         if let Some(subquery) = derived.filter(|_| join.lateral) {
-            let preceding = PlanRow {
-                fields: fields
-                    .iter()
-                    .map(|meta| PlanField {
-                        meta: plan::intern_col_meta(meta.clone()),
-                        value: Value::Null,
-                    })
-                    .collect(),
-                ..Default::default()
-            };
-            bound = eval::bind_correlated_subquery_tree(db, subquery, &preceding);
+            bound = bind_lateral_metadata(db, subquery, fields.clone());
             derived = Some(&bound);
         }
         let right = describe_source(db, &join.table, derived)?;

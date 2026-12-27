@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Sharing the sort also shares the evaluated keys. Keep volatile specifications independent.
+pub(in crate::engine::executor::select) fn window_groups(
+    windows: &[crate::planner::PhysicalWindowSpec],
+) -> Result<Vec<Vec<usize>>, QueryError> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, window) in windows.iter().enumerate() {
+        crate::engine::cancel::check_cancelled()?;
+        if window
+            .partition_by
+            .iter()
+            .chain(window.order_by.iter().map(|o| &o.expr))
+            .all(crate::planner::expr_is_deterministic)
+        {
+            if let Some(group) = groups.iter_mut().find(|group| {
+                let leader = &windows[group[0]];
+                leader.partition_by == window.partition_by && leader.order_by == window.order_by
+            }) {
+                group.push(i);
+                continue;
+            }
+        }
+        groups.push(vec![i]);
+    }
+    Ok(groups)
+}
+
 /// Execute a `WindowAgg` plan node. Materialises the input rows, then
 /// computes each window function in-place and appends the result as a
 /// virtual column on every PlanRow.
@@ -214,6 +240,15 @@ pub(super) fn window_rank_prefilter<'a>(
     let Some((k, kind)) = window.top_k.zip(RankKind::from_name(&window.name)) else {
         return input;
     };
+    // Computed keys must only be evaluated by the final pass.
+    if !window
+        .partition_by
+        .iter()
+        .chain(window.order_by.iter().map(|o| &o.expr))
+        .all(|e| matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+    {
+        return input;
+    }
     struct Candidates<'a> {
         input: Box<dyn PlanStream + 'a>,
         windows: &'a [crate::planner::PhysicalWindowSpec],
@@ -371,18 +406,7 @@ pub(in crate::engine::executor::select) fn execute_window_agg(
         .collect();
     // Group windows by (partition_by, order_by) for sort sharing. Windows
     // in the same group reuse a single partition+sort pass.
-    let mut group_keys: Vec<String> = Vec::new();
-    let mut group_members: Vec<Vec<usize>> = Vec::new();
-    for (i, w) in windows.iter().enumerate() {
-        crate::engine::cancel::check_cancelled()?;
-        let key = format!("{:?}|{:?}", w.partition_by, w.order_by);
-        if let Some(pos) = group_keys.iter().position(|k| k == &key) {
-            group_members[pos].push(i);
-        } else {
-            group_keys.push(key);
-            group_members.push(vec![i]);
-        }
-    }
+    let group_members = window_groups(windows)?;
     let group_inputs: Vec<WindowGroupInput> = group_members
         .iter()
         .map(|member_indices| window_group_input(&columns, windows, member_indices))
@@ -441,16 +465,19 @@ pub(in crate::engine::executor::select) fn execute_window_agg(
                 crate::engine::cancel::check_cancelled()?;
                 window_values[wi] = vec![Value::Null; rows.len()];
             }
-            window_group_values_spilled(
+            let peak = window_group_values_spilled(
                 db,
-                &rows,
+                plan,
+                WindowRows::Resident(rows.iter()),
                 &group_input.columns,
                 &group_input.positions,
                 leader,
                 member_indices,
                 windows,
                 &mut window_values,
+                None,
             )?;
+            peak_partition_rows = peak_partition_rows.max(peak);
         }
     } else {
         for (member_indices, group_input) in group_members.iter().zip(&group_inputs) {
@@ -577,7 +604,6 @@ pub(in crate::engine::executor::select) fn execute_window_agg(
             } else {
                 "range_state"
             },
-            0,
             peak_partition_rows,
         );
         return Ok(out);
@@ -600,10 +626,26 @@ pub(in crate::engine::executor::select) fn execute_window_agg(
         } else {
             "range_state"
         },
-        0,
         peak_partition_rows,
     );
     Ok(out)
+}
+
+fn plan_partition_key(
+    row: &PlanRow,
+    partition_by: &[Expr],
+    collations: &[Option<u16>],
+) -> Result<Vec<crate::engine::expr::ValueKey>, QueryError> {
+    partition_by
+        .iter()
+        .zip(collations)
+        .map(|(expr, collation)| {
+            let value = eval_plan_expr(expr, row)?;
+            Ok(crate::engine::expr::ValueKey::from_with_collation(
+                &value, *collation,
+            ))
+        })
+        .collect()
 }
 
 /// LIMIT-aware window evaluation. The child keeps its original row order, so
@@ -663,22 +705,12 @@ pub(super) fn execute_window_agg_limited(
         })
         .collect();
 
-    let mut group_keys: Vec<String> = Vec::new();
-    let mut group_members: Vec<Vec<usize>> = Vec::new();
-    for (index, window) in windows.iter().enumerate() {
-        crate::engine::cancel::check_cancelled()?;
-        let key = format!("{:?}|{:?}", window.partition_by, window.order_by);
-        if let Some(position) = group_keys.iter().position(|candidate| candidate == &key) {
-            group_members[position].push(index);
-        } else {
-            group_keys.push(key);
-            group_members.push(vec![index]);
-        }
-    }
+    let group_members = window_groups(windows)?;
 
     struct LimitedWindowGroup {
         member_indices: Vec<usize>,
         input: WindowGroupInput,
+        collations: Vec<Option<u16>>,
         wanted: hashbrown::HashSet<Vec<ValueKey>, ahash::RandomState>,
         rows: Vec<Vec<Value>>,
         original_indices: Vec<usize>,
@@ -691,20 +723,19 @@ pub(super) fn execute_window_agg_limited(
         let leader = &windows[member_indices[0]];
         let mut wanted: hashbrown::HashSet<Vec<ValueKey>, ahash::RandomState> =
             hashbrown::HashSet::with_hasher(ahash::RandomState::new());
+        let collations = crate::engine::executor::dispatch::window_partition_collations(
+            &group_input.columns,
+            &leader.partition_by,
+        );
         for &index in &target_indices {
             crate::engine::cancel::check_cancelled()?;
-            let key = leader
-                .partition_by
-                .iter()
-                .map(|expr| {
-                    eval_plan_expr(expr, &prefix[index]).map(|value| ValueKey::from(&value))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let key = plan_partition_key(&prefix[index], &leader.partition_by, &collations)?;
             wanted.insert(key);
         }
         groups.push(LimitedWindowGroup {
             member_indices,
             input: group_input,
+            collations,
             wanted,
             rows: Vec::new(),
             original_indices: Vec::new(),
@@ -718,11 +749,7 @@ pub(super) fn execute_window_agg_limited(
         for group in &mut groups {
             crate::engine::cancel::check_cancelled()?;
             let leader = &windows[group.member_indices[0]];
-            let key = leader
-                .partition_by
-                .iter()
-                .map(|expr| eval_plan_expr(expr, row).map(|value| ValueKey::from(&value)))
-                .collect::<Result<Vec<_>, _>>()?;
+            let key = plan_partition_key(row, &leader.partition_by, &group.collations)?;
             if !group.wanted.contains(&key) {
                 continue;
             }
@@ -833,18 +860,18 @@ pub(super) fn execute_window_agg_limited(
     Ok(output)
 }
 
-pub(super) fn window_spill_disabled() -> bool {
+pub(in crate::engine::executor::select) fn window_spill_disabled() -> bool {
     crate::util::env::var("WB_WINDOW_SPILL_DISABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
         .unwrap_or(false)
 }
 
-pub(super) struct WindowGroupInput {
-    pub(super) columns: Vec<Column>,
-    pub(super) positions: Vec<usize>,
+pub(in crate::engine::executor::select) struct WindowGroupInput {
+    pub(in crate::engine::executor::select) columns: Vec<Column>,
+    pub(in crate::engine::executor::select) positions: Vec<usize>,
 }
 
-pub(super) fn window_group_input(
+pub(in crate::engine::executor::select) fn window_group_input(
     columns: &[Column],
     windows: &[crate::planner::PhysicalWindowSpec],
     member_indices: &[usize],
@@ -896,157 +923,81 @@ pub(super) fn estimate_window_group_rows_bytes(rows: &[PlanRow], positions: &[us
         .sum()
 }
 
-/// Spilling window evaluation for one `(partition_by, order_by)` group.
-/// Builds a lightweight copy of the input holding only the columns the
-/// group's windows reference (`window_referenced_columns`) plus a row-index
-/// column, sort-clusters it by partition key to disk
-/// (`sort_plan_rows_stream`, which spills internally), then processes one
-/// partition at a time. Each buffered partition is fed to the *same*
-/// `compute_window_partitions` + `evaluate_window_with_partitions` the
-/// in-memory path uses — so frame / rank / tie / NULL-order semantics are
-/// byte-identical — and results scatter back into `window_values` by
-/// original row index. Only one partition's values are resident at a time,
-/// so a window whose working set dwarfs the budget completes by spilling
-/// instead of raising 1037 (TPC-DS Q51/Q67).
+pub(in crate::engine::executor::select) enum WindowRows<'a> {
+    Resident(std::slice::Iter<'a, PlanRow>),
+    Spilled(Box<crate::engine::executor::row_spool::RowSpoolReader>),
+}
+
+impl WindowRows<'_> {
+    pub(in crate::engine::executor::select) fn next_projected<T>(
+        &mut self,
+        positions: &[usize],
+        extra_slots: usize,
+        mut project: impl FnMut(usize, Value) -> T,
+    ) -> Result<Option<Vec<T>>, QueryError> {
+        crate::engine::cancel::check_cancelled()?;
+        let capacity = positions.len() + extra_slots;
+        let mut fields;
+        match self {
+            Self::Resident(rows) => {
+                let Some(row) = rows.next() else {
+                    return Ok(None);
+                };
+                fields = Vec::with_capacity(capacity);
+                fields.extend(
+                    positions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &p)| project(i, row.fields[p].value.clone())),
+                );
+            }
+            Self::Spilled(reader) => {
+                let Some(mut row) = reader.next()? else {
+                    return Ok(None);
+                };
+                fields = Vec::with_capacity(capacity);
+                fields.extend(
+                    positions.iter().enumerate().map(|(i, &p)| {
+                        project(i, std::mem::replace(&mut row.values[p], Value::Null))
+                    }),
+                );
+            }
+        }
+        Ok(Some(fields))
+    }
+}
+
+/// Project one window group's inputs and scatter its results by original
+/// ordinal. Cluster direct partition keys with an external sort. Computed
+/// partition keys stay with the canonical evaluator to avoid replay.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn window_group_values_spilled(
+pub(in crate::engine::executor::select) fn window_group_values_spilled(
     db: &Arc<Database>,
-    rows: &[PlanRow],
+    plan: &PhysicalPlan,
+    mut rows: WindowRows<'_>,
     columns: &[Column],
     positions: &[usize],
     leader: &crate::planner::PhysicalWindowSpec,
     member_indices: &[usize],
     windows: &[crate::planner::PhysicalWindowSpec],
     window_values: &mut [Vec<Value>],
-) -> Result<(), QueryError> {
-    use crate::engine::expr::ValueKey;
-
-    // Lite schema = referenced columns (kept under their real names so the
-    // window expressions resolve identically) + a trailing row-index column.
-    let idx_name = "__wb_win_row_idx";
-    let mut lite_columns: Vec<Column> = columns.to_vec();
-    lite_columns.push(Column {
-        source: Default::default(),
-        name: idx_name.to_string(),
-        column_type: crate::types::ColumnType::LongLong,
-    });
-    let idx_pos = lite_columns.len() - 1;
-
-    struct WindowLiteInput<'a> {
-        rows: std::slice::Iter<'a, PlanRow>,
-        positions: &'a [usize],
-        columns: &'a [Column],
-        ordinal: usize,
-    }
-    impl PlanStream for WindowLiteInput<'_> {
-        fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
-            crate::engine::cancel::check_cancelled()?;
-            let Some(row) = self.rows.next() else {
-                return Ok(None);
-            };
-            let mut fields = self
-                .positions
-                .iter()
-                .zip(self.columns)
-                .map(|(&p, column)| PlanField {
-                    meta: intern_col_meta(ColMeta {
-                        column: column.name.clone(),
-                        column_type: column.column_type,
-                        source: column.source.clone(),
-                        ..Default::default()
-                    }),
-                    value: row.fields[p].value.clone(),
-                })
-                .collect::<Vec<_>>();
-            fields.push(PlanField {
-                meta: intern_col_meta(ColMeta {
-                    column: "__wb_win_row_idx".into(),
-                    column_type: crate::types::ColumnType::LongLong,
-                    ..Default::default()
-                }),
-                value: Value::Int(self.ordinal as i64),
-            });
-            self.ordinal += 1;
-            Ok(Some(PlanRow::from_fields(fields)))
-        }
-    }
-    let input = WindowLiteInput {
-        rows: rows.iter(),
-        positions,
-        columns,
-        ordinal: 0,
+    mut output_charge: Option<&mut crate::engine::executor::mem_budget::ScopedCharge>,
+) -> Result<u64, QueryError> {
+    use crate::engine::executor::dispatch::{
+        compute_window_partitions, evaluate_window_with_partitions, window_partition_collations,
     };
-
-    // Cluster rows of the same partition together (the order key is appended
-    // only so the stream is deterministic; the per-partition re-sort below is
-    // what the frame logic relies on). The stream spills internally.
-    let mut order_by: Vec<OrderBy> = leader
-        .partition_by
-        .iter()
-        .map(|e| OrderBy {
-            names_bound: false,
-            expr: e.clone(),
-            asc: true,
-            nulls_first: None,
-        })
-        .collect();
-    order_by.extend(leader.order_by.iter().cloned());
-    let mut stream = crate::engine::executor::select::external_sort::sort_plan_input_stream(
-        db.data_dir(),
-        Box::new(input),
-        &order_by,
-        None,
-    )?;
-
     use crate::engine::executor::{mem_budget::ScopedCharge, memory_footprint::AllocatedBytes};
-    let mut memory = ScopedCharge::tracked();
-    let mut buf: Vec<PlanRow> = Vec::new();
-    let mut buf_key: Option<Vec<ValueKey>> = None;
-
-    fn flush_partition(
-        buf: &mut Vec<PlanRow>,
-        memory: &mut ScopedCharge,
-        idx_pos: usize,
-        lite_columns: &[Column],
-        leader: &crate::planner::PhysicalWindowSpec,
-        member_indices: &[usize],
-        windows: &[crate::planner::PhysicalWindowSpec],
-        window_values: &mut [Vec<Value>],
-    ) -> Result<(), QueryError> {
-        use crate::engine::executor::dispatch::{
-            compute_window_partitions, evaluate_window_with_partitions,
-        };
-        if buf.is_empty() {
-            return Ok(());
+    use crate::engine::expr::ValueKey;
+    let row_count = window_values[member_indices[0]].len();
+    let mut evaluate = |part_values: &[Vec<Value>],
+                        orig_idx: Option<&[usize]>|
+     -> Result<u64, QueryError> {
+        if part_values.is_empty() {
+            return Ok(0);
         }
-        memory.add_force(
-            buf.len()
-                .saturating_mul(std::mem::size_of::<(Vec<Value>, usize)>()),
-        )?;
-        let mut part_values = Vec::with_capacity(buf.len());
-        let mut orig_idx = Vec::with_capacity(buf.len());
-        for (index, row) in std::mem::take(buf).into_iter().enumerate() {
-            if index % 256 == 0 {
-                crate::engine::cancel::check_cancelled()?;
-            }
-            orig_idx.push(match &row.fields[idx_pos].value {
-                Value::Int(v) => *v as usize,
-                _ => 0,
-            });
-            part_values.push(
-                row.fields
-                    .into_iter()
-                    .map(|field| field.value)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        // Reuse the in-memory partition + eval on this buffered partition so
-        // frame semantics match exactly. `compute_window_partitions` re-derives
-        // the order-sorted partition(s) from `part_values`, so even if the
-        // stream clustered a coarser/finer grouping it is corrected here.
         let partitions = compute_window_partitions(
-            lite_columns,
-            &part_values,
+            columns,
+            part_values,
             &leader.partition_by,
             &leader.order_by,
             None,
@@ -1066,60 +1017,158 @@ pub(super) fn window_group_values_spilled(
                     direct_reference: false,
                 }),
             };
-            let vals =
-                evaluate_window_with_partitions(&synth, &partitions, lite_columns, &part_values)?;
+            let vals = evaluate_window_with_partitions(&synth, &partitions, columns, part_values)?;
             for (pos, val) in vals.into_iter().enumerate() {
                 crate::engine::cancel::check_cancelled()?;
-                charge_transient_materialization(val.allocated_bytes())?;
-                window_values[wi][orig_idx[pos]] = val;
+                let bytes = val.allocated_bytes();
+                if bytes != 0 {
+                    if let Some(charge) = output_charge.as_deref_mut() {
+                        charge.add_force(bytes)?;
+                    } else {
+                        charge_transient_materialization(bytes)?;
+                    }
+                }
+                window_values[wi][orig_idx.map_or(pos, |indices| indices[pos])] = val;
             }
         }
-        Ok(())
+        Ok(partitions.iter().map(Vec::len).max().unwrap_or_default() as u64)
+    };
+
+    // Computed partition expressions can be volatile. Keep projected values
+    // in input order and evaluate each key once. No sort rows or ordinals
+    // are needed for this pass.
+    let cluster = &leader.partition_by;
+    let mut memory = ScopedCharge::tracked();
+    let mut buf = Vec::new();
+    if cluster.is_empty()
+        || !cluster
+            .iter()
+            .all(|e| matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+    {
+        while let Some(values) = rows.next_projected(positions, 0, |_, value| value)? {
+            let bytes = values.allocated_bytes();
+            memory.push_owned(&mut buf, values, bytes)?;
+        }
+        return evaluate(&buf, None);
     }
 
-    while let Some(lite_row) = stream.next()? {
-        crate::engine::cancel::check_cancelled()?;
-        let pkey: Vec<ValueKey> = leader
-            .partition_by
+    // Lite schema = referenced columns (kept under their real names so the
+    // window expressions resolve identically) + a trailing row-index column.
+    let mut idx_name = "__wb_win_row_idx".to_string();
+    while columns
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(&idx_name))
+    {
+        idx_name.push('_');
+    }
+    let mut lite_columns: Vec<Column> = columns.to_vec();
+    lite_columns.push(Column {
+        source: Default::default(),
+        name: idx_name.clone(),
+        column_type: crate::types::ColumnType::LongLong,
+    });
+
+    struct WindowLiteInput<'a> {
+        rows: WindowRows<'a>,
+        positions: &'a [usize],
+        metas: Vec<ColMetaRef>,
+        ordinal: usize,
+    }
+    impl PlanStream for WindowLiteInput<'_> {
+        fn next(&mut self) -> Result<Option<PlanRow>, QueryError> {
+            let Some(mut fields) =
+                self.rows
+                    .next_projected(self.positions, 1, |i, value| PlanField {
+                        meta: self.metas[i].clone(),
+                        value,
+                    })?
+            else {
+                return Ok(None);
+            };
+            fields.push(PlanField {
+                meta: self.metas[self.positions.len()].clone(),
+                value: Value::Int(self.ordinal as i64),
+            });
+            self.ordinal += 1;
+            Ok(Some(PlanRow::from_fields(fields)))
+        }
+    }
+    let input = WindowLiteInput {
+        rows,
+        positions,
+        metas: lite_columns
             .iter()
-            .map(|e| eval_plan_expr(e, &lite_row).map(|v| ValueKey::from(&v)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let same = matches!(&buf_key, Some(prev) if *prev == pkey);
-        if !same {
-            flush_partition(
-                &mut buf,
-                &mut memory,
-                idx_pos,
-                &lite_columns,
-                leader,
-                member_indices,
-                windows,
-                window_values,
-            )?;
-            memory.release_bytes(memory.charged());
+            .map(|column| {
+                intern_col_meta(ColMeta {
+                    column: column.name.clone(),
+                    column_type: column.column_type,
+                    source: column.source.clone(),
+                    ..Default::default()
+                })
+            })
+            .collect(),
+        ordinal: 0,
+    };
+
+    // Preserve input order within each partition for stable ties.
+    let mut order_by: Vec<OrderBy> = cluster
+        .iter()
+        .map(|e| OrderBy {
+            names_bound: false,
+            expr: e.clone(),
+            asc: true,
+            nulls_first: None,
+        })
+        .collect();
+    order_by.push(OrderBy {
+        names_bound: false,
+        expr: Expr::Identifier(idx_name),
+        asc: true,
+        nulls_first: None,
+    });
+    let mut stream = crate::engine::executor::select::external_sort::sort_plan_input_stream(
+        db.data_dir(),
+        Box::new(input),
+        &order_by,
+        Some(plan),
+    )?;
+    let mut buf_key: Option<Vec<ValueKey>> = None;
+    let mut indices = Vec::new();
+    let collations = window_partition_collations(columns, cluster);
+    let mut peak = 0;
+    while let Some(mut lite_row) = stream.next()? {
+        crate::engine::cancel::check_cancelled()?;
+        let pkey = plan_partition_key(&lite_row, cluster, &collations)?;
+        if buf_key.as_ref() != Some(&pkey) {
+            peak = peak.max(evaluate(&buf, Some(&indices))?);
+            buf.clear();
+            indices.clear();
+            // Reuse the two slot arrays, releasing the previous key and payloads.
+            let retained = buf.capacity() * std::mem::size_of::<Vec<Value>>()
+                + indices.capacity() * std::mem::size_of::<usize>();
+            memory.release_bytes(memory.charged().saturating_sub(retained));
             memory.add_force(pkey.allocated_bytes())?;
             buf_key = Some(pkey);
         }
-        let bytes = lite_row.fields.iter().fold(
-            lite_row
-                .fields
-                .capacity()
-                .saturating_mul(std::mem::size_of::<PlanField>() + std::mem::size_of::<Value>()),
-            |sum, f| sum.saturating_add(f.value.allocated_bytes()),
-        );
-        memory.push_owned(&mut buf, lite_row, bytes)?;
+        let index = match lite_row.fields.pop().map(|field| field.value) {
+            Some(Value::Int(index)) if (0..row_count as i64).contains(&index) => index as usize,
+            _ => {
+                return Err(error(
+                    crate::error::catalog::ER_UNKNOWN_ERROR,
+                    "invalid window row ordinal",
+                ))
+            }
+        };
+        memory.push_owned(&mut indices, index, 0)?;
+        let values: Vec<_> = lite_row
+            .fields
+            .into_iter()
+            .map(|field| field.value)
+            .collect();
+        let bytes = values.allocated_bytes();
+        memory.push_owned(&mut buf, values, bytes)?;
     }
-    flush_partition(
-        &mut buf,
-        &mut memory,
-        idx_pos,
-        &lite_columns,
-        leader,
-        member_indices,
-        windows,
-        window_values,
-    )?;
-    Ok(())
+    Ok(peak.max(evaluate(&buf, Some(&indices))?))
 }
 
 // ============================================================

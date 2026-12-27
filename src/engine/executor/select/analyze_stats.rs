@@ -1716,6 +1716,9 @@ pub(crate) fn add_spill_bytes(plan: &PhysicalPlan, bytes: u64) {
             if let Ok(mut map) = collector.stats.lock() {
                 let entry = map.entry(key).or_default();
                 entry.spill_bytes = entry.spill_bytes.saturating_add(bytes);
+                if matches!(plan, PhysicalPlan::WindowAgg { .. }) {
+                    entry.window_spill_bytes = entry.spill_bytes;
+                }
                 entry.spill_reason.get_or_insert("memory_limit");
             }
         }
@@ -2087,7 +2090,6 @@ pub(super) fn add_join_strategy(plan: &PhysicalPlan, strategy: &'static str) {
 pub(super) fn add_window_runtime(
     plan: &PhysicalPlan,
     mode: &'static str,
-    spill_bytes: u64,
     peak_partition_rows: u64,
 ) {
     let Some(key) = plan_key(plan) else {
@@ -2098,7 +2100,6 @@ pub(super) fn add_window_runtime(
             if let Ok(mut map) = collector.stats.lock() {
                 let entry = map.entry(key).or_default();
                 entry.window_mode = Some(mode);
-                entry.window_spill_bytes = entry.window_spill_bytes.saturating_add(spill_bytes);
                 entry.window_peak_partition_rows =
                     entry.window_peak_partition_rows.max(peak_partition_rows);
             }

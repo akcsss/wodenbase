@@ -1,5 +1,5 @@
 //! Cross-path regression tests for name binding, equality domains and outer preservation.
-use super::support::{execute_materialized, result_rows};
+use super::support::result_rows;
 use super::*;
 
 struct Fixture {
@@ -21,7 +21,8 @@ impl Fixture {
         f
     }
     fn execute(&mut self, sql: &str) -> Result<QueryResponse, QueryError> {
-        execute_materialized(&self.engine, &mut self.session, sql)
+        // Merge deferred cursor diagnostics just as the protocol writer does.
+        self.engine.execute_with_session(&mut self.session, sql)
     }
     fn rows(&mut self, sql: &str) -> Vec<Vec<Value>> {
         result_rows(self.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
@@ -306,3 +307,5 @@ fn repeated_ranges_recheck_residuals_before_null_extension() {
     assert!(f.tree(&fast).to_lowercase().contains("index nested loop"));
     assert_eq!(f.rows(&fast), f.rows(&q("NL_JOIN(o,i)")));
 }
+
+mod plan_operators;

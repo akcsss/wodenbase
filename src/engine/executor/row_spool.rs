@@ -221,11 +221,9 @@ pub(crate) struct RowSpool {
 }
 
 impl RowSpool {
-    #[cfg(test)]
     pub(crate) fn len(&self) -> u64 {
         self.rows
     }
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.data_bytes.saturating_add(self.index_bytes)
     }

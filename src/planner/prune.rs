@@ -23,9 +23,10 @@ pub(crate) fn prune_redundant_constant_group_keys(select: &mut Select) {
     {
         return;
     }
+    // Constancy alone does not exclude a conversion warning or overflow.
     select
         .group_by
-        .retain(|expr| !crate::engine::expr::expr_is_constant(expr));
+        .retain(|expr| !matches!(expr, Expr::Literal(_) | Expr::BoundValue(_)));
 }
 
 /// Remove warning-free integer expressions that are functionally determined
@@ -46,6 +47,9 @@ pub(crate) fn prune_redundant_functional_group_keys(db: &Database, select: &mut 
         || !select.joins.is_empty()
         || select.derived.is_some()
         || select.from.len() != 1
+        || select.from[0].has_table_function()
+        || select.from[0].system_time.is_some()
+        || crate::engine::executor::cte::has_cte(&select.from[0].name)
     {
         return;
     }
@@ -53,47 +57,67 @@ pub(crate) fn prune_redundant_functional_group_keys(db: &Database, select: &mut 
         return;
     };
 
+    let qualifier = select.from[0].alias.as_deref().unwrap_or(&table.name);
+    // Match the complete reference. Never discard an unresolved qualifier
+    // before the normal column validator gets a chance to reject it.
+    let slot = |expr: &Expr| match expr {
+        Expr::Identifier(name) => table.column_index(name).ok(),
+        Expr::CompoundIdentifier(parts)
+            if parts.len() == 2 && parts[0].eq_ignore_ascii_case(qualifier) =>
+        {
+            table.column_index(&parts[1]).ok()
+        }
+        _ => None,
+    };
     let bases = select
         .group_by
         .iter()
-        .filter_map(|expr| {
-            let name = expr_column_name(expr)?;
-            let index = table.column_index(name).ok()?;
+        .filter_map(&slot)
+        .filter(|&index| {
             let column = &table.columns[index];
-            if column.unsigned
-                || !matches!(
+            !column.unsigned
+                && matches!(
                     column.data_type.column_type(),
                     crate::types::ColumnType::Tiny
                         | crate::types::ColumnType::Short
                         | crate::types::ColumnType::MediumInt
                         | crate::types::ColumnType::Long
                 )
-            {
-                return None;
-            }
-            Some(name.to_ascii_lowercase())
         })
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
     if bases.is_empty() {
         return;
     }
 
-    select.group_by.retain(|expr| {
-        // Bare columns are the determinant keys and must remain.
-        if expr_column_name(expr).is_some() {
-            return true;
+    // Prove every intermediate result fits, even if a later operation
+    // cancels its offset. Unsigned literals have different overflow rules.
+    fn offset(expr: &Expr, base: &impl Fn(&Expr) -> bool) -> Option<i128> {
+        if base(expr) {
+            return Some(0);
         }
-        !bases.iter().any(|base| {
-            integer_affine_group_offset(expr, base).is_some_and(|offset| {
-                i128::from(i32::MIN)
-                    .checked_add(offset)
-                    .is_some_and(|min| min >= i128::from(i64::MIN))
-                    && i128::from(i32::MAX)
-                        .checked_add(offset)
-                        .is_some_and(|max| max <= i128::from(i64::MAX))
-            })
-        })
-    });
+        let Expr::Binary { left, op, right } = expr else {
+            return None;
+        };
+        let literal = |e: &Expr| match e {
+            Expr::Literal(crate::parser::Literal::Int(n)) => Some(i128::from(*n)),
+            _ => None,
+        };
+        let value = match op {
+            BinaryOp::Add => match literal(right) {
+                Some(n) => offset(left, base)? + n,
+                None => literal(left)? + offset(right, base)?,
+            },
+            BinaryOp::Sub => offset(left, base)? - literal(right)?,
+            _ => return None,
+        };
+        (value + i128::from(i32::MIN) >= i128::from(i64::MIN)
+            && value + i128::from(i32::MAX) <= i128::from(i64::MAX))
+        .then_some(value)
+    }
+    let base = |expr: &Expr| slot(expr).is_some_and(|index| bases.contains(&index));
+    select
+        .group_by
+        .retain(|expr| !matches!(expr, Expr::Binary { .. }) || offset(expr, &base).is_none());
 }
 
 /// Post-parallel pass that sets `output_columns_in_projection` on each

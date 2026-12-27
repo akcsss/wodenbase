@@ -92,6 +92,34 @@ fn validate_expr_columns_checked(
             }
         }
         Expr::CompoundIdentifier(parts) => {
+            // The runtime resolves a visible table name. Check an explicit
+            // database against that same binding before dropping the prefix.
+            if let [database, table, column] = parts.as_slice() {
+                let mut current = Some(scope);
+                while let Some(block) = current {
+                    let mut matches = block
+                        .matching_tables(table)
+                        .filter(|t| (!output_only || t.visible) && t.has_column(column));
+                    if let Some(source) = matches.next() {
+                        if matches.next().is_some() {
+                            return Err(crate::error::messages::ambiguous_field(column, clause));
+                        }
+                        if source
+                            .base_schema
+                            .as_ref()
+                            .is_some_and(|schema| !schema.database.eq_ignore_ascii_case(database))
+                        {
+                            return Err(crate::error::messages::bad_field(
+                                &parts.join("."),
+                                clause,
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    current = block.outer;
+                }
+                return Err(crate::error::messages::bad_field(&parts.join("."), clause));
+            }
             let column = parts.last().ok_or_else(|| {
                 error(crate::error::catalog::ER_BAD_FIELD_ERROR, "unknown column")
             })?;

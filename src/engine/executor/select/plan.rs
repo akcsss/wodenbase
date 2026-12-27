@@ -5280,7 +5280,6 @@ fn execute_plan_stream_inner(
                     super::analyze_stats::add_window_runtime(
                         input,
                         "range_state",
-                        0,
                         target_rows as u64,
                     );
                     return Ok(Box::new(MaterializedStream::new(rows)));
@@ -5732,7 +5731,7 @@ pub(super) fn execute_limit_plan_rows(
                     io_start.expect("window I/O snapshot missing"),
                 );
             }
-            super::analyze_stats::add_window_runtime(input, "range_state", 0, target_rows as u64);
+            super::analyze_stats::add_window_runtime(input, "range_state", target_rows as u64);
             return Ok(output);
         }
     }

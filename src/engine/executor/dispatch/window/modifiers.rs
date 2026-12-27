@@ -122,15 +122,17 @@ impl PartitionInput<'_> {
         let values = self.evaluate_once(arg, &mut charge)?;
         // Reuse the evaluated operands, including volatile expressions.
         // Fall back without evaluating them again when the workspace is full.
-        if let Some(func) = A::FLOAT_SLIDE {
+        if let Some(func) = A::SLIDE {
             use crate::engine::executor::vec::window;
             if !distinct
-                && !crate::engine::expr::windowing_use_high_precision()
                 && aggregate::can_slide(frames)
-                && window::float_partition(&values)
+                && (func == window::WindowFn::Count
+                    || window::uniform_exact_partition(&values)
+                    || (!crate::engine::expr::windowing_use_high_precision()
+                        && window::float_partition(&values)))
                 && charge.add_within(
                     values.len().saturating_mul(size_of::<Value>()),
-                    charge.remaining(),
+                    charge.charged().saturating_add(charge.remaining()),
                 )
             {
                 let out =

@@ -1811,9 +1811,12 @@ fn explain_with_cte(
                         + extras.iter().map(planner::estimated_rows).sum::<f64>();
                     super::cte::set_cte_result(
                         &cte.name,
-                        Arc::new(crate::engine::api::CteResult::stub_for_explain(
-                            columns, estimate,
-                        )),
+                        Arc::new({
+                            let mut stub =
+                                crate::engine::api::CteResult::stub_for_explain(columns, estimate);
+                            stub.join_keys = super::cte::cte_join_keys(db, cte, stub.columns.len());
+                            stub
+                        }),
                     );
                     plans.insert(cte.name.to_ascii_lowercase(), plan);
                 }
@@ -1926,9 +1929,12 @@ fn plan_with_cte_for_explain(
                 if super::cte::lookup_cte(&cte.name).is_some() {
                     super::cte::set_cte_result(
                         &cte.name,
-                        std::sync::Arc::new(crate::engine::api::CteResult::stub_for_explain(
-                            columns, est,
-                        )),
+                        std::sync::Arc::new({
+                            let mut stub =
+                                crate::engine::api::CteResult::stub_for_explain(columns, est);
+                            stub.join_keys = super::cte::cte_join_keys(db, cte, stub.columns.len());
+                            stub
+                        }),
                     );
                 }
                 let key = cte.name.to_ascii_lowercase();

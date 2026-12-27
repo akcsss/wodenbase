@@ -2822,7 +2822,23 @@ pub(crate) fn evaluate_window_prefix_values(
 #[derive(Debug)]
 pub(crate) struct WindowPartitions {
     rows: Vec<Vec<usize>>,
+    // Indexed by original input ordinal. Computed ORDER BY expressions
+    // must not run again during peer detection or RANGE evaluation.
+    order_keys: Option<(
+        Vec<Vec<Value>>,
+        crate::engine::executor::mem_budget::ScopedCharge,
+    )>,
     _memory: crate::engine::executor::mem_budget::ScopedCharge,
+}
+
+impl WindowPartitions {
+    pub(crate) fn presorted(partition: Vec<usize>) -> Self {
+        Self {
+            rows: vec![partition],
+            order_keys: None,
+            _memory: crate::engine::executor::mem_budget::ScopedCharge::tracked(),
+        }
+    }
 }
 
 impl std::ops::Deref for WindowPartitions {
@@ -2832,6 +2848,20 @@ impl std::ops::Deref for WindowPartitions {
     }
 }
 
+pub(crate) fn window_partition_collations(
+    columns: &[Column],
+    partition_by: &[Expr],
+) -> Vec<Option<u16>> {
+    if partition_by.is_empty() {
+        return Vec::new();
+    }
+    let schema = synthetic_set_op_schema(columns);
+    partition_by
+        .iter()
+        .map(|expr| crate::engine::expr::expr_collation(expr, &schema).map(|c| c.collation_id))
+        .collect()
+}
+
 pub(crate) fn compute_window_partitions(
     columns: &[Column],
     rows: &[Vec<Value>],
@@ -2839,11 +2869,7 @@ pub(crate) fn compute_window_partitions(
     order_by: &[OrderBy],
     top_k: Option<(usize, RankKind)>,
 ) -> Result<WindowPartitions, QueryError> {
-    let schema = synthetic_set_op_schema(columns);
-    let partition_collations: Vec<_> = partition_by
-        .iter()
-        .map(|expr| crate::engine::expr::expr_collation(expr, &schema).map(|c| c.collation_id))
-        .collect();
+    let partition_collations = window_partition_collations(columns, partition_by);
     let partition_positions: Vec<Option<usize>> = partition_by
         .iter()
         .map(|expr| expr_column_position(expr, columns))
@@ -2928,6 +2954,7 @@ pub(crate) fn compute_window_partitions(
             sort_window_partitions(&mut partitions, rows.len(), sort_one)?;
             return Ok(WindowPartitions {
                 rows: partitions,
+                order_keys: None,
                 _memory: indices,
             });
         }
@@ -2997,9 +3024,17 @@ pub(crate) fn compute_window_partitions(
                 partition.truncate(keep);
             }
         }
+        if order_positions.iter().any(Option::is_none) {
+            return Ok(WindowPartitions {
+                rows: partitions,
+                order_keys: Some((order_keys, order_memory)),
+                _memory: indices,
+            });
+        }
     }
     Ok(WindowPartitions {
         rows: partitions,
+        order_keys: None,
         _memory: indices,
     })
 }
@@ -3009,7 +3044,7 @@ pub(crate) fn compute_window_partitions(
 /// `(partition_by, order_by)` group avoid recomputing partition+sort.
 pub(crate) fn evaluate_window_with_partitions(
     expr: &Expr,
-    partitions: &[Vec<usize>],
+    partitions: &WindowPartitions,
     columns: &[Column],
     rows: &[Vec<Value>],
 ) -> Result<Vec<Value>, QueryError> {
@@ -3194,12 +3229,30 @@ fn temporal_value_to_micros(v: &Value) -> Result<Option<i64>, QueryError> {
         })
 }
 
+/// Compare peers with the sort comparator, without the stable ordinal tie-break.
+/// Computed keys are already materialized. Direct keys borrow the input cells.
+struct WindowPeers<'a> {
+    keys: Option<&'a [Vec<Value>]>,
+    rows: &'a [Vec<Value>],
+    positions: Vec<usize>,
+    fields: Vec<crate::engine::executor::sort::SortField>,
+}
+
+impl WindowPeers<'_> {
+    fn same(&self, a: usize, b: usize) -> bool {
+        match self.keys {
+            Some(keys) => compare_window_order_key(a, b, keys, &self.fields),
+            None => compare_window_order_row(a, b, self.rows, &self.positions, &self.fields),
+        }
+        .is_eq()
+    }
+}
+
 fn compute_frame_ranges(
     partition: &[usize],
+    peers: &WindowPeers<'_>,
     frame: &WindowFrame,
     order_by: &[OrderBy],
-    columns: &[Column],
-    rows: &[Vec<Value>],
 ) -> Result<Vec<WindowFrameRange>, QueryError> {
     validate_range_bound_domains(frame)?;
     let n = partition.len();
@@ -3214,30 +3267,21 @@ fn compute_frame_ranges(
     let mut group_firsts: Vec<usize> = Vec::new();
     let mut group_lasts: Vec<usize> = Vec::new();
     let mut group_for_pos: Vec<usize> = vec![0; n];
-    if order_by.is_empty() {
+    if order_by.is_empty()
+        || (matches!(frame.units, WindowFrameUnits::Rows)
+            && matches!(
+                frame.exclusion,
+                WindowFrameExclusion::NoOthers | WindowFrameExclusion::CurrentRow
+            ))
+    {
         group_firsts.push(0);
         group_lasts.push(n - 1);
     } else {
-        let key_of = |idx_in_part: usize| -> Vec<Value> {
-            order_by
-                .iter()
-                .map(|o| {
-                    eval_expr_against_columns(&o.expr, columns, &rows[partition[idx_in_part]])
-                        .unwrap_or(Value::Null)
-                })
-                .collect()
-        };
-        let fields = window_sort_fields(columns, order_by);
         let mut i = 0;
         while i < n {
             crate::engine::cancel::check_cancelled()?;
-            let key = key_of(i);
             let mut j = i + 1;
-            while j < n
-                && key_of(j).iter().zip(&key).zip(&fields).all(|((a, b), f)| {
-                    crate::engine::executor::sort::compare_value_for_sort(a, b, *f).is_eq()
-                })
-            {
+            while j < n && peers.same(partition[i], partition[j]) {
                 if j % 256 == 0 {
                     crate::engine::cancel::check_cancelled()?;
                 }
@@ -3319,7 +3363,10 @@ fn compute_frame_ranges(
         let mut values = Vec::with_capacity(n);
         for &row_idx in partition {
             crate::engine::cancel::check_cancelled()?;
-            let v = eval_expr_against_columns(&order_by[0].expr, columns, &rows[row_idx])?;
+            let v = match peers.keys {
+                Some(keys) => keys[row_idx][0].clone(),
+                None => peers.rows[row_idx][peers.positions[0]].clone(),
+            };
             exact_order_values.push(v.clone());
             let f = if interval_frame {
                 // Temporal RANGE frame: project the ORDER BY value to
@@ -3688,7 +3735,7 @@ pub(super) fn window_const_i64(expr: &Expr) -> Result<i64, QueryError> {
 pub(super) fn evaluate_window_per_partition(
     expr: &Expr,
     effective_frame: &WindowFrame,
-    partitions: &[Vec<usize>],
+    partitions: &WindowPartitions,
     columns: &[Column],
     rows: &[Vec<Value>],
 ) -> Result<Vec<Value>, QueryError> {
@@ -3738,7 +3785,7 @@ pub(super) fn evaluate_window_per_partition(
 fn evaluate_window_per_partition_inner(
     expr: &Expr,
     effective_frame: &WindowFrame,
-    partitions: &[Vec<usize>],
+    partitions: &WindowPartitions,
     columns: &[Column],
     rows: &[Vec<Value>],
 ) -> Result<Vec<Value>, QueryError> {
@@ -3760,7 +3807,13 @@ fn evaluate_window_per_partition_inner(
         && args.first().is_some_and(|arg| {
             !matches!(arg, Expr::Wildcard) && expr_column_position(arg, columns).is_none()
         });
-    if spec.modifier.is_none() && !cached {
+    let keys = partitions
+        .order_keys
+        .as_ref()
+        .map(|(keys, _)| keys.as_slice());
+    // Computed rank keys already have a stable ordering and peer relation.
+    let cached_rank = keys.is_some() && matches!(upper.as_str(), "RANK" | "DENSE_RANK");
+    if spec.modifier.is_none() && !cached && !cached_rank {
         if let Some(out) = try_whole_partition_window_fast_path(
             &upper,
             args,
@@ -3799,7 +3852,26 @@ fn evaluate_window_per_partition_inner(
     use crate::engine::executor::memory_footprint::AllocatedBytes;
 
     let mut result = vec![Value::Null; rows.len()];
-    let peer_fields = window_sort_fields(columns, order_by);
+    let peers = WindowPeers {
+        keys,
+        rows,
+        positions: if keys.is_none() {
+            order_by
+                .iter()
+                .map(|o| {
+                    expr_column_position(&o.expr, columns).ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_BAD_FIELD_ERROR,
+                            "unresolved window ORDER BY column",
+                        )
+                    })
+                })
+                .collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        },
+        fields: window_sort_fields(columns, order_by),
+    };
     // Functions that ignore the frame entirely (per MySQL semantics).
     let ignore_frame = matches!(
         upper.as_str(),
@@ -3891,7 +3963,7 @@ fn evaluate_window_per_partition_inner(
         let frame_ranges: Vec<WindowFrameRange> = if ignore_frame {
             Vec::new()
         } else {
-            compute_frame_ranges(partition, effective_frame, order_by, columns, rows)?
+            compute_frame_ranges(partition, &peers, effective_frame, order_by)?
         };
         if upper == "ST_COLLECT" {
             use crate::engine::executor::mem_budget::ScopedCharge;
@@ -4007,34 +4079,36 @@ fn evaluate_window_per_partition_inner(
                     result[row_idx] = Value::Int((i + 1) as i64);
                 }
             }
-            "RANK" | "DENSE_RANK" => {
-                let mut prev_key: Option<Vec<Value>> = None;
-                let mut current_rank: i64 = 0;
-                for (i, &row_idx) in partition.iter().enumerate() {
-                    if i % 256 == 0 {
-                        crate::engine::cancel::check_cancelled()?;
+            "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => {
+                let n = partition.len();
+                let mut first = 0;
+                let mut dense = 0;
+                while first < n {
+                    crate::engine::cancel::check_cancelled()?;
+                    let mut end = first + 1;
+                    while end < n {
+                        if end % 256 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        if !peers.same(partition[first], partition[end]) {
+                            break;
+                        }
+                        end += 1;
                     }
-                    let key: Vec<Value> = order_by
-                        .iter()
-                        .map(|o| eval_expr_against_columns(&o.expr, columns, &rows[row_idx]))
-                        .collect::<Result<_, QueryError>>()?;
-                    if !prev_key.as_ref().is_some_and(|prev| {
-                        key.iter()
-                            .zip(prev)
-                            .zip(&peer_fields)
-                            .all(|((a, b), field)| {
-                                crate::engine::executor::sort::compare_value_for_sort(a, b, *field)
-                                    .is_eq()
-                            })
-                    }) {
-                        current_rank = if upper == "RANK" {
-                            (i + 1) as i64
-                        } else {
-                            current_rank + 1
-                        };
-                        prev_key = Some(key);
+                    dense += 1;
+                    let value = match upper.as_str() {
+                        "PERCENT_RANK" => Value::Double(first as f64 / (n - 1).max(1) as f64),
+                        "CUME_DIST" => Value::Double(end as f64 / n as f64),
+                        "DENSE_RANK" => Value::Int(dense),
+                        _ => Value::Int((first + 1) as i64),
+                    };
+                    for (pos, &idx) in partition[first..end].iter().enumerate() {
+                        if pos % 256 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        result[idx] = value.clone();
                     }
-                    result[row_idx] = Value::Int(current_rank);
+                    first = end;
                 }
             }
             "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => {
@@ -4642,88 +4716,6 @@ fn evaluate_window_per_partition_inner(
                     }
                     value_payload_charge.add_with_workspace(value.allocated_bytes())?;
                     result[row_idx] = value;
-                }
-            }
-            "PERCENT_RANK" => {
-                let n = partition.len() as f64;
-                let mut prev_key: Option<Vec<Value>> = None;
-                let mut current_rank: i64 = 0;
-                for (i, &row_idx) in partition.iter().enumerate() {
-                    if i % 256 == 0 {
-                        crate::engine::cancel::check_cancelled()?;
-                    }
-                    let key: Vec<Value> = order_by
-                        .iter()
-                        .map(|o| eval_expr_against_columns(&o.expr, columns, &rows[row_idx]))
-                        .collect::<Result<_, QueryError>>()?;
-                    if !prev_key.as_ref().is_some_and(|prev| {
-                        key.iter()
-                            .zip(prev)
-                            .zip(&peer_fields)
-                            .all(|((a, b), field)| {
-                                crate::engine::executor::sort::compare_value_for_sort(a, b, *field)
-                                    .is_eq()
-                            })
-                    }) {
-                        current_rank = (i + 1) as i64;
-                        prev_key = Some(key);
-                    }
-                    let value = if n <= 1.0 {
-                        0.0
-                    } else {
-                        (current_rank - 1) as f64 / (n - 1.0)
-                    };
-                    result[row_idx] = Value::Double(value);
-                }
-            }
-            "CUME_DIST" => {
-                let n = partition.len() as f64;
-                let mut group_counts: Vec<usize> = Vec::with_capacity(partition.len());
-                let mut prev_key: Option<Vec<Value>> = None;
-                let mut count_in_group: usize = 0;
-                let mut group_starts: Vec<usize> = Vec::new();
-                for (i, &row_idx) in partition.iter().enumerate() {
-                    if i % 256 == 0 {
-                        crate::engine::cancel::check_cancelled()?;
-                    }
-                    let key: Vec<Value> = order_by
-                        .iter()
-                        .map(|o| eval_expr_against_columns(&o.expr, columns, &rows[row_idx]))
-                        .collect::<Result<_, QueryError>>()?;
-                    if !prev_key.as_ref().is_some_and(|prev| {
-                        key.iter()
-                            .zip(prev)
-                            .zip(&peer_fields)
-                            .all(|((a, b), field)| {
-                                crate::engine::executor::sort::compare_value_for_sort(a, b, *field)
-                                    .is_eq()
-                            })
-                    }) {
-                        if count_in_group > 0 {
-                            for _ in 0..count_in_group {
-                                group_counts.push(count_in_group);
-                            }
-                        }
-                        prev_key = Some(key);
-                        count_in_group = 1;
-                        group_starts.push(i);
-                    } else {
-                        count_in_group += 1;
-                    }
-                }
-                for _ in 0..count_in_group {
-                    group_counts.push(count_in_group);
-                }
-                let mut cumulative: usize = 0;
-                let mut idx = 0;
-                while idx < partition.len() {
-                    let count = group_counts[idx];
-                    cumulative += count;
-                    let value = cumulative as f64 / n;
-                    for k in 0..count {
-                        result[partition[idx + k]] = Value::Double(value);
-                    }
-                    idx += count;
                 }
             }
             "LAG" | "LEAD" => {
