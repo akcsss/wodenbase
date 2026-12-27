@@ -148,14 +148,15 @@ class GateTests(unittest.TestCase):
         prefix = package_prefix('1.0.0', 'x86_64-unknown-linux-gnu')
         payload = self.root / 'payload'; payload.mkdir(); (payload / 'third-party').mkdir()
         contents = {}
-        for name in ['wodenbase', 'wodenbase-cli', 'wodenbase-backup', 'README.md', 'LICENSE',
+        for name in ['wodenbase', 'wodenbase-cli', 'wodenbase-backup', 'wodenbase_replication', 'README.md', 'LICENSE',
                      'third-party/packages.json', 'install-systemd.sh']:
             path = payload / name; path.write_text('fixture'); contents[name] = path
         manifest = dict(schema_version=2, version='1.0.0', host='x86_64-unknown-linux-gnu',
             source_sha256='source', files={name: hashlib.sha256(path.read_bytes()).hexdigest()
                                          for name, path in contents.items()})
         for package, suffix, key in [('wodenbase', '.Cargo.lock', 'cargo_lock_sha256'),
-                                    ('wodenbase-cli', '-cli.Cargo.lock', 'client_cargo_lock_sha256')]:
+                                    ('wodenbase-cli', '-cli.Cargo.lock', 'client_cargo_lock_sha256'),
+                                    ('wodenbase_replication', '-replication.Cargo.lock', 'replication_cargo_lock_sha256')]:
             path = self.root / ('wodenbase-1.0.0' + suffix)
             path.write_text(f'[[package]]\nname="{package}"\nversion="1.0.0"\n')
             manifest[key] = hashlib.sha256(path.read_bytes()).hexdigest()
