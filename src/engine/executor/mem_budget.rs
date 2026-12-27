@@ -448,6 +448,11 @@ fn record_category_bytes_out(category: ControlledMemoryCategory, bytes: usize) {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn controlled_category_bytes(category: ControlledMemoryCategory) -> usize {
+    category_counter(category).load(Ordering::Relaxed)
+}
+
 fn category_counter(category: ControlledMemoryCategory) -> &'static AtomicUsize {
     match category {
         ControlledMemoryCategory::BufferRaw => &CONTROLLED_BUFFER_RAW,

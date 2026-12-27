@@ -22,10 +22,79 @@ impl AsRef<WalRecord> for RecordLease<'_> {
 }
 #[derive(Debug)]
 struct DecodeBudget {
+    batch: parking_lot::Mutex<Option<ReplayBatch>>,
     used: std::sync::atomic::AtomicUsize,
     limit: usize,
     _charge: ControlledMemoryCharge,
 }
+// Each decode budget belongs to one replay worker and one immutable
+// snapshot. Retain at most the last block, released with the snapshot.
+#[derive(Debug)]
+struct ReplayBatch {
+    segment: usize,
+    offset: u64,
+    first: u64,
+    count: usize,
+    starts: [u32; MAX_TXN_BATCH_RECORDS],
+    raw: WalRecordBuffer,
+}
+impl ReplayBatch {
+    fn expand(segment: usize, offset: u64, bytes: &[u8]) -> Result<Self, QueryError> {
+        if bytes.len() < WAL_FRAME_HEADER_LEN {
+            return Err(corrupt_directory());
+        }
+        let header = read_record_header(bytes)?;
+        if header.record_type != WalRecordType::TxnBatch {
+            return Err(corrupt_directory());
+        }
+        let raw = expand_compressed_txn_batch(&bytes[WAL_FRAME_HEADER_LEN..])?
+            .ok_or_else(corrupt_directory)?;
+        let count = read_u32(&raw.bytes, 0) as usize;
+        let first = header
+            .lsn
+            .checked_add(1)
+            .and_then(|end| end.checked_sub(count as u64))
+            .ok_or_else(corrupt_directory)?;
+        let mut starts = [0; MAX_TXN_BATCH_RECORDS];
+        let mut pos = 4;
+        for start in &mut starts[..count] {
+            *start = pos as u32;
+            read_u16_checked(&raw.bytes, &mut pos)?;
+            let len = read_u32_checked(&raw.bytes, &mut pos)? as usize;
+            pos = pos
+                .checked_add(len)
+                .filter(|end| *end <= raw.bytes.len())
+                .ok_or_else(corrupt_directory)?;
+        }
+        if pos != raw.bytes.len() {
+            return Err(corrupt_directory());
+        }
+        Ok(Self {
+            segment,
+            offset,
+            first,
+            count,
+            starts,
+            raw,
+        })
+    }
+
+    fn child(&self, loc: &RecordLocation) -> Result<Vec<u8>, QueryError> {
+        let index = loc
+            .lsn
+            .checked_sub(self.first)
+            .filter(|i| *i < self.count as u64)
+            .ok_or_else(corrupt_directory)? as usize;
+        let mut pos = self.starts[index] as usize;
+        let raw = &self.raw.bytes;
+        if WalRecordType::from_u16(read_u16_checked(raw, &mut pos)?)? != loc.header()?.record_type {
+            return Err(corrupt_directory());
+        }
+        let len = read_u32_checked(raw, &mut pos)? as usize;
+        Ok(raw[pos..pos + len].to_vec())
+    }
+}
+
 enum DecodeReservation {
     Direct {
         _charge: ControlledMemoryCharge,
@@ -543,6 +612,35 @@ impl RecordDirectory {
         self.len += 1;
         Ok(())
     }
+    // Transfer the worker's admitted blocks. Only a partially filled
+    // destination requires a shift. Keep fixed-width indexing for get().
+    fn append(
+        &mut self,
+        other: Self,
+        source: &mut ControlledMemoryCharge,
+        target: &mut ControlledMemoryCharge,
+    ) {
+        self.len += other.len;
+        for mut chunk in other.chunks {
+            let capacity = DIRECTORY_CHUNK * std::mem::size_of::<RecordLocation>();
+            if let Some(tail) = self
+                .chunks
+                .last_mut()
+                .filter(|tail| tail.len() < DIRECTORY_CHUNK)
+            {
+                let take = (DIRECTORY_CHUNK - tail.len()).min(chunk.len());
+                tail.extend_from_slice(&chunk[..take]);
+                chunk.drain(..take);
+            }
+            if chunk.is_empty() {
+                drop(chunk);
+                source.shrink(capacity);
+            } else {
+                target.absorb(&mut source.split(capacity));
+                self.chunks.push(chunk);
+            }
+        }
+    }
     fn find(&self, lsn: u64) -> Option<usize> {
         let (mut low, mut high) = (0, self.len);
         while low < high {
@@ -708,9 +806,8 @@ impl WalRecordSource for ReplayRecords {
     }
 }
 impl ReplayRecords {
-    fn reserve_decode(&self, bytes: usize) -> Result<DecodeReservation, QueryError> {
-        let bytes = bytes.saturating_mul(32).saturating_add(4096);
-        let budget = DECODE_BUDGET_CACHE.with(|cache| {
+    fn worker_budget(&self) -> Option<Arc<DecodeBudget>> {
+        DECODE_BUDGET_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.0 == self.budget_id {
                 return cache.1.as_ref().and_then(std::sync::Weak::upgrade);
@@ -723,7 +820,8 @@ impl ReplayRecords {
             .map(|charge| {
                 Arc::new(DecodeBudget {
                     used: std::sync::atomic::AtomicUsize::new(0),
-                    limit: LIMIT,
+                    limit: LIMIT - std::mem::size_of::<DecodeBudget>(),
+                    batch: parking_lot::Mutex::new(None),
                     _charge: charge,
                 })
             });
@@ -732,8 +830,12 @@ impl ReplayRecords {
             }
             *cache = (self.budget_id, budget.as_ref().map(Arc::downgrade));
             budget
-        });
-        if let Some(budget) = budget.filter(|b| bytes <= b.limit) {
+        })
+    }
+
+    fn reserve_decode(&self, bytes: usize) -> Result<DecodeReservation, QueryError> {
+        let bytes = bytes.saturating_mul(32).saturating_add(4096);
+        if let Some(budget) = self.worker_budget().filter(|b| bytes <= b.limit) {
             let previous = budget.used.fetch_add(bytes, Ordering::Relaxed);
             if previous <= budget.limit - bytes {
                 return Ok(DecodeReservation::Pooled { budget, bytes });
@@ -797,48 +899,28 @@ impl ReplayRecords {
                 mapped.windows.push_back((segment_index, window));
             }
         }
-        let bytes = segment.bytes(loc.offset, loc.len as usize)?;
         if loc.segment_and_type & COMPRESSED_LOCATION == 0 {
-            return Ok(bytes);
+            return segment.bytes(loc.offset, loc.len as usize);
         }
-        if bytes.len() < WAL_FRAME_HEADER_LEN {
-            return Err(corrupt_directory());
-        }
-        let header = read_record_header(&bytes)?;
-        if header.record_type != WalRecordType::TxnBatch {
-            return Err(corrupt_directory());
-        }
-        let expanded = expand_compressed_txn_batch(&bytes[WAL_FRAME_HEADER_LEN..])?
-            .ok_or_else(corrupt_directory)?;
-        let raw = expanded.bytes.as_slice();
-        let count = read_u32(raw, 0) as u64;
-        let first = header
-            .lsn
-            .checked_add(1)
-            .and_then(|end| end.checked_sub(count))
-            .ok_or_else(corrupt_directory)?;
-        let ordinal = loc
-            .lsn
-            .checked_sub(first)
-            .filter(|ordinal| *ordinal < count)
-            .ok_or_else(corrupt_directory)?;
-        let mut offset = 4;
-        for position in 0..count {
-            let ty = WalRecordType::from_u16(read_u16_checked(raw, &mut offset)?)?;
-            let len = read_u32_checked(raw, &mut offset)? as usize;
-            let end = offset
-                .checked_add(len)
-                .filter(|end| *end <= raw.len())
-                .ok_or_else(corrupt_directory)?;
-            if position == ordinal {
-                if ty != loc.header()?.record_type {
-                    return Err(corrupt_directory());
-                }
-                return Ok(Cow::Owned(raw[offset..end].to_vec()));
+        let budget = self.worker_budget();
+        if let Some(worker) = &budget {
+            let mut slot = worker.batch.lock();
+            if let Some(batch) = slot
+                .as_ref()
+                .filter(|b| b.segment == segment_index && b.offset == loc.offset)
+            {
+                return batch.child(loc).map(Cow::Owned);
             }
-            offset = end;
+            // Release the previous allocation before admitting the next.
+            *slot = None;
         }
-        Err(corrupt_directory())
+        let bytes = segment.bytes(loc.offset, loc.len as usize)?;
+        let batch = ReplayBatch::expand(segment_index, loc.offset, &bytes)?;
+        let child = batch.child(loc)?;
+        if let Some(worker) = budget {
+            *worker.batch.lock() = Some(batch);
+        }
+        Ok(Cow::Owned(child))
     }
     pub fn find_lsn(&self, lsn: u64) -> Result<Option<RecordLease<'_>>, QueryError> {
         match self.locations.find(lsn) {
@@ -1307,7 +1389,7 @@ impl LogManager {
         let mut last_lsn = 0u64;
         let mut next_lsn = FIRST_LSN;
         let mut end_offset = 0;
-        for job in jobs {
+        for mut job in jobs {
             store.bootstrap.max_source_time =
                 store.bootstrap.max_source_time.max(job.max_source_time);
             if let Some(first) = job.locations.get(0) {
@@ -1319,26 +1401,26 @@ impl LogManager {
                 }
                 last_lsn = job.locations.get(job.locations.len() - 1).unwrap().lsn;
             }
-            for chunk in job.locations.chunks {
-                for loc in chunk {
-                    if loc.txn_id != 0 {
-                        store.bootstrap.txn_bounds = Some(match store.bootstrap.txn_bounds {
-                            Some((lo, hi)) => (lo.min(loc.txn_id), hi.max(loc.txn_id)),
-                            None => (loc.txn_id, loc.txn_id),
-                        });
-                    }
-                    store.locations.push(loc, &mut store._directory_charge)?;
-                }
-            }
+            store.locations.append(
+                job.locations,
+                &mut job._charge,
+                &mut store._directory_charge,
+            );
             merge_replay_stats(&mut store.bootstrap.stats, &job.stats);
             for (txn, lsn) in job.txn_last_lsn {
+                // Includes terminal tombstones, so these keys cover every
+                // non-system transaction in the segment.
+                store.bootstrap.txn_bounds = Some(match store.bootstrap.txn_bounds {
+                    Some((lo, hi)) => (lo.min(txn), hi.max(txn)),
+                    None => (txn, txn),
+                });
                 if lsn == 0 {
                     if store.bootstrap.txn_last_lsn.remove(&txn).is_some() {
                         store._directory_charge.shrink(64);
                     }
                 } else {
                     if !store.bootstrap.txn_last_lsn.contains_key(&txn) {
-                        store._directory_charge.try_grow(64)?;
+                        store._directory_charge.absorb(&mut job._charge.split(64));
                     }
                     store.bootstrap.txn_last_lsn.insert(txn, lsn);
                 }
@@ -1534,8 +1616,14 @@ mod tests {
         drop(log);
         let scan = LogManager::scan(dir.path()).unwrap();
         let replay = LogManager::scan_replay(dir.path()).unwrap();
+        // The first opener publishes both pending names. Compare the two
+        // bootstrap paths against the same published directory afterwards.
+        let first = LogManager::open_from_scan_ref(dir.path(), &scan).unwrap();
+        assert_eq!(first.stats.directory_syncs, 1);
+        drop(first);
         let old = LogManager::open_from_scan_ref(dir.path(), &scan).unwrap();
         let new = LogManager::open_from_replay(dir.path(), &replay).unwrap();
+        assert_eq!(new.stats.directory_syncs, 0);
         assert_eq!(old.stats, new.stats);
         assert_eq!(old.txn_last_lsn, new.txn_last_lsn);
         assert_eq!(old.active_info, new.active_info);
@@ -1604,6 +1692,92 @@ mod tests {
     /// Leases for records extracted from a compressed transaction batch are
     /// charged by the record's size, not by the batch limit. Recovery holds
     /// thousands of small undo records at once while repairing undo segments.
+    #[test]
+    fn compressed_batch_is_expanded_once_per_worker_and_frame() {
+        std::env::set_var("WB_WAL_TXN_COMPRESSION", "1");
+        for count in [1, 32, MAX_TXN_BATCH_RECORDS] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = LogManager::open(dir.path()).unwrap();
+            let records = (0..count)
+                .map(|i| WalPayload::FileCreate {
+                    path: format!("objects/file-{i}"),
+                    after: vec![0x5a; if count == 1 { 800 } else { 128 }],
+                })
+                .collect();
+            let pre = LogManager::pre_encode_record(7, WalPayload::TxnBatch { records }).unwrap();
+            assert_ne!(
+                read_u32(&pre.bytes[WAL_FRAME_HEADER_LEN..], 0) & COMPRESSED_TXN_BATCH,
+                0
+            );
+            log.append_pre_encoded(pre).unwrap();
+            log.flush().unwrap();
+            drop(log);
+            let replay = LogManager::scan_replay(dir.path()).unwrap();
+            let read = || {
+                assert_eq!(replay.records.record(count - 1).unwrap().lsn, count as u64);
+                FAIL_COMPRESSED_WAL_DECODE.with(|flag| flag.set(true));
+                for i in 0..count {
+                    let record = replay.records.record(i).unwrap();
+                    assert!(
+                        matches!(&record.payload,WalPayload::FileCreate{path,..} if path==&format!("objects/file-{i}"))
+                    );
+                }
+                assert!(FAIL_COMPRESSED_WAL_DECODE.with(|flag| flag.replace(false)));
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(&read);
+                read();
+            });
+        }
+    }
+
+    #[test]
+    fn merged_directory_preserves_indices_and_transfers_only_live_charges() {
+        let charge = || {
+            ControlledMemoryCharge::try_new(ControlledMemoryCategory::StorageScratch, 0).unwrap()
+        };
+        let mut target = charge();
+        let mut directory = RecordDirectory::default();
+        let mut lsn = 0;
+        for n in [
+            DIRECTORY_CHUNK,
+            3,
+            DIRECTORY_CHUNK * 2 + 12,
+            1,
+            DIRECTORY_CHUNK - 16,
+        ] {
+            let mut part = RecordDirectory::default();
+            let mut source = charge();
+            for _ in 0..n {
+                lsn += 1;
+                part.push(
+                    RecordLocation {
+                        lsn,
+                        source_time_us: 0,
+                        prev_txn_lsn: 0,
+                        txn_id: 0,
+                        offset: 0,
+                        len: 0,
+                        segment_and_type: 0,
+                    },
+                    &mut source,
+                )
+                .unwrap();
+            }
+            directory.append(part, &mut source, &mut target);
+            assert_eq!(source.bytes(), 0);
+            assert_eq!(
+                target.bytes(),
+                directory.len().div_ceil(DIRECTORY_CHUNK)
+                    * DIRECTORY_CHUNK
+                    * std::mem::size_of::<RecordLocation>()
+            );
+        }
+        for i in 0..directory.len() {
+            assert_eq!(directory.get(i).unwrap().lsn, i as u64 + 1);
+        }
+    }
+
     #[test]
     fn compressed_batch_record_leases_charge_their_own_size() {
         std::env::set_var("WB_WAL_TXN_COMPRESSION", "1");

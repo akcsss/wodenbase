@@ -386,6 +386,7 @@ impl Receiver {
                         match msg {
                             Message::WalChunk(chunk) => {
                                 let chunk = crate::wal::WalReadChunk {
+                                    _memory: None,
                                     start_lsn: chunk.start_lsn,
                                     end_lsn: chunk.end_lsn,
                                     frame_count: chunk.frame_count,

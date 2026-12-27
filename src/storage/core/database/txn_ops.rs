@@ -3886,7 +3886,9 @@ impl Database {
                     self.table_locks_sharded.release_txn(commit.txn_id);
                 }
                 self.notify_non_row_lock_waiters();
-                return Err(err);
+                return Err(err.map_message(|reason| format!(
+                    "Commit outcome unknown: WAL durability failed at LSN {highest_lsn}; verify after recovery before retrying. {reason}"
+                )));
             }
         }
 
@@ -3907,7 +3909,9 @@ impl Database {
                     self.table_locks_sharded.release_txn(commit.txn_id);
                 }
                 self.notify_non_row_lock_waiters();
-                return Err(err);
+                return Err(err.map_message(|reason| format!(
+                    "Commit is durable but binlog publication failed; do not replay the transaction. {reason}"
+                )));
             }
 
             if commit.temporal_enabled {
@@ -4321,6 +4325,7 @@ impl Database {
         // These records belong to admitted writes with deferred dirty pages.
         // Use the bounded emergency slice to finish their WAL drain; ordinary
         // admission pressure must not strand the database in fail-stop.
+        let mut accepted_commit = None;
         let result = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| -> Result<Option<(u64, u64)>, QueryError> {
             #[cfg(test)]
             if FAIL_TXN_WAL_BUFFER_FLUSH.with(|fail| fail.replace(false)) {
@@ -4379,6 +4384,7 @@ impl Database {
                         &self.commit_hlc_unix_us,
                         Some(&self.temporal_hlc_rollback_total),
                     )?;
+                    accepted_commit = Some(final_lsn);
                     // Recovery expands the atomic frame into distinct logical
                     // LSNs. A page's redo floor must retain its own first child,
                     // rather than the terminal COMMIT, if a peer keeps it dirty
@@ -4459,6 +4465,11 @@ impl Database {
                             discard_err.message()
                         ));
                     }
+                }
+                if let Some(lsn) = accepted_commit {
+                    return Err(err.map_message(|reason| format!(
+                        "Commit outcome unknown: WAL decision accepted at LSN {lsn} before page finalization failed. Verify after recovery before retrying. {reason}"
+                    )));
                 }
                 Err(err)
             }
@@ -5547,6 +5558,7 @@ impl Database {
     pub fn storage_status(&self) -> StorageStatus {
         let (
             current_lsn,
+            wal_appended_lsn,
             durable_lsn,
             wal_bytes,
             wal_syncs,
@@ -5560,6 +5572,7 @@ impl Database {
             let log = self.log.lock();
             (
                 log.next_lsn(),
+                log.last_lsn(),
                 log.durable_lsn(),
                 log.wal_bytes(),
                 log.sync_count(),
@@ -5753,6 +5766,7 @@ impl Database {
         StorageStatus {
             durability: self.config.durability.as_str(),
             current_lsn,
+            wal_appended_lsn,
             durable_lsn,
             wal_bytes,
             wal_logical_records: wal_stats.logical_records,
@@ -5773,6 +5787,10 @@ impl Database {
             reduced_redo_fallback_records: REDUCED_REDO_FALLBACK_RECORDS.load(Ordering::Relaxed),
             reduced_redo_force_flushes: REDUCED_REDO_FORCE_FLUSHES.load(Ordering::Relaxed),
             reduced_redo_force_flush_us: REDUCED_REDO_FORCE_FLUSH_US.load(Ordering::Relaxed),
+            wal_directory_syncs: wal_stats.directory_syncs,
+            wal_directory_sync_total_us: wal_stats.directory_sync_total_us,
+            wal_cleanup_failures: wal_stats.cleanup_failures,
+            wal_reader_positions: wal_stats.reader_positions,
             wal_sync_total_us: wal_stats.sync_total_us,
             wal_sync_avg_us,
             wal_sync_max_us: wal_stats.sync_max_us,
@@ -5781,7 +5799,7 @@ impl Database {
             wal_rotation_critical_max_us: wal_stats.rotation_critical_max_us,
             wal_pending_sealed_sync,
             checkpoint_lsn: checkpoint.last_checkpoint_lsn,
-            checkpoint_age_lsn: current_lsn.saturating_sub(checkpoint.last_checkpoint_lsn),
+            checkpoint_age_lsn: wal_appended_lsn.saturating_sub(checkpoint.last_checkpoint_lsn),
             checkpoints_total: self.checkpoints_total_atomic.load(Ordering::Relaxed),
             checkpoint_failures_total: self
                 .checkpoint_failures_total_atomic
@@ -5790,7 +5808,7 @@ impl Database {
                 .checkpoint_preflush_failures_total_atomic
                 .load(Ordering::Relaxed),
             checkpoint_redo_lsn: self.last_checkpoint_redo_lsn_atomic.load(Ordering::Acquire),
-            checkpoint_redo_age_lsn: current_lsn
+            checkpoint_redo_age_lsn: wal_appended_lsn
                 .saturating_sub(self.last_checkpoint_redo_lsn_atomic.load(Ordering::Acquire)),
             last_checkpoint_dirty_pages: self
                 .last_checkpoint_dirty_pages_atomic
@@ -5910,6 +5928,7 @@ impl Database {
             durability_batches: durability_stats.batches,
             durability_requests: durability_stats.requests,
             durability_batch_max: durability_stats.batch_max,
+            durability_queue_wait_total_us: durability_stats.queue_wait_total_us,
             wal_syncs,
             wal_segment_bytes: self.admin_wal_segment_bytes(),
             buffer_pool_pages: buffer_pool.capacity_pages,

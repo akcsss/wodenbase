@@ -720,11 +720,10 @@ impl PageFile {
                         None => full_image(&after),
                     };
                     let mut log = self.log.lock();
-                    let lsn = log.reserve_lsn()?;
-                    if page_lsn(before) >= lsn {
+                    if page_lsn(before) >= log.next_lsn() {
                         return Err(corrupt("replacement LSN does not follow its base"));
                     }
-                    log.append_reserved(lsn, 0, payload)?;
+                    let lsn = log.append(0, payload)?;
                     drop(log);
                     set_page_lsn_if_formatted(&mut after, lsn);
                     Ok((lsn, after))

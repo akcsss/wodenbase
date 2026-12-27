@@ -2405,6 +2405,7 @@ pub(crate) struct GroupCommitCoordinator {
 
 #[derive(Debug)]
 struct DurabilityWaiter {
+    queued: Instant,
     lsn: u64,
     signal: DurabilitySignal,
 }
@@ -2533,6 +2534,8 @@ impl DurabilityShared {
         mut batch: SmallVec<[DurabilityWaiter; 32]>,
         foreground: bool,
     ) -> Result<(), QueryError> {
+        let started = Instant::now();
+        let initial = batch.len();
         let result = crate::wal::LogManager::sync_durable_high_water_to(log, target_lsn);
         let mut state = self.state.lock();
         match &result {
@@ -2554,6 +2557,17 @@ impl DurabilityShared {
                 state.stopping = true;
                 batch.extend(state.pending.drain(..));
             }
+        }
+        // Followers covered by a barrier already in progress leave the
+        // queue at completion, without starting their own sync operation.
+        let completed = Instant::now();
+        for (i, waiter) in batch.iter().enumerate() {
+            let until = if i < initial { started } else { completed };
+            let wait = until.saturating_duration_since(waiter.queued);
+            state.stats.queue_wait_total_us = state
+                .stats
+                .queue_wait_total_us
+                .saturating_add(wait.as_micros() as u64);
         }
         let count = batch.len() as u64 + u64::from(foreground);
         #[cfg(target_os = "linux")]
@@ -2609,6 +2623,7 @@ pub(crate) struct DurabilityWorker {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct DurabilityWorkerStats {
+    pub(crate) queue_wait_total_us: u64,
     pub(crate) queue_depth: u64,
     pub(crate) queue_depth_peak: u64,
     pub(crate) batches: u64,
@@ -2743,6 +2758,7 @@ impl DurabilityWorker {
         #[cfg(not(target_os = "linux"))]
         let signal = private_signal();
         state.pending.push(DurabilityWaiter {
+            queued: Instant::now(),
             lsn,
             signal: signal.clone(),
         });

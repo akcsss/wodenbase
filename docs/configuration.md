@@ -879,12 +879,15 @@ can close immediately.
   old process to release the data-directory lock. Set `WB_RESTART_DISABLE=1`
   when an external supervisor owns process replacement. The [Windows service](windows-service.md)
   leaves restart to SCM. SQL `RESTART` returns error 3707 in service mode.
-- By default, startup is refused when the middle of the WAL is corrupted but
-  record frames remain beyond it; the original is not truncated. Explicitly
-  setting `WB_WAL_FORCE_RECOVER=1` allows lossy recovery, saving
-  `*.log.force-recover-<pid>-<offset>.bak` in the same directory before
-  truncating and logging the discarded byte range. This option cannot recover
-  already-corrupted transactions and is not suitable for permanent configuration.
+- Startup rejects corrupt sealed WAL segments even with
+  `WB_WAL_FORCE_RECOVER=1`. On the active segment, a complete header with
+  bad magic, a length beyond EOF, a checksum mismatch, or nonzero data after
+  a zero header also prevents normal startup. See [WAL recovery checks](wal-durability.md).
+  Explicitly setting `WB_WAL_FORCE_RECOVER=1` allows lossy salvage of some
+  active-segment errors. Before trimming damaged bytes the server saves
+  `*.log.force-recover-<pid>-<offset>.bak` in the same directory and logs the
+  discarded range. This option cannot reconstruct transactions and is
+  unsuitable for permanent configuration.
   During crash recovery it also permits a missing undo predecessor to terminate
   that transaction's undo chain after the retained suffix has been undone. A
   warning identifies the transaction and missing LSN; changes in missing history
