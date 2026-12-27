@@ -5,6 +5,8 @@
   "registry": "registry+https://github.com/rust-lang/crates.io-index",
   "repository": "https://github.com/blackbeam/rust-mysql-simple",
   "patches": [
+    "Expose query_drop_encoded for validated pre-encoded text in the active client character set.",
+    "Reuse a per-result packet buffer for borrowed text rows and expose bounded LOCAL INFILE block uploads.",
     "Replace rustls-pemfile with rustls::pki_types::pem::PemObject; preserve TLS trust and client identity behavior.",
     "Resolve mysql_common to the verified local copy with the fixed zstd dependency.",
     "Add opt-in completed result metadata snapshots and immediate abort for CLI consumers; expose TLS connection state.",

@@ -588,11 +588,17 @@ impl Conn {
     }
 
     fn read_packet(&mut self) -> Result<Buffer> {
+        let mut buffer = get_buffer();
+        self.read_packet_into(buffer.as_mut())?;
+        Ok(buffer)
+    }
+
+    fn read_packet_into(&mut self, buffer: &mut Vec<u8>) -> Result<()> {
         loop {
-            let mut buffer = get_buffer();
-            match self.raw_read_packet(buffer.as_mut()) {
+            buffer.clear();
+            match self.raw_read_packet(buffer) {
                 Ok(()) if buffer.first() == Some(&0xff) => {
-                    match ParseBuf(&buffer).parse(self.0.capability_flags)? {
+                    match ParseBuf(buffer).parse(self.0.capability_flags)? {
                         ErrPacket::Error(server_error) => {
                             self.handle_err();
                             return Err(MySqlError(From::from(server_error)));
@@ -603,7 +609,7 @@ impl Conn {
                         }
                     }
                 }
-                Ok(()) => return Ok(buffer),
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     self.handle_err();
                     return Err(e);
@@ -656,7 +662,7 @@ impl Conn {
 
     fn handle_ok<'a, T: OkPacketKind>(
         &mut self,
-        buffer: &'a Buffer,
+        buffer: &'a [u8],
     ) -> crate::Result<OkPacket<'a>> {
         let ok = ParseBuf(buffer)
             .parse::<OkPacketDeserializer<T>>(self.0.capability_flags)?
@@ -1348,6 +1354,16 @@ impl Conn {
         }
     }
 
+    /// Execute text encoded in the connection's negotiated client character set.
+    /// The caller must encode the complete statement for character_set_client.
+    /// Result framing, errors and cleanup use the normal text-query path.
+    pub fn query_drop_encoded(&mut self, query: &[u8]) -> Result<()> {
+        self.write_command(Command::COM_QUERY, query)?;
+        let meta = self.handle_result_set()?.into_query_meta();
+        drop(QueryResult::<Text>::new(ConnMut::Mut(self), meta));
+        Ok(())
+    }
+
     fn _query(&mut self, query: &str) -> Result<ResultSetMeta> {
         self.write_command(Command::COM_QUERY, query.as_bytes())?;
         let info = self.handle_result_set()?;
@@ -1451,25 +1467,30 @@ impl Conn {
     }
 
     fn next_row_packet(&mut self) -> Result<Option<Buffer>> {
+        let mut pld = get_buffer();
+        Ok(self.next_row_packet_into(pld.as_mut())?.then_some(pld))
+    }
+
+    fn next_row_packet_into(&mut self, pld: &mut Vec<u8>) -> Result<bool> {
         if !self.0.has_results {
-            return Ok(None);
+            return Ok(false);
         }
 
-        let pld = self.read_packet()?;
+        self.read_packet_into(pld)?;
 
         if self.has_capability(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
-            if pld[0] == 0xfe && pld.len() < MAX_PAYLOAD_LEN {
+            if pld.first() == Some(&0xfe) && pld.len() < MAX_PAYLOAD_LEN {
                 self.0.has_results = false;
-                self.handle_ok::<ResultSetTerminator>(&pld)?;
-                return Ok(None);
+                self.handle_ok::<ResultSetTerminator>(pld)?;
+                return Ok(false);
             }
-        } else if pld[0] == 0xfe && pld.len() < 8 {
+        } else if pld.first() == Some(&0xfe) && pld.len() < 8 {
             self.0.has_results = false;
-            self.handle_ok::<OldEofPacket>(&pld)?;
-            return Ok(None);
+            self.handle_ok::<OldEofPacket>(pld)?;
+            return Ok(false);
         }
 
-        Ok(Some(pld))
+        Ok(true)
     }
 
     fn has_stmt(&self, query: &[u8]) -> bool {

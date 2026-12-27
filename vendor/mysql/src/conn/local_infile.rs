@@ -103,6 +103,17 @@ pub struct LocalInfile<'a> {
 impl<'a> LocalInfile<'a> {
     pub(crate) const BUFFER_SIZE: usize = 4096;
 
+    /// Send an already buffered block without copying it through the 4 KiB
+    /// Write adapter. The empty packet is reserved for the driver's terminator.
+    pub fn send_block(&mut self, data: &[u8]) -> io::Result<()> {
+        io::Write::flush(self)?;
+        let limit = self.conn.stream_mut().codec_mut().max_allowed_packet;
+        for mut block in data.chunks(limit.clamp(1, 256 * 1024)) {
+            self.conn.write_packet(&mut block).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(buffer: &'a mut [u8; LocalInfile::BUFFER_SIZE], conn: &'a mut Conn) -> Self {
         Self {
             buffer: io::Cursor::new(buffer),
