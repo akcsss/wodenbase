@@ -81,7 +81,7 @@ fetch() {
   local url="$1" dest="$2"
   mkdir -p "$(dirname "$dest")" || return 1
   partial="$(mktemp /tmp/mydb/mtr-import.XXXXXX)" || return 1
-  if curl -sf --max-time 30 "$url" -o "$partial" && mv -f -- "$partial" "$dest"; then
+  if curl -fsS --max-time 30 "$url" --retry 4 --retry-all-errors --retry-max-time 90 -o "$partial" && mv -f -- "$partial" "$dest"; then
     partial=""
     return 0
   fi

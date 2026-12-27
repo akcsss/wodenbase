@@ -787,6 +787,10 @@ fn run_event_body_with_tracking(
             | crate::engine::api::TEMPORAL_MODE_EXPLICIT;
     session.character_set_client = event.character_set_client.clone();
     session.collation_connection = event.collation_connection.clone();
+    session.character_set_connection =
+        crate::charset::resolve_collation(&event.collation_connection)?
+            .charset
+            .to_owned();
     // Run the body under the event's recorded time zone so NOW() / date
     // functions inside it observe the same zone the schedule was written
     // against.

@@ -32,3 +32,20 @@ The build script declares `build.rs` as its input instead of relying on Cargo's
 implicit whole-package fingerprint. Its target OS and architecture outputs are
 unchanged. This avoids rerunning the script and recompiling consumers because
 of unrelated package files or fresh-checkout package fingerprints.
+
+The migration client uses QueryResult::next_text_packet to consume a text
+row while the protocol buffer is alive. This avoids materializing an owned
+Value for every field. Normal iterators and binary results are unchanged.
+
+LocalInfile::send_block sends pre-buffered file data in protocol packets of
+at most 256 KiB, respecting max_allowed_packet. It flushes pending writes
+first and leaves the end-of-file packet to the existing driver logic.
+
+The borrowed text iterator now reuses a result-local scratch vector across
+packets. Both paths share packet framing, error decoding and EOF handling.
+The visitor cannot retain a borrow past the callback.
+
+Conn::query_drop_encoded accepts a full COM_QUERY payload already encoded
+in the active character_set_client. The migration client validates the
+character set and round trip before sending stored-object DDL. The normal
+text result handler drains the response and exposes errors and warnings.

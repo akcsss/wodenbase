@@ -37,6 +37,29 @@ WINDOW_NAMES = {
 # Extensions with dedicated SQL integration suites rather than oracle fixtures.
 # Keep these explicit so a newly registered function still requires coverage.
 INTEGRATION_SUITES = {
+    "geometry_type.rs": {
+        "ST_AREASPHEROID", "ST_ASEWKB", "ST_ASEWKT", "ST_ASHEXEWKB", "ST_ASMVT",
+        "ST_ASMVTGEOM", "ST_AZIMUTH", "ST_BOUNDARY", "ST_BUFFERSPHEROID", "ST_BUILDAREA",
+        "ST_CLOSESTPOINT", "ST_CLUSTERDBSCAN", "ST_CLUSTERINTERSECTING",
+        "ST_CLUSTERINTERSECTINGWIN", "ST_CLUSTERKMEANS", "ST_CLUSTERRELATEWIN",
+        "ST_CLUSTERWITHIN", "ST_CLUSTERWITHINWIN", "ST_COLLECTIONEXTRACT",
+        "ST_COLLECTIONHOMOGENIZE", "ST_CONTAINSPROPERLY", "ST_COORDDIM", "ST_COVERAGECLEAN",
+        "ST_COVERAGEEDGES", "ST_COVERAGEINVALIDEDGES", "ST_COVERAGESIMPLIFY",
+        "ST_COVERAGEUNION", "ST_COVEREDBY", "ST_COVEREDBYSPHEROID", "ST_COVERS",
+        "ST_COVERSSPHEROID", "ST_DISTANCESPHEROID", "ST_DUMP", "ST_DUMPPOINTS",
+        "ST_DUMPRINGS", "ST_DUMPSEGMENTS", "ST_DWITHIN", "ST_DWITHINSPHEROID", "ST_EXTENT",
+        "ST_FORCECOLLECTION", "ST_GEOMFROMEWKB", "ST_GEOMFROMEWKT", "ST_HEXAGON",
+        "ST_HEXAGONGRID", "ST_INTERSECTIONSPHEROID", "ST_INTERSECTSSPHEROID",
+        "ST_ISCOLLECTION", "ST_ISRING", "ST_ISSIMPLEDETAIL", "ST_ISVALIDDETAIL",
+        "ST_ISVALIDREASON", "ST_LENGTHSPHEROID", "ST_LINELOCATEPOINT", "ST_LINEMERGE",
+        "ST_LINESUBSTRING", "ST_MAKELINE", "ST_MAKEPOLYGON", "ST_MAKEVALID", "ST_MULTI",
+        "ST_MVTFEATURE", "ST_NDIMS", "ST_NODE", "ST_NPOINTS", "ST_NRINGS", "ST_PERIMETER",
+        "ST_PERIMETERSPHEROID", "ST_POINTONSURFACE", "ST_POLYGONIZE", "ST_PROJECT",
+        "ST_REDUCEPRECISION", "ST_RELATE", "ST_RELATEMATCH", "ST_REMOVEREPEATEDPOINTS",
+        "ST_REVERSE", "ST_SEGMENTIZE", "ST_SHORTESTLINE", "ST_SIMPLIFYPRESERVETOPOLOGY",
+        "ST_SNAP", "ST_SNAPTOGRID", "ST_SPLIT", "ST_SQUARE", "ST_SQUAREGRID", "ST_SUBDIVIDE",
+        "ST_SUBDIVIDEROWS", "ST_TILEENVELOPE", "ST_UNARYUNION", "ST_UNIONAGG",
+    },
     "expression_contract.rs": CONSTRUCTIVE_SPATIAL,
     "sort_group_contract.rs": {"PERCENTILE_CONT"},
     "mysql80_compat_binlog_multi.rs": {"WAIT_FOR_EXECUTED_GTID_SET", "SOURCE_POS_WAIT", "MASTER_POS_WAIT"},
@@ -89,6 +112,7 @@ def registered_names() -> set[str]:
     vector = names_from_const(ROOT / "src/engine/vector/sql.rs", "VEC_FUNCTIONS")
 
     convert = (ROOT / "src/parser/convert.rs").read_text()
+    geo.update(names_from_const(ROOT / "src/parser/convert.rs", "SPATIAL_SELECTORS"))
     aggregate_block = convert[convert.index("pub fn is_aggregate_function") :]
     aggregate_block = aggregate_block[: aggregate_block.index("\n}")]
     aggregate = set(re.findall(r'"([A-Z0-9_]+)"', aggregate_block))

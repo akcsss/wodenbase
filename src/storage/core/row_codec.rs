@@ -5205,14 +5205,7 @@ fn decode_fixed_for_kind(kind: &ColumnKind, input: &[u8]) -> Result<Value, Query
         }
         ColumnKind::Set { values, width } => {
             let mask = read_unsigned_le_width(&input[..*width as usize])?;
-            let s = values
-                .iter()
-                .take(u64::BITS as usize)
-                .enumerate()
-                .filter_map(|(idx, v)| ((mask & (1u64 << idx)) != 0).then(|| v.as_str()))
-                .collect::<Vec<_>>()
-                .join(",");
-            Ok(Value::String(s))
+            Ok(set_field_value(mask, values))
         }
         ColumnKind::Decimal { .. }
         | ColumnKind::DecimalWide { .. }
@@ -5685,7 +5678,7 @@ fn enum_ordinal(value: &Value, values: &[String]) -> Result<u16, QueryError> {
         })
 }
 
-fn set_mask(value: &Value, values: &[String]) -> Result<u64, QueryError> {
+pub(crate) fn set_mask(value: &Value, values: &[String]) -> Result<u64, QueryError> {
     match value {
         Value::Int(v) if *v >= 0 => return Ok(*v as u64),
         Value::UInt(v) => return Ok(*v),
@@ -5708,15 +5701,20 @@ fn set_mask(value: &Value, values: &[String]) -> Result<u64, QueryError> {
             ))
         }
     };
+    let mut mask = if matches!(value, Value::Bytes(_)) {
+        values
+            .iter()
+            .take(64)
+            .position(String::is_empty)
+            .map_or(0, |i| 1u64 << i)
+    } else {
+        0
+    };
     if s.is_empty() {
-        return Ok(0);
+        return Ok(mask);
     }
-    let mut mask = 0u64;
     for token in s.split(',') {
         let trimmed = token.trim_end_matches(' ');
-        if trimmed.is_empty() {
-            continue;
-        }
         match values.iter().position(|v| v == trimmed) {
             Some(idx) if idx < 64 => mask |= 1u64 << idx,
             Some(_) => {

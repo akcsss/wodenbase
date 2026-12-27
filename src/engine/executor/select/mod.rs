@@ -4837,6 +4837,22 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
         return None;
     }
 
+    // A merged derived field has the generic BLOB type inside JSON,
+    // while direct columns preserve TINY/MEDIUM/LONG_BLOB. Substitution
+    // would discard this boundary before argument binding.
+    if select.projection.iter().any(|item| {
+        matches!(item, SelectItem::Expr { expr, .. } if crate::parser::visit::any_expr(expr, |node| {
+            let Expr::Function { name, args, .. } = node else { return false; };
+            args.iter().enumerate().any(|(i, arg)| {
+                matches!(arg, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    && (crate::engine::expr::function_consumes_json_scalar(name, i)
+                        || (i == 0 && name.eq_ignore_ascii_case("CAST")
+                            && matches!(args.get(1), Some(Expr::Literal(Literal::String(ty))) if ty.eq_ignore_ascii_case("JSON"))))
+            })
+        }))
+    }) {
+        return None;
+    }
     let alias_map = derived_projection_alias_map(&inner.projection)?;
     let derived_ref = select.from.first()?;
     let derived_qualifier = derived_ref.alias.as_deref().unwrap_or(&derived_ref.name);
@@ -7598,7 +7614,11 @@ pub(in crate::engine::executor) fn publish_derived_columns(
         };
     let alias = table.alias.as_ref().unwrap_or(&table.name);
     for column in columns {
+        let binary_lob = column.column_type == ColumnType::Blob
+            && column.source.wire_type == Some(crate::mysql::protocol::MYSQL_TYPE_BLOB)
+            && column.source.collation_id == Some(crate::charset::BINARY_COLLATION_ID);
         if inlined
+            && !binary_lob
             && !matches!(
                 column.column_type,
                 ColumnType::Time | ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp

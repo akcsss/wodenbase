@@ -8038,6 +8038,11 @@ fn compile_zone_member_comparison(
         DataTypeKind::Enum { values } | DataTypeKind::Set { values } => values,
         _ => return None,
     };
+    // Several masks can share the same text when SET declares an empty
+    // member. A text-only membership test cannot identify that hidden bit.
+    if is_set && declared.iter().any(String::is_empty) {
+        return None;
+    }
     if members.len() != declared.len()
         || !members
             .iter()

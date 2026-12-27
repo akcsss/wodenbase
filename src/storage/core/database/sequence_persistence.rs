@@ -306,9 +306,34 @@ impl Database {
 
     pub(crate) fn sequence_diagnostic_row(
         &self,
-        def: &Arc<SequenceSchema>,
-    ) -> Result<Vec<Value>, QueryError> {
-        let rt = self.ensure_sequence_runtime(def)?;
+        listed: &Arc<SequenceSchema>,
+    ) -> Result<Option<Vec<Value>>, QueryError> {
+        // CREATE and RESTART stage catalog edits before publishing a counter.
+        // Pin the published pair, never a new definition with an old counter.
+        let rt = if let Some(rt) = self.sequences.get(listed.id) {
+            rt
+        } else {
+            // An unpublished CREATE has no diagnostic row yet. If the name is
+            // stable, recheck its identity and retain missing-state errors.
+            let _lease = match self.acquire_sequence_value_lease(&listed.database, &listed.name, 0)
+            {
+                Ok(lease) => lease,
+                Err(err) if is_lock_wait_pending_error(&err) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            let key = table_key(&listed.database, &listed.name);
+            let Some(def) = self.catalog_read()?.sequences.get(&key).cloned() else {
+                return Ok(None);
+            };
+            if def.id != listed.id {
+                return Ok(None);
+            }
+            self.ensure_sequence_runtime(&def)?
+        };
+        let def = rt.definition();
+        if def.database != listed.database || def.name != listed.name {
+            return Ok(None);
+        }
         let (allocated, pending) = rt.status();
         let logged = *rt.logged.lock();
         let checkpointed = self
@@ -316,7 +341,7 @@ impl Database {
             .map(|v| v.state_lsn)
             .unwrap_or(0);
         let sync = self.sequence_sync.read();
-        Ok(vec![
+        Ok(Some(vec![
             Value::String(def.database.clone()),
             Value::String(def.name.clone()),
             Value::String(def.as_type.as_str().into()),
@@ -346,7 +371,7 @@ impl Database {
             ),
             Value::Int(i64::from(pending)),
             Value::UInt(sync.epoch),
-        ])
+        ]))
     }
 
     fn note_catalog_sequence_value(&self, counter_id: u64, value: Option<SequenceValue>) {

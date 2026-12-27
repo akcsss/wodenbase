@@ -1162,3 +1162,58 @@ fn set_bitmask_column_width_is_ceil_n_div_8() {
         other => panic!("unexpected: {other:?}"),
     }
 }
+
+#[test]
+fn set_empty_members_preserve_hidden_and_visible_bits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(tmp.path());
+    engine.execute("CREATE TABLE flags(id INT PRIMARY KEY, a SET('','y','z'), b SET('x','','z'), c SET('x','y',''))").unwrap();
+    for i in 0..8 {
+        engine
+            .execute(&format!("INSERT INTO flags VALUES ({i},{i},{i},{i})"))
+            .unwrap();
+    }
+    let rows = response_rows(
+        engine
+            .execute(
+                "SELECT id,CAST(a AS UNSIGNED),CAST(b AS UNSIGNED),CAST(c AS UNSIGNED),
+         a,b,c,FIND_IN_SET('',a),FIND_IN_SET('',b),FIND_IN_SET('',c) FROM flags ORDER BY id",
+            )
+            .unwrap(),
+    );
+    let expected = [
+        ["", "", ""],
+        ["", "x", "x"],
+        ["y", "", "y"],
+        ["y", "x,", "x,y"],
+        ["z", "z", ""],
+        ["z", "x,z", "x,"],
+        ["y,z", "z", "y,"],
+        ["y,z", "x,,z", "x,y,"],
+    ];
+    assert_eq!(rows.len(), 8);
+    for (i, row) in rows.iter().enumerate() {
+        let fields: Vec<_> = row.iter().map(Value::to_display_string).collect();
+        assert_eq!(fields[..4], vec![i.to_string(); 4]);
+        assert_eq!(fields[4..7], expected[i]);
+        for j in 0..3 {
+            assert_eq!(
+                fields[7 + j],
+                (if i & (1 << j) != 0 { j + 1 } else { 0 }).to_string()
+            );
+        }
+    }
+    assert_eq!(
+        ids(&engine, "SELECT id FROM flags WHERE a=3 ORDER BY id"),
+        vec![3]
+    );
+    assert_eq!(
+        ids(&engine, "SELECT id FROM flags WHERE b ORDER BY id"),
+        vec![1, 2, 3, 4, 5, 6, 7]
+    );
+    engine.execute("UPDATE flags SET a=2 WHERE id=3").unwrap();
+    assert_eq!(
+        ids(&engine, "SELECT id FROM flags WHERE a=2 ORDER BY id"),
+        vec![2, 3]
+    );
+}

@@ -13008,13 +13008,10 @@ fn coerce_set_lossy(value: Value, allowed: &[String]) -> Value {
     // Numeric input: interpret as bitmask (MySQL 8.0 semantics).
     match &value {
         Value::UInt(mask) => {
-            return Value::String(crate::storage::core::set_bitmask_to_csv(*mask, allowed));
+            return crate::storage::core::set_field_value(*mask, allowed);
         }
         Value::Int(mask) if *mask >= 0 => {
-            return Value::String(crate::storage::core::set_bitmask_to_csv(
-                *mask as u64,
-                allowed,
-            ));
+            return crate::storage::core::set_field_value(*mask as u64, allowed);
         }
         _ => {}
     }

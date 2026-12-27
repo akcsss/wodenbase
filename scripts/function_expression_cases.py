@@ -306,6 +306,75 @@ def lift_nominal(function):
     return expression, nominal
 
 
+def spatial_extension_cases():
+    # Keep planar, WGS84 and grouped inputs in their respective domains.
+    point = "ST_SRID(POINT(id%50,id%100),4326)"
+    adjacent = "ST_SRID(POINT(id%50+1,id%100+1),4326)"
+    area = "ST_SRID(ST_MakeEnvelope(0,0,5+id%2,5),4326)"
+    ring = "ST_ExteriorRing(poly)"
+    scalar = {
+        "ST_ASEWKB": "gp", "ST_ASEWKT": "gp", "ST_ASHEXEWKB": "gp",
+        "ST_GEOMFROMEWKB": "ST_AsEWKB(gp)", "ST_GEOMFROMEWKT": "ST_AsEWKT(gp)",
+        "ST_AZIMUTH": "gp,gq", "ST_BOUNDARY": "poly", "ST_BUILDAREA": ring,
+        "ST_CLOSESTPOINT": "gl,gp", "ST_COLLECTIONEXTRACT": "gc,1",
+        "ST_COLLECTIONHOMOGENIZE": "gc", "ST_CONTAINSPROPERLY": "poly,gp",
+        "ST_COORDDIM": "gp", "ST_COVEREDBY": "gp,poly", "ST_COVERS": "poly,gp",
+        "ST_COVERAGECLEAN": "poly,0", "ST_COVERAGEEDGES": "poly,0",
+        "ST_COVERAGEINVALIDEDGES": "poly,0", "ST_COVERAGESIMPLIFY": "poly,0.1",
+        "ST_DWITHIN": "gp,gq,3", "ST_FORCECOLLECTION": "gp",
+        "ST_HEXAGON": "1,id%20,1", "ST_SQUARE": "1,id%20,1",
+        "ST_ISCOLLECTION": "gc", "ST_ISRING": ring, "ST_ISSIMPLEDETAIL": "gl",
+        "ST_ISVALIDDETAIL": "poly", "ST_ISVALIDREASON": "poly",
+        "ST_LINELOCATEPOINT": "gl,gp", "ST_LINEMERGE": "gl",
+        "ST_LINESUBSTRING": "gl,0.1,0.9", "ST_MAKELINE": "gp,gq",
+        "ST_MAKEPOLYGON": ring, "ST_MAKEVALID": "poly", "ST_MULTI": "gp",
+        "ST_NDIMS": "gp", "ST_NODE": "gl", "ST_NPOINTS": "poly", "ST_NRINGS": "poly",
+        "ST_PERIMETER": "poly", "ST_POINTONSURFACE": "poly", "ST_PROJECT": "gp,2,0",
+        "ST_REDUCEPRECISION": "poly,0.1", "ST_RELATE": "gp,poly",
+        "ST_RELATEMATCH": "ST_Relate(gp,poly),'T********'",
+        "ST_REMOVEREPEATEDPOINTS": "gl", "ST_REVERSE": "gl",
+        "ST_SEGMENTIZE": "gl,1", "ST_SHORTESTLINE": "gl,gp",
+        "ST_SIMPLIFYPRESERVETOPOLOGY": "poly,0.2", "ST_SNAP": "gl,gp,0.2",
+        "ST_SNAPTOGRID": "gp,1", "ST_SPLIT": "gl,gp",
+        "ST_SUBDIVIDE": "poly,8", "ST_TILEENVELOPE": "4,id%16,1",
+        "ST_UNARYUNION": "poly", "ST_ASMVTGEOM": "gp,ST_MakeEnvelope(0,0,32,32)",
+        "ST_MVTFEATURE": "gp,'points',4096,id",
+        "ST_AREASPHEROID": area, "ST_PERIMETERSPHEROID": area,
+        "ST_LENGTHSPHEROID": f"ST_ExteriorRing({area})",
+        "ST_DISTANCESPHEROID": f"{point},{adjacent}",
+        "ST_DWITHINSPHEROID": f"{point},{adjacent},200000",
+        "ST_INTERSECTSSPHEROID": f"{area},{point}",
+        "ST_INTERSECTIONSPHEROID": f"{area},{point}",
+        "ST_COVERSSPHEROID": f"{area},{point}", "ST_COVEREDBYSPHEROID": f"{point},{area}",
+        "ST_BUFFERSPHEROID": f"{point},100",
+    }
+    extension = dict(oracle_class="wb_extension", mysql_unavailable="wb_extension")
+    for name, args in scalar.items():
+        yield make_case(name, "spatial", f"{name}({args})", **extension)
+    for name, args in {
+        "ST_CLUSTERDBSCAN": "gp,1,2", "ST_CLUSTERKMEANS": "gp,1",
+        "ST_CLUSTERINTERSECTINGWIN": "gp", "ST_CLUSTERWITHINWIN": "gp,2",
+        "ST_CLUSTERRELATEWIN": "gp,'T********'",
+    }.items():
+        yield make_case(name, "spatial", f"{name}({args}) OVER (PARTITION BY id DIV 32 ORDER BY id)", **extension)
+    for name, args in {
+        "ST_EXTENT": "gp", "ST_UNIONAGG": "gp", "ST_CLUSTERWITHIN": "gp,2",
+        "ST_CLUSTERINTERSECTING": "gp", "ST_POLYGONIZE": ring,
+        "ST_COVERAGEUNION": "ST_Square(1,id%32,0)", "ST_ASMVT": "gp,'points',4096,id",
+    }.items():
+        yield dict(id=name.lower(), name=name, category="spatial", comparison="exact",
+                   sql=f"SELECT id DIV 32 AS k,{name}({args}) AS result FROM bench GROUP BY id DIV 32",
+                   **extension)
+    for name, args in {
+        "ST_DUMP": "gc", "ST_DUMPPOINTS": "gl", "ST_DUMPSEGMENTS": "gl",
+        "ST_DUMPRINGS": "poly", "ST_SUBDIVIDEROWS": "poly,8",
+        "ST_SQUAREGRID": "4,poly", "ST_HEXAGONGRID": "4,poly",
+    }.items():
+        yield dict(id=name.lower(), name=name, category="spatial", comparison="exact",
+                   sql=f"SELECT id,ST_AsText(d.geom) AS result FROM bench JOIN {name}({args}) d ON 1=1",
+                   **extension)
+
+
 def build_cases():
     cases = []
     fixtures = fixture_functions()
@@ -725,6 +794,7 @@ def build_cases():
         )
         case["comparison"] = "numeric"
         cases.append(case)
+    cases.extend(spatial_extension_cases())
     additional_types = {
         "TYPE_UNSIGNED_HIGH_ADD": "CAST(u+9223372036854775808 AS UNSIGNED)+7",
         "TYPE_UNSIGNED_HIGH_COMPARE": "CAST(u+9223372036854775808 AS UNSIGNED)>9223372036855275808",

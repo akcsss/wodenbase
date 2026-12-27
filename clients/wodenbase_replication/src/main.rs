@@ -1,0 +1,218 @@
+mod auth;
+mod auth_scope;
+mod collation;
+mod config;
+mod creation;
+mod csv_pipe;
+mod csv_scan;
+mod data;
+mod definition;
+mod domain;
+mod dump;
+mod foreign;
+mod json;
+mod load;
+mod names;
+mod schema;
+mod sequence;
+mod spatial;
+mod storage;
+mod table_options;
+mod views;
+
+use anyhow::{bail, ensure, Context, Result};
+use config::Config;
+use mysql::{prelude::Queryable, Conn};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Instant,
+};
+
+fn main() -> Result<()> {
+    let configs = Config::read()?;
+    let command = configs[0].command;
+    let start = Instant::now();
+    let rows = match command {
+        config::Command::Dump => dump::run(&configs)?,
+        config::Command::Load => load::run(&configs)?,
+        config::Command::Verify => load::verify(&configs)?,
+    };
+    let elapsed = start.elapsed().as_secs_f64();
+    eprintln!(
+        "{:?}: {rows} rows, {elapsed:.3}s, {:.0} rows/s",
+        command,
+        rows as f64 / elapsed
+    );
+    Ok(())
+}
+
+// Keep connections thread-local. Only jobs and completed metadata cross threads.
+// Stop taking work on the first failure and join every in-flight worker.
+fn parallel<T: Send, R: Send>(
+    cfg: &Config,
+    jobs: Vec<T>,
+    f: impl Fn(&mut Conn, T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    parallel_limit(cfg, cfg.threads, jobs, f)
+}
+
+fn parallel_limit<T: Send, R: Send>(
+    cfg: &Config,
+    limit: usize,
+    jobs: Vec<T>,
+    f: impl Fn(&mut Conn, T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    ensure!(limit > 0, "worker limit cannot be zero");
+    let count = jobs.len().min(cfg.threads).min(limit);
+    let jobs = Mutex::new(jobs.into_iter());
+    let failed = AtomicBool::new(false);
+    let out = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..count {
+            workers.push(scope.spawn(|| -> Result<()> {
+                let mut conn = cfg
+                    .connect()
+                    .inspect_err(|_| failed.store(true, Ordering::Release))?;
+                while !failed.load(Ordering::Acquire) {
+                    let Some(job) = jobs.lock().unwrap().next() else {
+                        break;
+                    };
+                    match f(&mut conn, job) {
+                        Ok(x) => out.lock().unwrap().push(x),
+                        Err(e) => {
+                            failed.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        }
+        let mut errors = Vec::new();
+        for worker in workers {
+            if let Err(e) = worker
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked")))
+            {
+                errors.push(format!("{e:#}"))
+            }
+        }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("\n"))
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    Ok(out.into_inner().unwrap())
+}
+
+fn ident(s: &str) -> String {
+    format!("`{}`", s.replace('`', "``"))
+}
+fn lit(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+fn checked(conn: &mut Conn, sql: &str) -> Result<u64> {
+    conn.query_drop(sql).context("executing statement")?;
+    diagnostics(conn, sql)
+}
+fn diagnostics(conn: &mut Conn, sql: &str) -> Result<u64> {
+    let rows = conn.affected_rows();
+    if conn.warnings() != 0 {
+        let warnings: Vec<(String, u16, String)> = conn.query("SHOW WARNINGS")?;
+        // SHOW CREATE can include deprecated widths (e.g. BOOLEAN as
+        // tinyint(1)). Never suppress data, conversion or constraint warnings.
+        ensure!(
+            !warnings.is_empty()
+                && warnings.iter().all(|(level, code, text)| {
+                    (level == "Note" && matches!(code, 1681 | 3719))
+                        || (level == "Warning"
+                            && (sql.starts_with("CREATE TABLE ")
+                                || sql.starts_with("CREATE TEMPORARY TABLE ")
+                                || sql.starts_with("CREATE DATABASE ")
+                                || sql.starts_with("ALTER DATABASE "))
+                            && ddl_notice(*code, text))
+                }),
+            "server diagnostics: {warnings:?}"
+        );
+        for (level, code, message) in warnings {
+            if level == "Warning" {
+                eprintln!("DDL warning {code}: {message}");
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn ddl_notice(code: u16, text: &str) -> bool {
+    const LEGACY_CHARSETS: [&str; 5] = ["dec8", "hp8", "macce", "macroman", "ucs2"];
+    match code {
+        1681 => {
+            text.starts_with("Integer display width is deprecated")
+                || text.starts_with("The ZEROFILL attribute is deprecated")
+                || text.starts_with(
+                    "Specifying number of digits for floating point data types is deprecated",
+                )
+                || text
+                    .starts_with("UNSIGNED for decimal and floating point data types is deprecated")
+                || text == "Deprecated numeric type declaration syntax"
+        }
+        1235 => text.starts_with("Descending key parts are retained as metadata;"),
+        1287 => {
+            text.starts_with("'BINARY expr' is deprecated")
+                || text.starts_with("'utf8mb3' is deprecated")
+                || LEGACY_CHARSETS.iter().any(|cs| {
+                    text == format!("'{cs}' is deprecated and will be removed in a future release. Please use utf8mb4 instead")
+                })
+        }
+        4079 => LEGACY_CHARSETS.iter().any(|cs| {
+            text.starts_with(&format!("'{cs}_"))
+                && text.ends_with(&format!("' is a collation of the deprecated character set {cs}. Please consider using utf8mb4 with an appropriate collation instead."))
+        }),
+        // MySQL still creates the spatial index. Its optimizer requires
+        // an SRID restriction to use it, which cannot be inferred for a
+        // mixed-SRID column. Keep reporting the notice without rewriting DDL.
+        3674 => text.starts_with("The spatial index on column '")
+            && text.ends_with("' will not be used by the query optimizer since the column does not have an SRID attribute. Consider adding an SRID attribute to the column."),
+        3778 => {
+            text.starts_with("utf8mb3 collation is deprecated")
+                || text.contains("is a collation of the deprecated character set UTF8MB3.")
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn spatial_index_notice_requires_the_optimizer_diagnostic() {
+    let notice = "The spatial index on column 'g' will not be used by the query optimizer since the column does not have an SRID attribute. Consider adding an SRID attribute to the column.";
+    assert!(ddl_notice(3674, notice));
+    assert!(!ddl_notice(
+        3674,
+        "The spatial index on column 'g' could not be created"
+    ));
+    assert!(!ddl_notice(3548, notice));
+}
+
+#[test]
+fn no_suppression_of_data_warnings() {
+    assert!(ddl_notice(
+        1681,
+        "Deprecated numeric type declaration syntax"
+    ));
+    assert!(!ddl_notice(1235, "engine converted to InnoDB"));
+    assert!(!ddl_notice(1265, "Data truncated"));
+    assert!(ddl_notice(
+        1287,
+        "'ucs2' is deprecated and will be removed in a future release. Please use utf8mb4 instead"
+    ));
+    assert!(ddl_notice(4079,"'dec8_swedish_ci' is a collation of the deprecated character set dec8. Please consider using utf8mb4 with an appropriate collation instead."));
+    assert!(!ddl_notice(4079, "'dec8_swedish_ci' is not supported"));
+    assert!(!ddl_notice(
+        1287,
+        "'dec8' is deprecated and was converted to utf8mb4"
+    ));
+}
