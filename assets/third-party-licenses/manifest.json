@@ -246,5 +246,73 @@
         "sha256": "92257c8d1c7a059fa02720b34fce017574a990bed14cee8f565597f4fbfb1f13"
       }
     ]
+  },
+  {
+    "name": "flatbuffers",
+    "version": "24.12.23",
+    "repository": "https://github.com/google/flatbuffers",
+    "commit": "a2cd1ea3b6d3fee220106b5fed3f7ce8da9eb757",
+    "files": [
+      {
+        "path": "flatbuffers-24.12.23/LICENSE",
+        "upstream_path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/google/flatbuffers/a2cd1ea3b6d3fee220106b5fed3f7ce8da9eb757/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ]
+  },
+  {
+    "name": "flatgeobuf",
+    "version": "6.0.1",
+    "repository": "https://github.com/flatgeobuf/flatgeobuf",
+    "commit": "080544c02ffae9ef2d724f7dec70f6953a2a8471",
+    "files": [
+      {
+        "path": "flatgeobuf-6.0.1/LICENSE",
+        "upstream_path": "LICENSE",
+        "url": "https://raw.githubusercontent.com/flatgeobuf/flatgeobuf/080544c02ffae9ef2d724f7dec70f6953a2a8471/LICENSE",
+        "sha256": "82b5250889974b120ef38428a73982e1d1054ea778e2b54312d8721ead5bfd93"
+      }
+    ]
+  },
+  {
+    "name": "geo-traits",
+    "version": "0.3.0",
+    "repository": "https://github.com/georust/geo",
+    "commit": "4516cec59e0cbd832ac7f0e00204758e6f8bd3e4",
+    "files": [
+      {
+        "path": "geo-traits-0.3.0/LICENSE-APACHE",
+        "upstream_path": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/georust/geo/4516cec59e0cbd832ac7f0e00204758e6f8bd3e4/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+      },
+      {
+        "path": "geo-traits-0.3.0/LICENSE-MIT",
+        "upstream_path": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/georust/geo/4516cec59e0cbd832ac7f0e00204758e6f8bd3e4/LICENSE-MIT",
+        "sha256": "2f8267b247fd81e9555a2e196e119a5b341bcae21011cd93985c312f1312f727"
+      }
+    ]
+  },
+  {
+    "name": "geozero",
+    "version": "0.15.1",
+    "repository": "https://github.com/georust/geozero",
+    "commit": "6889c5dcaa116fb46b2fa95dbcb9fb71512838be",
+    "files": [
+      {
+        "path": "geozero-0.15.1/LICENSE-APACHE",
+        "upstream_path": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/georust/geozero/6889c5dcaa116fb46b2fa95dbcb9fb71512838be/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+      },
+      {
+        "path": "geozero-0.15.1/LICENSE-MIT",
+        "upstream_path": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/georust/geozero/6889c5dcaa116fb46b2fa95dbcb9fb71512838be/LICENSE-MIT",
+        "sha256": "fd490a8762ee58fad61d407872f1844b73d7f4cf5b4123b1cfb6b5ff3114c205"
+      }
+    ]
   }
 ]
