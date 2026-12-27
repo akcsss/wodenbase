@@ -594,7 +594,7 @@ pub(in crate::engine::executor::select) fn aggregate_plan_rows_spilled(
         key.hash(&mut hasher);
         let pidx = (hasher.finish() as usize) & partition_mask;
         let slot_inputs = rollup_slot_inputs(slots, row)?;
-        let order_keys = spill_aggregate_order_keys(slots, row)?;
+        let order_keys = spill_aggregate_order_keys(slots, &slot_inputs, row)?;
         let sample_values: Vec<Value> = if preserve_sample_values {
             row.fields.iter().map(|f| f.value.clone()).collect()
         } else {
@@ -674,7 +674,7 @@ pub(in crate::engine::executor::select) fn aggregate_plan_stream_spilled(
         key.hash(&mut hasher);
         let pidx = (hasher.finish() as usize) & partition_mask;
         let slot_inputs = rollup_slot_inputs(slots, &row)?;
-        let order_keys = spill_aggregate_order_keys(slots, &row)?;
+        let order_keys = spill_aggregate_order_keys(slots, &slot_inputs, &row)?;
         let sample_values: Vec<Value> = if preserve_sample_values {
             row.fields.iter().map(|f| f.value.clone()).collect()
         } else {
@@ -770,6 +770,7 @@ pub(super) fn write_row_hash_agg_spill_record<W: std::io::Write>(
 
 pub(super) fn spill_aggregate_order_keys(
     slots: &[crate::engine::executor::select::aggregate::AggregateSlot],
+    inputs: &[Option<Value>],
     row: &PlanRow,
 ) -> Result<Vec<Vec<Value>>, QueryError> {
     if !slots.iter().any(|slot| slot.has_order_by()) {
@@ -777,7 +778,14 @@ pub(super) fn spill_aggregate_order_keys(
     }
     slots
         .iter()
-        .map(|slot| slot.eval_order_keys(|expr| eval_plan_expr(expr, row)))
+        .zip(inputs)
+        .map(|(slot, input)| {
+            if input.is_none() {
+                Ok(Vec::new())
+            } else {
+                slot.eval_order_keys(|expr| eval_plan_expr(expr, row))
+            }
+        })
         .collect()
 }
 

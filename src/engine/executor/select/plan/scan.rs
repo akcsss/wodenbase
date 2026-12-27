@@ -6348,6 +6348,10 @@ pub(in crate::engine::executor::select) fn bind_spatial_window(
     let geometry = crate::engine::geo::sql::geom_value(&value, function)?;
     if let Some(expected) = column_srid {
         if geometry.srid != expected {
+            // Unlabelled lon/lat must be normalized by the scalar overload.
+            if function == "ST_DISTANCESPHERE" && geometry.srid == 0 {
+                return Ok(SpatialWindow::Fallback);
+            }
             return Err(if *column_first {
                 crate::engine::geo::srid_mismatch(function, expected, geometry.srid)
             } else {
@@ -6374,7 +6378,7 @@ pub(in crate::engine::executor::select) fn bind_spatial_window(
         let Some(radius) = bound else {
             return Ok(SpatialWindow::Fallback);
         };
-        if function.ends_with("SPHEROID") {
+        if spatial_distance::geographic_predicate(function) {
             return Ok(crate::engine::geo::SearchWindow::geographic(
                 &geometry.geom,
                 radius,
@@ -6387,7 +6391,8 @@ pub(in crate::engine::executor::select) fn bind_spatial_window(
         let Some(mbr) = geometry.geom.mbr() else {
             return Ok(SpatialWindow::Empty);
         };
-        let Some(window) = spatial_distance::window(mbr, radius) else {
+        let Some(window) = spatial_distance::window(mbr, radius, function == "ST_MAXDISTANCE")
+        else {
             return Ok(SpatialWindow::Fallback);
         };
         return Ok(SpatialWindow::Distance {
@@ -6436,7 +6441,7 @@ pub(super) fn open_spatial_scan(
     use planner::spatial_distance;
     let window = match query_probe {
         planner::SpatialProbe::Radius {
-            geographic: true,
+            metric: planner::SpatialMetric::Geographic(_),
             center,
             radius,
             ..
@@ -6448,15 +6453,25 @@ pub(super) fn open_spatial_scan(
             };
             bounds
         }
-        planner::SpatialProbe::Radius { center, radius, .. } => {
-            let Some((_, _, bounds)) =
-                spatial_distance::bind_radius(&table.schema, index, center, radius)
-            else {
+        planner::SpatialProbe::Radius {
+            center,
+            radius,
+            metric,
+            ..
+        } => {
+            let Some((_, _, bounds)) = spatial_distance::bind_radius(
+                &table.schema,
+                index,
+                center,
+                radius,
+                *metric == planner::SpatialMetric::Maximum,
+            ) else {
                 return fallback();
             };
             bounds.into()
         }
         planner::SpatialProbe::Nearest {
+            metric,
             tie_key,
             center,
             k,
@@ -6476,7 +6491,10 @@ pub(super) fn open_spatial_scan(
                 filter,
                 projection.clone(),
             )?;
-            let ids = std::mem::replace(&mut scan.storage_ids, Vec::new().into_iter());
+            let Some(probe) = KnnProbe::bind(table, index, center, *metric) else {
+                return fallback();
+            };
+            let mut ids = std::mem::replace(&mut scan.storage_ids, Vec::new().into_iter());
             scan.seen_charge.add_non_spillable(
                 ids.len()
                     .saturating_mul(
@@ -6494,9 +6512,19 @@ pub(super) fn open_spatial_scan(
                         .error("partition KNN bound allocation failed")
                 })?;
             }
+            let first = if share && !txn.dirty_read && !txn.historical && k != 0 {
+                probe.first_partition(db, index, ids.as_slice())?
+            } else {
+                0
+            };
+            if first != 0 {
+                ids.as_mut_slice()[..=first].rotate_right(1);
+            }
+            // Heap decoding needs a physical schema. Reuse its private copy
+            // across probes instead of copying every partition histogram.
+            let mut physical = table.clone();
             for storage in ids {
-                let mut physical = table.clone();
-                if storage != table.schema.id {
+                if storage != physical.schema.id {
                     Arc::make_mut(&mut physical.schema).id = storage;
                 }
                 let Some(mut prefix) = nearest_candidates(
@@ -6504,7 +6532,7 @@ pub(super) fn open_spatial_scan(
                     txn,
                     &physical,
                     index,
-                    center,
+                    &probe,
                     k,
                     *tie_key,
                     filter.as_ref(),
@@ -6515,6 +6543,10 @@ pub(super) fn open_spatial_scan(
                 };
                 prefix.sort_unstable();
                 groups.push((storage, prefix));
+            }
+            // Preserve the original scan order for unresolved ties.
+            if first != 0 {
+                groups[..=first].rotate_left(1);
             }
             scan.prefixes = groups.into_iter();
             return Ok(Box::new(scan));
@@ -6618,7 +6650,9 @@ fn spatial_cursor(
 }
 
 mod spatial_knn;
-pub(in crate::engine::executor::select) use spatial_knn::{nearest_candidates, ranked_rows};
+pub(in crate::engine::executor::select) use spatial_knn::{
+    nearest_candidates, ranked_rows, KnnProbe,
+};
 
 enum SpatialScanSource {
     Cursor(crate::storage::SpatialCursor, u64),
@@ -6673,11 +6707,10 @@ impl PlanStream for SpatialScanStream {
                 // leases, then switch once to a coordinated candidate snapshot.
                 // Retain `seen` so previously emitted rows are not duplicated.
                 self.current = None;
-                let mut physical = (*self.table.schema).clone();
-                physical.id = self.storage_id;
                 self.current = Some(SpatialScanSource::Snapshot(
                     self.db.spatial_search_visible(
-                        &physical,
+                        &self.table.schema,
+                        self.storage_id,
                         &self.index,
                         self.window,
                         self.txn,
@@ -6757,10 +6790,8 @@ impl PlanStream for SpatialScanStream {
                 }
                 // Merge repairs after navigation: a concurrent delete may have
                 // removed an unvisited entry after this cursor was opened.
-                let mut physical = (*self.table.schema).clone();
-                physical.id = self.storage_id;
                 let repairs = self.db.spatial_visibility_repairs(
-                    &physical,
+                    self.storage_id,
                     &self.index,
                     self.window,
                     self.txn,
@@ -6781,8 +6812,6 @@ impl PlanStream for SpatialScanStream {
             self.heap = None;
             self.storage_id = storage_id;
             self.seen.clear();
-            let mut physical = (*self.table.schema).clone();
-            physical.id = storage_id;
             let version = self
                 .db
                 .index_repair_scope_version(storage_id, &self.index.name);
@@ -6793,7 +6822,8 @@ impl PlanStream for SpatialScanStream {
                 {
                     SpatialScanSource::Snapshot(
                         self.db.spatial_search_visible(
-                            &physical,
+                            &self.table.schema,
+                            storage_id,
                             &self.index,
                             self.window,
                             self.txn,
@@ -6802,7 +6832,8 @@ impl PlanStream for SpatialScanStream {
                     )
                 } else {
                     let cursor = self.db.spatial_scan_cursor(
-                        &physical,
+                        &self.table.schema,
+                        storage_id,
                         &self.index,
                         self.window,
                         self.txn,

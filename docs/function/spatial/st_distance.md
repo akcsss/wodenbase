@@ -32,6 +32,12 @@ Result: approximately 1.4142135623730951
 
 ## Notes
 
+- Planar point-to-segment measurements use local coordinate differences for
+  interior projections. This reduces rounding errors for geometries far from
+  the origin. The same calculation is used by ST_DWithin and planar nearest
+  neighbor searches. Distances are floating-point values. Include a unique
+  secondary key for a deterministic order when distances compare equal.
+
 - See [spatial inputs and diagnostics](README.md#spatial-inputs-and-diagnostics) for encoding, SRID, empty-geometry, and geometry-type rules.
 
 ## Related Functions

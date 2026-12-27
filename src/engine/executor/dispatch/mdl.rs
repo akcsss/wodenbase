@@ -254,7 +254,7 @@ pub(in crate::engine::executor) struct StatementTableUse {
     pub(in crate::engine::executor) write: bool,
 }
 
-fn acquire_statement_mdl_with_routines(
+pub(super) fn acquire_statement_mdl_with_routines(
     db: &Arc<Database>,
     session: &SessionContext,
     statement: &Statement,
@@ -2001,6 +2001,15 @@ pub(in crate::engine::executor) fn collect_select_table_uses(
         }
     }
     if let Some(source) = &select.json_table {
+        if let Some((Expr::Literal(crate::parser::Literal::String(table)), _)) =
+            source.flatgeobuf_args()
+        {
+            out.push(StatementTableUse {
+                table: table.clone(),
+                alias: None,
+                write: false,
+            });
+        }
         collect_expr_table_uses(&source.expr, cte_names, out);
     }
     // The function itself is not a catalog table. Tables read by its

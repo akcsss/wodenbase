@@ -18,4 +18,9 @@ SELECT ST_BuildArea(ST_GeomFromText('LINESTRING(0 0,0 2,2 2,2 0,0 0)'));
 
 ## Notes
 
-Requires the corresponding [GEOS C API](../../configuration.md#optional-spatial-libraries). Missing symbols raise a feature error. Use planar geometries.
+An empty geometry produces POLYGON EMPTY. Nonempty input with no faces
+produces NULL. A result with multiple faces may be a multipolygon.
+The operation uses external XY coordinates and preserves the SRID.
+Nonempty input requires the [GEOS BuildArea API](../../configuration.md#optional-spatial-libraries).
+For boundary text use [ST_BdPolyFromText](st_bdpolyfromtext.md) or
+[ST_BdMPolyFromText](st_bdmpolyfromtext.md).

@@ -5,9 +5,12 @@ use super::super::plan::{self, PlanStream, SpatialJoinInputs};
 use super::*;
 use crate::engine::executor::vec::batch::BatchAccumSink;
 use crate::engine::geo::{
-    sql::GeographyProbe, sql::SpatialPredicate, types::Geometry, Mbr, SearchWindow,
+    sql::SpatialPredicate,
+    sql::{GeographicMetric, GeographyProbe},
+    types::Geometry,
+    Mbr, SearchWindow,
 };
-use crate::planner::{PlanTable, SpatialProbe};
+use crate::planner::{PlanTable, SpatialMetric, SpatialProbe};
 use crate::storage::{HeapHandle, IndexSchema, RowId, SpatialCandidates};
 
 pub(super) fn build<'a>(
@@ -49,6 +52,43 @@ pub(super) fn build<'a>(
     Ok(Some(VecBatchInput { stream, template }))
 }
 
+// The native compiler builds the scan through projection/sort wrappers.
+// Scope admission to that exact node and to graph construction only. A
+// different lowering or row adapter must never authorize an unbounded pull.
+#[derive(Clone, Copy)]
+struct SmallScan {
+    node: usize,
+    max_rows: usize,
+    admitted: bool,
+}
+
+thread_local! {
+    static SMALL_SCAN: std::cell::Cell<Option<SmallScan>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn open_small<T>(
+    scan: &PhysicalPlan,
+    max_rows: usize,
+    open: impl FnOnce() -> Result<T, QueryError>,
+) -> Result<Option<T>, QueryError> {
+    struct Restore(Option<SmallScan>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SMALL_SCAN.set(self.0);
+        }
+    }
+    let _restore = Restore(SMALL_SCAN.replace(Some(SmallScan {
+        node: scan as *const _ as usize,
+        max_rows,
+        admitted: false,
+    })));
+    let graph = open()?;
+    Ok(SMALL_SCAN
+        .get()
+        .is_some_and(|s| s.admitted)
+        .then_some(graph))
+}
+
 pub(super) fn build_scan<'a>(
     db: &'a Arc<Database>,
     txn: TxnView,
@@ -59,7 +99,7 @@ pub(super) fn build_scan<'a>(
     let Some(access) = Access::new(plan, &schema, None) else {
         return try_build_row_storage_batch(db, txn, plan);
     };
-    let stream = Box::new(SpatialBatch {
+    let mut stream = Box::new(SpatialBatch {
         db,
         txn,
         driver: Driver::Scan {
@@ -72,10 +112,18 @@ pub(super) fn build_scan<'a>(
         current: None,
         fallback: None,
     });
+    if let Some(mut request) = SMALL_SCAN
+        .get()
+        .filter(|s| s.node == plan as *const _ as usize)
+    {
+        request.admitted = stream.open_small_range(request.max_rows)?;
+        SMALL_SCAN.set(Some(request));
+    }
     Ok(Some(VecBatchInput { stream, template }))
 }
 
 struct DistanceFilter<'a> {
+    maximum: bool,
     center: &'a Expr,
     limit: &'a Expr,
     inclusive: bool,
@@ -92,6 +140,7 @@ struct Access<'a> {
     columns: Vec<usize>,
     start: usize,
     geom: usize,
+    planar_srid: Option<u32>,
     function: &'a str,
     column_first: bool,
 }
@@ -133,19 +182,19 @@ impl<'a> Access<'a> {
                 }),
             ) => {
                 use crate::planner::spatial_distance::comparison;
-                let (other, (column, center, limit, inclusive), first) =
-                    if let Some(cmp) = comparison(right) {
-                        (left.as_ref(), cmp, false)
-                    } else {
-                        (right.as_ref(), comparison(left)?, true)
-                    };
+                let (other, (column, center, bound), first) = if let Some(cmp) = comparison(right) {
+                    (left.as_ref(), cmp, false)
+                } else {
+                    (right.as_ref(), comparison(left)?, true)
+                };
                 if !column.eq_ignore_ascii_case(index.columns.first()?) {
                     return None;
                 }
                 distance = Some(DistanceFilter {
                     center,
-                    limit,
-                    inclusive,
+                    maximum: bound.name == "ST_MAXDISTANCE",
+                    limit: bound.limit,
+                    inclusive: bound.inclusive,
                     first,
                 });
                 Some(other)
@@ -159,7 +208,7 @@ impl<'a> Access<'a> {
             (
                 None,
                 SpatialProbe::Radius {
-                    geographic: true,
+                    metric: SpatialMetric::Geographic(_),
                     center,
                     radius,
                     inclusive,
@@ -168,8 +217,10 @@ impl<'a> Access<'a> {
             ) => {
                 let b = crate::planner::spatial_distance::bound(filter)?;
                 // Preserve the order of the exact operands, including tie handling.
-                if !matches!(b.name, "ST_DWITHINSPHEROID" | "ST_DISTANCESPHEROID")
-                    || b.inclusive != *inclusive
+                if !matches!(
+                    b.name,
+                    "ST_DWITHINSPHEROID" | "ST_DISTANCESPHEROID" | "ST_DISTANCESPHERE"
+                ) || b.inclusive != *inclusive
                     || !crate::planner::expr_column_name(&b.args[0])?
                         .eq_ignore_ascii_case(index.columns.first()?)
                     || !crate::engine::expr_program::expr_semantically_eq(&b.args[1], center)
@@ -190,7 +241,7 @@ impl<'a> Access<'a> {
                 None,
             ) if matches!(
                 function.as_str(),
-                "ST_DWITHINSPHEROID" | "ST_DISTANCESPHEROID"
+                "ST_DWITHINSPHEROID" | "ST_DISTANCESPHEROID" | "ST_DISTANCESPHERE"
             ) && crate::planner::spatial_distance::bound(inputs.condition).is_some() =>
             {
                 (function.as_str(), true, Cow::Borrowed(query_probe))
@@ -198,22 +249,22 @@ impl<'a> Access<'a> {
             (
                 None,
                 SpatialProbe::Radius {
-                    geographic: false,
+                    metric: SpatialMetric::Minimum | SpatialMetric::Maximum,
                     center,
                     radius,
                     inclusive,
                 },
                 Some(filter),
             ) => {
-                let (column, p, r, closed) = crate::planner::spatial_distance::comparison(filter)?;
+                let (column, p, bound) = crate::planner::spatial_distance::comparison(filter)?;
                 if !column.eq_ignore_ascii_case(index.columns.first()?)
-                    || closed != *inclusive
+                    || bound.inclusive != *inclusive
                     || !crate::engine::expr_program::expr_semantically_eq(p, center)
-                    || !crate::engine::expr_program::expr_semantically_eq(r, radius)
+                    || !crate::engine::expr_program::expr_semantically_eq(bound.limit, radius)
                 {
                     return None;
                 }
-                ("ST_DISTANCE", true, Cow::Borrowed(query_probe))
+                (bound.name, true, Cow::Borrowed(query_probe))
             }
             (
                 Some(inputs),
@@ -224,7 +275,7 @@ impl<'a> Access<'a> {
                     ..
                 },
                 None,
-            ) if !function.ends_with("SPHEROID")
+            ) if !crate::planner::spatial_distance::geographic_predicate(function)
                 && !inputs.preserve_outer
                 && (matches!(inputs.condition, Expr::Function { .. })
                     || distance.is_some()
@@ -271,6 +322,20 @@ impl<'a> Access<'a> {
             scan_projection_columns(table, projected_columns.as_deref().map(Vec::as_slice));
         let key = table.schema.column_index(index.columns.first()?).ok()?;
         let geom = columns.iter().position(|&i| i == key)?;
+        let planar_srid = match table.schema.columns[key].data_type {
+            crate::storage::DataTypeKind::Geometry { srid: Some(id), .. }
+                if id == 0
+                    || crate::engine::geo::srs::find(id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| {
+                            s.kind != crate::engine::geo::srs::SrsKind::Geographic
+                        }) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
         let start = if join.is_none_or(|inputs| inputs.inner_left) {
             0
         } else {
@@ -291,14 +356,21 @@ impl<'a> Access<'a> {
             columns,
             start,
             geom,
+            planar_srid,
             function,
             column_first,
         })
     }
 
+    fn geographic_probe(&self, g: crate::engine::geo::types::Geom) -> Box<GeographyProbe<'static>> {
+        let metric =
+            GeographicMetric::for_distance(self.function).unwrap_or(GeographicMetric::Spheroid);
+        Box::new(GeographyProbe::owned(g, metric))
+    }
+
     fn bind(&self, row: &PlanRow) -> Result<Option<(Recheck<'a>, SearchWindow)>, ()> {
         if let SpatialProbe::Radius {
-            geographic: true,
+            metric: SpatialMetric::Geographic(_),
             center,
             radius,
             inclusive,
@@ -312,12 +384,12 @@ impl<'a> Access<'a> {
             )
             .ok_or(())?;
             return Ok(Some((
-                Recheck::Geographic(Box::new(GeographyProbe::owned(g)), r, *inclusive),
+                Recheck::Geographic(self.geographic_probe(g), r, *inclusive),
                 w,
             )));
         }
         if let SpatialProbe::Radius {
-            geographic: false,
+            metric: SpatialMetric::Minimum | SpatialMetric::Maximum,
             center,
             radius,
             inclusive,
@@ -328,10 +400,12 @@ impl<'a> Access<'a> {
                 self.index,
                 center,
                 radius,
+                self.function == "ST_MAXDISTANCE",
             )
             .ok_or(())?;
             return Ok(Some((
                 Recheck::Radius(BoundRadius {
+                    maximum: self.function == "ST_MAXDISTANCE",
                     probe,
                     radius,
                     inclusive: *inclusive,
@@ -345,10 +419,12 @@ impl<'a> Access<'a> {
                 self.index,
                 filter.center,
                 filter.limit,
+                filter.maximum,
             )
             .ok_or(())?;
             Some((
                 BoundRadius {
+                    maximum: filter.maximum,
                     probe,
                     radius,
                     inclusive: filter.inclusive,
@@ -363,7 +439,7 @@ impl<'a> Access<'a> {
             .map_err(|_| ())?
         {
             SpatialWindow::Geographic(w, g, r, closed) => Ok(Some((
-                Recheck::Geographic(Box::new(GeographyProbe::owned(g)), r, closed),
+                Recheck::Geographic(self.geographic_probe(g), r, closed),
                 w,
             ))),
             SpatialWindow::Fallback => Err(()),
@@ -375,6 +451,7 @@ impl<'a> Access<'a> {
                 inclusive,
             } => Ok(Some((
                 Recheck::Radius(BoundRadius {
+                    maximum: self.function == "ST_MAXDISTANCE",
                     probe,
                     radius,
                     inclusive,
@@ -454,6 +531,7 @@ impl<'a> Access<'a> {
 }
 
 struct BoundRadius {
+    maximum: bool,
     probe: wodenbase_geo::Geom,
     radius: f64,
     inclusive: bool,
@@ -461,6 +539,20 @@ struct BoundRadius {
 
 impl BoundRadius {
     fn matches(&self, candidate: &Geometry) -> Result<bool, QueryError> {
+        self.matches_geom(&candidate.geom)
+    }
+
+    fn matches_geom(&self, candidate: &wodenbase_geo::Geom) -> Result<bool, QueryError> {
+        if self.maximum {
+            let d = crate::engine::geo::sql::maximum_distance(candidate, &self.probe)?;
+            return Ok(d.is_some_and(|d| {
+                if self.inclusive {
+                    d <= self.radius
+                } else {
+                    d < self.radius
+                }
+            }));
+        }
         // Distances are f64. The previous representable radius expresses
         // a strict inequality without rounding a boundary hit inwards.
         if !self.inclusive && self.radius == 0.0 {
@@ -473,7 +565,7 @@ impl BoundRadius {
         };
         std::panic::catch_unwind(|| {
             wodenbase_geo::algo::dwithin_checked(
-                &candidate.geom,
+                candidate,
                 &self.probe,
                 limit,
                 crate::engine::cancel::check_cancelled,
@@ -497,6 +589,11 @@ enum Recheck<'a> {
 
 impl Recheck<'_> {
     fn matches(&mut self, bytes: &[u8]) -> Result<bool, QueryError> {
+        if let Self::Geographic(probe, r, closed) = self {
+            if let Some(point) = crate::engine::geo::indexed_point(bytes, 4326) {
+                return probe.within(&point, *r, *closed);
+            }
+        }
         let candidate = crate::engine::geo::read_geometry(bytes)?;
         match self {
             Self::Binary {
@@ -524,6 +621,96 @@ impl Recheck<'_> {
                     ));
                 }
                 probe.within(&candidate.geom, *r, *closed)
+            }
+        }
+    }
+}
+
+// Bind only to a fixed planar SRS. Noncanonical encodings, unexpected
+// SRIDs and non-point lanes retain the normal decoder and diagnostics.
+enum BatchCheck<'b, 'a> {
+    Radius(
+        u32,
+        &'b BoundRadius,
+        Option<wodenbase_geo::algo::LineProbe<'b>>,
+    ),
+    Other(&'b mut Recheck<'a>, Option<u32>, Mbr),
+}
+
+impl<'b, 'a> BatchCheck<'b, 'a> {
+    fn new(
+        recheck: &'b mut Recheck<'a>,
+        srid: Option<u32>,
+        window: Mbr,
+        rows: usize,
+        scratch: &mut mem_budget::ScopedCharge,
+    ) -> Result<Self, QueryError> {
+        match (srid, recheck) {
+            (Some(id), Recheck::Radius(d)) => {
+                let line = if !d.maximum && rows >= 8 {
+                    wodenbase_geo::algo::LineProbe::prepare(
+                        &d.probe,
+                        |n| scratch.add_non_spillable(n),
+                        crate::engine::cancel::check_cancelled,
+                    )?
+                } else {
+                    None
+                };
+                Ok(Self::Radius(id, d, line))
+            }
+            (_, other) => Ok(Self::Other(other, srid, window)),
+        }
+    }
+
+    #[inline]
+    fn matches(&mut self, bytes: &[u8]) -> Result<bool, QueryError> {
+        use crate::engine::geo::indexed_point;
+        use wodenbase_geo::Geom;
+        match self {
+            Self::Radius(srid, d, line) => {
+                let Some(point) = indexed_point(bytes, *srid) else {
+                    return d.matches(&crate::engine::geo::read_geometry(bytes)?);
+                };
+                if let (Some(line), Geom::Point(p)) = (line, &point) {
+                    if !d.inclusive && d.radius == 0. {
+                        return Ok(false);
+                    }
+                    let limit = if d.inclusive {
+                        d.radius
+                    } else {
+                        d.radius.next_down()
+                    };
+                    return line.within(*p, limit, crate::engine::cancel::check_cancelled);
+                }
+                d.matches_geom(&point)
+            }
+            Self::Other(recheck, srid, window) => {
+                // A binary MBR probe's window is its exact envelope. Compare
+                // it to the visible point, never to a possibly retired key.
+                if let (
+                    Some(id),
+                    Recheck::Binary {
+                        predicate: SpatialPredicate::Mbr(op),
+                        geometry,
+                        column_first,
+                        distance: None,
+                        ..
+                    },
+                ) = (srid, &**recheck)
+                {
+                    if geometry.srid == *id {
+                        if let Some(Geom::Point(p)) = indexed_point(bytes, *id) {
+                            let m = Mbr::of_coord(p);
+                            let (a, b) = if *column_first {
+                                (m, *window)
+                            } else {
+                                (*window, m)
+                            };
+                            return Ok(wodenbase_geo::relate::mbr_bounds_predicate(*op, a, b));
+                        }
+                    }
+                }
+                recheck.matches(bytes)
             }
         }
     }
@@ -570,6 +757,110 @@ struct SpatialBatch<'a> {
     fallback: Option<Box<dyn BatchOperator + 'a>>,
 }
 
+impl Partition {
+    fn new(db: &Database, id: u64, mut ids: SpatialCandidates) -> Result<Self, QueryError> {
+        // StorageScratch owns the process charge. Enforce smaller
+        // query-local budgets for the retained physical candidates.
+        let mut local = mem_budget::ScopedCharge::for_budget(
+            mem_budget::current_budget().filter(|b| !b.tracks_process()),
+        );
+        local.add_non_spillable(ids.capacity() * std::mem::size_of::<RowId>())?;
+        // Row IDs are local to this partition and driving row. Sort
+        // once for both visibility-repair dedup and heap locality.
+        crate::engine::cancel::check_cancelled()?;
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Partition {
+            heap: db.cached_heap_handle(id)?,
+            ids,
+            offset: 0,
+            _local: local,
+        })
+    }
+}
+
+impl<'a> Probe<'a> {
+    fn range(
+        row: PlanRow,
+        recheck: Recheck<'a>,
+        window: SearchWindow,
+        partitions: Vec<u64>,
+        batch_limit: usize,
+        width: usize,
+    ) -> Self {
+        // Bound repeated variable-width outer values as well as the
+        // inner decode workspace. Reconcile with actual lane sizes on
+        // publication. A single oversized row still requires admission.
+        let row_bytes = plan_row_owned_heap_bytes(&row)
+            .saturating_add(width * std::mem::size_of::<Value>())
+            .max(1);
+        let target = scan_worker_buffer_bytes()
+            .unwrap_or(usize::MAX)
+            .min(256 * 1024);
+        let batch_rows = (target / row_bytes).clamp(1, batch_limit);
+        Probe {
+            row,
+            recheck: Some(recheck),
+            matched: false,
+            window,
+            partitions: partitions.into_iter(),
+            pending: None,
+            batch_rows,
+            row_bytes,
+        }
+    }
+}
+
+impl SpatialBatch<'_> {
+    fn open_small_range(&mut self, max_rows: usize) -> Result<bool, QueryError> {
+        let Driver::Scan { started, .. } = &mut self.driver else {
+            return Ok(false);
+        };
+        let a = &self.access;
+        if a.planar_srid.is_none()
+            || !matches!(
+                a.table.schema.columns[a.columns[a.geom]].data_type,
+                crate::storage::DataTypeKind::Geometry {
+                    subtype: crate::storage::schema::GeometrySubtype::Point,
+                    ..
+                }
+            )
+        {
+            return Ok(false);
+        }
+        let row = PlanRow::default();
+        let Ok(bound) = a.bind(&row) else {
+            return Ok(false);
+        };
+        if let Some((recheck, window)) = bound {
+            let Some(ids) = self.db.try_small_spatial_search(
+                &a.table.schema,
+                a.index,
+                window,
+                self.txn,
+                max_rows,
+            )?
+            else {
+                return Ok(false);
+            };
+            if !ids.is_empty() {
+                let mut probe = Probe::range(
+                    row,
+                    recheck,
+                    window,
+                    Vec::new(),
+                    self.batch_rows,
+                    a.columns.len(),
+                );
+                probe.pending = Some(Partition::new(self.db, a.table.schema.id, ids)?);
+                self.current = Some(probe);
+            }
+        }
+        *started = true;
+        Ok(true)
+    }
+}
+
 impl BatchOperator for SpatialBatch<'_> {
     fn schema(&self) -> &Arc<BatchSchema> {
         &self.schema
@@ -607,6 +898,7 @@ impl BatchOperator for SpatialBatch<'_> {
                     }
                 };
                 if let SpatialProbe::Nearest {
+                    metric,
                     tie_key,
                     center,
                     k,
@@ -615,18 +907,24 @@ impl BatchOperator for SpatialBatch<'_> {
                 } = a.probe.as_ref()
                 {
                     let (k, _) = binding.resolve_k_offset(*k, *offset);
-                    let Some(ids) = plan::nearest_candidates(
-                        self.db,
-                        self.txn,
-                        a.table,
-                        a.index,
-                        center,
-                        k,
-                        *tie_key,
-                        a.filter.as_ref(),
-                        None,
-                    )?
-                    else {
+                    let ids = if let Some(probe) =
+                        plan::KnnProbe::bind(a.table, a.index, center, *metric)
+                    {
+                        plan::nearest_candidates(
+                            self.db,
+                            self.txn,
+                            a.table,
+                            a.index,
+                            &probe,
+                            k,
+                            *tie_key,
+                            a.filter.as_ref(),
+                            None,
+                        )?
+                    } else {
+                        None
+                    };
+                    let Some(ids) = ids else {
                         // Discovery is complete. Avoid opening the spatial
                         // plan again if a full input is required.
                         self.fallback = Some(Box::new(InljMrrBatchOperator {
@@ -715,26 +1013,14 @@ impl BatchOperator for SpatialBatch<'_> {
                     plan::run_plan_scan_with_partition_pruning(a.table, a.filter, || {
                         Ok(self.db.scan_storage_ids(&a.table.schema))
                     })?;
-                // Bound repeated variable-width outer values as well as the
-                // inner decode workspace. Reconcile with actual lane sizes on
-                // publication. A single oversized row still requires admission.
-                let row_bytes = plan_row_owned_heap_bytes(&row)
-                    .saturating_add(a.columns.len() * std::mem::size_of::<Value>())
-                    .max(1);
-                let target = scan_worker_buffer_bytes()
-                    .unwrap_or(usize::MAX)
-                    .min(256 * 1024);
-                let batch_rows = (target / row_bytes).clamp(1, self.batch_rows);
-                self.current = Some(Probe {
+                self.current = Some(Probe::range(
                     row,
-                    recheck: Some(recheck),
-                    matched: false,
+                    recheck,
                     window,
-                    partitions: partitions.into_iter(),
-                    pending: None,
-                    batch_rows,
-                    row_bytes,
-                });
+                    partitions,
+                    self.batch_rows,
+                    a.columns.len(),
+                ));
                 continue;
             };
             let Some(part) = &mut probe.pending else {
@@ -747,11 +1033,13 @@ impl BatchOperator for SpatialBatch<'_> {
                     }
                     continue;
                 };
-                let mut table = (*a.table.schema).clone();
-                table.id = id;
-                let mut ids =
-                    self.db
-                        .spatial_search_visible(&table, a.index, probe.window, self.txn)?;
+                let ids = self.db.spatial_search_visible(
+                    &a.table.schema,
+                    id,
+                    a.index,
+                    probe.window,
+                    self.txn,
+                )?;
                 add_spatial_stats(
                     a.stats,
                     SpatialStats {
@@ -763,23 +1051,7 @@ impl BatchOperator for SpatialBatch<'_> {
                 if ids.is_empty() {
                     continue;
                 }
-                // StorageScratch owns the process charge. Enforce smaller
-                // query-local budgets for the retained physical candidates.
-                let mut local = mem_budget::ScopedCharge::for_budget(
-                    mem_budget::current_budget().filter(|b| !b.tracks_process()),
-                );
-                local.add_non_spillable(ids.capacity() * std::mem::size_of::<RowId>())?;
-                // Row IDs are local to this partition and driving row. Sort
-                // once for both visibility-repair dedup and heap locality.
-                crate::engine::cancel::check_cancelled()?;
-                ids.sort_unstable();
-                ids.dedup();
-                probe.pending = Some(Partition {
-                    heap: self.db.cached_heap_handle(id)?,
-                    ids,
-                    offset: 0,
-                    _local: local,
-                });
+                probe.pending = Some(Partition::new(self.db, id, ids)?);
                 continue;
             };
             if part.offset == part.ids.len() {
@@ -811,6 +1083,14 @@ impl BatchOperator for SpatialBatch<'_> {
             // a selection only when the exact predicate rejects a row.
             let mut keep: Option<Vec<u32>> = None;
             let geographic = matches!(recheck, Recheck::Geographic(..));
+            let mut scratch = mem_budget::ScopedCharge::new(0);
+            let mut checker = BatchCheck::new(
+                recheck,
+                a.planar_srid,
+                probe.window.bounds,
+                rows,
+                &mut scratch,
+            )?;
             let mut previous = None;
             let mut exact = 0u64;
             for i in 0..rows {
@@ -825,7 +1105,7 @@ impl BatchOperator for SpatialBatch<'_> {
                 } else if let Some((_, answer)) = previous.filter(|(last, _)| *last == bytes) {
                     answer
                 } else {
-                    let answer = recheck.matches(bytes)?;
+                    let answer = checker.matches(bytes)?;
                     exact += 1;
                     if geographic {
                         previous = Some((bytes, answer));

@@ -839,6 +839,80 @@ impl FulltextStatsBuilder {
 }
 
 impl Database {
+    pub(crate) fn estimated_spatial_extent(
+        &self,
+        table: &TableSchema,
+        name: &str,
+        txn: TxnView,
+    ) -> Result<crate::engine::geo::ExtentEstimate, QueryError> {
+        use crate::engine::geo::{self, ExtentEstimate, Mbr};
+        use crate::storage::schema::GeometrySubtype;
+        self.check_primary_read_view(table, txn)?;
+        let col = &table.columns[table.column_index(name)?];
+        let stats = || {
+            table.stats.estimated_xy(&normalize_name(&col.name))
+                .map(|m| m.map_or(ExtentEstimate::Missing, ExtentEstimate::Bounds))
+        };
+        // A mixed-SRID tree can combine incompatible axis conventions.
+        let DataTypeKind::Geometry {
+            subtype,
+            srid: Some(srid),
+        } = col.data_type
+        else {
+            return stats();
+        };
+        let Some(index) = table.iter_queryable_indexes().find(|i| {
+            i.is_spatial()
+                && i.predicate.is_none()
+                && i.columns.len() == 1
+                && i.columns[0].eq_ignore_ascii_case(&col.name)
+                && i.key_expressions.iter().all(Option::is_none)
+        }) else {
+            return stats();
+        };
+        // Root pages have no tuple visibility. Avoid in-flight writes and
+        // never hold a population lock during histogram reconstruction.
+        let Some(barrier) = AnalyzePopulationBarrier::try_new(self, table) else {
+            return stats();
+        };
+        if !txn.dirty_read && txn.snapshot_scn < self.visible_scn().max(index.readable_from_scn) {
+            drop(barrier);
+            return stats();
+        }
+        let mut cover: Option<Mbr> = None;
+        let mut possible_empty = false;
+        for id in table.storage_ids() {
+            crate::engine::cancel::check_cancelled()?;
+            let (part, origin) = self.with_index_read(id, &index.name, |file| {
+                file.spatial
+                    .as_ref()
+                    .ok_or_else(|| {
+                        error(crate::error::catalog::ER_GET_ERRNO, "not a spatial index")
+                    })?
+                    .root_cover()
+            })?;
+            possible_empty |= origin;
+            if let Some(b) = part {
+                cover = Some(cover.map_or(b, |m| m.union(&b)));
+            }
+        }
+        drop(barrier);
+        let Some(mut m) = cover else {
+            return Ok(ExtentEstimate::Empty);
+        };
+        if subtype != GeometrySubtype::Point
+            && possible_empty
+            && [m.minx, m.maxx, m.miny, m.maxy].contains(&0.)
+        {
+            return stats();
+        }
+        if geo::internal_axis_swap(srid)? {
+            std::mem::swap(&mut m.minx, &mut m.miny);
+            std::mem::swap(&mut m.maxx, &mut m.maxy);
+        }
+        Ok(ExtentEstimate::Bounds(geo::sql::outward_bounds(m)))
+    }
+
     #[cfg(test)]
     pub(crate) fn install_analyze_test_hook(&self) -> Arc<DdlBackfillTestHook> {
         let hook = Arc::new(DdlBackfillTestHook::new());
@@ -1831,6 +1905,13 @@ impl Database {
         };
         let scan_pages = sampled_pages.as_deref();
 
+        let mut column_builders = column_builders;
+        let mut spatial_extents = BTreeMap::new();
+        for (name, builder) in &mut column_builders {
+            if let Some(bounds) = builder.finish_spatial()? {
+                spatial_extents.insert(name.clone(), bounds);
+            }
+        }
         let columns: BTreeMap<String, crate::storage::stats::ColumnStats> = column_builders
             .into_iter()
             .map(|(name, builder)| {
@@ -2007,6 +2088,7 @@ impl Database {
             .collect();
 
         let stats = TableStats {
+            spatial_extents,
             definition_bindings: Default::default(),
             analyze_revision: 0,
             explicit_histograms: std::collections::BTreeMap::new(),
@@ -2732,6 +2814,12 @@ impl Database {
             }
         }
 
+        let mut spatial_extents = BTreeMap::new();
+        for (name, builder) in &mut column_builders {
+            if let Some(bounds) = builder.finish_spatial()? {
+                spatial_extents.insert(name.clone(), bounds);
+            }
+        }
         let columns = column_builders
             .into_iter()
             .map(|(name, builder)| (name, builder.finish(true, 1.0, live_rows.len() as u64, 1.0)))
@@ -2762,6 +2850,7 @@ impl Database {
         }
 
         Ok(TableStats {
+            spatial_extents,
             definition_bindings: Default::default(),
             analyze_revision: 0,
             explicit_histograms: std::collections::BTreeMap::new(),

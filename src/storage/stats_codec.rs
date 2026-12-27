@@ -298,6 +298,11 @@ impl TableStats {
             .iter()
             .map(|(key, value)| 64 + key.capacity() + value.capacity())
             .sum::<usize>()
+            + self
+                .spatial_extents
+                .keys()
+                .map(|key| 96 + key.capacity())
+                .sum::<usize>()
             + map(&self.columns)
             + map(&self.indexes)
             + map(&self.explicit_histograms)

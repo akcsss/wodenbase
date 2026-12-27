@@ -722,7 +722,7 @@ impl<'a> BatchOperator for ComputeColumnsBatchStream<'a> {
                 && evaluated_batch::needs_chunks(&self.programs, batch.num_rows())
             {
                 if let Some((columns, charge)) =
-                    try_bounded_numeric_columns(&self.numeric_programs, &batch)?
+                    try_bounded_computed_columns(&self.programs, &self.numeric_programs, &batch)?
                 {
                     return append_computed_columns(batch, &self.schema, charge, columns).map(Some);
                 }
@@ -951,6 +951,64 @@ fn append_computed_columns(
     Ok(new_batch)
 }
 
+/// A geometry result has no useful static maximum. A typed batch probe can
+/// prove a tighter bound for the actual inputs. Only transfer ownership if
+/// every sibling has a read-only column contract and all probes succeed.
+/// Otherwise ComputedRowCursor retains evaluation order and byte chunking.
+fn try_bounded_computed_columns(
+    programs: &[Arc<ExprProgram>],
+    numeric_programs: &[Option<ComputedNumericProgram>],
+    batch: &Batch,
+) -> Result<Option<(Vec<ColumnVector>, mem_budget::ScopedCharge)>, QueryError> {
+    if !programs
+        .iter()
+        .any(|p| p.result_type().column_type() == ColumnType::Geometry)
+    {
+        return try_bounded_numeric_columns(numeric_programs, batch);
+    }
+    if Arc::strong_count(&batch.columns) != 1
+        || matches!(
+            crate::engine::executor::vec::config::effective_mode(),
+            crate::engine::executor::vec::config::VecMode::Off
+        )
+        || !programs
+            .iter()
+            .all(|p| p.has_column_contract(batch.schema()))
+    {
+        return Ok(None);
+    }
+    let mut charge = batch.memory_charge();
+    let cap = crate::engine::executor::vec::evaluated_batch::byte_target().min(charge.remaining());
+    let metadata = programs
+        .len()
+        .saturating_mul(std::mem::size_of::<ColumnVector>())
+        .saturating_add(128);
+    if !charge.add_within(metadata, cap) {
+        return Ok(None);
+    }
+    let mut columns =
+        mem_budget::try_vec_with_capacity(programs.len(), "bounded computed columns")?;
+    for p in programs {
+        let Some(probe) = p.prepare_column(batch) else {
+            return Ok(None);
+        };
+        let Some(bytes) = probe.output_bound() else {
+            return Ok(None);
+        };
+        if !charge.add_within(bytes, cap) {
+            return Ok(None);
+        }
+        let Some(column) = probe.evaluate() else {
+            return Ok(None);
+        };
+        if column.memory_bytes() > bytes {
+            return Ok(None);
+        }
+        columns.push(column);
+    }
+    Ok(Some((columns, charge)))
+}
+
 /// Admit the physical lane outputs and their expression-tree scratch, rather
 /// than sizing native decimal columns as arrays of heap-capable Values. This
 /// keeps an already bounded morsel intact and transfers its input owners.
@@ -1051,7 +1109,9 @@ fn compute_columns_and_consume(
 ) -> Result<(), QueryError> {
     use crate::engine::executor::vec::evaluated_batch::{self, ComputedRowCursor};
     if !programs.is_empty() && evaluated_batch::needs_chunks(programs, batch.num_rows()) {
-        if let Some((columns, charge)) = try_bounded_numeric_columns(numeric_programs, &batch)? {
+        if let Some((columns, charge)) =
+            try_bounded_computed_columns(programs, numeric_programs, &batch)?
+        {
             return consume(append_computed_columns(batch, schema, charge, columns)?);
         }
         let mut cursor = ComputedRowCursor::new(batch)?;
@@ -1122,6 +1182,68 @@ impl crate::engine::executor::vec::scheduler::hash_agg_driver::HashAggBatchTrans
 mod bounded_numeric_tests {
     use super::*;
     use crate::engine::executor::select::plan::CompiledNumericExpr;
+
+    #[test]
+    fn spatial_bounded_columns_preserve_budget_and_decline_a_mixed_batch() {
+        use crate::engine::geo::{
+            types::{Coord, Geom, Geometry},
+            write_geometry,
+        };
+        let schema = Arc::new(BatchSchema::new(vec![BatchField {
+            table: String::new(),
+            alias: None,
+            name: "v".into(),
+            column_type: ColumnType::Geometry,
+            source: Default::default(),
+        }]));
+        let compile = |s| {
+            expr_batch::compile_for_batch(&crate::parser::parse_expr_fragment(s).unwrap(), &schema)
+                .unwrap()
+                .unwrap()
+        };
+        let programs = [compile("ST_Translate(v,1,2)"), compile("ST_X(v)")];
+        let point = Value::Geometry(
+            write_geometry(&Geometry::new(0, Geom::Point(Coord { x: 3., y: 4. }))).unwrap(),
+        );
+        let line = Value::Geometry(
+            write_geometry(&Geometry::new(
+                0,
+                Geom::LineString(vec![Coord { x: 0., y: 0. }, Coord { x: 1., y: 2. }]),
+            ))
+            .unwrap(),
+        );
+        let budget = Arc::new(mem_budget::MemBudget::new(2 * 1024 * 1024));
+        mem_budget::with_query_budget(budget.clone(), || {
+            let batch = Batch::new(
+                schema.clone(),
+                vec![ColumnVector::from_values(vec![point.clone(), Value::Null])],
+            );
+            let probe = |batch: &Batch| {
+                try_bounded_computed_columns(&programs, &[None, None], batch).unwrap()
+            };
+            let baseline = budget.used();
+            let shared = batch.clone();
+            assert!(probe(&shared).is_none());
+            drop(shared);
+            let (cols, charge) = probe(&batch).expect("bounded point batch");
+            assert!(charge.charged() >= cols.iter().map(ColumnVector::memory_bytes).sum::<usize>());
+            assert_eq!(cols[1].value_at(0), Value::Double(3.));
+            assert!(cols[0].is_null(1));
+            drop((cols, charge));
+            assert_eq!(budget.used(), baseline);
+            let hold = mem_budget::force_charge_scoped(budget.limit() - baseline - 32).unwrap();
+            assert!(probe(&batch).is_none());
+            assert_eq!(budget.used(), baseline + hold.charged());
+            drop(hold);
+            let mixed = Batch::new(
+                schema.clone(),
+                vec![ColumnVector::from_values(vec![point, line])],
+            );
+            let before = budget.used();
+            assert!(probe(&mixed).is_none());
+            assert_eq!(budget.used(), before);
+        });
+    }
 
     fn fixture(rows: usize, value: i64) -> (Batch, Vec<Option<ComputedNumericProgram>>) {
         let schema = Arc::new(BatchSchema::new(vec![BatchField {

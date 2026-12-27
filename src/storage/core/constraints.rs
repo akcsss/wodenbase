@@ -642,8 +642,8 @@ fn collect_check_expr_columns(
                 reject_auto_increment_check_column(&table.columns[idx])?;
                 out.insert(table.columns[idx].name.clone());
             }
-            Expr::Function { name, distinct, .. } => {
-                if crate::storage::schema::is_nondeterministic_function(name) {
+            Expr::Function { name, distinct,args } => {
+                if crate::storage::schema::is_nondeterministic_call(name,args.len()) {
                     return Err(error(
                         crate::error::catalog::ER_CHECK_CONSTRAINT_NAMED_FUNCTION_IS_NOT_ALLOWED,
                         format!("CHECK constraint contains disallowed function: {name}"),
@@ -865,8 +865,8 @@ fn collect_generated_expr_columns(
                 }
                 collect_generated_expr_column(table, generated_idx, column, out)?;
             }
-            Expr::Function { name, distinct, .. } => {
-                if crate::storage::schema::is_nondeterministic_function(name)
+            Expr::Function { name, distinct,args } => {
+                if crate::storage::schema::is_nondeterministic_call(name,args.len())
                     || name.eq_ignore_ascii_case("STATEMENT_DIGEST")
                     || name.eq_ignore_ascii_case("STATEMENT_DIGEST_TEXT")
                 {
@@ -5207,9 +5207,10 @@ fn validate_column_default_functions(column_name: &str, default: Option<&Expr>) 
         let mut disallowed = None;
         crate::parser::visit::any_expr(expr, |node| {
             if let crate::parser::Expr::Function { name, .. } = node {
-                if name != crate::parser::DEFAULT_EXPR_SENTINEL
-                    && !crate::storage::sequence::is_sequence_function(name)
-                    && !crate::engine::cbo::function_cost::is_known_builtin_function(name)
+                if crate::engine::geo::sql::is_extent_lookup(name)
+                    || (name != crate::parser::DEFAULT_EXPR_SENTINEL
+                        && !crate::storage::sequence::is_sequence_function(name)
+                        && !crate::engine::cbo::function_cost::is_known_builtin_function(name))
                 {
                     disallowed = Some(name.clone());
                     return true;

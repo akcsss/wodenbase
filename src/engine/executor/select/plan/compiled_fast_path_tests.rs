@@ -111,6 +111,56 @@ fn sqlproc_sus_streaming_distinct_keys_preserve_null_and_field_boundaries() {
 }
 
 #[test]
+fn spatial_fold_filtered_sort_keys_survive_hash_spill() {
+    use crate::engine::geo::types::{Coord, Geom, Geometry};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open(dir.path()).unwrap());
+    let Statement::Select(select) = crate::parser::parse_statement(
+        "SELECT ST_MakeLine(v ORDER BY ST_X(v) DESC) FILTER (WHERE k>0), GROUP_CONCAT(k ORDER BY k) FROM t GROUP BY g",
+    ).unwrap() else { panic!("SELECT") };
+    let expressions = select
+        .projection
+        .iter()
+        .map(|item| {
+            let SelectItem::Expr { expr, .. } = item else {
+                panic!("expression")
+            };
+            expr
+        })
+        .collect::<Vec<_>>();
+    let slots = super::super::aggregate::collect_aggregate_slots(&expressions);
+    let coord = |k: i64| Coord { x: k as f64, y: 2. };
+    let geometry =
+        |g| Value::Geometry(crate::engine::geo::write_geometry(&Geometry::new(0, g)).unwrap());
+    let input = [1, 0, 3, 2]
+        .into_iter()
+        .map(|k| {
+            // Only the geometry slot excludes k=0. Its invalid input must not
+            // reach either ST_X or the line constructor, including during spill.
+            let v = if k == 0 {
+                Value::Bytes(vec![0])
+            } else {
+                geometry(Geom::Point(coord(k)))
+            };
+            PlanRow::from_fields(vec![
+                PlanField::new("t", None, "g", ColumnType::LongLong, Value::Int(1)),
+                PlanField::new("t", None, "k", ColumnType::LongLong, Value::Int(k)),
+                PlanField::new("t", None, "v", ColumnType::Geometry, v),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let memory = aggregate_plan_rows(input.clone(), &select.group_by, None, &slots).unwrap();
+    let spill = aggregate_plan_rows_spilled(&db, input, &select.group_by, None, &slots).unwrap();
+    let expected = geometry(Geom::LineString(vec![coord(3), coord(2), coord(1)]));
+    for rows in [&memory, &spill] {
+        assert_eq!(rows.len(), 1);
+        let values = rows[0].agg_values.as_ref().unwrap();
+        assert_eq!(values[&slots[0].key], expected);
+        assert_eq!(values[&slots[1].key].to_display_string(), "0,1,2,3");
+    }
+}
+
+#[test]
 fn sqlproc_sus_ordered_aggregate_forced_spill_matches_memory() {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
@@ -599,6 +649,7 @@ fn decimal_fact_schema() -> TableSchema {
         foreign_keys: Vec::new(),
         fk_referenced_by: Vec::new(),
         stats: TableStats {
+            spatial_extents: Default::default(),
             definition_bindings: Default::default(),
             analyze_revision: 0,
             explicit_histograms: std::collections::BTreeMap::new(),
@@ -1988,6 +2039,7 @@ fn compiled_predicate_handles_expression_in_const_set() {
         foreign_keys: Vec::new(),
         fk_referenced_by: Vec::new(),
         stats: TableStats {
+            spatial_extents: Default::default(),
             definition_bindings: Default::default(),
             analyze_revision: 0,
             explicit_histograms: std::collections::BTreeMap::new(),

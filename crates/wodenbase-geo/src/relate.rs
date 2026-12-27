@@ -36,7 +36,12 @@ pub enum StOp {
 pub fn mbr_predicate(op: MbrOp, a: &Geom, b: &Geom) -> Option<bool> {
     let ma = a.mbr()?;
     let mb = b.mbr()?;
-    Some(match op {
+    Some(mbr_bounds_predicate(op, ma, mb))
+}
+
+/// Test already decoded, nonempty envelopes with the same boundary rules.
+pub fn mbr_bounds_predicate(op: MbrOp, ma: Mbr, mb: Mbr) -> bool {
+    match op {
         MbrOp::Contains => contains_interior(&ma, &mb),
         MbrOp::Within => contains_interior(&mb, &ma),
         MbrOp::Covers => ma.contains(&mb),
@@ -46,7 +51,7 @@ pub fn mbr_predicate(op: MbrOp, a: &Geom, b: &Geom) -> Option<bool> {
         MbrOp::Equals => ma.equals(&mb),
         MbrOp::Touches => ma.intersects(&mb) && !interiors_overlap(&ma, &mb),
         MbrOp::Overlaps => interiors_overlap(&ma, &mb) && !ma.contains(&mb) && !mb.contains(&ma),
-    })
+    }
 }
 
 #[inline]

@@ -133,6 +133,9 @@ fn histogram_min_distinct() -> usize {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableStats {
+    /// In-memory XY estimates for the current ANALYZE generation only.
+    #[serde(skip)]
+    pub(crate) spatial_extents: BTreeMap<String, crate::engine::geo::Mbr>,
     /// Runtime binding to the definitions sampled by ANALYZE. Rebuilt on DD
     /// load; structural DDL compares it before retaining name-keyed statistics.
     #[serde(skip)]
@@ -348,6 +351,7 @@ pub struct ConditionalKeyDomainEntry {
 impl TableStats {
     pub(crate) fn empty() -> Self {
         Self {
+            spatial_extents: Default::default(),
             definition_bindings: BTreeMap::new(),
             analyze_revision: 0,
             explicit_histograms: BTreeMap::new(),
@@ -503,7 +507,10 @@ fn splitmix64(mut value: u64) -> u64 {
     mixed ^ (mixed >> 31)
 }
 
+mod spatial;
+
 pub(crate) struct ColumnStatsBuilder {
+    spatial: Option<Result<Box<spatial::Sample>, crate::types::QueryError>>,
     null_count: u64,
     non_null_count: u64,
     total_value_bytes: u64,
@@ -870,6 +877,7 @@ impl ColumnStatsBuilder {
             null_count: 0,
             non_null_count: 0,
             total_value_bytes: 0,
+            spatial: None,
             distinct_values: DistinctStatsBuilder::new(),
             exact_value_counts: BTreeMap::new(),
             histogram_samples: BTreeMap::new(),
@@ -905,6 +913,7 @@ impl ColumnStatsBuilder {
             .total_value_bytes
             .saturating_add(estimated_value_width(value));
         let key_hash = stats_hash_value(value);
+        self.record_spatial(value, key_hash, page_id);
         if estimated_value_width(value) <= ANALYZE_HISTOGRAM_MAX_VALUE_BYTES {
             self.record_histogram_sample(key_hash, page_id, || value.clone());
         }
@@ -988,6 +997,7 @@ impl ColumnStatsBuilder {
             .total_value_bytes
             .saturating_add(estimated_value_width(value));
         let key_hash = stats_hash_key_part(key);
+        self.record_spatial(value, key_hash, page_id);
         if !precise && estimated_value_width(value) <= ANALYZE_HISTOGRAM_MAX_VALUE_BYTES {
             self.record_histogram_sample(key_hash, page_id, || value.clone());
         }
@@ -1108,6 +1118,7 @@ impl ColumnStatsBuilder {
     ///     capacity keeping highest counts).
     ///   * `min` / `max` take the cross-builder extrema.
     pub(crate) fn merge(&mut self, other: ColumnStatsBuilder) {
+        self.merge_spatial(other.spatial);
         match (self.complete_counts.as_mut(), other.complete_counts) {
             (Some(counts), Some(other_counts)) => {
                 let mut complete = true;

@@ -385,6 +385,13 @@ where
 {
     let upper = crate::engine::sys_schema::NormalizedFuncName::new(name);
     match upper.as_str() {
+        "ST_EXPAND"
+            if args.first().is_some_and(|arg| {
+                matches!(type_of(arg), ColumnType::VarString | ColumnType::Blob)
+            }) =>
+        {
+            Some(ColumnType::Blob)
+        }
         spatial if crate::engine::geo::sql::is_geo_function(spatial) => {
             crate::engine::geo::sql::result_type(spatial, args.len())
         }

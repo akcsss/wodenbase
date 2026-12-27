@@ -2475,6 +2475,9 @@ fn execute_function_value(
 /// Resolve the public namespace independently of result type and cost. Some
 /// stateful or context-sensitive functions have no compiled scalar kernel.
 fn expression_function_exists(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("ST_FROMFLATGEOBUFTOTABLE") {
+        return true;
+    }
     let normalized = crate::engine::sys_schema::NormalizedFuncName::new(name);
     let upper = normalized.as_str();
     crate::engine::builtin_catalog::is_declared_builtin(upper)

@@ -710,6 +710,16 @@ impl AstVisitor for Binder<'_> {
         }
     }
     fn enter_select(&mut self, select: &Select) {
+        // The row-type dependency is not a column reference. Keep the
+        // table privilege collected alongside its metadata lock.
+        if select
+            .json_table
+            .as_ref()
+            .and_then(|s| s.flatgeobuf_args())
+            .is_some()
+        {
+            self.complete = false;
+        }
         let aliases: BTreeSet<_> = select
             .projection
             .iter()
@@ -834,6 +844,11 @@ impl AstVisitor for Binder<'_> {
         })
     }
     fn walk_expr_children(&self, expr: &Expr) -> bool {
+        if matches!(expr, Expr::Function { name,args,.. } if crate::parser::spatial_row_aggregate(name) && matches!(args.first(),Some(Expr::Identifier(_))))
+        {
+            // The row reference and its scalar operands are bound separately in enter_expr.
+            return false;
+        }
         self.recipe.writes.is_empty()
             || !matches!(expr, Expr::Function { name, .. }
             if name.eq_ignore_ascii_case("VALUES"))
@@ -843,6 +858,34 @@ impl AstVisitor for Binder<'_> {
     }
     fn enter_expr(&mut self, expr: &Expr) {
         match expr {
+            Expr::Function { name, args, .. }
+                if crate::parser::spatial_row_aggregate(name)
+                    && matches!(args.first(), Some(Expr::Identifier(_))) =>
+            {
+                let Some(Expr::Identifier(alias)) = args.first() else {
+                    self.complete = false;
+                    return;
+                };
+                let qualifier = alias.to_ascii_lowercase();
+                let Some(binding) = self
+                    .scopes
+                    .last()
+                    .and_then(|s| s.bindings.iter().find(|b| b.names.contains(&qualifier)))
+                else {
+                    self.complete = false;
+                    return;
+                };
+                if let Some(object) = &binding.object {
+                    self.recipe
+                        .reads
+                        .entry(object.clone())
+                        .or_default()
+                        .extend(binding.visible.iter().cloned());
+                }
+                for operand in &args[1..] {
+                    crate::parser::visit::visit_expr(self, operand);
+                }
+            }
             Expr::Identifier(name) => self.reference(None, name),
             Expr::CompoundIdentifier(parts) | Expr::DefaultQualified(parts) => {
                 if let Some((name, qualifier)) = parts.split_last() {

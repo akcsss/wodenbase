@@ -1,6 +1,7 @@
 //! Two-dimensional exchange, collection editing and linear referencing.
 use super::*;
 use Geom::*;
+pub(super) mod ewkt;
 
 pub(super) fn external_axes(g: &mut Geometry) -> Result<(), QueryError> {
     if super::super::internal_axis_swap(g.srid)? {
@@ -10,8 +11,10 @@ pub(super) fn external_axes(g: &mut Geometry) -> Result<(), QueryError> {
     Ok(())
 }
 
-fn import(op: &str, v: &Value) -> Result<Value, QueryError> {
-    let mut g = if op == "ST_GEOMFROMEWKB" {
+fn import(op: &str, args: &[Value]) -> Result<Value, QueryError> {
+    let v = &args[0];
+    let binary = !matches!(op, "ST_GEOMFROMEWKT" | "ST_WKTTOSQL");
+    let mut g = if binary {
         let bytes = super::super::geometry_input_bytes(v, op)?;
         wodenbase_geo::wkb::read_ewkb(&bytes).map_err(super::super::query_error)?
     } else {
@@ -34,19 +37,78 @@ fn import(op: &str, v: &Value) -> Result<Value, QueryError> {
         };
         Geometry::new(srid, parse_wkt(body)?)
     };
+    if g.srid != 0 && !matches!(op, "ST_GEOMFROMEWKT" | "ST_GEOMFROMEWKB") {
+        let format = if binary { "WKB" } else { "WKT" };
+        crate::engine::api::push_statement_warning(
+            crate::error::ConditionLevel::Warning,
+            crate::error::catalog::ER_WRONG_ARGUMENTS,
+            format!("{op} received E{format} with an SRID. Use ST_GeomFromE{format} for extended input."),
+        );
+    }
+    if let Some(srid) = args.get(1) {
+        g.srid = as_srid(srid, op)?;
+    }
+    if matches!(op, "ST_MULTILINEFROMWKB") && !matches!(g.geom, MultiLineString(_))
+        || matches!(op, "ST_MULTIPOLYFROMWKB") && !matches!(g.geom, MultiPolygon(_))
+    {
+        return Ok(Value::Null);
+    }
     external_axes(&mut g)?;
     geom_to_value(g)
+}
+
+pub(super) fn collect_pair(values: &[Value]) -> Result<Value, QueryError> {
+    let op = "ST_Collect";
+    let _input = geometry_workspace(values, 6)?;
+    let mut geometries = values
+        .iter()
+        .filter(|v| !matches!(v, Value::Null))
+        .map(|v| geom_value(v, op));
+    let Some(a) = geometries.next().transpose()? else {
+        return Ok(Value::Null);
+    };
+    let Some(b) = geometries.next().transpose()? else {
+        return geom_to_value(a);
+    };
+    if a.srid != b.srid {
+        return Err(srid_mismatch(op, a.srid, b.srid));
+    }
+    // Retain whole inputs and their order. The existing MultiLineString
+    // codec disallows empty members, so keep such lines in a collection.
+    let geom = match (a.geom, b.geom) {
+        (Point(p), Point(q)) => MultiPoint(vec![p, q]),
+        (LineString(a), LineString(b)) if !a.is_empty() && !b.is_empty() => {
+            MultiLineString(vec![a, b])
+        }
+        (Polygon(a), Polygon(b)) => MultiPolygon(vec![a, b]),
+        (left, right) => GeometryCollection(vec![left, right]),
+    };
+    crate::engine::cancel::check_cancelled()?;
+    geom_to_value(Geometry::new(a.srid, geom))
 }
 
 fn export(op: &str, mut g: Geometry, order: Option<&Value>) -> Result<Value, QueryError> {
     external_axes(&mut g)?;
     if op == "ST_ASEWKT" {
-        let text = write_wkt(&g.geom);
-        return Ok(Value::String(if g.srid == 0 {
+        let text = match order {
+            Some(digits) => ewkt::format(&g.geom, integer_option(digits, op)?)?,
+            None => write_wkt(&g.geom),
+        };
+        let output = if g.srid == 0 {
             text
         } else {
             format!("SRID={};{text}", g.srid)
-        }));
+        };
+        if order.is_some()
+            && output.len() as u64
+                > crate::engine::sysvar::builtin::connection::max_allowed_packet_bytes()
+        {
+            return Err(geo_err(
+                crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+                format!("{op} result exceeds the packet limit"),
+            ));
+        }
+        return Ok(Value::String(output));
     }
     let le = match order
         .map(text_of)
@@ -134,7 +196,7 @@ impl Group {
     }
 }
 
-fn collection(op: &str, g: Geom, arg: Option<&Value>) -> Result<Geom, QueryError> {
+pub(super) fn collection(op: &str, g: Geom, arg: Option<&Value>) -> Result<Geom, QueryError> {
     if op == "ST_FORCECOLLECTION" {
         return Ok(GeometryCollection(parts(g)));
     }
@@ -189,6 +251,16 @@ fn reverse(g: &mut Geom) {
         GeometryCollection(v) => v.iter_mut().for_each(reverse),
         _ => {}
     }
+}
+
+pub(super) fn perimeter(g: &Geom) -> f64 {
+    let mut sum = 0.;
+    rings(g, &mut |r| {
+        for pair in r.windows(2) {
+            sum += coord_distance(pair[0], pair[1])
+        }
+    });
+    sum
 }
 
 fn rings(g: &Geom, f: &mut impl FnMut(&[Coord])) {
@@ -247,14 +319,31 @@ fn boundary(g: Geom) -> Geom {
 }
 
 pub(super) fn eval(op: &str, v: &[Value]) -> Result<Value, QueryError> {
-    if matches!(op, "ST_GEOMFROMEWKT" | "ST_GEOMFROMEWKB") {
-        return import(op, &v[0]);
+    if matches!(
+        op,
+        "ST_GEOMFROMEWKT"
+            | "ST_GEOMFROMEWKB"
+            | "ST_WKTTOSQL"
+            | "ST_WKBTOSQL"
+            | "ST_MULTILINEFROMWKB"
+            | "ST_MULTIPOLYFROMWKB"
+    ) {
+        return import(op, v);
     }
+    let _text_workspace = if op == "ST_ASEWKT" && v.len() == 2 {
+        Some(geometry_workspace(&v[..1], 10)?)
+    } else {
+        None
+    };
     let mut a = geom_value(&v[0], op)?;
     let bad = || invalid_gis_data(op);
     let n = constructive::vertex_count(&a.geom);
     match op {
         "ST_ASEWKT" | "ST_ASEWKB" | "ST_ASHEXEWKB" => return export(op, a, v.get(1)),
+        "ST_SNAPTOGRID" => {
+            let _charge = constructive::reserve(op, n)?;
+            return snap_grid(op, a, v);
+        }
         "ST_NDIMS" | "ST_COORDDIM" => return Ok(Value::Int(2)),
         "ST_NPOINTS" => return Ok(Value::Int(n as i64)),
         "ST_NRINGS" => {
@@ -267,6 +356,7 @@ pub(super) fn eval(op: &str, v: &[Value]) -> Result<Value, QueryError> {
         | "ST_FORCECOLLECTION"
         | "ST_COLLECTIONEXTRACT"
         | "ST_COLLECTIONHOMOGENIZE"
+        | "ST_MAKELINE"
         | "ST_REVERSE" => {}
         _ => require_planar(op, &a)?,
     }
@@ -289,15 +379,7 @@ pub(super) fn eval(op: &str, v: &[Value]) -> Result<Value, QueryError> {
                 (is_closed(&a.geom) && is_simple(&a.geom)?) as i64,
             ));
         }
-        "ST_PERIMETER" => {
-            let mut sum = 0.;
-            rings(&a.geom, &mut |r| {
-                for pair in r.windows(2) {
-                    sum += coord_distance(pair[0], pair[1])
-                }
-            });
-            return Ok(Value::Double(sum));
-        }
+        "ST_PERIMETER" => return Ok(Value::Double(perimeter(&a.geom))),
         "ST_BOUNDARY" => boundary(a.geom),
         "ST_REVERSE" => {
             reverse(&mut a.geom);
@@ -333,24 +415,10 @@ pub(super) fn eval(op: &str, v: &[Value]) -> Result<Value, QueryError> {
             charge.add_non_spillable(m * 256)?;
             match op {
                 "ST_MAKELINE" => {
-                    let mut line = vec![];
-                    for g in [a.geom, b] {
-                        match g {
-                            Point(p) => line.push(p),
-                            MultiPoint(v) => line.extend(v),
-                            LineString(mut v) => {
-                                if !line.is_empty() && line.last() == v.first() {
-                                    line.pop();
-                                }
-                                line.append(&mut v)
-                            }
-                            _ => return Err(bad()),
-                        }
-                    }
-                    if line.len() < 2 {
-                        return Err(bad());
-                    }
-                    LineString(line)
+                    let mut line = fold::LineBuilder::default();
+                    line.add(&a.geom)?;
+                    line.add(&b)?;
+                    line.finish()?
                 }
                 "ST_AZIMUTH" => {
                     let (Point(p), Point(q)) = (a.geom, b) else {
@@ -426,27 +494,6 @@ pub(super) fn eval(op: &str, v: &[Value]) -> Result<Value, QueryError> {
                 *line = out;
                 Ok(())
             })?;
-            a.geom
-        }
-        "ST_SNAPTOGRID" => {
-            let step = number(1)?;
-            if step <= 0. {
-                return Err(bad());
-            }
-            a.geom.for_each_coord_mut(&mut |p| {
-                p.x = (p.x / step).round_ties_even() * step;
-                p.y = (p.y / step).round_ties_even() * step;
-            });
-            edit_lines(&mut a.geom, &mut |l, ring| {
-                l.dedup();
-                if l.len() < if ring { 4 } else { 2 } {
-                    l.clear();
-                }
-                Ok(())
-            })?;
-            if a.geom.is_empty() {
-                return Ok(Value::Null);
-            }
             a.geom
         }
         "ST_ISVALIDDETAIL" | "ST_ISSIMPLEDETAIL" | "ST_LINEMERGE" | "ST_ISVALIDREASON" => {
@@ -541,6 +588,112 @@ fn substring(line: &[Coord], lo: f64, hi: f64) -> Result<Geom, QueryError> {
         LineString(out)
     })
 }
+// Keep sub-unit steps as reciprocal scales. For decimal grids this avoids
+// moving half-cell ties across the rounding boundary (0.15 / 0.1 < 1.5).
+enum GridAxis {
+    Keep,
+    Scale(f64),
+    Step(f64),
+}
+impl GridAxis {
+    fn new(size: f64) -> Self {
+        let normalize = |v: f64| {
+            let integer = v.round_ties_even();
+            if (integer - v).abs() < 1e-6 {
+                integer
+            } else {
+                v
+            }
+        };
+        if size <= 0. {
+            Self::Keep
+        } else if size < 1. && size.recip().is_finite() {
+            Self::Scale(normalize(size.recip()))
+        } else if size < 1. {
+            Self::Step(size)
+        } else {
+            Self::Step(normalize(size))
+        }
+    }
+    fn snap(&self, x: f64, origin: f64) -> f64 {
+        match *self {
+            Self::Keep => x,
+            Self::Scale(scale) => ((x - origin) * scale).round_ties_even() / scale + origin,
+            Self::Step(step) => ((x - origin) / step).round_ties_even() * step + origin,
+        }
+    }
+}
+
+fn snap_grid(op: &str, mut g: Geometry, args: &[Value]) -> Result<Value, QueryError> {
+    let n = |v: &Value| finite_option(op, v);
+    let zero = Coord { x: 0., y: 0. };
+    let (origin, sx, sy, sz, sm) = match &args[1..] {
+        [size] => {
+            let size = n(size)?;
+            (zero, size, size, 0., 0.)
+        }
+        [x, y] => (zero, n(x)?, n(y)?, 0., 0.),
+        [ox, oy, x, y] => (
+            Coord {
+                x: n(ox)?,
+                y: n(oy)?,
+            },
+            n(x)?,
+            n(y)?,
+            0.,
+            0.,
+        ),
+        [point, x, y, z, m] => {
+            let mut origin = geom_value(point, op)?;
+            external_axes(&mut origin)?;
+            let Point(p) = origin.geom else {
+                return Err(geo_err(
+                    crate::error::catalog::ER_UNEXPECTED_GEOMETRY_TYPE,
+                    format!("{op} expects a point origin"),
+                ));
+            };
+            // PostGIS uses the point's ordinates directly, without reprojection.
+            // Z and M steps are validated even though our inputs are XY.
+            (p, n(x)?, n(y)?, n(z)?, n(m)?)
+        }
+        _ => return Err(wrong_count(op)),
+    };
+    if g.geom.is_empty() || (sx == 0. && sy == 0. && sz == 0. && sm == 0.) {
+        return geom_to_value(g);
+    }
+    let (x, y) = (GridAxis::new(sx), GridAxis::new(sy));
+    external_axes(&mut g)?;
+    let mut status = Ok(());
+    let mut count = 0usize;
+    g.geom.for_each_coord_mut(&mut |p| {
+        if status.is_err() {
+            return;
+        }
+        if count % 4096 == 0 {
+            status = crate::engine::cancel::check_cancelled();
+        }
+        count += 1;
+        p.x = x.snap(p.x, origin.x);
+        p.y = y.snap(p.y, origin.y);
+        if !p.x.is_finite() || !p.y.is_finite() {
+            status = Err(geo_err(
+                crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+                format!("{op} coordinate overflow"),
+            ));
+        }
+    });
+    status?;
+    edit_lines(&mut g.geom, &mut |line, ring| {
+        line.dedup();
+        if line.len() < if ring { 4 } else { 2 } {
+            line.clear();
+        }
+        Ok(())
+    })?;
+    external_axes(&mut g)?;
+    geom_to_value(g)
+}
+
 fn edit_lines(
     g: &mut Geom,
     f: &mut impl FnMut(&mut Vec<Coord>, bool) -> Result<(), QueryError>,

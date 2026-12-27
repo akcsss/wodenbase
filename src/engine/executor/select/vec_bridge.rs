@@ -3076,7 +3076,7 @@ pub(crate) fn execute_native_plan_values(
     txn: TxnView,
     plan: &PhysicalPlan,
 ) -> Result<Option<(Vec<crate::types::Column>, Vec<Vec<Value>>)>, QueryError> {
-    match execute_native_plan_values_capped(db, txn, plan, usize::MAX)? {
+    match execute_native_plan_values_capped(db, txn, plan, usize::MAX, None)? {
         NativePlanValues::Complete(columns, rows) => Ok(Some((columns, rows))),
         NativePlanValues::Unsupported | NativePlanValues::Exceeded => Ok(None),
     }
@@ -3098,6 +3098,7 @@ pub(crate) fn execute_native_plan_values_capped(
     txn: TxnView,
     plan: &PhysicalPlan,
     max_rows: usize,
+    spatial_scan: Option<&PhysicalPlan>,
 ) -> Result<NativePlanValues, QueryError> {
     preflight_runtime_parameters(plan)?;
     let cached = BATCH_ROUTE_HINT.with(|hint| {
@@ -3118,7 +3119,16 @@ pub(crate) fn execute_native_plan_values_capped(
     if !supported {
         return Ok(NativePlanValues::Unsupported);
     }
-    let Some(mut input) = try_build_query_output_batch(db, txn, plan)? else {
+    let open = || try_build_query_output_batch(db, txn, plan);
+    let input = if let Some(scan) = spatial_scan {
+        let Some(input) = spatial_join::open_small(scan, max_rows, open)? else {
+            return Ok(NativePlanValues::Exceeded);
+        };
+        input
+    } else {
+        open()?
+    };
+    let Some(mut input) = input else {
         return Err(crate::storage::error(
             crate::error::catalog::ER_UNKNOWN_ERROR,
             "physical batch graph changed capability after preflight",
@@ -3849,6 +3859,31 @@ fn query_projection_template(
     input: &[PlanField],
     lowered: &[VecResultProjection],
 ) -> Option<Vec<PlanField>> {
+    fn computed_source(
+        expr: &Expr,
+        descriptor: crate::engine::expr_type::ExprType,
+    ) -> crate::types::ColumnSource {
+        use crate::engine::expr_type::{ExprTypeKind, StringKind};
+        // Native LIMIT results bypass the streaming projection binder. Keep
+        // spatial text readers' protocol width, collation and flags identical.
+        if matches!(
+            descriptor.kind,
+            ExprTypeKind::String {
+                kind: StringKind::Text
+            }
+        ) {
+            if let Expr::Function { name, args, .. } = expr {
+                let name = crate::engine::sys_schema::NormalizedFuncName::new(name);
+                if crate::engine::geo::sql::result_type(name.as_str(), args.len()).is_some() {
+                    return super::expression_column_source_for_expr(false, expr, descriptor);
+                }
+            }
+        }
+        let mut source = crate::types::ColumnSource::default();
+        descriptor.apply_to_source(&mut source);
+        source
+    }
+
     let mut output = Vec::with_capacity(lowered.len());
     let mut lowered_index = 0usize;
     let metadata_result = input
@@ -3898,8 +3933,7 @@ fn query_projection_template(
                     }
                     VecResultProjection::Expr(program) => {
                         let descriptor = program.result_type();
-                        let mut source = crate::types::ColumnSource::default();
-                        descriptor.apply_to_source(&mut source);
+                        let source = computed_source(expr, descriptor);
                         (String::new(), None, descriptor.column_type(), source)
                     }
                     VecResultProjection::Scalar(expr) => {
@@ -3916,8 +3950,7 @@ fn query_projection_template(
                             &resolve_placeholder,
                         );
                         let descriptor = crate::engine::expr_type::infer_expr_type(expr, &context);
-                        let mut source = crate::types::ColumnSource::default();
-                        descriptor.apply_to_source(&mut source);
+                        let source = computed_source(expr, descriptor);
                         (String::new(), None, descriptor.column_type(), source)
                     }
                 };

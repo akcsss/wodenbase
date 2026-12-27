@@ -65,7 +65,7 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
         aggregate: bool,
         metadata: bool,
         bound_count_test: bool,
-        fulltext_functions: bool,
+        requires_dispatch: bool,
     }
     impl crate::parser::visit::AstVisitor for MetadataAggregate {
         fn enter_expr(&mut self, expr: &crate::parser::Expr) {
@@ -94,7 +94,8 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
                 });
             }
             if let crate::parser::Expr::Function { name, .. } = expr {
-                self.fulltext_functions |= super::select::fulltext_functions::is_function(name);
+                self.requires_dispatch |= super::select::fulltext_functions::is_function(name)
+                    || crate::engine::geo::sql::is_extent_lookup(name);
                 self.aggregate |= name.eq_ignore_ascii_case("GROUP_CONCAT");
                 self.metadata |= name.eq_ignore_ascii_case("COLLATION")
                     || name.eq_ignore_ascii_case("CHARSET")
@@ -106,13 +107,13 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
         aggregate: false,
         metadata: false,
         bound_count_test: false,
-        fulltext_functions: false,
+        requires_dispatch: false,
     };
     crate::parser::visit::visit_statement(&mut metadata, statement);
     // Text auto-parameterization and binary EXECUTE both use this path.
-    // Index-aware functions need the dispatcher and the SELECT read view
-    // to bind their tokenizer and corpus for each execution.
-    if metadata.fulltext_functions {
+    // Full-text functions bind a tokenizer and corpus. Dynamic spatial
+    // lookups bind privileges and input tables on each execution.
+    if metadata.requires_dispatch {
         return None;
     }
     // COUNT comparisons can normalize into EXISTS only for particular bound

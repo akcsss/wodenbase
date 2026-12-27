@@ -31,6 +31,24 @@ pub mod rls;
 pub(crate) use budget::MAX_SELECT_NESTING;
 mod bulk_string;
 mod convert;
+
+// Aggregate recognition is name-based throughout planning. Keep the
+// two-geometry scalar distinct until rendering it back to public SQL.
+pub(crate) const SPATIAL_MAKELINE_AGG: &str = "__ST_MAKELINE_AGG";
+pub(crate) const SPATIAL_COLLECT_PAIR: &str = "__ST_COLLECT_PAIR";
+pub(crate) const SPATIAL_TWKB_ARRAY: &str = "__ST_ASTWKB_ARRAY";
+
+// Array literals are local to this overload. Keep the ordinary expression
+// walkers, permissions and parameter binding in source order.
+pub(crate) fn twkb_array_sql(args: &[String]) -> Option<String> {
+    let n = args.len().checked_sub(5).filter(|n| n % 2 == 0)? / 2;
+    Some(format!(
+        "ST_AsTWKB(ARRAY[{}], ARRAY[{}], {})",
+        args[..n].join(", "),
+        args[n..2 * n].join(", "),
+        args[2 * n..].join(", ")
+    ))
+}
 mod entry;
 mod extensions;
 mod function_names;
@@ -77,7 +95,7 @@ use manual::*;
 pub use manual::{parse_routine_body_sql, sql_is_effectively_empty};
 pub use print::{binary_op_sql_pub, literal_to_sql_pub};
 pub(crate) use print::{
-    expr_to_catalog_sql, index_expression_to_catalog_sql, select_to_explain_sql,
+    expr_to_catalog_sql, index_expression_to_catalog_sql, quote_ident, select_to_explain_sql,
 };
 pub use print::{expr_to_sql, try_expr_to_sql, try_query_expr_to_sql, SqlEncodeError};
 pub(crate) use query_ref::QueryMut;
@@ -137,3 +155,13 @@ use vector_options::{apply_vector_options, strip_vector_options};
 
 #[cfg(test)]
 mod rrf_tests;
+
+/// Only a single standalone projection may execute the schema operation.
+pub(crate) fn flatgeobuf_ddl(s: &Select) -> bool {
+    matches!(s.projection.as_slice(),[SelectItem::Expr{expr:Expr::Function{name,..},..}] if name.eq_ignore_ascii_case("ST_FROMFLATGEOBUFTOTABLE"))
+}
+
+/// Aggregates whose first argument names a row source in this query block.
+pub(crate) fn spatial_row_aggregate(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ST_ASGEOBUF") || name.eq_ignore_ascii_case("ST_ASFLATGEOBUF")
+}

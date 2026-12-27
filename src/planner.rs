@@ -3,6 +3,7 @@ pub(crate) mod date_filter;
 mod rrf;
 pub(crate) mod shared_alias;
 pub(crate) mod spatial_distance;
+mod spatial_rows;
 use column_validation::{
     validate_expr_columns, validate_window_frame_columns, validate_window_operand_aliases,
     validate_window_output_aliases,
@@ -1332,17 +1333,34 @@ pub enum PhysicalPlan {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpatialMetric {
+    Minimum,
+    Maximum,
+    Geographic(crate::engine::geo::sql::GeographicMetric),
+}
+
+impl SpatialMetric {
+    pub(crate) fn geographic(self) -> Option<crate::engine::geo::sql::GeographicMetric> {
+        match self {
+            Self::Geographic(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SpatialProbe {
     /// A conservative candidate window. The original comparison stays live.
     Radius {
-        geographic: bool,
+        metric: SpatialMetric,
         center: Expr,
         radius: Box<Expr>,
         inclusive: bool,
     },
     /// Unordered candidate prefix only. The relational TopK still sorts it.
     Nearest {
+        metric: SpatialMetric,
         center: Expr,
         /// Optional non-null signed integer secondary column and direction.
         tie_key: Option<(usize, bool)>,
@@ -5904,7 +5922,7 @@ fn validate_set_branch_scope(
             SubQuery::Select(select) => {
                 let scope = build_column_scope(db, select, outer)?;
                 validate_select_in_column_scope(db, select, &scope)?;
-                select_output_column_names(select, &scope)?.len()
+                select_output_column_names(db, select, &scope)?.len()
             }
             SubQuery::SetOp(set) => {
                 pending.push(&set.right);
@@ -5978,7 +5996,7 @@ fn scope_table_for_ref(
                     let scope = build_column_scope(db, body, outer)?;
                     validate_select_in_column_scope(db, body, &scope)?;
                     Ok((
-                        select_output_column_names(body, &scope)?,
+                        select_output_column_names(db, body, &scope)?,
                         scope.projected_metadata_names(body),
                     ))
                 } else {
@@ -6035,7 +6053,7 @@ fn scope_table_for_ref(
         // traversed each nested derived/view subtree twice per level (2^N).
         let inner_scope = build_column_scope(db, inner, outer)?;
         validate_select_in_column_scope(db, inner, &inner_scope)?;
-        let mut columns = select_output_column_names(inner, &inner_scope)?;
+        let mut columns = select_output_column_names(db, inner, &inner_scope)?;
         // Validate remaining set branches without applying derived-output name
         // rules to them: only the leftmost branch publishes those names.
         let mut rights = Vec::new();
@@ -6158,6 +6176,7 @@ pub(crate) fn expand_grouped_select_wildcards(
     db: &Database,
     select: &mut Select,
 ) -> Result<(), QueryError> {
+    spatial_rows::bind(db, select)?;
     if (!select.group_by.is_empty()
         || !select.grouping_sets.is_empty()
         || select_has_aggregate(db, select))
@@ -6237,10 +6256,11 @@ pub(crate) fn query_output_column_names(
     select: &Select,
 ) -> Result<Vec<String>, QueryError> {
     let scope = build_column_scope(db, select, None)?;
-    select_output_column_names(select, &scope)
+    select_output_column_names(db, select, &scope)
 }
 
 fn select_output_column_names(
+    db: &Database,
     select: &Select,
     scope: &ColumnScope<'_>,
 ) -> Result<Vec<String>, QueryError> {
@@ -6259,6 +6279,14 @@ fn select_output_column_names(
             .iter()
             .any(|item| matches!(item, SelectItem::Wildcard))
         {
+            if json_table.flatgeobuf_args().is_some() {
+                return Ok(
+                    crate::engine::executor::select::json_table_columns(db, json_table)?
+                        .into_iter()
+                        .map(|c| c.name)
+                        .collect(),
+                );
+            }
             let mut columns = Vec::new();
             json_table_column_names(&json_table.columns, &mut columns);
             return Ok(columns);
@@ -6890,7 +6918,7 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
     if let Some(source) = &select.json_table {
         #[cfg(test)]
         JSON_TABLE_PLAN_BUILDS.set(JSON_TABLE_PLAN_BUILDS.get() + 1);
-        let columns = crate::engine::executor::select::json_table_columns(source)?;
+        let columns = crate::engine::executor::select::json_table_columns(db, source)?;
         let scan = PhysicalPlan::JsonTableScan {
             source: source.clone(),
             relation: select
@@ -8818,7 +8846,13 @@ fn finish_plan(
                 *distinct
                     || matches!(
                         name.to_ascii_uppercase().as_str(),
-                        "GROUP_CONCAT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+                        "GROUP_CONCAT"
+                            | "JSON_ARRAYAGG"
+                            | "JSON_OBJECTAGG"
+                            | crate::parser::SPATIAL_MAKELINE_AGG
+                            | "ST_MEMUNION"
+                            | "ST_ASGEOBUF"
+                            | "ST_ASFLATGEOBUF"
                     )
             }
             _ => false,
@@ -9971,6 +10005,12 @@ pub(crate) fn sql_mentions_sequence_fn(sql: &str) -> bool {
         from = at + 1;
     }
     false
+}
+
+/// A dynamic spatial lookup needs the owning session and statement snapshot.
+pub(crate) fn sql_mentions_extent_lookup(sql: &str) -> bool {
+    ascii_find_ignore_case(sql.as_bytes(), b"st_findextent").is_some()
+        || ascii_find_ignore_case(sql.as_bytes(), b"st_estimatedextent").is_some()
 }
 
 /// LOAD_FILE performs server-side I/O and consults the live session security
@@ -21937,7 +21977,7 @@ fn spatial_join_fraction(
             .geom
             .mbr()?;
         let window = match radius {
-            Some(r) => spatial_distance::window(window, r)?,
+            Some(r) => spatial_distance::window(window, r, function == "ST_MAXDISTANCE")?,
             None => window,
         };
         total += db.spatial_estimate_fraction(table.id, &index.name, window)?;
@@ -22030,7 +22070,7 @@ fn spatial_join_access(
         else {
             return None;
         };
-        let geographic = function.ends_with("SPHEROID");
+        let geographic = spatial_distance::geographic_predicate(&function);
         if index.predicate.is_some()
             || (geographic && srid != 4326)
             || (!geographic
@@ -26207,7 +26247,7 @@ fn expr_side_purity(expr: &Expr, left_tables: &[PlanTable], right_tables: &[Plan
 pub(crate) fn expr_is_deterministic(expr: &Expr) -> bool {
     crate::parser::visit::try_inspect_value_expr(expr, |node| {
         match node {
-            Expr::Function { name, .. } => {
+            Expr::Function { name, args, .. } => {
                 if crate::engine::ai::is_function(name)
                     || crate::engine::http::is_function(name)
                     || crate::engine::expr::function_has_external_effect(name)
@@ -26215,7 +26255,7 @@ pub(crate) fn expr_is_deterministic(expr: &Expr) -> bool {
                     return Err(());
                 }
                 let upper = crate::engine::sys_schema::NormalizedFuncName::uppercase(name);
-                if crate::storage::schema::is_nondeterministic_function(name)
+                if crate::storage::schema::is_nondeterministic_call(name, args.len())
                     || matches!(
                         crate::engine::cbo::function_cost::function_class(upper.as_str()),
                         crate::engine::builtin_catalog::CostClass::Volatile
@@ -26520,7 +26560,9 @@ pub(crate) fn expr_has_volatile_evaluation(expr: &Expr) -> bool {
                 args: Vec::new(),
                 distinct: false,
             };
-            !expr_is_deterministic(&function) || args.iter().any(expr_has_volatile_evaluation)
+            crate::engine::geo::sql::is_unseeded_sample(name, args.len())
+                || !expr_is_deterministic(&function)
+                || args.iter().any(expr_has_volatile_evaluation)
         }
         Expr::UserVariable(_) | Expr::SystemVariable { .. } => true,
         Expr::Unary { expr, .. }
@@ -26573,13 +26615,14 @@ fn expr_has_only_stable_variable_reads(expr: &Expr) -> bool {
     impl AstVisitor for Stable {
         fn enter_expr(&mut self, expr: &Expr) {
             match expr {
-                Expr::Function { name, .. } => {
+                Expr::Function { name, args, .. } => {
                     let call = Expr::Function {
                         name: name.clone(),
                         args: Vec::new(),
                         distinct: false,
                     };
-                    self.0 &= expr_is_deterministic(&call);
+                    self.0 &= !crate::engine::geo::sql::is_unseeded_sample(name, args.len())
+                        && expr_is_deterministic(&call);
                 }
                 Expr::SystemVariable { .. }
                 | Expr::Subquery(_)
@@ -31141,12 +31184,16 @@ fn collect_scan_targets(
         | PhysicalPlan::IndexLookup { table, .. }
         | PhysicalPlan::IndexMultiLookup { table, .. }
         | PhysicalPlan::IndexInLookup { table, .. }
-        // The nearest probe has no residual. Its distance and tie
-        // columns are ordinary ORDER BY references, so unrelated payload
-        // columns can be pruned before we retain the visible winners.
+        // The scan filter contributes the exact recheck operands;
+        // nearest scans also retain their ORDER BY and tie references.
+        // Dependent probes have a separate outer-row binding contract.
         | PhysicalPlan::SpatialScan {
             table,
-            query_probe: SpatialProbe::Nearest { .. },
+            query_probe:
+                SpatialProbe::Nearest { .. }
+                | SpatialProbe::Constant { .. }
+                | SpatialProbe::Parameter { .. }
+                | SpatialProbe::Radius { .. },
             ..
         }
         | PhysicalPlan::VectorIndexScan { table, .. }

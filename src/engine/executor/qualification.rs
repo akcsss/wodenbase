@@ -347,6 +347,17 @@ pub(super) fn qualify_select_tables(
         Some((&session.current_database, super::cte::has_cte)),
     )
     .map_err(|err| err.spec.error(err.message))?;
+    if let Some(source) = stmt
+        .json_table
+        .as_mut()
+        .filter(|s| s.path == "ST_FROMFLATGEOBUF")
+    {
+        if let Expr::Tuple(args) = &mut source.expr {
+            if let Some(Expr::Literal(crate::parser::Literal::String(table))) = args.first_mut() {
+                *table = qualify_table_name(session, table);
+            }
+        }
+    }
     let locking_read = stmt.for_update || stmt.lock_clause.is_some();
     for table in stmt
         .from

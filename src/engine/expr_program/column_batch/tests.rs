@@ -5814,3 +5814,122 @@ fn ordered_integer_case_preserves_mixed_comparison_diagnostics() {
         assert_eq!(eval(&program), expected);
     }
 }
+
+fn spatial_xy_value(srid: u32, x: f64, y: f64) -> Value {
+    use crate::engine::geo::{
+        types::{Coord, Geom, Geometry},
+        write_geometry,
+    };
+    Value::Geometry(write_geometry(&Geometry::new(srid, Geom::Point(Coord { x, y }))).unwrap())
+}
+
+#[test]
+fn spatial_point_column_matches_ordered_oracle_for_edits_and_metrics() {
+    let xy = vec![
+        spatial_xy_value(0, 3., 4.),
+        Value::Null,
+        spatial_xy_value(0, -0., -2.),
+    ];
+    let geo = vec![
+        spatial_xy_value(4326, 30., 120.),
+        Value::Null,
+        spatial_xy_value(4326, -40., 70.),
+    ];
+    let mut mixed = xy.clone();
+    mixed.extend(geo.clone());
+    mixed.push(spatial_xy_value(3857, 8100., 9452.));
+    for s in [
+        "ST_X(x)",
+        "ST_Y(x)",
+        "ST_Translate(x,-11,25)",
+        "ST_X(ST_Rotate(x,0.5,1,2))",
+        "ST_Y(ST_RotateZ(x,0.5))",
+        "ST_Affine(x,1,0,0,1,2,1)",
+        "ST_TransScale(x,1,0,0.5,0.4)",
+        "ST_X(ST_Translate(ST_Scale(x,0.5,0.5),1,2))",
+    ] {
+        parity(s, ColumnType::Geometry, mixed.clone());
+    }
+    for s in [
+        "ST_Latitude(ST_Translate(x,1,5))",
+        "ST_Longitude(ST_Scale(x,0.5,1))",
+    ] {
+        parity(s, ColumnType::Geometry, geo.clone());
+    }
+    for s in [
+        "ST_Distance(x,x)",
+        "ST_Distance(x,POINT(0,0))",
+        "ST_Distance(ST_MakePoint(0,0),x)",
+        "ST_DWithin(x,POINT(0,0),5)",
+        "ST_DWithin(ST_Translate(x,3,4),x,5)",
+    ] {
+        parity(s, ColumnType::Geometry, xy.clone());
+    }
+}
+
+#[test]
+fn spatial_point_column_declines_invalid_visible_lanes_and_coercions() {
+    use crate::engine::executor::vec::batch::Selection;
+    for sql in ["ST_X(ST_Translate(x,2,0))", "ST_Translate(x,2,0)"] {
+        let (program, schema) = compile(sql, ColumnType::Geometry);
+        let batch = Batch::new(
+            schema,
+            vec![ColumnVector::from_values(vec![
+                spatial_xy_value(0, 1., 2.),
+                Value::Geometry(vec![255]),
+                Value::Null,
+                spatial_xy_value(3857, 0., 1.),
+            ])],
+        );
+        assert!(program.try_eval_column(&batch).is_none());
+        assert!(oracle(&program, &batch).is_err());
+        let selected = batch.with_selection(Selection::Indices(vec![3, 2, 0, 3]));
+        let col = program.try_eval_column(&selected).unwrap();
+        assert!(col.is_null(1) && col.is_null(2));
+        for i in [0, 3] {
+            let v = selected.columns()[0].value_at(i);
+            let expected =
+                with_eval_scratch(|scratch| program.eval_row(&RowView::from_values(&[v]), scratch))
+                    .unwrap();
+            assert_eq!(col.value_at(i), expected);
+        }
+    }
+    for (sql, val) in [
+        (
+            "ST_X(ST_Translate(ST_Translate(x,20,0),-20,0))",
+            spatial_xy_value(4326, 30., 170.),
+        ),
+        ("ST_Y(ST_Scale(x,2,0))", spatial_xy_value(0, f64::MAX, 1.)),
+        ("ST_Latitude(x)", spatial_xy_value(3857, 1., 2.)),
+        ("ST_Distance(x,x)", spatial_xy_value(4326, 2., 3.)),
+        ("ST_DWithin(x,POINT(3,4),5)", spatial_xy_value(3857, 2., 3.)),
+        ("ST_DWithin(x,x,-1)", spatial_xy_value(0, 2., 3.)),
+    ] {
+        let (program, schema) = compile(sql, ColumnType::Geometry);
+        let batch = Batch::new(schema, vec![ColumnVector::from_values(vec![val])]);
+        assert!(program.try_eval_column(&batch).is_none(), "{sql}");
+        assert!(oracle(&program, &batch).is_err(), "{sql}");
+    }
+    let (program, schema) = compile("ST_X(ST_Translate(x,?,1))", ColumnType::Geometry);
+    let batch = Batch::new(
+        schema,
+        vec![ColumnVector::from_values(vec![spatial_xy_value(
+            0, 10., 4.,
+        )])],
+    );
+    for param in [
+        Value::Int(4),
+        Value::String("3x".into()),
+        Value::Null,
+        Value::Double(-10.),
+    ] {
+        let numeric = matches!(param, Value::Int(_) | Value::Double(_));
+        crate::engine::params::with_auto_params(vec![param], || {
+            let col = program.try_eval_column(&batch);
+            assert_eq!(col.is_some(), numeric);
+            if let Some(c) = col {
+                assert_eq!(c.value_at(0), oracle(&program, &batch).unwrap()[0]);
+            }
+        });
+    }
+}

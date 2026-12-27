@@ -659,6 +659,9 @@ fn execute_select_with_cte_joins_inner(
                 } else if slot.args.is_empty() {
                     acc.update(Value::Null)?;
                 } else {
+                    if !slot.includes_row(|expr| self::eval::eval_plan_expr(expr, row))? {
+                        continue;
+                    }
                     let v = match compiled_slot_args.get(idx).and_then(|c| c.as_ref()) {
                         Some(compiled) => compiled.eval(row)?,
                         None => self::eval::eval_plan_expr(&slot.args[0], row)?,
@@ -1378,8 +1381,15 @@ fn materialize_lateral_join_source_for_row(
             original.json_table.as_ref(),
             bound_select.json_table.as_mut(),
         ) {
-            bound_source.expr =
-                Expr::BoundValue(self::eval::eval_plan_expr(&original.expr, left_row)?);
+            let bind =
+                |expr: &Expr| self::eval::eval_plan_expr(expr, left_row).map(Expr::BoundValue);
+            bound_source.expr = if let Some((target, data)) = original.flatgeobuf_args() {
+                Expr::Tuple(vec![target.clone(), bind(data)?])
+            } else if let Some((_, args)) = original.circle_args() {
+                Expr::Tuple(args.iter().map(bind).collect::<Result<_, _>>()?)
+            } else {
+                bind(&original.expr)?
+            };
         }
     }
     let namespace = derived as *const SubQuery as usize;
@@ -5063,8 +5073,9 @@ fn derived_inner_expr_unsafe(expr: &Expr) -> bool {
 /// consume the projected value.
 fn expr_has_observable_side_effect(expr: &Expr) -> bool {
     crate::parser::visit::any_expr(expr, |expr| match expr {
-        Expr::Function { name, .. } => {
-            crate::engine::http::is_function(name)
+        Expr::Function { name, args, .. } => {
+            crate::engine::geo::sql::is_unseeded_sample(name, args.len())
+                || crate::engine::http::is_function(name)
                 || crate::engine::expr::function_has_external_effect(name)
                 || matches!(
                     name.to_ascii_uppercase().as_str(),
@@ -5079,6 +5090,8 @@ fn expr_has_observable_side_effect(expr: &Expr) -> bool {
                         | "RELEASE_LOCK"
                         | "RELEASE_ALL_LOCKS"
                         | "LOAD_FILE"
+                        | "ST_FINDEXTENT"
+                        | "ST_ESTIMATEDEXTENT"
                 )
         }
         // Stop before entering another query block.
@@ -5893,7 +5906,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         return describe_values_select_columns(stmt);
     }
     if let Some(source) = &stmt.json_table {
-        return json_table_columns(source);
+        return json_table_columns(db, source);
     }
     if stmt
         .from
@@ -6319,8 +6332,28 @@ fn const_projection_type(expr: &Expr) -> ColumnType {
                 // final projection boundary. These functions evaluate to
                 // Value::String/Bytes internally, so value-shape inference
                 // alone would incorrectly advertise VAR_STRING.
-                "ST_ASTEXT" | "ST_ASWKT" | "ST_ASEWKT" | "ST_ASHEXEWKB" | "ST_ISVALIDREASON"
-                | "ST_ASBINARY" | "ST_ASWKB" => ColumnType::Blob,
+                "ST_ASTEXT"
+                | "ST_ASWKT"
+                | "ST_ASENCODEDPOLYLINE"
+                | "ST_ASEWKT"
+                | "ST_ASHEXEWKB"
+                | "ST_ASGML"
+                | "BOX2D"
+                | "ST_MAKEBOX2D"
+                | "ST_COMBINEBBOX"
+                | "ST_FINDEXTENT"
+                | "ST_ESTIMATEDEXTENT"
+                | "ST_BOX2DFROMGEOHASH"
+                | "ST_SUMMARY"
+                | "ST_ASMARC21"
+                | "ST_ASX3D"
+                | "ST_ASKML"
+                | "ST_ASSVG"
+                | "ST_ASLATLONTEXT"
+                | "ST_ISVALIDREASON"
+                | "ST_ASBINARY"
+                | "ST_ASWKB" => ColumnType::Blob,
+                "ST_EXPAND" => const_expr_type(expr),
                 _ => crate::engine::geo::sql::result_type(normalized.as_str(), args.len())
                     .unwrap_or_else(|| const_expr_type(expr)),
             }
@@ -6391,7 +6424,32 @@ pub(crate) fn validate_json_table_paths(
     Ok(())
 }
 
-pub(crate) fn json_table_columns(source: &JsonTableSource) -> Result<Vec<Column>, QueryError> {
+pub(crate) fn json_table_columns(
+    db: &Database,
+    source: &JsonTableSource,
+) -> Result<Vec<Column>, QueryError> {
+    if let Some((target, data)) = source.flatgeobuf_args() {
+        use crate::parser::Literal;
+        return match (target, data) {
+            (Expr::Literal(Literal::String(name)), _) => {
+                let table = db.table(name)?;
+                Ok(table
+                    .iter_select_columns()
+                    .map(|(i, field)| Column {
+                        name: field.name.clone(),
+                        column_type: table.result_type(i),
+                        source: table.wire_column_source(i),
+                    })
+                    .collect())
+            }
+            (Expr::Literal(Literal::Null), Expr::Literal(Literal::HexBytes(bytes))) => {
+                crate::engine::geo::sql::FlatGeobufRows::infer(bytes.clone())
+            }
+            _ => Err(crate::mysql::errors::unsupported(
+                "invalid FlatGeobuf row type",
+            )),
+        };
+    }
     if source.spatial_selector().is_none() {
         validate_json_table_paths(&source.path, &source.columns)?;
     }
@@ -6483,6 +6541,8 @@ pub(super) fn json_table_doc_arg(value: &Value) -> Result<Vec<u8>, QueryError> {
 // All matches are ranges into the same immutable binary document. Keep one
 // parent per active NESTED PATH, never a queue of all its expanded rows.
 enum JsonTableRows {
+    Flat(Option<crate::engine::geo::sql::FlatGeobufRows>),
+    Circle(Option<Vec<Value>>),
     Spatial(crate::engine::geo::sql::DumpRows),
     Document(JsonDocumentRows),
 }
@@ -6515,11 +6575,43 @@ struct JsonTableParent {
 }
 
 impl JsonTableRows {
-    fn new(source: &crate::parser::JsonTableSource) -> Result<Self, QueryError> {
-        Self::from_value(source, crate::engine::expr::eval_const(&source.expr)?)
+    fn new(
+        source: &crate::parser::JsonTableSource,
+        columns: &[Column],
+    ) -> Result<Self, QueryError> {
+        if let Some((_, data)) = source.flatgeobuf_args() {
+            return Self::from_value(source, crate::engine::expr::eval_const(data)?, columns);
+        }
+        if let Some((op, args)) = source.circle_args() {
+            let values = args
+                .iter()
+                .map(|expr| crate::engine::expr::eval_const(expr))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Self::circle(op, &values);
+        }
+        Self::from_value(
+            source,
+            crate::engine::expr::eval_const(&source.expr)?,
+            columns,
+        )
     }
 
-    fn from_value(source: &JsonTableSource, value: Value) -> Result<Self, QueryError> {
+    fn circle(op: &str, args: &[Value]) -> Result<Self, QueryError> {
+        Ok(Self::Circle(Some(crate::engine::geo::sql::circle_record(
+            op, args,
+        )?)))
+    }
+
+    fn from_value(
+        source: &JsonTableSource,
+        value: Value,
+        columns: &[Column],
+    ) -> Result<Self, QueryError> {
+        if source.flatgeobuf_args().is_some() {
+            return Ok(Self::Flat(crate::engine::geo::sql::FlatGeobufRows::create(
+                value, columns,
+            )?));
+        }
         if let Some(op) = source.spatial_selector() {
             return Ok(Self::Spatial(crate::engine::geo::sql::DumpRows::new(
                 op, value,
@@ -6543,7 +6635,10 @@ impl JsonTableRows {
     fn next(&mut self, source: &JsonTableSource) -> Result<Option<Vec<Value>>, QueryError> {
         match self {
             Self::Document(d) => d.level.next(&d.doc, &source.columns),
+            Self::Flat(Some(rows)) => rows.next(),
+            Self::Flat(None) => Ok(None),
             Self::Spatial(rows) => rows.next(),
+            Self::Circle(row) => Ok(row.take()),
         }
     }
 }
@@ -8372,6 +8467,7 @@ pub(super) fn select_offset(stmt: &Select) -> Result<usize, QueryError> {
 /// collected normally.
 pub(crate) fn const_operator_supported(stmt: &Select) -> bool {
     stmt.table.is_none()
+        && !crate::parser::flatgeobuf_ddl(stmt)
         && stmt.from.is_empty()
         && stmt.joins.is_empty()
         && stmt.values.is_none()
@@ -8680,6 +8776,11 @@ fn execute_const_aggregate_select(
             acc.update(Value::Null)?;
         } else {
             let mut ctx = EvalQueryContext::default();
+            if !slot.includes_row(|expr| {
+                eval_plan_expr_with_db(db, txn, expr, &implicit_row, &mut ctx)
+            })? {
+                continue;
+            }
             let v = eval_plan_expr_with_db(db, txn, &slot.args[0], &implicit_row, &mut ctx)?;
             if slot.has_order_by() {
                 let keys = slot.eval_order_keys(|e| {

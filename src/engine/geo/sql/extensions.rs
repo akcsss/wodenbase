@@ -1,4 +1,5 @@
-//! Planar DE-9IM predicates and explicitly metre-based WGS84 operations.
+//! Planar DE-9IM predicates and metre-based geodetic operations.
+mod model;
 use super::*;
 use crate::engine::geo::relate::topology_geometry;
 use geo::{coordinate_position::CoordPos, dimensions::Dimensions, Relate};
@@ -85,22 +86,35 @@ fn ellipsoid() -> &'static Geodesic {
     WGS84.get_or_init(Geodesic::wgs84)
 }
 
-fn distance(a: Coord, b: Coord) -> f64 {
-    ellipsoid().inverse(a.x, a.y, b.x, b.y)
+fn distance(model: &Geodesic, a: Coord, b: Coord) -> f64 {
+    model.inverse(a.x, a.y, b.x, b.y)
 }
 
-fn geodesic_length(coords: &[Coord]) -> Result<f64, QueryError> {
+fn geodesic_length(coords: &[Coord], model: &Geodesic) -> Result<f64, QueryError> {
     let mut sum = 0.;
     for (i, p) in coords.windows(2).enumerate() {
         if i % 256 == 0 {
             crate::engine::cancel::check_cancelled()?;
         }
-        sum += distance(p[0], p[1]);
+        sum += distance(model, p[0], p[1]);
     }
     Ok(sum)
 }
 
-fn measure(g: &Geom, area: bool) -> Result<f64, QueryError> {
+fn length(g: &Geom, model: &Geodesic, rings: bool) -> Result<f64, QueryError> {
+    crate::engine::cancel::check_cancelled()?;
+    let line = |p: &Vec<Coord>| geodesic_length(p, model);
+    match g {
+        Geom::LineString(p) => line(p),
+        Geom::MultiLineString(ps) => ps.iter().map(line).sum(),
+        Geom::Polygon(ps) if rings => ps.iter().map(line).sum(),
+        Geom::MultiPolygon(ps) if rings => ps.iter().flatten().map(line).sum(),
+        Geom::GeometryCollection(parts) => parts.iter().map(|p| length(p, model, rings)).sum(),
+        _ => Ok(0.),
+    }
+}
+
+fn area(g: &Geom) -> Result<f64, QueryError> {
     let polygon = |rings: &[Vec<Coord>]| -> Result<f64, QueryError> {
         let mut sum = 0.;
         for (i, ring) in rings.iter().enumerate() {
@@ -117,15 +131,19 @@ fn measure(g: &Geom, area: bool) -> Result<f64, QueryError> {
         Ok(sum)
     };
     match g {
-        Geom::LineString(p) if !area => geodesic_length(p),
-        Geom::MultiLineString(ps) if !area => ps.iter().map(|p| geodesic_length(p)).sum(),
-        Geom::Polygon(p) if area => polygon(p),
-        Geom::MultiPolygon(ps) if area => ps.iter().map(|p| polygon(p)).sum(),
-        Geom::GeometryCollection(parts) => parts.iter().map(|p| measure(p, area)).sum(),
+        Geom::Polygon(p) => polygon(p),
+        Geom::MultiPolygon(ps) => ps.iter().map(|p| polygon(p)).sum(),
+        Geom::GeometryCollection(parts) => parts.iter().map(area).sum(),
         _ => Ok(0.),
     }
 }
 pub(super) fn spheroid(op: &str, v: &[Value]) -> Result<Value, QueryError> {
+    if matches!(
+        (op, v.len()),
+        ("ST_LENGTHSPHEROID" | "ST_LENGTH2DSPHEROID", 2) | ("ST_DISTANCESPHEROID", 3)
+    ) {
+        return model::evaluate(op, v);
+    }
     let a = geom_value(&v[0], op)?;
     if a.srid != 4326 {
         return Err(geo_err(
@@ -134,7 +152,11 @@ pub(super) fn spheroid(op: &str, v: &[Value]) -> Result<Value, QueryError> {
         ));
     }
     if v.len() == 1 {
-        return Ok(Value::Double(measure(&a.geom, op == "ST_AREASPHEROID")?));
+        return Ok(Value::Double(if op == "ST_AREASPHEROID" {
+            area(&a.geom)?
+        } else {
+            length(&a.geom, ellipsoid(), false)?
+        }));
     }
     let b = geom_value(&v[1], op)?;
     if b.srid != 4326 {

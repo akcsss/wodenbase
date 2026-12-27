@@ -7,7 +7,7 @@ Returns the discrete Hausdorff distance between two geometries.
 ## Syntax
 
 ```sql
-ST_HAUSDORFFDISTANCE(geometry1, geometry2)
+ST_HAUSDORFFDISTANCE(geometry1, geometry2[, fraction])
 ```
 
 ## Parameters
@@ -16,10 +16,20 @@ ST_HAUSDORFFDISTANCE(geometry1, geometry2)
 | --- | --- | --- | --- |
 | `geometry1` | Yes | GEOMETRY | The first geometry |
 | `geometry2` | Yes | GEOMETRY | The second compatible geometry |
+| `fraction` | No | DOUBLE | Positive sampling fraction up to 1. |
 
 ## Return Value
 
-Returns the discrete Hausdorff distance as DOUBLE between vertices of two LineStrings in the same SRID. Empty LineStrings or SQL NULL input return NULL; other geometry types are rejected. This is not a continuous-curve distance and has no setter overload.
+Returns DOUBLE in coordinate units. Empty inputs and SQL NULL give NULL.
+Inputs must share an SRID. With two arguments, both inputs must be planar
+LineStrings and the calculation compares vertices to vertices.
+
+The three-argument form accepts all supported XY geometry types. It samples
+each segment in `round(1 / fraction)` equal parts, up to 4,294,967,295
+parts. Each sample uses the distance to the nearest point or segment of
+the other geometry. For polygons this includes exterior and interior ring
+segments. The maximum over both directions is the result. Geographic
+coordinates use degrees. Small fractions increase the amount of work.
 
 ## Examples
 
@@ -31,6 +41,15 @@ Result:
 
 ```text
 1
+```
+
+The following lines trace the same segment. The three-argument call returns
+0 because the middle point lies on the first line. The two-argument call
+returns 5 because it considers only vertices.
+
+```sql
+SELECT ST_HausdorffDistance(ST_GeomFromText('LINESTRING(0 0,10 0)'),
+                            ST_GeomFromText('LINESTRING(0 0,5 0,10 0)'), 1);
 ```
 
 ## Notes

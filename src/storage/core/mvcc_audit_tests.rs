@@ -889,12 +889,12 @@ fn spatial_repair_reads_do_not_pin_transaction_directory() {
             let query = crate::engine::geo::Mbr::new(0.0, 0.0, 10.0, 10.0);
             if cursor {
                 other
-                    .spatial_visibility_repairs(&table, &index, query, view)
+                    .spatial_visibility_repairs(table.id, &index, query, view)
                     .unwrap()
                     .len()
             } else {
                 other
-                    .spatial_search_visible(&table, &index, query, view)
+                    .spatial_search_visible(&table, table.id, &index, query, view)
                     .unwrap()
                     .len()
             }
@@ -946,7 +946,7 @@ fn spatial_candidate_snapshot_survives_rollback_after_physical_probe() {
         }));
     });
     let candidates = db
-        .spatial_search_visible(&table, index, query, reader)
+        .spatial_search_visible(&table, table.id, index, query, reader)
         .unwrap();
     assert!(
         candidates.contains(&row_id),
@@ -978,7 +978,7 @@ fn spatial_rollback_between_physical_probe_and_repair_snapshot_retries() {
         *hook.borrow_mut() = Some(Box::new(move || other.rollback_txn(writer.txn_id).unwrap()));
     });
     let candidates = db.spatial_search_visible(
-        &table, index, crate::engine::geo::Mbr::new(0.0, 0.0, 10.0, 10.0), reader,
+        &table, table.id, index, crate::engine::geo::Mbr::new(0.0, 0.0, 10.0, 10.0), reader,
     ).unwrap();
     assert!(candidates.contains(&row_id), "rollback removal lost a visible spatial row");
     db.rollback_txn(reader.txn_id).unwrap();
@@ -1037,6 +1037,7 @@ fn spatial_candidate_snapshot_survives_retirement_before_physical_probe() {
     let candidates = db
         .spatial_search_visible(
             &table,
+            table.id,
             index,
             crate::engine::geo::Mbr::new(0.0, 0.0, 10.0, 10.0),
             reader,

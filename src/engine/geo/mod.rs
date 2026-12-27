@@ -79,8 +79,15 @@ pub(crate) fn write_geometry(geometry: &types::Geometry) -> Result<Vec<u8>, Quer
     wodenbase_geo::write_geometry(geometry, internal_axis_swap).map_err(codec_error)
 }
 
+/// An empty index is a usable source even though it has no bounds.
+pub(crate) enum ExtentEstimate {
+    Missing,
+    Empty,
+    Bounds(Mbr),
+}
+
 // SQL algorithms use SRS-defined axes. MySQL's internal geographic bytes use longitude/latitude.
-fn internal_axis_swap(srid: u32) -> Result<bool, QueryError> {
+pub(crate) fn internal_axis_swap(srid: u32) -> Result<bool, QueryError> {
     if srid == 0 {
         return Ok(false);
     }
@@ -204,16 +211,45 @@ pub(crate) fn to_text(internal: &[u8]) -> String {
     }
 }
 
+const POINT_HEADER: [u8; 5] = [1, 1, 0, 0, 0];
+
+/// Write one prevalidated point in storage axis order into a batch slot.
+pub(crate) fn encode_canonical_point(target: &mut [u8], srid: u32, p: types::Coord) {
+    debug_assert!(p.x.is_finite() && p.y.is_finite());
+    target[..4].copy_from_slice(&srid.to_le_bytes());
+    target[4..9].copy_from_slice(&POINT_HEADER);
+    target[9..17].copy_from_slice(&p.x.to_le_bytes());
+    target[17..].copy_from_slice(&p.y.to_le_bytes());
+}
+
 // A canonical, finite 2-D point needs no nested shape validation.
 // This reads storage axes only. Callers still check the SRS.
-fn canonical_point(internal: &[u8]) -> Option<(u32, types::Coord)> {
-    if internal.len() != 25 || internal[4..9] != [1, 1, 0, 0, 0] {
+pub(crate) fn canonical_point(internal: &[u8]) -> Option<(u32, types::Coord)> {
+    if internal.len() != 25 || internal[4..9] != POINT_HEADER {
         return None;
     }
     let x = f64::from_le_bytes(internal[9..17].try_into().unwrap());
     let y = f64::from_le_bytes(internal[17..25].try_into().unwrap());
     let srid = u32::from_le_bytes(internal[..4].try_into().unwrap());
     (x.is_finite() && y.is_finite()).then_some((srid, types::Coord { x, y }))
+}
+
+/// Decode a point from a column with a planner-validated planar SRS or
+/// EPSG:4326. Noncanonical, unexpected and out-of-range inputs still need
+/// the full geometry decoder and the caller's normal diagnostics.
+#[inline]
+pub(crate) fn indexed_point(bytes: &[u8], expected: u32) -> Option<types::Geom> {
+    let (srid, mut p) = canonical_point(bytes)?;
+    if srid != expected {
+        return None;
+    }
+    if srid == 4326 {
+        if p.x.abs() > 180. || p.y.abs() > 90. {
+            return None;
+        }
+        std::mem::swap(&mut p.x, &mut p.y);
+    }
+    Some(types::Geom::Point(p))
 }
 
 /// Only a valid empty geometry lacks an extent. A decode failure must

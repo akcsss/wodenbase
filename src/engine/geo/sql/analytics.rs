@@ -374,11 +374,57 @@ fn point_window(
     Ok(true)
 }
 
+// Preserve one slot per row, including empty and NULL members, so
+// equal-weight edge ordering matches the input partition. Non-curves
+// have no edges in the endpoint graph and receive tree ID zero.
+fn spanning_tree_window(values: &[std::borrow::Cow<'_, Value>]) -> Result<Vec<Value>, QueryError> {
+    const OP: &str = "ST_MinimumSpanningTree";
+    let mut parts = Vec::with_capacity(values.len());
+    let mut vertices = 0usize;
+    let mut out = Vec::with_capacity(values.len());
+    for (i, v) in values.iter().enumerate() {
+        if i % 1024 == 0 {
+            check_cancelled()?;
+        }
+        if matches!(v.as_ref(), Value::Null) {
+            out.push(Value::Null);
+            parts.push(GeometryCollection(Vec::new()));
+            continue;
+        }
+        let mut g = geom_value(v, OP)?;
+        out.push(Value::Int(0));
+        if let LineString(line) = &g.geom {
+            vertices = vertices.saturating_add(line.len());
+            planar::external_axes(&mut g)?;
+            parts.push(g.geom);
+        } else {
+            parts.push(GeometryCollection(Vec::new()));
+        }
+    }
+    if vertices == 0 {
+        return Ok(out);
+    }
+    let _charge = constructive::reserve(OP, vertices)?;
+    let labels = native::spanning_tree(&GeometryCollection(parts))?;
+    for (slot, id) in out.iter_mut().zip(labels) {
+        if !matches!(slot, Value::Null) {
+            *slot = Value::Int(id as i64);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn window_values(
     op: &str,
     values: Vec<std::borrow::Cow<'_, Value>>,
     params: &[Value],
 ) -> Result<Vec<Value>, QueryError> {
+    if op == "ST_MINIMUMSPANNINGTREE" {
+        if !params.is_empty() {
+            return Err(wrong_count(op));
+        }
+        return spanning_tree_window(&values);
+    }
     let spec = function_spec(op).ok_or_else(|| invalid_gis_data(op))?;
     if !(spec.min_args as usize..=spec.max_args as usize).contains(&(params.len() + 1)) {
         return Err(wrong_count(op));

@@ -1,5 +1,5 @@
 //! Geography edges follow the shorter great-circle arc. Determine contacts
-//! and closest locations in 3D, then measure their separation on WGS84.
+//! and closest locations in 3D, then measure their separation on the requested surface.
 use super::*;
 use crate::engine::cancel::check_cancelled;
 use std::f64::consts::PI;
@@ -144,13 +144,14 @@ struct Shape {
     edges: smallvec::SmallVec<[Edge; 4]>,
     rings: smallvec::SmallVec<[Ring; 1]>,
     polygons: smallvec::SmallVec<[std::ops::Range<usize>; 1]>,
-    // One witness per connected component suffices after testing crossings.
-    witnesses: smallvec::SmallVec<[V; 2]>,
+    // Each point, line or polygon starts a component. A hole and its shell
+    // share one minimum. The first endpoint also serves as a witness.
+    starts: smallvec::SmallVec<[usize; 2]>,
 }
 impl Shape {
     fn point(&mut self, p: Coord) {
         let e = Edge::point(p);
-        self.witnesses.push(e.a);
+        self.starts.push(self.edges.len());
         self.edges.push(e);
     }
     fn line(&mut self, coords: &[Coord], ring: bool, hole: bool) -> Result<(), QueryError> {
@@ -159,7 +160,7 @@ impl Shape {
         };
         let mut prev = V::from(first);
         if !hole {
-            self.witnesses.push(prev);
+            self.starts.push(self.edges.len());
         }
         let start = self.edges.len();
         for (i, &c) in coords[1..].iter().enumerate() {
@@ -222,10 +223,23 @@ impl Shape {
         }
         Ok(())
     }
-    fn covers_any(&self, witnesses: &[V]) -> Result<bool, QueryError> {
+    fn components(&self) -> impl Iterator<Item = &[Edge]> + Clone {
+        self.starts
+            .iter()
+            .enumerate()
+            .map(move |(i, &start)| {
+                let end = self.starts.get(i + 1).copied().unwrap_or(self.edges.len());
+                &self.edges[start..end]
+            })
+            .filter(|part| !part.is_empty())
+    }
+    fn witnesses(&self) -> impl Iterator<Item = V> + Clone + '_ {
+        self.components().map(|part| part[0].a)
+    }
+    fn covers_any(&self, witnesses: impl Iterator<Item = V> + Clone) -> Result<bool, QueryError> {
         for range in &self.polygons {
             let rings = &self.rings[range.clone()];
-            'point: for &p in witnesses {
+            'point: for p in witnesses.clone() {
                 if !rings[0].contains(&self.edges, p)? {
                     continue;
                 }
@@ -241,12 +255,118 @@ impl Shape {
     }
 }
 
+const MEAN_RADIUS: f64 = 6_371_008.771_415_059;
+
+fn rounded_metres(metres: f64) -> f64 {
+    (metres * 1e8).round() / 1e8
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeographicMetric {
+    Sphere,
+    Spheroid,
+}
+
+impl GeographicMetric {
+    // Only fixed-radius calls may use metre-based tree bounds.
+    pub(crate) fn for_distance(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("ST_DISTANCESPHERE") {
+            Some(Self::Sphere)
+        } else if name.eq_ignore_ascii_case("ST_DISTANCESPHEROID") {
+            Some(Self::Spheroid)
+        } else {
+            None
+        }
+    }
+
+    fn measure(
+        self,
+        a: &Geom,
+        b: &Geom,
+        limit: Option<f64>,
+        cache: Option<&mut Prepared>,
+    ) -> Result<f64, QueryError> {
+        match self {
+            Self::Spheroid => minimum_impl(a, b, limit, cache, Surface::Wgs84),
+            // Match the geography overload's precision before comparing or sorting.
+            Self::Sphere => {
+                let metres = minimum_impl(a, b, None, cache, Surface::Sphere(MEAN_RADIUS))?;
+                Ok(rounded_metres(metres))
+            }
+        }
+    }
+}
+
+pub(in crate::engine::geo::sql) fn distance_sphere(
+    op: &str,
+    v: &[Value],
+) -> Result<Value, QueryError> {
+    let a = geom_value(&v[0], op)?;
+    let b = geom_value(&v[1], op)?;
+    let radius = v.get(2).map(as_f64).transpose()?;
+    if radius.is_some() {
+        // The explicit-radius overload works on a homogeneous pair of
+        // geometry inputs, without the implicit geography conversion.
+        if a.srid != b.srid {
+            return Err(srid_mismatch(op, a.srid, b.srid));
+        }
+        if matches!(a.geom, Geom::GeometryCollection(_))
+            || matches!(b.geom, Geom::GeometryCollection(_))
+        {
+            return Err(geo_err(crate::error::catalog::ER_WRONG_ARGUMENTS,
+                format!("{op} with a radius requires point, line or polygon inputs or their multi types")));
+        }
+    }
+    let operand = |mut g: Geometry| {
+        match g.srid {
+            4326 => (),
+            0 => {
+                // Unlabelled XY inputs use longitude first.
+                g.geom
+                    .for_each_coord_mut(&mut |c| std::mem::swap(&mut c.x, &mut c.y));
+                g.srid = 4326;
+                validate_geometry_srs(&g, op)?;
+            }
+            _ => {
+                return Err(geo_err(
+                    crate::error::catalog::ER_WRONG_ARGUMENTS,
+                    format!("{op} requires SRID 0 or 4326"),
+                ))
+            }
+        }
+        Ok(g.geom)
+    };
+    let a = operand(a)?;
+    let b = operand(b)?;
+    if a.is_empty() || b.is_empty() {
+        return Ok(if radius.is_some() {
+            Value::Double(-1.)
+        } else {
+            Value::Null
+        });
+    }
+    let d = if let Some(radius) = radius {
+        // Scale the minimum angle once. An explicit radius bypasses the
+        // geography rounding step and can also be zero or signed.
+        minimum_impl(&a, &b, None, None, Surface::Sphere(1.))? * radius
+    } else {
+        GeographicMetric::Sphere.measure(&a, &b, None, None)?
+    };
+    if !d.is_finite() {
+        return Err(geo_err(
+            crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+            format!("{op} distance is out of range"),
+        ));
+    }
+    Ok(Value::Double(d))
+}
+
 pub(in crate::engine::geo::sql) fn minimum(
     a: &Geom,
     b: &Geom,
     limit: Option<f64>,
 ) -> Result<f64, QueryError> {
-    minimum_impl(a, b, limit, None, false)
+    GeographicMetric::Spheroid.measure(a, b, limit, None)
 }
 
 /// A query-local probe. Prepare lazily so empty rows still short-circuit
@@ -254,6 +374,8 @@ pub(in crate::engine::geo::sql) fn minimum(
 pub(crate) struct GeographyProbe<'a> {
     geom: std::borrow::Cow<'a, Geom>,
     prepared: Prepared,
+    metric: GeographicMetric,
+    unit_point: Option<V>,
 }
 type Prepared = Option<(
     Shape,
@@ -262,19 +384,38 @@ type Prepared = Option<(
 )>;
 
 impl<'a> GeographyProbe<'a> {
-    pub(crate) fn new(geom: &'a Geom) -> Self {
-        Self {
-            geom: std::borrow::Cow::Borrowed(geom),
-            prepared: None,
+    fn unit_point(g: &Geom, metric: GeographicMetric) -> Option<V> {
+        match (metric, g) {
+            (GeographicMetric::Sphere, Geom::Point(c)) => Some(V::from(*c)),
+            _ => None,
         }
     }
 
-    pub(crate) fn owned(g: Geom) -> Self {
+    pub(crate) fn new(geom: &'a Geom, metric: GeographicMetric) -> Self {
         Self {
-            geom: std::borrow::Cow::Owned(g),
+            unit_point: Self::unit_point(geom, metric),
+            geom: std::borrow::Cow::Borrowed(geom),
             prepared: None,
+            metric,
         }
     }
+
+    pub(crate) fn owned(g: Geom, metric: GeographicMetric) -> Self {
+        Self {
+            unit_point: Self::unit_point(&g, metric),
+            geom: std::borrow::Cow::Owned(g),
+            prepared: None,
+            metric,
+        }
+    }
+    fn measure(&mut self, candidate: &Geom, limit: Option<f64>) -> Result<f64, QueryError> {
+        if let (Some(q), Geom::Point(p)) = (self.unit_point, candidate) {
+            return Ok(rounded_metres(spherical(V::from(*p), q, MEAN_RADIUS)));
+        }
+        self.metric
+            .measure(candidate, &self.geom, limit, Some(&mut self.prepared))
+    }
+
     pub(crate) fn within(
         &mut self,
         candidate: &Geom,
@@ -284,20 +425,14 @@ impl<'a> GeographyProbe<'a> {
         if candidate.is_empty() || self.geom.is_empty() {
             return Ok(false);
         }
-        let d = minimum_impl(
-            candidate,
-            &self.geom,
-            Some(if inclusive { r } else { r.next_down() }),
-            Some(&mut self.prepared),
-            false,
-        )?;
+        let d = self.measure(candidate, Some(if inclusive { r } else { r.next_down() }))?;
         Ok(if inclusive { d <= r } else { d < r })
     }
     pub(crate) fn distance(&mut self, candidate: &Geom) -> Result<Option<f64>, QueryError> {
         if candidate.is_empty() || self.geom.is_empty() {
             return Ok(None);
         }
-        minimum_impl(candidate, &self.geom, None, Some(&mut self.prepared), false).map(Some)
+        self.measure(candidate, None).map(Some)
     }
 }
 
@@ -319,10 +454,16 @@ fn decisive_bound(p: V, q: V, limit: f64) -> Option<f64> {
     }
 }
 
-fn discrete_distance(a: Coord, b: Coord, limit: Option<f64>) -> f64 {
-    limit
-        .and_then(|r| decisive_bound(V::from(a), V::from(b), r))
-        .unwrap_or_else(|| distance(a, b))
+#[derive(Clone, Copy)]
+enum Surface<'a> {
+    Wgs84,
+    Sphere(f64),
+    Explicit(&'a Geodesic),
+}
+
+pub(super) fn on_spheroid(a: &Geom, b: &Geom, model: &Geodesic) -> Result<f64, QueryError> {
+    // WGS84 radius bounds are not conservative for arbitrary ellipsoids.
+    minimum_impl(a, b, None, None, Surface::Explicit(model))
 }
 
 fn minimum_impl(
@@ -330,14 +471,14 @@ fn minimum_impl(
     b: &Geom,
     limit: Option<f64>,
     cache: Option<&mut Prepared>,
-    sphere: bool,
+    surface: Surface<'_>,
 ) -> Result<f64, QueryError> {
-    let discrete = |a: Coord, b: Coord| {
-        if sphere {
-            spherical(V::from(a), V::from(b))
-        } else {
-            discrete_distance(a, b, limit)
-        }
+    let discrete = |a: Coord, b: Coord| match surface {
+        Surface::Sphere(radius) => spherical(V::from(a), V::from(b), radius),
+        Surface::Explicit(model) => distance(model, a, b),
+        Surface::Wgs84 => limit
+            .and_then(|r| decisive_bound(V::from(a), V::from(b), r))
+            .unwrap_or_else(|| distance(ellipsoid(), a, b)),
     };
     if let (Geom::Point(x), Geom::Point(y)) = (a, b) {
         return Ok(discrete(*x, *y));
@@ -366,6 +507,11 @@ fn minimum_impl(
         }
         return Ok(best);
     }
+    let op = if matches!(surface, Surface::Sphere(_)) {
+        "ST_DISTANCESPHERE"
+    } else {
+        "ST_DISTANCESPHEROID"
+    };
     let count = constructive::vertex_count(a);
     let probe_count = cache
         .as_ref()
@@ -376,34 +522,65 @@ fn minimum_impl(
     let _charge;
     let right = if let Some(cache) = cache {
         // Enforce the same combined vertex ceiling as an uncached pair.
-        constructive::check_vertices("ST_DISTANCESPHEROID", count + probe_count)?;
-        _charge = constructive::reserve("ST_DISTANCESPHEROID", count)?;
+        constructive::check_vertices(op, count + probe_count)?;
+        _charge = constructive::reserve(op, count)?;
         left.add(a)?;
         if cache.is_none() {
-            let held = constructive::reserve("ST_DISTANCESPHEROID", probe_count)?;
+            let held = constructive::reserve(op, probe_count)?;
             local.add(b)?;
             *cache = Some((local, probe_count, held));
         }
         &cache.as_ref().unwrap().0
     } else {
-        _charge = constructive::reserve("ST_DISTANCESPHEROID", count + probe_count)?;
+        _charge = constructive::reserve(op, count + probe_count)?;
         left.add(a)?;
         local.add(b)?;
         &local
     };
-    if left.covers_any(&right.witnesses)? || right.covers_any(&left.witnesses)? {
+    if left.covers_any(right.witnesses())? || right.covers_any(left.witnesses())? {
         return Ok(0.);
     }
-    // Geography selects the closest locations on the minor arcs before
-    // the spheroid inverse. Comparing metre distances at each projection
-    // would select a different edge in nearly equidistant holes.
+    let mut work = 0usize;
+    // The spherical order is monotone in chord length. For an ellipsoid,
+    // the inverse distance can change the winning pair of components.
+    if matches!(surface, Surface::Sphere(_)) {
+        return component_distance(&left.edges, &right.edges, surface, limit, &mut work);
+    }
+    let mut metres = f64::INFINITY;
+    for x in left.components() {
+        for y in right.components() {
+            let d = component_distance(x, y, surface, limit, &mut work)?;
+            if !d.is_finite() {
+                return Err(invalid_gis_data(op));
+            }
+            metres = metres.min(d);
+            if metres <= limit.unwrap_or(0.) {
+                return Ok(metres);
+            }
+        }
+    }
+    if !metres.is_finite() {
+        return Err(invalid_gis_data(op));
+    }
+    Ok(metres)
+}
+
+fn component_distance(
+    left: &[Edge],
+    right: &[Edge],
+    surface: Surface<'_>,
+    limit: Option<f64>,
+    work: &mut usize,
+) -> Result<f64, QueryError> {
+    // Within a component pair choose locations on the minor arcs before
+    // the spheroid inverse. Comparing metres at every projection would
+    // select a different edge in nearly equidistant holes.
     let mut closest = None;
     let mut best = f64::INFINITY;
-    let mut work = 0usize;
-    for x in &left.edges {
-        for y in &right.edges {
-            work += 1;
-            if work % 256 == 0 {
+    for x in left {
+        for y in right {
+            *work += 1;
+            if *work % 256 == 0 {
                 check_cancelled()?;
             }
             if x.meets(y) {
@@ -432,18 +609,18 @@ fn minimum_impl(
             }
         }
     }
-    let (p, q) = closest.ok_or_else(|| invalid_gis_data("ST_DISTANCESPHEROID"))?;
-    if sphere {
-        return Ok(spherical(p, q));
-    }
-    if let Some(d) = limit.and_then(|r| decisive_bound(p, q, r)) {
-        return Ok(d);
-    }
-    Ok(distance(p.coord(), q.coord()))
+    let (p, q) = closest.ok_or_else(|| invalid_gis_data("geographic distance"))?;
+    Ok(match surface {
+        Surface::Sphere(radius) => spherical(p, q, radius),
+        Surface::Explicit(model) => distance(model, p.coord(), q.coord()),
+        Surface::Wgs84 => limit
+            .and_then(|r| decisive_bound(p, q, r))
+            .unwrap_or_else(|| distance(ellipsoid(), p.coord(), q.coord())),
+    })
 }
 
-fn spherical(p: V, q: V) -> f64 {
-    p.cross(q).norm().atan2(p.dot(q)) * 6_371_008.771_415_059
+fn spherical(p: V, q: V, radius: f64) -> f64 {
+    p.cross(q).norm().atan2(p.dot(q)) * radius
 }
 
 // A gnomonic projection maps minor arcs to line segments. Restrict both
@@ -461,7 +638,7 @@ fn covers(mut a: Geometry, mut b: Geometry) -> Result<Value, QueryError> {
         for &c in ps {
             check_cancelled()?;
             let p = V::from(c);
-            if !shape.covers_any(&[p])?
+            if !shape.covers_any(std::iter::once(p))?
                 && !shape
                     .edges
                     .iter()
@@ -515,8 +692,12 @@ fn covers(mut a: Geometry, mut b: Geometry) -> Result<Value, QueryError> {
 
 fn perimeter(g: &Geom) -> Result<f64, QueryError> {
     match g {
-        Geom::Polygon(rings) => rings.iter().map(|r| geodesic_length(r)).sum(),
-        Geom::MultiPolygon(polys) => polys.iter().flatten().map(|r| geodesic_length(r)).sum(),
+        Geom::Polygon(rings) => rings.iter().map(|r| geodesic_length(r, ellipsoid())).sum(),
+        Geom::MultiPolygon(polys) => polys
+            .iter()
+            .flatten()
+            .map(|r| geodesic_length(r, ellipsoid()))
+            .sum(),
         Geom::GeometryCollection(gs) => gs.iter().map(perimeter).sum(),
         _ => Ok(0.),
     }
@@ -550,7 +731,13 @@ pub(in crate::engine::geo::sql) fn geographic(op: &str, v: &[Value]) -> Result<V
         }
         if op == "ST_INTERSECTSSPHEROID" {
             return Ok(Value::Int(
-                (minimum_impl(&a.geom, &other.geom, Some(1e-5), None, true)? <= 1e-5) as i64,
+                (minimum_impl(
+                    &a.geom,
+                    &other.geom,
+                    Some(1e-5),
+                    None,
+                    Surface::Sphere(MEAN_RADIUS),
+                )? <= 1e-5) as i64,
             ));
         }
     }

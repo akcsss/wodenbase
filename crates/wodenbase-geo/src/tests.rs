@@ -224,6 +224,41 @@ fn area_length_distance() {
 }
 
 #[test]
+fn spatial_point_segment_ties_survive_translation_and_reversal() {
+    let expected = 570.0 / 20.0_f64.hypot(10.0);
+    for (x, y) in [(0., 0.), (-8040., 49.), (1e12, -1e12)] {
+        let a = Coord { x, y };
+        let b = Coord {
+            x: x + 20.,
+            y: y + 10.,
+        };
+        for ends in [[a, b], [b, a]] {
+            let segment = Geom::LineString(ends.to_vec());
+            for (dx, dy) in [(1., 29.), (17., -20.)] {
+                let p = Geom::Point(Coord {
+                    x: x + dx,
+                    y: y + dy,
+                });
+                assert_eq!(distance(&p, &segment), Some(expected));
+                assert_eq!(distance(&segment, &p), Some(expected));
+                for radius in [expected.next_down(), expected, expected.next_up()] {
+                    assert_eq!(
+                        algo::dwithin_checked(&p, &segment, radius, || Ok::<_, ()>(())).unwrap(),
+                        radius >= expected
+                    );
+                }
+            }
+        }
+    }
+    for scale in [1e-180, 1e180] {
+        let line = Geom::LineString(vec![Coord { x: 0., y: 0. }, Coord { x: scale, y: scale }]);
+        let p = Geom::Point(Coord { x: 0., y: scale });
+        let measured = distance(&line, &p).unwrap();
+        assert!((measured / scale - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-14);
+    }
+}
+
+#[test]
 fn distance_sphere_haversine() {
     // ~1 degree of longitude at the equator ≈ 111 km. Use MySQL's default
     // earth radius; assert it is in a sane range.
@@ -523,4 +558,149 @@ fn spatial_ewkb_is_external_strict_and_endian_aware() {
     assert!(read_ewkb(&nested).is_err());
     nested[4] |= 128;
     assert!(read_ewkb(&nested).is_err());
+}
+
+#[test]
+fn ring_orientation_preserves_sign_under_scaling_and_translation() {
+    use crate::algo::ring_is_ccw;
+    for (width, height) in [(1e-250, 1e-250), (1e280, 1e280), (1e-200, 1e220), (1., 1.)] {
+        let mut ring = [(0., 0.), (3., 0.), (3., 2.), (1., 2.), (0., 0.)].map(|(x, y)| Coord {
+            x: (x - 18.) * width,
+            y: (y + 40.) * height,
+        });
+        assert!(ring_is_ccw(&ring));
+        ring.reverse();
+        assert!(!ring_is_ccw(&ring));
+    }
+    assert!(ring_is_ccw(&[]));
+}
+
+#[test]
+fn spatial_point_distance_checks_cancellation_and_exact_radius() {
+    let p = Geom::Point(Coord { x: 0., y: 0. });
+    let q = Geom::Point(Coord { x: 3., y: 4. });
+    assert_eq!(
+        crate::algo::distance_checked(&p, &q, || Err("cancelled")),
+        Err("cancelled")
+    );
+    assert_eq!(
+        crate::algo::dwithin_checked(&p, &q, 5., || Err("cancelled")),
+        Err("cancelled")
+    );
+    for r in [5_f64.next_down(), 5., 5_f64.next_up()] {
+        assert_eq!(
+            crate::algo::dwithin_checked(&p, &q, r, || Ok::<_, ()>(())),
+            Ok(r >= 5.)
+        );
+    }
+}
+
+#[test]
+fn spatial_linear_probe_agrees_with_scalar_at_every_cutoff() {
+    use algo::LineProbe;
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand::rngs::StdRng::seed_from_u64(75881);
+    let ok = || Ok::<_, ()>(());
+    for (scale, origin) in [(1., 0.), (1e-76, 0.), (1e70, 1e75), (1., 1e14)] {
+        for kind in 0..4 {
+            let mut coords = Vec::new();
+            for i in 0..139 {
+                let x = if kind == 0 {
+                    rng.gen_range(-80.0..80.)
+                } else {
+                    i as f64
+                };
+                let y = if kind == 1 {
+                    3. * x
+                } else {
+                    rng.gen_range(-7.0..7.)
+                };
+                let v = Coord {
+                    x: x * scale + origin,
+                    y: y * scale - origin,
+                };
+                coords.push(v);
+                if i % 7 == 0 {
+                    coords.push(v);
+                }
+            }
+            let geom = if kind == 3 {
+                Geom::MultiLineString(vec![vec![], coords[..60].to_vec(), coords[67..].to_vec()])
+            } else {
+                Geom::LineString(coords.clone())
+            };
+            let probe = LineProbe::prepare(&geom, |_| ok(), ok).unwrap().unwrap();
+            for p in coords
+                .iter()
+                .copied()
+                .step_by(5)
+                .chain((0..100).map(|_| Coord {
+                    x: rng.gen_range(-90.0..160.) * scale + origin,
+                    y: rng.gen_range(-50.0..50.) * scale - origin,
+                }))
+                .chain([Coord { x: f64::MAX, y: 0. }])
+            {
+                let point = Geom::Point(p);
+                let d = algo::distance(&point, &geom).unwrap();
+                assert_eq!(probe.distance(p, ok).unwrap().to_bits(), d.to_bits());
+                for r in [0., d.next_down(), d, d.next_up()] {
+                    if !r.is_finite() || r < 0. {
+                        continue;
+                    }
+                    assert_eq!(
+                        probe.within(p, r, ok),
+                        algo::dwithin_checked(&point, &geom, r, ok)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn spatial_linear_probe_bounds_memory_and_checks_cancellation() {
+    use algo::LineProbe;
+    let ok = || Ok::<_, ()>(());
+    let p = Coord { x: 1., y: 1. };
+    for g in [
+        Geom::LineString(vec![p; 20000]),
+        Geom::LineString(vec![p; 3]),
+        Geom::LineString(vec![Coord { x: 1e120, y: 0. }; 90]),
+        Geom::MultiLineString(vec![vec![p; 90], vec![p]]),
+        Geom::LineString(
+            (0..100)
+                .map(|i| Coord {
+                    x: i as f64 * 1e-120,
+                    y: 0.,
+                })
+                .collect(),
+        ),
+    ] {
+        assert!(LineProbe::prepare(&g, |_| ok(), ok).unwrap().is_none());
+    }
+    let g = Geom::LineString(vec![p; 4080]);
+    assert!(LineProbe::prepare(&g, |_| Err(()), ok).is_err());
+    assert!(LineProbe::prepare(&g, |_| ok(), || Err(())).is_err());
+    let probe = LineProbe::prepare(
+        &g,
+        |n| {
+            assert!(n <= 100000);
+            ok()
+        },
+        ok,
+    )
+    .unwrap()
+    .unwrap();
+    let mut calls = 0;
+    assert!(probe
+        .distance(Coord { x: 3., y: 4. }, || {
+            calls += 1;
+            if calls > 1 {
+                Err(())
+            } else {
+                ok()
+            }
+        })
+        .is_err());
+    assert!(probe.within(p, 1., || Err(())).is_err());
 }

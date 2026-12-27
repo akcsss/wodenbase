@@ -192,6 +192,8 @@ pub(crate) fn statement_effects(statement: &Statement) -> StatementEffects {
         | S::AlterSystemFlushDataCache
         | S::AlterSystemFlushSqlCache => MAINTENANCE_NONDISPATCH,
 
+        // The generated CREATE TABLE owns DDL admission and binlogging.
+        S::Select(s) if crate::parser::flatgeobuf_ddl(s) => CATALOG_NONDISPATCH,
         S::Select(_) | S::SetOperation(_) | S::WithCte(_) => query_effects(statement.into()),
         S::Explain {
             target, analyze, ..
@@ -446,7 +448,9 @@ fn query_effects(query: QueryRef<'_>) -> StatementEffects {
 }
 fn query_read_only_transaction_forbidden(query: QueryRef<'_>) -> bool {
     match query {
-        QueryRef::Select(select) => select_locks(select).exclusive,
+        QueryRef::Select(select) => {
+            crate::parser::flatgeobuf_ddl(select) || select_locks(select).exclusive
+        }
         QueryRef::SetOperation(set) => set_locks(set).exclusive,
         QueryRef::Rrf(rrf) => rrf
             .branches

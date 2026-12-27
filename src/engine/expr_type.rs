@@ -2162,13 +2162,22 @@ pub(crate) fn aggregate_result_type(
             });
             result
         }
-        "ST_ASMVT" => ExprType::new(
-            ExprTypeKind::String {
-                kind: StringKind::Blob,
-            },
-            true,
-        ),
-        "ST_COLLECT" | "ST_EXTENT" | "ST_UNIONAGG" | "ST_COVERAGEUNION" => ExprType::new(
+        "ST_ASMVT" | "ST_ASGEOBUF" | "ST_ASFLATGEOBUF" => {
+            let mut result = ExprType::new(
+                ExprTypeKind::String {
+                    kind: StringKind::Blob,
+                },
+                true,
+            );
+            result.collation_id = Some(crate::charset::BINARY_COLLATION_ID);
+            result
+        }
+        "ST_COLLECT"
+        | "ST_EXTENT"
+        | "ST_UNIONAGG"
+        | crate::parser::SPATIAL_MAKELINE_AGG
+        | "ST_MEMUNION"
+        | "ST_COVERAGEUNION" => ExprType::new(
             ExprTypeKind::Geometry {
                 subtype: GeometrySubtype::Geometry,
                 srid: None,
@@ -2957,8 +2966,46 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     result.coercibility = 4;
                     result
                 }
-                "ST_ASTEXT" | "ST_ASWKT" | "ST_ASEWKT" | "ST_ASHEXEWKB" | "ST_ISVALIDREASON"
-                | "ST_GEOHASH" | "ST_GEOMETRYTYPE" => {
+                "ST_EXPAND"
+                    if !args.first().is_some_and(|arg| {
+                        matches!(
+                            infer_expr_type(arg, context).kind,
+                            String {
+                                kind: StringKind::Text | StringKind::Character
+                            }
+                        )
+                    }) =>
+                {
+                    ExprType::new(
+                        Geometry {
+                            subtype: GeometrySubtype::Geometry,
+                            srid: None,
+                        },
+                        true,
+                    )
+                }
+                "ST_EXPAND"
+                | "ST_COMBINEBBOX"
+                | "ST_FINDEXTENT"
+                | "ST_ESTIMATEDEXTENT"
+                | "ST_ASTEXT"
+                | "ST_ASWKT"
+                | "ST_ASENCODEDPOLYLINE"
+                | "ST_ASEWKT"
+                | "ST_ASHEXEWKB"
+                | "ST_ASGML"
+                | "BOX2D"
+                | "ST_MAKEBOX2D"
+                | "ST_BOX2DFROMGEOHASH"
+                | "ST_SUMMARY"
+                | "ST_ASMARC21"
+                | "ST_ASX3D"
+                | "ST_ASKML"
+                | "ST_ASSVG"
+                | "ST_ASLATLONTEXT"
+                | "ST_ISVALIDREASON"
+                | "ST_GEOHASH"
+                | "ST_GEOMETRYTYPE" => {
                     let mut result = ExprType::new(
                         String {
                             kind: StringKind::Text,
@@ -3996,7 +4043,11 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 | "ST_COLLECT"
                 | "ST_EXTENT"
                 | "ST_UNIONAGG"
+                | crate::parser::SPATIAL_MAKELINE_AGG
+                | "ST_MEMUNION"
                 | "ST_ASMVT"
+                | "ST_ASGEOBUF"
+                | "ST_ASFLATGEOBUF"
                 | "ST_COVERAGEUNION"
                 | "STD"
                 | "STDDEV"
@@ -4128,6 +4179,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
             match normalized.as_str() {
                 "ST_CLUSTERDBSCAN"
                 | "ST_CLUSTERINTERSECTINGWIN"
+                | "ST_MINIMUMSPANNINGTREE"
                 | "ST_CLUSTERWITHINWIN"
                 | "ST_CLUSTERRELATEWIN"
                 | "ST_CLUSTERKMEANS" => fixed_integer_result(IntegerWidth::Big, false, true),

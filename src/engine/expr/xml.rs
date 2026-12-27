@@ -226,9 +226,12 @@ fn constant_for_execution(e: &Expr) -> bool {
             | Expr::GroupKeyRef { .. }
             | Expr::Grouping(_)
             | Expr::QuantifiedComparison { .. } => return Err(()),
-            Expr::Function { name, .. }
+            Expr::Function { name, args, .. }
                 if crate::planner::is_aggregate_function(name)
-                    || super::function_is_runtime_dependent(&name.to_ascii_uppercase()) =>
+                    || super::function_is_runtime_dependent(
+                        &name.to_ascii_uppercase(),
+                        args.len(),
+                    ) =>
             {
                 return Err(())
             }

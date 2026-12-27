@@ -824,9 +824,15 @@ Restart the server to pick up changes. SQL cannot select library paths.
 
 | Variable | Purpose |
 | --- | --- |
-| `WB_GEOS_LIBRARY` | GEOS C library with the reentrant MakeValid API, for example `/usr/lib/x86_64-linux-gnu/libgeos_c.so.1`. Enables repair, unary and grouped unions, polygon subdivision and GEOS planar overlays. Additional operations such as nearest points, line merging, precision overlays, structure repair diagnostic details, noding, splitting, coverage analysis, DBSCAN and vector tile clipping load their own reentrant symbols on demand. For the full set of these APIs use a build with the corresponding GEOS 3.15 C symbols. Missing symbols affect only the corresponding calls. |
-| `WB_PROJ_LIBRARY` | PROJ library with CRS normalization and generic transformation APIs, for example `/usr/lib/x86_64-linux-gnu/libproj.so`. Enables additional registered EPSG conversions. |
+| `WB_GEOS_LIBRARY` | GEOS C library with the reentrant MakeValid API, for example `/usr/lib/x86_64-linux-gnu/libgeos_c.so.1`. Enables repair, unary and grouped unions, polygon subdivision and GEOS planar overlays. Additional operations such as nearest points, line merging, precision overlays, precision unary union, offset curves, polygon hulls, full buffer coverage, geometry cleaning, flagged validation, structure repair diagnostic details, noding, splitting, coverage analysis, triangulation, Voronoi diagrams, concave hulls, minimum clearance, maximum inscribed and largest empty circles, shared paths, normalization, DBSCAN and vector tile clipping load their own reentrant symbols on demand. For the full set of these APIs use a build with the corresponding GEOS 3.15 C symbols. Missing symbols affect only the corresponding calls. |
+| `WB_PROJ_LIBRARY` | PROJ library with CRS normalization and generic transformation APIs, for example `/usr/lib/x86_64-linux-gnu/libproj.so`. Enables additional registered EPSG conversions. Text CRS and explicit pipeline functions also require the PROJ 7 or later network control and coordinate operation APIs. |
 | `PROJ_DATA` | Matching PROJ data directory containing `proj.db` and any required local grids. |
+
+Text CRS and pipeline calls use a private PROJ context with networking
+disabled. Install required grids locally. SQL accepts PROJ parameter tokens,
+CRS identifiers and operation URNs. Grid references must use local names.
+Paths, URLs, init files and external model definitions are unsupported.
+Each definition is limited to 16 KiB, 1,024 tokens and 128 pipeline steps.
 
 Identity transforms, EPSG:4326 to/from EPSG:3857, built-in planar operations
 and WGS84 measurements work without these libraries. Missing dependencies

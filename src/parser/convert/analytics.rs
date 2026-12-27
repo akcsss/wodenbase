@@ -84,6 +84,8 @@ pub(super) fn filter(
                 | "VAR_SAMP"
                 | "BIT_AND"
                 | "BIT_OR"
+                | "ST_MAKELINE"
+                | "ST_MEMUNION"
                 | "BIT_XOR"
         )
     {

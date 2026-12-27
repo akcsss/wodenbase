@@ -1412,6 +1412,123 @@ pub fn binary_row_packet_into(columns: &[Column], row: &[Value], payload: &mut V
     binary_row_packet_into_with_charset(columns, row, payload, None);
 }
 
+fn binary_column_type(column: &Column) -> ColumnType {
+    if column.source.wire_type == Some(MYSQL_TYPE_LONGLONG)
+        && column.column_type == ColumnType::Long
+    {
+        ColumnType::LongLong
+    } else {
+        column.column_type
+    }
+}
+
+/// Borrow the physical cells only when the wire conversion is bounded and
+/// allocation-free. Prepared statements may advertise wider types than the
+/// batch schema. Keep conversions and unsupported lanes on the row encoder.
+pub(crate) struct BorrowedBinaryRow<'a> {
+    batch: &'a crate::engine::executor::vec::batch::Batch,
+    row: usize,
+    columns: &'a [Column],
+    bound: usize,
+}
+
+impl<'a> BorrowedBinaryRow<'a> {
+    pub(crate) fn new(
+        batch: &'a crate::engine::executor::vec::batch::Batch,
+        row: usize,
+        columns: &'a [Column],
+    ) -> Option<Self> {
+        use crate::engine::executor::vec::batch::ColumnVector;
+        if columns.len() != batch.columns().len() || columns.len() != batch.schema().fields().len()
+        {
+            return None;
+        }
+        let mut bound = 1 + (columns.len() + 2).div_ceil(8);
+        for (vector, column) in batch.columns().iter().zip(columns) {
+            if vector.is_null(row) {
+                continue;
+            }
+            if column.source.round_decimal_result {
+                return None;
+            }
+            let bytes = match vector {
+                ColumnVector::Bool { .. } | ColumnVector::I64 { .. } | ColumnVector::U64 { .. } => {
+                    match binary_column_type(column) {
+                        ColumnType::Tiny => 1,
+                        ColumnType::Year | ColumnType::Short => 2,
+                        ColumnType::Long | ColumnType::MediumInt => 4,
+                        ColumnType::LongLong => 8,
+                        ColumnType::Bit { bits: 1..=64 } => 9,
+                        _ => return None,
+                    }
+                }
+                ColumnVector::F64 { .. } => match column.column_type {
+                    ColumnType::Float => 4,
+                    ColumnType::Double => 8,
+                    _ => return None,
+                },
+                ColumnVector::Bytes { offsets, .. } | ColumnVector::Geometry { offsets, .. } => {
+                    9 + (offsets[row + 1] - offsets[row]) as usize
+                }
+                _ => return None,
+            };
+            bound = bound.checked_add(bytes)?;
+        }
+        Some(Self {
+            batch,
+            row,
+            columns,
+            bound,
+        })
+    }
+
+    pub(crate) fn bound(&self) -> usize {
+        self.bound
+    }
+
+    pub(crate) fn encode(&self, payload: &mut Vec<u8>) {
+        use crate::engine::executor::vec::batch::ColumnVector;
+        debug_assert!(payload.capacity() >= self.bound);
+        payload.clear();
+        payload.resize(1 + (self.columns.len() + 2).div_ceil(8), 0);
+        let row = self.row;
+        for (idx, (vector, column)) in self.batch.columns().iter().zip(self.columns).enumerate() {
+            if vector.is_null(row) {
+                let bit = idx + 2;
+                payload[1 + bit / 8] |= 1 << (bit % 8);
+                continue;
+            }
+            let ty = Some(binary_column_type(column));
+            match vector {
+                ColumnVector::Bool { values, .. } => {
+                    write_binary_integer_bits(payload, ty, values.get(row) as u64)
+                }
+                ColumnVector::I64 { data, .. } => {
+                    write_binary_integer_bits(payload, ty, data[row] as u64)
+                }
+                ColumnVector::U64 { data, .. } => write_binary_integer_bits(payload, ty, data[row]),
+                ColumnVector::F64 { data, .. } => {
+                    // Mirror Batch::row's narrowing before applying the wire width.
+                    let value =
+                        if self.batch.schema().fields()[idx].column_type == ColumnType::Float {
+                            f64::from(data[row] as f32)
+                        } else {
+                            data[row]
+                        };
+                    write_binary_floating(payload, ty, &Value::Double(value), value);
+                }
+                ColumnVector::Bytes { offsets, data, .. }
+                | ColumnVector::Geometry { offsets, data, .. } => write_lenenc_string(
+                    payload,
+                    &data[offsets[row] as usize..offsets[row + 1] as usize],
+                ),
+                _ => unreachable!("validated binary lane"),
+            }
+        }
+        debug_assert!(payload.len() <= self.bound);
+    }
+}
+
 pub fn binary_row_packet_into_with_charset(
     columns: &[Column],
     row: &[Value],
@@ -1448,15 +1565,7 @@ pub fn binary_row_packet_into_with_charset(
         if matches!(value, Value::Null) {
             continue;
         }
-        let column_type = columns.get(idx).map(|column| {
-            if column.source.wire_type == Some(MYSQL_TYPE_LONGLONG)
-                && column.column_type == ColumnType::Long
-            {
-                ColumnType::LongLong
-            } else {
-                column.column_type
-            }
-        });
+        let column_type = columns.get(idx).map(binary_column_type);
         let shaped = column_type
             .filter(|_| {
                 columns
@@ -3490,6 +3599,104 @@ mod tests {
                 assert_eq!(payload, b"\x010");
             }
         }
+    }
+
+    #[test]
+    fn borrowed_columnar_binary_matches_owned_widths_nulls_and_geometry() {
+        use crate::engine::executor::vec::{
+            batch::{Batch, ColumnVector},
+            schema::{BatchField, BatchSchema},
+        };
+        let cases = [
+            (ColumnType::Tiny, Value::Int(-1)),
+            (ColumnType::Short, Value::Int(-123)),
+            (ColumnType::Year, Value::UInt(2026)),
+            (ColumnType::MediumInt, Value::Int(-7654321)),
+            (ColumnType::Long, Value::Int(i64::MIN)),
+            (ColumnType::LongLong, Value::UInt(u64::MAX)),
+            (ColumnType::Bit { bits: 63 }, Value::UInt(1 << 61)),
+            (ColumnType::Float, Value::Double(1.234567891)),
+            (ColumnType::Double, Value::Double(-1.25e30)),
+            (ColumnType::Geometry, Value::Geometry(vec![0, 0xff, 0, 1])),
+            (ColumnType::Blob, Value::Bytes(vec![0xff; 250])),
+            (ColumnType::Geometry, Value::Geometry(vec![0; 251])),
+            (ColumnType::Long, Value::Null),
+        ];
+        let mut columns: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (ty, _))| Column {
+                name: format!("c{i}"),
+                column_type: *ty,
+                source: Default::default(),
+            })
+            .collect();
+        let schema = std::sync::Arc::new(BatchSchema::new(
+            columns
+                .iter()
+                .map(|column| BatchField {
+                    table: String::new(),
+                    alias: None,
+                    name: column.name.clone(),
+                    column_type: column.column_type,
+                    source: column.source.clone(),
+                })
+                .collect(),
+        ));
+        let batch = Batch::new(
+            schema.clone(),
+            cases
+                .into_iter()
+                .enumerate()
+                .map(|(i, (_, v))| {
+                    if let Value::Bytes(bytes) = &v {
+                        // from_values keeps untyped byte strings in Generic.
+                        // Build the physical binary lane produced by a typed scan.
+                        let mut valid =
+                            crate::engine::executor::vec::bitmap::Bitmap::new_all_valid(3);
+                        valid.set(1, false);
+                        let n = bytes.len() as u32;
+                        return ColumnVector::Bytes {
+                            offsets: vec![0, n, n, 2 * n],
+                            data: bytes.repeat(2),
+                            nulls: Some(valid),
+                        };
+                    }
+                    ColumnVector::from_values(vec![
+                        v.clone(),
+                        Value::Null,
+                        if i == 5 || i == 6 { Value::Null } else { v },
+                    ])
+                })
+                .collect(),
+        );
+        let mut generic = batch.columns().to_vec();
+        generic[10] = ColumnVector::from_values(vec![Value::Bytes(vec![1]); 3]);
+        let generic = Batch::new(schema, generic);
+        assert!(BorrowedBinaryRow::new(&generic, 0, &columns).is_none());
+        for widened in [false, true] {
+            if widened {
+                columns[4].source.wire_type = Some(MYSQL_TYPE_LONGLONG);
+                columns[7].column_type = ColumnType::Double;
+                columns[8].column_type = ColumnType::Float;
+            }
+            for row in [0, 1, 2] {
+                let mut expected = Vec::new();
+                binary_row_packet_into(&columns, &batch.row(row), &mut expected);
+                let packet = BorrowedBinaryRow::new(&batch, row, &columns).unwrap();
+                let mut actual = vec![0xff; packet.bound()];
+                let capacity = actual.capacity();
+                packet.encode(&mut actual);
+                assert_eq!(actual, expected);
+                assert_eq!(actual.capacity(), capacity);
+            }
+        }
+        assert!(BorrowedBinaryRow::new(&batch, 0, &columns[1..]).is_none());
+        columns[0].column_type = ColumnType::VarString;
+        assert!(BorrowedBinaryRow::new(&batch, 0, &columns).is_none());
+        columns[0].column_type = ColumnType::Tiny;
+        columns[0].source.round_decimal_result = true;
+        assert!(BorrowedBinaryRow::new(&batch, 0, &columns).is_none());
     }
 
     #[test]

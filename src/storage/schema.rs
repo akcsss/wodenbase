@@ -2133,6 +2133,9 @@ impl TableSchema {
             .retain(|name, _| retained("c", name));
         let columns_unchanged = self.stats.columns.keys().all(|name| retained("c", name));
         self.stats.columns.retain(|name, _| retained("c", name));
+        self.stats
+            .spatial_extents
+            .retain(|name, _| retained("c", name));
         self.stats.indexes.retain(|name, _| retained("i", name));
         for stats in self.stats.partition_stats.values_mut() {
             stats.columns.retain(|name, _| retained("c", name));
@@ -7069,8 +7072,8 @@ fn validate_functional_index_expression(expr: &Expr, source: &str) -> Result<(),
             crate::error::catalog::ER_FUNCTIONAL_INDEX_REF_AUTO_INCREMENT,
             format!("functional index expression `{source}` cannot use GROUPING()"),
         )),
-        Expr::Function { name, .. } => {
-            if is_nondeterministic_function(name)
+        Expr::Function { name, args, .. } => {
+            if is_nondeterministic_call(name, args.len())
                 || name.contains('.')
                 || !crate::engine::cbo::function_cost::is_known_builtin_function(name)
             {
@@ -7091,6 +7094,10 @@ fn validate_functional_index_expression(expr: &Expr, source: &str) -> Result<(),
         }
         _ => Ok(true),
     })
+}
+
+pub(crate) fn is_nondeterministic_call(name: &str, arity: usize) -> bool {
+    crate::engine::geo::sql::is_unseeded_sample(name, arity) || is_nondeterministic_function(name)
 }
 
 pub(crate) fn is_nondeterministic_function(name: &str) -> bool {
@@ -7133,6 +7140,8 @@ pub(crate) fn is_nondeterministic_function(name: &str) -> bool {
             | "LAST_INSERT_ID"
             | "SLEEP"
             | "LOAD_FILE"
+            | "ST_FINDEXTENT"
+            | "ST_ESTIMATEDEXTENT"
             | "UTC_TIMESTAMP"
             | "UTC_DATE"
             | "UTC_TIME"

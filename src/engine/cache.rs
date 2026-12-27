@@ -1165,6 +1165,10 @@ fn select_contains_subquery(select: &Select) -> bool {
 
 fn expr_contains_subquery(expr: &Expr) -> bool {
     crate::parser::visit::value_expr_contains_subquery(expr)
+        || crate::parser::visit::any_expr(
+            expr,
+            |node| matches!(node,Expr::Function{name,..} if crate::engine::geo::sql::is_extent_lookup(name) || name.eq_ignore_ascii_case("ST_GENERATEPOINTS")),
+        )
 }
 
 /// Physical operator selected once from the planned tree. The enum is kept
@@ -2398,6 +2402,7 @@ mod tests {
             foreign_keys: Vec::new(),
             fk_referenced_by: Vec::new(),
             stats: crate::storage::TableStats {
+                spatial_extents: Default::default(),
                 definition_bindings: Default::default(),
                 analyze_revision: 0,
                 explicit_histograms: std::collections::BTreeMap::new(),

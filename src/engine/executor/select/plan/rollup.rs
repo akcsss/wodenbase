@@ -1065,7 +1065,7 @@ pub(in crate::engine::executor::select) fn rollup_slot_inputs(
     slots
         .iter()
         .map(|slot| {
-            if slot.is_count_star {
+            if slot.is_count_star || !slot.includes_row(|expr| eval_plan_expr(expr, row))? {
                 Ok(None)
             } else if slot.args.is_empty() {
                 Ok(Some(Value::Null))
@@ -1400,7 +1400,7 @@ pub(in crate::engine::executor::select) fn aggregate_rollup_plan_rows(
             .iter()
             .zip(compiled_slot_inputs.iter())
             .map(|(slot, compiled)| {
-                if slot.is_count_star {
+                if slot.is_count_star || !slot.includes_row(|expr| eval_plan_expr(expr, row))? {
                     Ok(None)
                 } else if slot.args.is_empty() {
                     Ok(Some(Value::Null))
@@ -1869,7 +1869,7 @@ pub(in crate::engine::executor::select) fn aggregate_rollup_plan_stream_sorted(
             .iter()
             .zip(slot_exprs.iter())
             .map(|(slot, expr)| {
-                if slot.is_count_star {
+                if slot.is_count_star || !slot.includes_row(|expr| eval_plan_expr(expr, &row))? {
                     Ok(None)
                 } else {
                     expr.as_ref()
@@ -2127,7 +2127,7 @@ fn aggregate_grouping_sets_plan_rows(
             .iter()
             .zip(compiled_slot_inputs.iter())
             .map(|(slot, compiled)| {
-                if slot.is_count_star {
+                if slot.is_count_star || !slot.includes_row(|expr| eval_plan_expr(expr, row))? {
                     Ok(None)
                 } else if slot.args.is_empty() {
                     Ok(Some(Value::Null))

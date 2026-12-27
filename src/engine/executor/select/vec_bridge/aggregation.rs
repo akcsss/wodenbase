@@ -405,6 +405,12 @@ pub(super) fn hash_agg_output_preflight_for_template(
             // therefore remains pre-I/O without forcing a second executor.
             let slot =
                 crate::engine::executor::select::aggregate::AggregateSlot::from_expr(aggregate)?;
+            // Batch expressions are evaluated eagerly. A filtered ordered
+            // input must guard both its value and every key with one predicate
+            // evaluation. Select the row feed before opening the source.
+            if slot.ordered_filter.is_some() {
+                return None;
+            }
             // The runtime adapter compiles every ordered contribution before
             // consuming the input. Preflight must prove the same capability,
             // including subqueries hidden inside an aggregate's ORDER BY.
@@ -1934,6 +1940,9 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
         else {
             return Ok(None);
         };
+        if slot.ordered_filter.is_some() {
+            return Ok(None);
+        }
         let input_column = if slot.is_count_star {
             None
         } else {

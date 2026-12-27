@@ -353,6 +353,18 @@ impl Database {
         })
     }
 
+    /// Snapshot the exact index's retired row IDs, including old positions
+    /// outside the probe. The caller certifies the scope version on both
+    /// sides of discovery and reads each visible geometry from the heap.
+    pub(crate) fn spatial_knn_retirements(
+        &self,
+        storage_id: u64,
+        index_name: &str,
+        max_entries: usize,
+    ) -> Option<std::collections::HashSet<RowId>> {
+        self.index_repair_state.suspect_rows(storage_id, index_name, max_entries)
+    }
+
     pub(crate) fn spatial_knn_cursor(
         &self,
         table: &TableSchema,
@@ -361,8 +373,23 @@ impl Database {
         may_have_empty: bool,
         txn: TxnView,
     ) -> Result<spatial_index::SpatialKnnCursor, QueryError> {
-        let cursor = self.spatial_scan_cursor(table, index, envelope, txn)?;
+        let cursor = self.spatial_scan_cursor(table, table.id, index, envelope, txn)?;
         Ok(spatial_index::SpatialKnnCursor::new(cursor, may_have_empty))
+    }
+
+    pub(crate) fn spatial_knn_root_sample(
+        &self,
+        storage_id: u64,
+        index: &str,
+        query: crate::engine::geo::SearchWindow,
+        may_have_empty: bool,
+    ) -> Result<(f64, Option<crate::engine::geo::Mbr>), QueryError> {
+        self.with_index_read(storage_id, index, |file| {
+            file.spatial
+                .as_ref()
+                .ok_or_else(|| error(crate::error::catalog::ER_GET_ERRNO, "not a spatial index"))?
+                .knn_root_sample(query, may_have_empty)
+        })
     }
 
     /// Estimate spatial selectivity from persisted R-tree pages.
@@ -381,27 +408,31 @@ impl Database {
         .ok()
     }
 
+    // Snapshot compatibility belongs to the logical schema. Tree handles,
+    // retirement records, rollback epochs and temporal keys are all scoped
+    // to the physical partition, even if row IDs coincide across partitions.
     pub(crate) fn spatial_scan_cursor(
         &self,
         table: &TableSchema,
+        storage_id: u64,
         index: &IndexSchema,
         query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
     ) -> Result<spatial_index::SpatialCursor, QueryError> {
-        let query=query.into();
+        let query = query.into();
         self.check_index_read_view(table, index, txn)?;
-        spatial_index::SpatialCursor::new(self.index_handle(table.id, &index.name)?, query)
+        spatial_index::SpatialCursor::new(self.index_handle(storage_id, &index.name)?, query)
     }
     pub(crate) fn spatial_visibility_repairs(
         &self,
-        table: &TableSchema,
+        storage_id: u64,
         index: &IndexSchema,
         query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
     ) -> Result<SpatialCandidates, QueryError> {
-        let query=query.into();
+        let query = query.into();
         let mut rows = SpatialCandidates::empty()?;
-        self.append_spatial_repairs(table, index, query, txn, &mut rows)?;
+        self.append_spatial_repairs(storage_id, index, query, txn, &mut rows)?;
         Ok(rows)
     }
 
@@ -411,13 +442,13 @@ impl Database {
     /// spatial SQL predicate remain authoritative for every returned row.
     fn append_spatial_repairs(
         &self,
-        table: &TableSchema,
+        storage_id: u64,
         index: &IndexSchema,
         query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
         rows: &mut SpatialCandidates,
     ) -> Result<(), QueryError> {
-        let query=query.into();
+        let query = query.into();
         // The visitors hold registry read guards. Admission may reject
         // the query here, but may not reenter storage for reclamation.
         let _admission = crate::engine::executor::mem_budget::StorageLatchAdmissionScope::enter();
@@ -425,14 +456,14 @@ impl Database {
         let key_matches =
             |key: &IndexKey| decode_mbr_key(key).is_some_and(|mbr| query.intersects(mbr));
         self.index_repair_state
-            .visit_retired_rows(table.id, &index.name, key_matches, |row| {
+            .visit_retired_rows(storage_id, &index.name, key_matches, |row| {
                 rows.extend_checked([row])
             })?;
         if txn.historical {
             self.record_temporal_history_index_hit();
             self.temporal_history.visit_history_entries(
                 txn,
-                table.id,
+                storage_id,
                 &index.name,
                 key_matches,
                 |_, row| rows.extend_checked([row]),
@@ -445,21 +476,58 @@ impl Database {
         Ok(())
     }
 
+    /// Admit a complete, repair-free range on one unpartitioned table.
+    /// A changed epoch, retained key or oversized traversal sends the
+    /// caller to the normal visibility-aware stream before any heap reads.
+    pub(crate) fn try_small_spatial_search(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        query: crate::engine::geo::SearchWindow,
+        txn: TxnView,
+        max_rows: usize,
+    ) -> Result<Option<SpatialCandidates>, QueryError> {
+        // Other tables can retain keys indefinitely. Check this index and
+        // validate the same scope after navigation, including rollback ABA.
+        let version = self.index_repair_scope_version(table.id, &index.name);
+        if table.is_partitioned()
+            || txn.historical
+            || (version & 1 != 0 && self.index_repair_state.has_entries_for(table.id, &index.name))
+        {
+            return Ok(None);
+        }
+        self.check_index_read_view(table, index, txn)?;
+        let rows = self.with_index_read(table.id, &index.name, |handle| {
+            handle
+                .spatial
+                .as_ref()
+                .ok_or_else(|| {
+                    error(
+                        crate::error::catalog::ER_INDEX_CORRUPT,
+                        "expected persistent spatial index",
+                    )
+                })?
+                .search_bounded(query, max_rows, 16)
+        })?;
+        Ok(rows.filter(|_| self.index_repair_scope_version(table.id, &index.name) == version))
+    }
+
     /// Merge a post-probe retirement snapshot without pinning directory
     /// shards across physical I/O. Rollback epoch validation closes the race
     /// between physical restoration and removal of its repair candidate.
     pub(crate) fn spatial_search_visible(
         &self,
         table: &TableSchema,
+        storage_id: u64,
         index: &IndexSchema,
         query: impl Into<crate::engine::geo::SearchWindow>,
         txn: TxnView,
     ) -> Result<spatial_index::SpatialCandidates, QueryError> {
-        let query=query.into();
+        let query = query.into();
         self.check_index_read_view(table, index, txn)?;
         let version = self.index_repair_version();
         if !txn.historical && version & 1 == 0 {
-            let ids = self.spatial_search(table.id, &index.name, query)?;
+            let ids = self.spatial_search(storage_id, &index.name, query)?;
             if self.index_repair_version() == version {
                 return Ok(ids);
             }
@@ -467,7 +535,7 @@ impl Database {
         // A post-probe snapshot captures every retirement that could have
         // hidden an old physical key. Retry if rollback removed a repair in
         // between; purge cannot discard history required by this read view.
-        self.retry_if_rollback_overlapped(table, index, || {
+        self.retry_index_read_at(storage_id, index, || {
             #[cfg(test)]
             if let Some(hook) =
                 crate::storage::txn::index_repair_cleanup_test_hook::BEFORE_SPATIAL_PROBE
@@ -475,14 +543,14 @@ impl Database {
             {
                 hook();
             }
-            let mut ids = self.spatial_search(table.id, &index.name, query)?;
+            let mut ids = self.spatial_search(storage_id, &index.name, query)?;
             #[cfg(test)]
             if let Some(hook) = crate::storage::txn::index_repair_cleanup_test_hook::AFTER_SPATIAL_PROBE
                 .with(|hook| hook.borrow_mut().take())
             {
                 hook();
             }
-            self.append_spatial_repairs(table, index, query, txn, &mut ids)?;
+            self.append_spatial_repairs(storage_id, index, query, txn, &mut ids)?;
             #[cfg(test)]
             if let Some(hook) =
                 crate::storage::txn::index_repair_cleanup_test_hook::AFTER_SPATIAL_SNAPSHOT
@@ -569,11 +637,20 @@ impl Database {
         &self,
         table: &TableSchema,
         index: &IndexSchema,
+        read: impl FnMut() -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        self.retry_index_read_at(table.id, index, read)
+    }
+
+    fn retry_index_read_at<T>(
+        &self,
+        storage_id: u64,
+        index: &IndexSchema,
         mut read: impl FnMut() -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
         let rollback = self
             .index_repair_epochs
-            .rollback_version(table.id, &index.name);
+            .rollback_version(storage_id, &index.name);
         loop {
             let epoch = rollback.load(Ordering::Acquire);
             let value = read()?;

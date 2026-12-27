@@ -2,7 +2,7 @@
 //! filter and TopK above the scan. A probe is never a cached parameter value.
 use super::*;
 use crate::engine::geo::{
-    sql::geom_value,
+    sql::{geom_value, GeographicMetric},
     srs::{find, SrsKind},
     types::Geom,
     Mbr,
@@ -15,15 +15,21 @@ fn scalar(expr: &Expr) -> bool {
     )
 }
 
-pub(crate) fn arguments(expr: &Expr) -> Option<(&str, &Expr, bool)> {
+pub(crate) fn arguments(expr: &Expr) -> Option<(&str, &Expr, SpatialMetric)> {
     let Expr::Function { name, args, .. } = expr else {
         return None;
     };
-    let geographic = name.eq_ignore_ascii_case("ST_DISTANCESPHEROID");
-    if (!name.eq_ignore_ascii_case("ST_DISTANCE") && !geographic) || args.len() != 2 {
+    if args.len() != 2 {
         return None;
     }
-    operands(args).map(|(col, e)| (col, e, geographic))
+    let metric = if name.eq_ignore_ascii_case("ST_DISTANCE") {
+        SpatialMetric::Minimum
+    } else if name.eq_ignore_ascii_case("ST_MAXDISTANCE") {
+        SpatialMetric::Maximum
+    } else {
+        SpatialMetric::Geographic(GeographicMetric::for_distance(name)?)
+    };
+    operands(args).map(|(col, e)| (col, e, metric))
 }
 
 fn operands(args: &[Expr]) -> Option<(&str, &Expr)> {
@@ -32,25 +38,56 @@ fn operands(args: &[Expr]) -> Option<(&str, &Expr)> {
     } else {
         (expr_column_name(&args[1])?, &args[0])
     };
-    if !scalar(center) {
-        let Expr::Function { name, args, .. } = center else {
-            return None;
-        };
-        if !matches!(
-            name.to_ascii_uppercase().as_str(),
-            "POINT"
-                | "ST_GEOMFROMEWKT"
-                | "ST_GEOMFROMEWKB"
-                | "ST_GEOMFROMTEXT"
-                | "ST_POINTFROMTEXT"
-                | "ST_GEOMFROMWKB"
-                | "ST_POINTFROMWKB"
-        ) || !args.iter().all(scalar)
-        {
-            return None;
+    probe_expression(center).then_some((column, center))
+}
+
+// ORDER BY can retain a unary minus even when WHERE folds the same
+// coordinate. Keep this allowance local to the constructor arguments,
+// never to the projection, filter or radius safety checks.
+fn coordinate(expr: &Expr) -> bool {
+    scalar(expr) || matches!(expr, Expr::Unary {op: UnaryOp::Neg, expr} if scalar(expr))
+}
+
+fn probe_expression(expr: &Expr) -> bool {
+    let Expr::Function { name, args, .. } = expr else {
+        return scalar(expr);
+    };
+    match name.to_ascii_uppercase().as_str() {
+        "ST_POINT" => matches!(args.len(), 2 | 3) && args.iter().all(coordinate),
+        "POINT" | "ST_MAKEPOINT" => args.len() == 2 && args.iter().all(coordinate),
+        "ST_MAKEENVELOPE" => match args.len() {
+            2 => args.iter().all(probe_expression),
+            4 | 5 => args.iter().all(coordinate),
+            _ => false,
+        },
+        "ST_SRID" | "ST_SETSRID" => {
+            args.len() == 2 && scalar(&args[1]) && probe_expression(&args[0])
         }
+        "ST_AFFINE" | "ST_TRANSLATE" | "ST_TRANSSCALE" | "ST_ROTATEZ" | "ST_LINEEXTEND"
+        | "ST_REMOVEPOINT" | "ST_SWAPORDINATES" => {
+            args.first().is_some_and(probe_expression) && args[1..].iter().all(coordinate)
+        }
+        "ST_ROTATE" | "ST_SCALE" | "ST_ADDPOINT" | "ST_SETPOINT" | "ST_SCROLL" => {
+            args.first().is_some_and(probe_expression)
+                && args[1..]
+                    .iter()
+                    .all(|e| coordinate(e) || probe_expression(e))
+        }
+        "ST_FLIPCOORDINATES"
+        | "ST_SWAPXY"
+        | "ST_LINEFROMMULTIPOINT"
+        | "ST_FORCEPOLYGONCW"
+        | "ST_FORCEPOLYGONCCW"
+        | "ST_FORCERHR" => args.len() == 1 && probe_expression(&args[0]),
+        "ST_EXPAND" => {
+            (2..=3).contains(&args.len())
+                && args[1..].iter().all(coordinate)
+                && probe_expression(&args[0])
+        }
+        "ST_GEOMFROMTWKB" | "ST_GEOMFROMEWKT" | "ST_GEOMFROMEWKB" | "ST_GEOMFROMTEXT"
+        | "ST_POINTFROMTEXT" | "ST_GEOMFROMWKB" | "ST_POINTFROMWKB" => args.iter().all(scalar),
+        _ => false,
     }
-    Some((column, center))
 }
 
 fn planar_srid(table: &TableSchema, column: &str) -> Option<u32> {
@@ -101,7 +138,7 @@ pub(crate) fn radius_value(value: &Value) -> Option<f64> {
     (r.is_finite() && r >= 0.).then_some(r)
 }
 
-pub(crate) fn window(p: Mbr, r: f64) -> Option<Mbr> {
+pub(crate) fn window(p: Mbr, r: f64, maximum: bool) -> Option<Mbr> {
     // Expand the complete probe envelope, with slack for rounded differences, segment
     // projection and cancellation in center +/- radius. Never round inward.
     let scale = p
@@ -115,7 +152,17 @@ pub(crate) fn window(p: Mbr, r: f64) -> Option<Mbr> {
     let pad = scale * (32. * f64::EPSILON);
     let lo = |x: f64| (x - r - pad).next_down();
     let hi = |x: f64| (x + r + pad).next_up();
-    let bounds = [lo(p.minx), lo(p.miny), hi(p.maxx), hi(p.maxy)];
+    // For maximum distance every candidate vertex must be within r
+    // of every probe vertex. Intersect their axis intervals. If they
+    // are disjoint no candidate can match; a singleton is conservative
+    // and keeps the storage window valid for the residual recheck.
+    let bounds = if maximum {
+        let x = lo(p.maxx);
+        let y = lo(p.maxy);
+        [x, y, hi(p.minx).max(x), hi(p.miny).max(y)]
+    } else {
+        [lo(p.minx), lo(p.miny), hi(p.maxx), hi(p.maxy)]
+    };
     bounds
         .iter()
         .all(|v| v.is_finite())
@@ -127,10 +174,11 @@ pub(crate) fn bind_radius(
     index: &IndexSchema,
     center: &Expr,
     limit: &Expr,
+    maximum: bool,
 ) -> Option<(Geom, f64, Mbr)> {
     let p = probe(table, index, center, false)?;
     let r = radius(table, limit)?;
-    let bounds = window(p.mbr()?, r)?;
+    let bounds = window(p.mbr()?, r, maximum)?;
     Some((p, r, bounds))
 }
 
@@ -139,6 +187,21 @@ pub(crate) struct Bound<'a> {
     pub args: &'a [Expr],
     pub limit: &'a Expr,
     pub inclusive: bool,
+}
+
+impl Bound<'_> {
+    pub(crate) fn metric(&self) -> SpatialMetric {
+        match self.name {
+            "ST_MAXDISTANCE" => SpatialMetric::Maximum,
+            "ST_DISTANCESPHERE" | "ST_INTERSECTSSPHEROID" => {
+                SpatialMetric::Geographic(GeographicMetric::Sphere)
+            }
+            "ST_DISTANCESPHEROID" | "ST_DWITHINSPHEROID" => {
+                SpatialMetric::Geographic(GeographicMetric::Spheroid)
+            }
+            _ => SpatialMetric::Minimum,
+        }
+    }
 }
 
 pub(crate) fn bound(expr: &Expr) -> Option<Bound<'_>> {
@@ -182,7 +245,8 @@ pub(crate) fn bound(expr: &Expr) -> Option<Bound<'_>> {
     };
     if (!scalar(limit) && expr_column_name(limit).is_none())
         || !(name.eq_ignore_ascii_case("ST_DISTANCE")
-            || name.eq_ignore_ascii_case("ST_DISTANCESPHEROID"))
+            || name.eq_ignore_ascii_case("ST_MAXDISTANCE")
+            || GeographicMetric::for_distance(name).is_some())
         || args.len() != 2
     {
         return None;
@@ -190,6 +254,10 @@ pub(crate) fn bound(expr: &Expr) -> Option<Bound<'_>> {
     Some(Bound {
         name: if name.eq_ignore_ascii_case("ST_DISTANCE") {
             "ST_DISTANCE"
+        } else if name.eq_ignore_ascii_case("ST_MAXDISTANCE") {
+            "ST_MAXDISTANCE"
+        } else if name.eq_ignore_ascii_case("ST_DISTANCESPHERE") {
+            "ST_DISTANCESPHERE"
         } else {
             "ST_DISTANCESPHEROID"
         },
@@ -199,13 +267,23 @@ pub(crate) fn bound(expr: &Expr) -> Option<Bound<'_>> {
     })
 }
 
-pub(crate) fn comparison(expr: &Expr) -> Option<(&str, &Expr, &Expr, bool)> {
+pub(crate) fn geographic_predicate(name: &str) -> bool {
+    matches!(
+        name,
+        "ST_DWITHINSPHEROID"
+            | "ST_INTERSECTSSPHEROID"
+            | "ST_DISTANCESPHEROID"
+            | "ST_DISTANCESPHERE"
+    )
+}
+
+pub(crate) fn comparison(expr: &Expr) -> Option<(&str, &Expr, Bound<'_>)> {
     let bound = bound(expr)?;
-    if bound.name.ends_with("SPHEROID") || !scalar(bound.limit) {
+    if geographic_predicate(bound.name) || !scalar(bound.limit) {
         return None;
     }
     let (column, center) = operands(bound.args)?;
-    Some((column, center, bound.limit, bound.inclusive))
+    Some((column, center, bound))
 }
 
 /// ON conjuncts that reference only the inner input may have been pushed
@@ -286,7 +364,8 @@ pub(super) fn range<'a>(
     }
     let (column, center) = operands(distance.args)?;
     let (limit, inclusive) = (distance.limit, distance.inclusive);
-    let geographic = distance.name.ends_with("SPHEROID");
+    let metric = distance.metric();
+    let geographic = metric.geographic().is_some();
     if geographic {
         let meta = &table.columns[table.column_index(column).ok()?];
         if meta.nullable
@@ -316,7 +395,14 @@ pub(super) fn range<'a>(
             if geographic {
                 geographic_window(table, index, center, limit).map(|q| q.bounds)
             } else {
-                bind_radius(table, index, center, limit).map(|v| v.2)
+                bind_radius(
+                    table,
+                    index,
+                    center,
+                    limit,
+                    metric == SpatialMetric::Maximum,
+                )
+                .map(|v| v.2)
             }
         })?;
         // A seam-crossing query covers two intervals in stored longitude.
@@ -362,7 +448,7 @@ pub(super) fn range<'a>(
     Some((
         index,
         SpatialProbe::Radius {
-            geographic,
+            metric,
             center: center.clone(),
             radius: Box::new(limit.clone()),
             inclusive,
@@ -392,6 +478,124 @@ fn has_equality(e: &Expr) -> bool {
         _ => false,
     }
 }
+// These one-argument readers are total on the indexed column's declared
+// domain. Keep their ordinary projection after ranking. An option, setter,
+// computed argument or less specific type can introduce diagnostics which
+// must not be hidden by discarding rows before SQL evaluation.
+fn nearest_reader(expr: &Expr, column: &str, table: &TableSchema) -> bool {
+    let Expr::Function {
+        name,
+        args,
+        distinct: false,
+    } = expr
+    else {
+        return false;
+    };
+    let [arg] = args.as_slice() else {
+        return false;
+    };
+    if !expr_column_name(arg).is_some_and(|n| n.eq_ignore_ascii_case(column)) {
+        return false;
+    }
+    let Some(spec) = crate::engine::geo::sql::function_spec(&name.to_ascii_uppercase()) else {
+        return false;
+    };
+    match spec.canonical_id {
+        "ST_ASTEXT" | "ST_ASBINARY" | "ST_ASEWKT" | "ST_ASEWKB" | "ST_ASHEXEWKB"
+        | "ST_GEOMETRYTYPE" | "ST_SRID" | "ST_DIMENSION" | "ST_ISEMPTY" | "ST_NPOINTS"
+        | "ST_NDIMS" | "ST_ISCOLLECTION" => true,
+        "ST_X" | "ST_Y" | "ST_LONGITUDE" | "ST_LATITUDE" => {
+            let Ok(pos) = table.column_index(column) else {
+                return false;
+            };
+            let DataTypeKind::Geometry {
+                subtype: crate::storage::schema::GeometrySubtype::Point,
+                srid: Some(srid),
+            } = table.columns[pos].data_type
+            else {
+                return false;
+            };
+            matches!(spec.canonical_id, "ST_X" | "ST_Y") || srid == 4326
+        }
+        _ => false,
+    }
+}
+
+// The executor may take a bounded prefix from each overlapping point
+// partition, then reopen competitive walks. Avoid paying for another
+// descent when the expected local work is less than half a batch.
+pub(crate) fn partition_prefix_len(
+    k: usize,
+    total: f64,
+    matches: f64,
+    partitions: usize,
+) -> Option<usize> {
+    if !(3..=32).contains(&partitions) {
+        return None;
+    }
+    let expected = k as f64 * total / (partitions as f64 * matches.max(1.));
+    let prefix = (expected * 1.125).ceil() as usize;
+    (32..=2048)
+        .contains(&prefix)
+        .then(|| prefix.next_multiple_of(8))
+}
+
+// In overlapping partitions the i-th local walk contributes roughly K/i
+// winners under uniform interleaving. The first walk establishes the
+// cutoff and subsequent walks progressively tighten it. Count only roots
+// covering this point, without extrapolating beyond the bounded sample.
+// This is a cost hint only. Missing estimates never exclude a partition.
+fn overlapping_walks_favor_scan(
+    db: &Database,
+    table: &TableSchema,
+    index: &IndexSchema,
+    center: &Expr,
+    ids: &[u64],
+    probes: f64,
+    matches: f64,
+    can_batch: bool,
+) -> bool {
+    // For a complete order, budget two passes over the expected probes
+    // instead of a full harmonic series. Poor locality keeps the old walk.
+    // If even the series cannot cross the threshold, skip sampling too.
+    if can_batch && 2. * probes < matches {
+        return false;
+    }
+    let sample = ids.len().min(8);
+    let mut cost = probes;
+    let Some(needed) = (2..=sample).find(|&n| {
+        cost += probes / n as f64;
+        cost >= matches
+    }) else {
+        return false;
+    };
+    if expr_has_placeholder(center) {
+        return false;
+    }
+    let Some(Geom::Point(p)) = crate::engine::expr::with_suppressed_expression_warnings(|| {
+        probe(table, index, center, false)
+    }) else {
+        return false;
+    };
+    let query = Mbr::of_coord(p).into();
+    let mut overlap = 0;
+    for i in 0..sample {
+        let id = ids[i * ids.len() / sample];
+        match db.spatial_knn_root_sample(id, &index.name, query, false) {
+            Ok((0., _)) => overlap += 1,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if overlap >= needed {
+            return true;
+        }
+        if overlap + (sample - i - 1) < needed {
+            return false;
+        }
+    }
+    false
+}
+
 pub(super) fn nearest(
     db: &Database,
     table: &PlanTable,
@@ -436,8 +640,9 @@ pub(super) fn nearest(
     {
         return None;
     }
-    let (column, center, geographic) =
+    let (column, center, order_metric) =
         arguments(resolve_order_alias(&order.expr, &select.projection))?;
+    let geographic = order_metric.geographic().is_some();
     if geographic {
         let col = &table.schema.columns[table.schema.column_index(column).ok()?];
         if col.nullable
@@ -467,7 +672,11 @@ pub(super) fn nearest(
         let SelectItem::Expr { expr, .. } = item else {
             continue;
         };
-        if expr_column_name(expr).is_some() || scalar(expr) || expr_semantically_eq(expr, key) {
+        if expr_column_name(expr).is_some()
+            || scalar(expr)
+            || expr_semantically_eq(expr, key)
+            || nearest_reader(expr, column, &table.schema)
+        {
             continue;
         }
         // Projection folding can replace POINT(...) by a geometry value
@@ -475,7 +684,7 @@ pub(super) fn nearest(
         // immutable probe on the same column is also safe to project.
         // Never treat a planning-time placeholder peek as a fixed point.
         let (projected, probe, metric) = arguments(expr)?;
-        if metric != geographic
+        if metric != order_metric
             || !projected.eq_ignore_ascii_case(column)
             || !matches!(probe, Expr::BoundValue(Value::Geometry(_)))
             || self::probe(&table.schema, index, probe, geographic).is_none()
@@ -498,14 +707,64 @@ pub(super) fn nearest(
     let total = table.schema.stats.row_count as f64;
     // Account for both the discovery pass and exact reranking. Avoid
     // exchanging a short sequential scan for repeated tree descents.
-    let fanout = if table.schema.is_partitioned() {
-        table.schema.storage_ids().len().max(1)
-    } else {
-        1
-    };
-    let candidates = (k as f64 * 8.).max(32.) * fanout as f64;
+    let partitions = table
+        .schema
+        .is_partitioned()
+        .then(|| table.schema.storage_ids());
+    let fanout = partitions.as_ref().map_or(1, |ids| ids.len().max(1));
+    let probe_factor = 8.;
+    let candidates = (k as f64 * probe_factor).max(32.) * fanout as f64;
     if candidates >= total {
         return None;
+    }
+    // The spatial tree does not contain the residual key. For a measured
+    // equality with selectivity s, even a globally ordered stream needs
+    // about K/s heap probes. A scan filters in batches and only scores
+    // matching rows. Apply the existing scan crossover to those probes
+    // without multiplying by fanout again or extrapolating a default s.
+    if let Some(
+        f @ Expr::Binary {
+            op: BinaryOp::Eq, ..
+        },
+    ) = filter
+    {
+        if !geographic
+            && !hints
+                .index_hints
+                .iter()
+                .any(|h| matches!(h.hint_type, IndexHintType::Force))
+            && matches!(
+                table.schema.columns[table.schema.column_index(column).ok()?].data_type,
+                DataTypeKind::Geometry {
+                    subtype: crate::storage::schema::GeometrySubtype::Point,
+                    ..
+                }
+            )
+            && !matches!(
+                filter_rows_source(&table.schema, f),
+                crate::engine::cbo::SelectivitySource::Default
+            )
+        {
+            let matches = estimate_filter_rows(&table.schema, f, total);
+            let probes = k as f64 * probe_factor;
+            if probes >= matches
+                || partitions.as_ref().is_some_and(|ids| {
+                    overlapping_walks_favor_scan(
+                        db,
+                        &table.schema,
+                        index,
+                        center,
+                        ids,
+                        probes,
+                        matches,
+                        select.order_by.len() == 1 + usize::from(tie_key.is_some())
+                            && partition_prefix_len(k, total, matches, ids.len()).is_some(),
+                    )
+                })
+            {
+                return None;
+            }
+        }
     }
     let width = operator_cost::estimated_row_width(&table.schema);
     let pages = operator_cost::estimated_heap_pages(total, width);
@@ -515,6 +774,7 @@ pub(super) fn nearest(
         index: index.clone(),
         filter: filter.cloned(),
         query_probe: SpatialProbe::Nearest {
+            metric: order_metric,
             tie_key,
             center: center.clone(),
             k,

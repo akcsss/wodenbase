@@ -356,45 +356,50 @@ fn push_num(out: &mut String, v: f64) {
     }
 }
 
-fn push_coord(out: &mut String, c: Coord) {
-    push_num(out, c.x);
+fn push_coord(out: &mut String, c: Coord, number: &mut impl FnMut(&mut String, f64)) {
+    number(out, c.x);
     out.push(' ');
-    push_num(out, c.y);
+    number(out, c.y);
 }
 
-fn push_seq(out: &mut String, cs: &[Coord]) {
+fn push_seq(out: &mut String, cs: &[Coord], number: &mut impl FnMut(&mut String, f64)) {
     out.push('(');
     for (i, c) in cs.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        push_coord(out, *c);
+        push_coord(out, *c, number);
     }
     out.push(')');
 }
 
-fn push_rings(out: &mut String, rings: &[Vec<Coord>]) {
+fn push_rings(out: &mut String, rings: &[Vec<Coord>], number: &mut impl FnMut(&mut String, f64)) {
     out.push('(');
     for (i, r) in rings.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        push_seq(out, r);
+        push_seq(out, r, number);
     }
     out.push(')');
 }
 
 pub fn write_wkt(geom: &Geom) -> String {
+    write_wkt_with(geom, push_num)
+}
+
+/// Share geometry syntax across WKT and precision-limited EWKT writers.
+pub fn write_wkt_with(geom: &Geom, mut number: impl FnMut(&mut String, f64)) -> String {
     let mut out = String::new();
-    write_into(&mut out, geom);
+    write_into(&mut out, geom, &mut number);
     out
 }
 
-fn write_into(out: &mut String, geom: &Geom) {
+fn write_into(out: &mut String, geom: &Geom, number: &mut impl FnMut(&mut String, f64)) {
     match geom {
         Geom::Point(c) => {
             out.push_str("POINT(");
-            push_coord(out, *c);
+            push_coord(out, *c, number);
             out.push(')');
         }
         Geom::LineString(cs) => {
@@ -402,7 +407,7 @@ fn write_into(out: &mut String, geom: &Geom) {
             if cs.is_empty() {
                 out.push_str(" EMPTY");
             } else {
-                push_seq(out, cs);
+                push_seq(out, cs, number);
             }
         }
         Geom::Polygon(rings) => {
@@ -410,7 +415,7 @@ fn write_into(out: &mut String, geom: &Geom) {
             if rings.is_empty() {
                 out.push_str(" EMPTY");
             } else {
-                push_rings(out, rings);
+                push_rings(out, rings, number);
             }
         }
         Geom::MultiPoint(ps) => {
@@ -419,7 +424,7 @@ fn write_into(out: &mut String, geom: &Geom) {
                 out.push_str(" EMPTY");
             } else {
                 // Use the compact OGC MULTIPOINT spelling.
-                push_seq(out, ps);
+                push_seq(out, ps, number);
             }
         }
         Geom::MultiLineString(ls) => {
@@ -427,7 +432,7 @@ fn write_into(out: &mut String, geom: &Geom) {
             if ls.is_empty() {
                 out.push_str(" EMPTY");
             } else {
-                push_rings(out, ls);
+                push_rings(out, ls, number);
             }
         }
         Geom::MultiPolygon(ps) => {
@@ -443,7 +448,7 @@ fn write_into(out: &mut String, geom: &Geom) {
                     if p.is_empty() {
                         out.push_str("EMPTY");
                     } else {
-                        push_rings(out, p);
+                        push_rings(out, p, number);
                     }
                 }
                 out.push(')');
@@ -459,7 +464,7 @@ fn write_into(out: &mut String, geom: &Geom) {
                     if i > 0 {
                         out.push(',');
                     }
-                    write_into(out, g);
+                    write_into(out, g, number);
                 }
                 out.push(')');
             }

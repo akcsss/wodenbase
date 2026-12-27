@@ -14,6 +14,7 @@ mod numeric_read;
 mod producer;
 mod regexp_read;
 mod session_read;
+mod spatial_read;
 mod string_read;
 mod temporal_read;
 mod temporal_shift;
@@ -47,6 +48,7 @@ use numeric_read::NumericRead;
 use producer::Producer;
 use regexp_read::RegexpRead;
 use session_read::SessionRead;
+use spatial_read::SpatialRead;
 use string_read::StringRead;
 use temporal_read::TemporalRead;
 use temporal_shift::TemporalShift;
@@ -65,6 +67,7 @@ enum Domain {
     Binary,
     Temporal,
     Json,
+    Geometry,
     Null,
 }
 struct Contract {
@@ -414,6 +417,9 @@ fn contract(node: &ExprNode, schema: &BatchSchema) -> Option<Contract> {
     }
     if let Some(arithmetic) = Arithmetic::bind(node, schema) {
         return Some(arithmetic.contract());
+    }
+    if let Some(read) = SpatialRead::bind(node, schema) {
+        return Some(read.contract());
     }
     if let Some(read) = VectorRead::bind(node, schema) {
         return Some(read.contract());
@@ -925,6 +931,9 @@ fn workspace(node: &ExprNode, batch: &Batch) -> Option<(usize, usize)> {
     if let Some(cast) = FloatingCast::bind(node, batch.schema()) {
         return cast.workspace(batch);
     }
+    if let Some(read) = SpatialRead::bind(node, batch.schema()) {
+        return read.workspace(batch);
+    }
     if let Some(read) = VectorRead::bind(node, batch.schema()) {
         return read.workspace(batch);
     }
@@ -1388,6 +1397,14 @@ fn evaluate_selected(node: &ExprNode, batch: &Batch, referenced: &[usize]) -> Op
         return Some(output);
     }
 
+    if let Some(read) = SpatialRead::bind(node, batch.schema()) {
+        let (_, work) = read.workspace(batch)?;
+        let mut charge = batch.memory_charge();
+        if !charge.add_within(work.checked_mul(2)?, usize::MAX) {
+            return None;
+        }
+        return read.evaluate(batch);
+    }
     if let Some(read) = VectorRead::bind(node, batch.schema()) {
         let (_, work) = read.workspace(batch)?;
         let mut charge = batch.memory_charge();
@@ -1554,6 +1571,9 @@ fn evaluate(node: &ExprNode, batch: &Batch) -> Option<ColumnVector> {
     }
     if let Some(arithmetic) = Arithmetic::bind(node, batch.schema()) {
         return arithmetic.evaluate(batch);
+    }
+    if let Some(read) = SpatialRead::bind(node, batch.schema()) {
+        return read.evaluate(batch);
     }
     if let Some(read) = VectorRead::bind(node, batch.schema()) {
         return read.evaluate(batch);

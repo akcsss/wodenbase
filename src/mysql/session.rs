@@ -7694,17 +7694,14 @@ where
             let batch_rows = if first_pull { 1 } else { batch_rows };
             let ready = !external
                 && zerofill.is_none()
-                && match encoding {
-                    StreamRowEncoding::Text(charset) => pending.encode_ready_text(
-                        &columns,
-                        charset,
-                        &mut encoded,
-                        &mut scratch,
-                        batch_rows,
-                        batch_bytes,
-                    ),
-                    _ => false,
-                };
+                && pending.encode_ready(
+                    &columns,
+                    encoding,
+                    &mut encoded,
+                    &mut scratch,
+                    batch_rows,
+                    batch_bytes,
+                );
             let (pull_err, exhausted) = if ready {
                 // Keep the same bounded scheduling cadence even when all
                 // packet writes fit the socket staging buffer immediately.
@@ -11334,45 +11331,47 @@ impl PendingStreamRows {
     /// Drain only already-owned cells with bounded, allocation-free encoding.
     /// This never calls the blocking cursor, grows memory or drops the batch.
     /// A miss leaves the next row available to the ordinary blocking path.
-    fn encode_ready_text(
+    fn encode_ready(
         &mut self,
         columns: &[Column],
-        charset: Option<&'static crate::charset::CharsetInfo>,
+        encoding: StreamRowEncoding,
         encoded: &mut EncodedStreamRows,
         scratch: &mut Vec<u8>,
         row_limit: usize,
         byte_limit: usize,
     ) -> bool {
         use crate::engine::executor::vec::batch::ColumnVector;
-        let Some(charset) = charset.filter(|c| matches!(c.name, "utf8mb4" | "binary")) else {
-            return false;
-        };
+        use crate::mysql::protocol::BorrowedBinaryRow;
         let Some(owned) = self.columnar.as_ref() else {
             return false;
         };
         let batch = &owned.batch;
-        if !self.rows.as_slice().is_empty()
-            || batch.columns().len() > 64
-            || !batch.columns().iter().all(|column| {
-                matches!(
-                    column,
-                    ColumnVector::Null { .. }
-                        | ColumnVector::Bool { .. }
-                        | ColumnVector::I64 { .. }
-                        | ColumnVector::U64 { .. }
-                        | ColumnVector::Utf8 { .. }
-                        | ColumnVector::Bytes { .. }
-                        | ColumnVector::Geometry { .. }
-                        | ColumnVector::Date32 { .. }
-                        | ColumnVector::Time64 { .. }
-                        | ColumnVector::DateTime64 { .. }
-                        | ColumnVector::Timestamp64 { .. }
-                        | ColumnVector::Decimal32 { .. }
-                        | ColumnVector::Decimal64 { .. }
-                )
-            })
-        {
+        if !self.rows.as_slice().is_empty() || batch.columns().len() > 64 {
             return false;
+        }
+        match encoding {
+            StreamRowEncoding::Binary(_) => {}
+            StreamRowEncoding::Text(Some(c))
+                if matches!(c.name, "utf8mb4" | "binary")
+                    && batch.columns().iter().all(|column| {
+                        matches!(
+                            column,
+                            ColumnVector::Null { .. }
+                                | ColumnVector::Bool { .. }
+                                | ColumnVector::I64 { .. }
+                                | ColumnVector::U64 { .. }
+                                | ColumnVector::Utf8 { .. }
+                                | ColumnVector::Bytes { .. }
+                                | ColumnVector::Geometry { .. }
+                                | ColumnVector::Date32 { .. }
+                                | ColumnVector::Time64 { .. }
+                                | ColumnVector::DateTime64 { .. }
+                                | ColumnVector::Timestamp64 { .. }
+                                | ColumnVector::Decimal32 { .. }
+                                | ColumnVector::Decimal64 { .. }
+                        )
+                    }) => {}
+            _ => return false,
         }
         encoded.clear();
         let byte_limit = byte_limit.min(64 * 1024);
@@ -11380,7 +11379,18 @@ impl PendingStreamRows {
             let Some(row) = self.indices.peek() else {
                 break;
             };
-            let bound = crate::mysql::protocol::estimate_columnar_text_row_bytes(batch, row);
+            let binary = if matches!(encoding, StreamRowEncoding::Binary(_)) {
+                let Some(packet) = BorrowedBinaryRow::new(batch, row, columns) else {
+                    break;
+                };
+                Some(packet)
+            } else {
+                None
+            };
+            let bound = binary.as_ref().map_or_else(
+                || crate::mysql::protocol::estimate_columnar_text_row_bytes(batch, row),
+                BorrowedBinaryRow::bound,
+            );
             let needed = encoded.data.len().saturating_add(8).saturating_add(bound);
             if bound > 16 * 1024
                 || bound > scratch.capacity()
@@ -11389,13 +11399,13 @@ impl PendingStreamRows {
             {
                 break;
             }
-            crate::mysql::protocol::columnar_text_row_packet_into(
-                batch,
-                row,
-                scratch,
-                Some(charset),
-                columns,
-            );
+            if let Some(packet) = binary {
+                packet.encode(scratch);
+            } else if let StreamRowEncoding::Text(charset) = encoding {
+                crate::mysql::protocol::columnar_text_row_packet_into(
+                    batch, row, scratch, charset, columns,
+                );
+            }
             debug_assert!(scratch.len() <= bound);
             // Capacity has been reserved and charged by an earlier blocking
             // pull. No allocator/governor/reclaimer runs on the reactor.
@@ -11480,6 +11490,15 @@ impl StreamResultRow<'_> {
                 return Ok(());
             }
             Self::Columnar(batch, index) => {
+                if matches!(encoding, StreamRowEncoding::Binary(_)) {
+                    if let Some(packet) =
+                        crate::mysql::protocol::BorrowedBinaryRow::new(batch, *index, columns)
+                    {
+                        ensure_governed_scratch_capacity(scratch, charge, packet.bound())?;
+                        packet.encode(scratch);
+                        return Ok(());
+                    }
+                }
                 values = batch.row(*index);
                 &values
             }
@@ -13365,6 +13384,9 @@ fn expr_is_blocking_function(expr: &Expr) -> bool {
                 // The SQL BENCHMARK function can run a user-specified number
                 // of expression evaluations without yielding to the reactor.
                 || name.eq_ignore_ascii_case("BENCHMARK")
+                // A schema import re-enters CREATE TABLE. It cannot upgrade
+                // an inline reader's catalog permit to a write permit.
+                || name.eq_ignore_ascii_case("ST_FROMFLATGEOBUFTOTABLE")
                 || name.eq_ignore_ascii_case("SLEEP")
                 || name.eq_ignore_ascii_case("WAIT_FOR_EXECUTED_GTID_SET")
                 || name.eq_ignore_ascii_case("SOURCE_POS_WAIT")
@@ -15115,6 +15137,88 @@ SELECT 1 +";
     }
 
     #[test]
+    fn ready_binary_drain_preserves_selection_and_stops_before_fallback() {
+        use crate::engine::api::ResultBatch;
+        use crate::engine::executor::vec::{
+            batch::{Batch, ColumnVector},
+            schema::{BatchField, BatchSchema},
+        };
+        use crate::types::{ColumnType, Value};
+        let columns = [Column {
+            name: "g".into(),
+            column_type: ColumnType::Geometry,
+            source: Default::default(),
+        }];
+        let schema = Arc::new(BatchSchema::new(vec![BatchField {
+            table: String::new(),
+            alias: None,
+            name: "g".into(),
+            column_type: ColumnType::Geometry,
+            source: Default::default(),
+        }]));
+        let batch = Batch::new(
+            schema,
+            vec![ColumnVector::from_values(vec![
+                Value::Geometry(vec![0, 4, 255]),
+                Value::Null,
+                Value::Geometry(vec![0; 500]),
+            ])],
+        );
+        let mut pending = PendingStreamRows {
+            indices: PendingVisibleRows::Indices(vec![1, 0, 0, 2].into_iter()),
+            columnar: Some(ResultBatch {
+                batch: batch.clone(),
+                charge: None,
+            }),
+            ..Default::default()
+        };
+        let mut encoded = EncodedStreamRows::new();
+        encoded.push(b"").unwrap();
+        let mut scratch = Vec::with_capacity(64);
+        let before = (
+            encoded.data.capacity(),
+            scratch.capacity(),
+            encoded.charge.bytes(),
+        );
+        let encoding = StreamRowEncoding::Binary(None);
+        assert!(!pending.encode_ready(&columns, encoding, &mut encoded, &mut scratch, 256, 9));
+        assert_eq!(pending.indices.peek(), Some(1));
+        for (limit, expected) in [(1, vec![1]), (256, vec![0, 0])] {
+            assert!(pending.encode_ready(
+                &columns,
+                encoding,
+                &mut encoded,
+                &mut scratch,
+                limit,
+                65536
+            ));
+            let oracle = expected
+                .into_iter()
+                .map(|row| {
+                    let mut packet = Vec::new();
+                    crate::mysql::protocol::binary_row_packet_into(
+                        &columns,
+                        &batch.row(row),
+                        &mut packet,
+                    );
+                    packet
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(encoded.iter().collect::<Vec<_>>(), oracle);
+        }
+        assert!(!pending.encode_ready(&columns, encoding, &mut encoded, &mut scratch, 256, 65536));
+        assert_eq!(pending.indices.peek(), Some(2));
+        assert_eq!(
+            (
+                encoded.data.capacity(),
+                scratch.capacity(),
+                encoded.charge.bytes()
+            ),
+            before
+        );
+    }
+
+    #[test]
     fn ready_text_drain_preserves_selection_bytes_capacity_and_fallback_position() {
         use crate::engine::api::ResultBatch;
         use crate::engine::executor::vec::{
@@ -15170,9 +15274,9 @@ SELECT 1 +";
             let mut scratch = Vec::new();
             let utf8 = crate::charset::resolve_result_charset(Some("utf8mb4"));
             // Missing capacity and converting charsets must leave the first row untouched.
-            assert!(!pending.encode_ready_text(
+            assert!(!pending.encode_ready(
                 &columns,
-                utf8,
+                StreamRowEncoding::Text(utf8),
                 &mut encoded,
                 &mut scratch,
                 256,
@@ -15181,9 +15285,9 @@ SELECT 1 +";
             assert_eq!(pending.indices.peek(), expected.first().copied());
             scratch.reserve_exact(512);
             let latin1 = crate::charset::resolve_result_charset(Some("latin1"));
-            assert!(!pending.encode_ready_text(
+            assert!(!pending.encode_ready(
                 &columns,
-                latin1,
+                StreamRowEncoding::Text(latin1),
                 &mut encoded,
                 &mut scratch,
                 256,
@@ -15195,9 +15299,9 @@ SELECT 1 +";
                 scratch.capacity(),
                 encoded.charge.bytes(),
             );
-            assert!(pending.encode_ready_text(
+            assert!(pending.encode_ready(
                 &columns,
-                utf8,
+                StreamRowEncoding::Text(utf8),
                 &mut encoded,
                 &mut scratch,
                 256,
@@ -15246,9 +15350,9 @@ SELECT 1 +";
             encoded.push(b"").unwrap();
             encoded.clear();
             let mut scratch = Vec::with_capacity(32768);
-            assert!(!pending.encode_ready_text(
+            assert!(!pending.encode_ready(
                 &columns,
-                crate::charset::resolve_result_charset(Some("utf8mb4")),
+                StreamRowEncoding::Text(crate::charset::resolve_result_charset(Some("utf8mb4"))),
                 &mut encoded,
                 &mut scratch,
                 256,
@@ -16606,6 +16710,7 @@ SELECT 1 +";
             "SELECT id FROM t FOR UPDATE",
             "SELECT id FROM t FOR SHARE",
             "UPDATE t SET id=1",
+            "SELECT ST_FromFlatGeobufToTable('test','dst',@file)",
             "SELECT GET_LOCK('lock',1)",
         ] {
             assert!(

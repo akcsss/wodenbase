@@ -7,7 +7,7 @@ Constructs a point from a geohash.
 ## Syntax
 
 ```sql
-ST_POINTFROMGEOHASH(geohash, srid)
+ST_POINTFROMGEOHASH(geohash[, srid])
 ```
 
 ## Parameters
@@ -15,11 +15,18 @@ ST_POINTFROMGEOHASH(geohash, srid)
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `geohash` | Yes | String | The geohash to decode |
-| `srid` | Yes | Non-negative integer | The SRID of the resulting point |
+| `srid` | No | Non-negative integer | The SRID of the resulting point |
 
 ## Return Value
 
-Returns a POINT with the requested SRID; returns `NULL` when any required argument is `NULL`. Longitude and latitude use the same cell-bounded decimal rounding as ST_LONGFROMGEOHASH and ST_LATFROMGEOHASH. Coordinate order follows the target SRS: SRID 0 uses longitude/latitude, while EPSG:4326 uses latitude/longitude. This assigns an SRS; it does not perform a projection transform.
+The one-argument extension returns the exact cell center in XY order with SRID 0.
+An empty geohash selects the center of the world.
+
+With an explicit SRID, the MySQL form returns a POINT using the same cell-bounded
+rounding as ST_LONGFROMGEOHASH and ST_LATFROMGEOHASH. This form requires a
+nonempty geohash. SRID 0 uses longitude and latitude. EPSG:4326 uses latitude
+and longitude. Assigning an SRID does not transform the coordinates.
+A NULL argument returns NULL.
 
 ## Examples
 

@@ -105,8 +105,11 @@ impl Node {
         }
         Ok(bytes)
     }
-    fn visit(bytes: &[u8], mut visit: impl FnMut(Item)) -> Result<u16, QueryError> {
+    fn visit(bytes: &[u8], visit: impl FnMut(Item)) -> Result<u16, QueryError> {
         validate_page(bytes)?;
+        Self::visit_validated(bytes, visit)
+    }
+    fn slots(bytes: &[u8]) -> Result<(u16, &[u8]), QueryError> {
         if bytes[24] != 1 {
             return Err(corrupt("expected tree page"));
         }
@@ -118,7 +121,11 @@ impl Node {
         if level > 64 {
             return Err(corrupt("invalid tree level"));
         }
-        for slot in bytes[HEADER..].chunks_exact(40).take(count) {
+        Ok((level, &bytes[HEADER..HEADER + 40 * count]))
+    }
+    fn visit_validated(bytes: &[u8], mut visit: impl FnMut(Item)) -> Result<u16, QueryError> {
+        let (level, slots) = Self::slots(bytes)?;
+        for slot in slots.chunks_exact(40) {
             let item = Item::read(slot);
             validate_mbr(item.mbr)?;
             if level == 0 && item.pointer >> 48 != 0 {
@@ -129,13 +136,13 @@ impl Node {
         Ok(level)
     }
     fn decode(bytes: &[u8]) -> Result<Self, QueryError> {
-        let count = if bytes.len() == PAGE_SIZE {
-            read_u16(bytes, 28) as usize
-        } else {
-            0
-        };
+        validate_page(bytes)?;
+        Self::decode_validated(bytes)
+    }
+    fn decode_validated(bytes: &[u8]) -> Result<Self, QueryError> {
+        let count = read_u16(bytes, 28) as usize;
         let mut items = Vec::with_capacity(count.min(CAPACITY) + 1);
-        let level = Self::visit(bytes, |item| items.push(item))?;
+        let level = Self::visit_validated(bytes, |item| items.push(item))?;
         Ok(Self { level, items })
     }
 }
@@ -210,6 +217,9 @@ impl Meta {
     }
     fn decode(bytes: &[u8]) -> Result<Self, QueryError> {
         validate_page(bytes)?;
+        Self::decode_validated(bytes)
+    }
+    fn decode_validated(bytes: &[u8]) -> Result<Self, QueryError> {
         if bytes[24] != 0 {
             return Err(corrupt("expected meta page"));
         }
@@ -252,6 +262,66 @@ pub(super) fn validate_page(bytes: &[u8]) -> Result<(), QueryError> {
     }
     Ok(())
 }
+// Only cache properties of the bytes, never visibility, parent links or
+// a caller's expected level. A valid CRC alone does not certify a node.
+fn validate_resident_spatial_page(bytes: &[u8]) -> Result<(), QueryError> {
+    validate_page(bytes)?;
+    if bytes[24] == 1 {
+        Node::visit_validated(bytes, |_| {})?;
+    }
+    Ok(())
+}
+
+impl SpatialIndexFile {
+    // Memoize the format, checksum and node entry checks of a resident
+    // image. The byte latch covers both the epoch check and the entire read.
+    // Replacement invalidates the marker in mark_dirty_with_intent. A new
+    // frame starts unvalidated, even for the same file and page number.
+    fn with_spatial_page<T>(
+        &self,
+        id: u64,
+        root: Option<u64>,
+        read: impl FnOnce(&[u8]) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        let key = PageKeyRef {
+            file: &self.file_key,
+            page_id: id,
+        };
+        // Borrow the pool and key for this pin. A hint only locates a
+        // candidate frame. The normal pin protocol still checks identity
+        // and readiness after eviction, discard or root replacement.
+        let pinned = if id == 0 || Some(id) == root {
+            let hint = if id == 0 {
+                &self.meta_hint
+            } else {
+                &self.root_hint
+            };
+            PinnedFrame {
+                pool: self.pool.as_ref(),
+                frame: self.pool.pin_frame_with_hint(key, hint)?,
+                intent: AccessIntent::Normal,
+            }
+        } else {
+            self.pool.pin_page_borrowed_ref(key)?
+        };
+        let frame = &pinned.frame;
+        self.pool.with_finalized_frame_bytes(frame, |bytes| {
+            if matches!(frame.key.file.kind, BufferPageFileKind::Spatial { .. }) {
+                let epoch = frame.dirty_epoch.load(Ordering::Acquire);
+                if frame.index_header_validated_epoch.load(Ordering::Acquire) != epoch {
+                    validate_resident_spatial_page(bytes)?;
+                    frame
+                        .index_header_validated_epoch
+                        .store(epoch, Ordering::Release);
+                }
+            } else {
+                validate_resident_spatial_page(bytes)?;
+            }
+            read(bytes)
+        })
+    }
+}
+
 fn validate_mbr(m: Mbr) -> Result<(), QueryError> {
     if [m.minx, m.miny, m.maxx, m.maxy]
         .iter()
@@ -530,8 +600,7 @@ impl SpatialCandidates {
 pub(crate) struct SpatialCursor {
     _handle: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, IndexFile>,
     _structure: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
-    pool: Arc<BufferPool>,
-    file_key: Arc<BufferPageFileKey>,
+    root: u64,
     query: SearchWindow,
     next_page: u64,
     stack: Vec<(u64, u16)>,
@@ -549,8 +618,6 @@ impl SpatialCursor {
             .ok_or_else(|| corrupt("not a spatial index"))?;
         let structure = tree.structure.read_arc_recursive();
         let meta = tree.meta()?;
-        let pool = tree.pool.clone();
-        let file_key = tree.file_key.clone();
         let charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
             crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
             PAGE_SIZE * 4 + usize::from(meta.height) * CAPACITY * std::mem::size_of::<(u64, u16)>(),
@@ -558,8 +625,7 @@ impl SpatialCursor {
         Ok(Self {
             _handle: handle,
             _structure: structure,
-            pool,
-            file_key,
+            root: meta.root,
             query,
             next_page: meta.next,
             stack: vec![(meta.root, meta.height - 1)],
@@ -576,17 +642,23 @@ impl SpatialCursor {
             other => other,
         }
     }
+    fn with_page<T>(
+        &self,
+        id: u64,
+        read: impl FnOnce(&[u8]) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
+        // The handle and topology leases outlive the cursor.
+        self._handle
+            .spatial
+            .as_ref()
+            .expect("spatial cursor")
+            .with_spatial_page(id, Some(self.root), read)
+    }
     fn read_node(&self, id: u64, level: u16) -> Result<Node, QueryError> {
         if id == 0 || id >= self.next_page {
             return Err(corrupt("invalid cursor child id"));
         }
-        let node = self.pool.with_raw_page(
-            PageKey {
-                file: self.file_key.clone(),
-                page_id: id,
-            },
-            Node::decode,
-        )?;
+        let node = self.with_page(id, Node::decode_validated)?;
         if node.level != level {
             return Err(corrupt("invalid cursor child level"));
         }
@@ -750,6 +822,8 @@ pub(super) struct SpatialIndexFile {
     // Valid only under the structure latch. Leaf-only changes cannot
     // invalidate a route or shrink any ancestor rectangle.
     routing_epoch: AtomicU64,
+    meta_hint: AtomicFrameHint,
+    root_hint: AtomicFrameHint,
     locator: parking_lot::Mutex<Locator>,
 }
 impl SpatialIndexFile {
@@ -774,6 +848,8 @@ impl SpatialIndexFile {
             failed: AtomicBool::new(false),
             next_page: AtomicU64::new(2),
             routing_epoch: AtomicU64::new(0),
+            meta_hint: AtomicFrameHint::empty(),
+            root_hint: AtomicFrameHint::empty(),
             locator: parking_lot::Mutex::new(Locator::Uninitialized),
         };
         if !create && this.path.with_extension("rtree.failed").exists() {
@@ -923,8 +999,8 @@ impl SpatialIndexFile {
         self.pool.read_raw_page(self.page_key(id))
     }
     fn meta(&self) -> Result<Meta, QueryError> {
-        self.pool.with_raw_page(self.page_key(0), |bytes| {
-            let meta = Meta::decode(bytes)?;
+        self.with_spatial_page(0, None, |bytes| {
+            let meta = Meta::decode_validated(bytes)?;
             if meta.index_id != self.index_id {
                 return Err(corrupt("index identity mismatch"));
             }
@@ -932,7 +1008,7 @@ impl SpatialIndexFile {
         })
     }
     fn node(&self, id: u64) -> Result<Node, QueryError> {
-        self.pool.with_raw_page(self.page_key(id), Node::decode)
+        self.with_spatial_page(id, None, Node::decode_validated)
     }
     // The released WAL carries exactly one replica repair key per redo
     // record. Re-log the current, validated metapage for earlier keys. It
@@ -1196,8 +1272,8 @@ impl SpatialIndexFile {
         }
         Ok(())
     }
-    /// Bounded sort-tile-recursive packing. The existing external sorter supplies
-    /// X-ordered leaf keys; tiles are Y-ordered and upper levels spill descriptors.
+    /// The external sorter supplies X-ordered leaf keys. Pack bounded
+    /// tiles independently and spill descriptors between tree levels.
     pub(super) fn build_sorted(
         &self,
         entries: impl Iterator<Item = Result<IndexEntry, QueryError>>,
@@ -1296,15 +1372,6 @@ impl SpatialIndexFile {
                 if tile.is_empty() {
                     break;
                 }
-                tile.sort_unstable_by(|a, b| {
-                    a.mbr
-                        .miny
-                        .total_cmp(&b.mbr.miny)
-                        .then_with(|| a.mbr.minx.total_cmp(&b.mbr.minx))
-                        .then_with(|| a.pointer.cmp(&b.pointer))
-                        .then_with(|| a.mbr.maxx.total_cmp(&b.mbr.maxx))
-                        .then_with(|| a.mbr.maxy.total_cmp(&b.mbr.maxy))
-                });
                 // Distribute the final tile evenly instead of leaving a nearly empty page.
                 let target = if level == 0 && tile.len() > CAPACITY {
                     BULK_LEAF_TARGET
@@ -1313,6 +1380,7 @@ impl SpatialIndexFile {
                 };
                 let page_count = tile.len().div_ceil(target);
                 let per_page = tile.len().div_ceil(page_count);
+                pack_tile(&mut tile, per_page);
                 for chunk in tile.chunks(per_page) {
                     let cover = chunk
                         .iter()
@@ -1447,94 +1515,119 @@ impl SpatialIndexFile {
         &self,
         query: impl Into<SearchWindow>,
     ) -> Result<SpatialCandidates, QueryError> {
-        self.search_impl(query.into(), false)
+        self.search_impl(query.into(), false, None)
+            .map(|rows| rows.expect("uncapped traversal cannot decline"))
+    }
+
+    /// Return only a complete candidate list. A small synchronous request
+    /// must bound tree work even when overlapping leaves yield no matches.
+    pub(super) fn search_bounded(
+        &self,
+        query: SearchWindow,
+        max_rows: usize,
+        max_pages: u64,
+    ) -> Result<Option<SpatialCandidates>, QueryError> {
+        self.search_impl(query, false, Some((max_rows, max_pages)))
     }
     pub(super) fn lookup(&self, key: &IndexKey) -> Result<Vec<RowId>, QueryError> {
-        Ok(self.search_impl(decode_key(key)?.into(), true)?.rows)
+        Ok(self
+            .search_impl(decode_key(key)?.into(), true, None)?
+            .expect("uncapped traversal cannot decline")
+            .rows)
     }
     pub(super) fn is_empty(&self) -> Result<bool, QueryError> {
         let _guard = self.structure.read();
         Ok(self.node(self.meta()?.root)?.items.is_empty())
     }
+    #[inline]
     fn search_impl(
         &self,
         query: SearchWindow,
         exact: bool,
-    ) -> Result<SpatialCandidates, QueryError> {
+        bounds: Option<(usize, u64)>,
+    ) -> Result<Option<SpatialCandidates>, QueryError> {
         self.healthy()?;
         validate_mbr(query.bounds)?;
         // Nested query probes may run while this thread owns a cursor lease.
         // A queued structural writer must not prevent that lease from draining.
         let _guard = self.structure.read_recursive();
         let meta = self.meta()?;
-        let mut stack = vec![(meta.root, None)];
+        // Page bytes are borrowed under the buffer guard. A root miss
+        // needs neither a decoded node nor any dynamically allocated
+        // workspace. Charge the frontier and output only as they grow.
+        let mut stack = smallvec::SmallVec::<[(u64, Option<u16>); 4]>::new();
+        stack.push((meta.root, None));
         let mut out = Vec::new();
         let mut charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
             crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
-            PAGE_SIZE * 4,
+            0,
         )?;
         let mut pages_visited = 0;
         while let Some((id, expected_level)) = stack.pop() {
+            if bounds.is_some_and(|(_, pages)| pages_visited >= pages) {
+                return Ok(None);
+            }
             pages_visited += 1;
             crate::engine::cancel::check_cancelled()?;
             if id == 0 || id >= meta.next {
                 return Err(corrupt("invalid child id"));
             }
-            self.pool.with_raw_page(self.page_key(id), |bytes| {
-                validate_page(bytes)?;
-                let level = read_u16(bytes, 26);
-                let count = read_u16(bytes, 28) as usize;
-                if bytes[24] != 1
-                    || count > CAPACITY
-                    || level > 64
-                    || expected_level.is_some_and(|expected| expected != level)
-                {
+            let complete = self.with_spatial_page(id, Some(meta.root), |bytes| {
+                let (level, slots) = Node::slots(bytes)?;
+                if expected_level.is_some_and(|expected| expected != level) {
                     return Err(corrupt("invalid tree page or level"));
                 }
-                for i in 0..count {
-                    let p = HEADER + i * 40;
-                    let m = Mbr::new(
-                        f64::from_bits(read_u64(bytes, p)),
-                        f64::from_bits(read_u64(bytes, p + 8)),
-                        f64::from_bits(read_u64(bytes, p + 16)),
-                        f64::from_bits(read_u64(bytes, p + 24)),
-                    );
-                    validate_mbr(m)?;
+                for slot in slots.chunks_exact(40) {
+                    let Item { mbr: m, pointer } = Item::read(slot);
                     if !query.intersects(m) {
                         continue;
                     }
-                    let pointer = read_u64(bytes, p + 32);
                     if level == 0 {
-                        if pointer >> 48 != 0 {
-                            return Err(corrupt("invalid row id"));
-                        }
                         if exact && !m.equals(&query.bounds) {
                             continue;
+                        }
+                        if bounds.is_some_and(|(rows, _)| out.len() >= rows) {
+                            return Ok(false);
                         }
                         if out.len() == out.capacity() {
                             let extra = out.capacity().max(64);
                             charge.try_grow(extra * std::mem::size_of::<RowId>())?;
-                            out.reserve_exact(extra);
+                            out.try_reserve_exact(extra).map_err(|_| {
+                                crate::error::catalog::ER_OUTOFMEMORY
+                                    .error("spatial candidate allocation failed")
+                            })?;
                         }
                         out.push(unpack(pointer));
                     } else {
                         if stack.len() == stack.capacity() {
                             let extra = stack.capacity().max(64);
                             charge.try_grow(extra * std::mem::size_of::<(u64, Option<u16>)>())?;
-                            stack.reserve_exact(extra);
+                            // The first heap allocation also replaces the inline slots.
+                            if !stack.spilled() {
+                                charge.try_grow(
+                                    stack.capacity() * std::mem::size_of::<(u64, Option<u16>)>(),
+                                )?;
+                            }
+                            stack.try_reserve_exact(extra).map_err(|_| {
+                                crate::error::catalog::ER_OUTOFMEMORY
+                                    .error("spatial search stack allocation failed")
+                            })?;
                         }
                         stack.push((pointer, Some(level - 1)));
                     }
                 }
-                Ok(())
+                Ok(true)
             })?;
+            if !complete {
+                return Ok(None);
+            }
         }
-        Ok(SpatialCandidates {
+        Ok(Some(SpatialCandidates {
             pages_visited,
             rows: out,
             repair_budget: SpatialCandidates::repair_budget(),
             _charge: charge,
-        })
+        }))
     }
     pub(super) fn entries(&self) -> Result<Vec<(IndexKey, RowId)>, QueryError> {
         let mut out = Vec::new();
@@ -2590,6 +2683,18 @@ impl SplitScore {
     }
 
     fn better_than(self, other: Self) -> bool {
+        // Thin strips can have very little area, yet a finite search
+        // window hits many of them. For disjoint interiors prefer compact
+        // covers: expanding both boxes by r adds 2*r*margin plus a constant
+        // to each area. Keep the area tie-break for overlapping splits.
+        if self.overlap == 0. && other.overlap == 0. {
+            return self
+                .margin
+                .total_cmp(&other.margin)
+                .then_with(|| self.area.total_cmp(&other.area))
+                .then_with(|| self.imbalance.cmp(&other.imbalance))
+                .is_lt();
+        }
         self.overlap
             .total_cmp(&other.overlap)
             .then_with(|| self.area.total_cmp(&other.area))
@@ -2597,6 +2702,62 @@ impl SplitScore {
             .then_with(|| self.imbalance.cmp(&other.imbalance))
             .is_lt()
     }
+}
+
+// Split on page boundaries so the input order cannot force a long, thin
+// tile into even thinner strips. The center only determines placement.
+// The publisher computes every parent cover from the original rectangles.
+// A tile holds at most 16 full pages of input, so recursion is shallow.
+fn pack_tile(items: &mut [Item], per_page: usize) {
+    if items.len() <= per_page {
+        return;
+    }
+    let center = |m: Mbr| (m.minx.midpoint(m.maxx), m.miny.midpoint(m.maxy));
+    let (x, y) = center(items[0].mbr);
+    let mut extent = Mbr::new(x, y, x, y);
+    for item in &items[1..] {
+        let (x, y) = center(item.mbr);
+        extent.minx = extent.minx.min(x);
+        extent.miny = extent.miny.min(y);
+        extent.maxx = extent.maxx.max(x);
+        extent.maxy = extent.maxy.max(y);
+    }
+    let width = extent.maxx - extent.minx;
+    let height = extent.maxy - extent.miny;
+    let vertical = height > width;
+    let axes = |m: Mbr| {
+        let (x, y) = center(m);
+        if vertical {
+            (y, x)
+        } else {
+            (x, y)
+        }
+    };
+    let compare = |a: &Item, b: &Item| {
+        let (u, v) = axes(a.mbr);
+        let (x, y) = axes(b.mbr);
+        u.total_cmp(&x)
+            .then_with(|| v.total_cmp(&y))
+            .then_with(|| a.pointer.cmp(&b.pointer))
+            // Different MVCC entries can share a row id and center.
+            .then_with(|| a.mbr.minx.total_cmp(&b.mbr.minx))
+            .then_with(|| a.mbr.miny.total_cmp(&b.mbr.miny))
+            .then_with(|| a.mbr.maxx.total_cmp(&b.mbr.maxx))
+            .then_with(|| a.mbr.maxy.total_cmp(&b.mbr.maxy))
+    };
+    let pages = items.len().div_ceil(per_page);
+    // If even a single page's share of the long axis spans the short
+    // axis, retain that order throughout the group. Switching axes at
+    // gaps in a narrow distribution can scatter nearby runs across pages.
+    if width.max(height) / pages as f64 >= width.min(height) {
+        items.sort_unstable_by(compare);
+        return;
+    }
+    let cut = (pages / 2) * per_page;
+    items.select_nth_unstable_by(cut, compare);
+    let (left, right) = items.split_at_mut(cut);
+    pack_tile(left, per_page);
+    pack_tile(right, per_page);
 }
 
 fn sort_axis(items: &mut [Item], axis: usize) {
@@ -2945,6 +3106,79 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn spatial_frame_hints_follow_root_split_and_eviction() {
+        let dir = directory();
+        let tree = open(dir.path(), true);
+        let all = Mbr::new(-1., -1., 2000., 2000.);
+        let first = tree.meta().unwrap().root;
+        assert!(tree.search(all).unwrap().is_empty());
+        for i in 0..1200 {
+            tree.apply(0, [entry(i, WalIndexOpKind::Insert)]).unwrap();
+        }
+        let root = tree.meta().unwrap().root;
+        assert_ne!(first, root);
+        assert_eq!(tree.search(all).unwrap().len(), 1200);
+        tree.flush().unwrap();
+        // Leave stale weak hints on the live handle, just as redo does.
+        tree.pool.discard_pages_for_path(&tree.path).unwrap();
+        assert_eq!(tree.search(all).unwrap().len(), 1200);
+        assert_eq!(tree.meta().unwrap().root, root);
+        let mut bad = tree.read(0).unwrap();
+        bad[PAGE_SIZE - 1] ^= 1;
+        tree.pool.store_page(tree.page_key(0), bad, 0).unwrap();
+        assert!(matches!(tree.search(all),Err(e) if e.is(crate::error::catalog::ER_INDEX_CORRUPT)));
+    }
+
+    #[test]
+    fn spatial_resident_validation_rejects_replaced_images() {
+        let dir = directory();
+        let tree = open(dir.path(), true);
+        let root = tree.meta().unwrap().root;
+        let original = tree.read(root).unwrap();
+        let replace = |bytes| tree.pool.store_page(tree.page_key(root), bytes, 0).unwrap();
+        for fault in 0..5 {
+            for _ in 0..2 {
+                assert!(tree.node(root).unwrap().items.is_empty());
+            }
+            let mut bad = original.clone();
+            match fault {
+                0 => bad[PAGE_SIZE - 1] ^= 1,
+                1 => {
+                    write_u16(&mut bad, 4, VERSION + 1);
+                    refresh_page_checksum(&mut bad);
+                }
+                2 => {
+                    write_u16(&mut bad, 28, (CAPACITY + 1) as u16);
+                    refresh_page_checksum(&mut bad);
+                }
+                _ => {
+                    // The probe misses this slot. A valid checksum must
+                    // not certify an invalid MBR or a malformed heap ID.
+                    write_u16(&mut bad, 28, 1);
+                    if fault == 3 {
+                        write_u64(&mut bad, HEADER, f64::NAN.to_bits());
+                    } else {
+                        write_u64(&mut bad, HEADER + 32, 1u64 << 48);
+                    }
+                    refresh_page_checksum(&mut bad);
+                }
+            }
+            replace(bad);
+            for _ in 0..2 {
+                assert!(matches!(
+                    tree.search(Mbr::new(10., 10., 15., 15.)),
+                    Err(e) if e.is(crate::error::catalog::ER_INDEX_CORRUPT)
+                ));
+                assert!(
+                    matches!(tree.node(root), Err(e) if e.is(crate::error::catalog::ER_INDEX_CORRUPT))
+                );
+            }
+            replace(original.clone());
+        }
+        assert!(tree.node(root).unwrap().items.is_empty());
+    }
+
     #[test]
     fn spatial_leaf_edit_validates_unrelated_slots_and_matches_reencoding() {
         let mut node = Node {
@@ -3409,6 +3643,154 @@ mod tests {
     }
 
     #[test]
+    fn spatial_bulk_packing_bounds_strip_fanout_in_both_orientations() {
+        for vertical in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let tree = open(dir.path(), true);
+            let mut entries = (0..CAPACITY * 16)
+                .map(|i| {
+                    let (a, b) = (i as f64, (i * 31 % 97) as f64);
+                    let (x, y) = if vertical { (b, a) } else { (a, b) };
+                    let m = Mbr::new(x, y, x + 2., y + 3.);
+                    IndexEntry {
+                        key: key(m),
+                        row_id: RowId::new(7, i as u16),
+                    }
+                })
+                .collect::<Vec<_>>();
+            entries.sort();
+            let expected = entries
+                .iter()
+                .map(|e| (e.key.clone(), e.row_id))
+                .collect::<Vec<_>>();
+            tree.build_sorted(entries.into_iter().map(Ok)).unwrap();
+            tree.validate().unwrap();
+            let root = tree.node(tree.meta().unwrap().root).unwrap();
+            assert_eq!(root.level, 1);
+            assert_eq!(root.items.len(), (CAPACITY * 16).div_ceil(BULK_LEAF_TARGET));
+            let center = if vertical { (49., 3000.) } else { (3000., 49.) };
+            let probe = Mbr::new(
+                center.0 - 50.,
+                center.1 - 50.,
+                center.0 + 50.,
+                center.1 + 50.,
+            );
+            let hits = root
+                .items
+                .iter()
+                .filter(|child| child.mbr.intersects(&probe))
+                .count();
+            assert!((1..=2).contains(&hits), "{vertical} {hits}");
+            let mut observed = tree.entries().unwrap();
+            observed.sort();
+            assert_eq!(observed, expected);
+        }
+    }
+
+    #[test]
+    fn spatial_bulk_packing_keeps_runs_across_widely_separated_clusters() {
+        for vertical in [false, true] {
+            // The short axis oscillates inside each cluster. Changing
+            // direction after the first split scatters each ordered run.
+            let mut items = (0..256)
+                .rev()
+                .map(|i| {
+                    let long = (i / 128) as f64 * 10000. + (i % 128) as f64;
+                    let short = (i * 73 % 251) as f64;
+                    let (x, y) = if vertical {
+                        (short, long)
+                    } else {
+                        (long, short)
+                    };
+                    Item {
+                        mbr: Mbr::new(x, y, x, y),
+                        pointer: i,
+                    }
+                })
+                .collect::<Vec<_>>();
+            pack_tile(&mut items, 32);
+            for (batch, page) in items.chunks(32).enumerate() {
+                assert!(page.iter().all(|item| item.pointer / 32 == batch as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_bulk_tile_keeps_extremes_ties_and_versions() {
+        let mut input = Vec::new();
+        for i in 0..103u64 {
+            for r in [0., f64::MIN_POSITIVE, i as f64 + 1., f64::MAX] {
+                input.push(Item {
+                    mbr: Mbr::new(-r, -r, r, r),
+                    pointer: i,
+                });
+            }
+        }
+        let mut reversed = input.clone();
+        reversed.reverse();
+        let groups = |items: &mut [Item]| {
+            pack_tile(items, 29);
+            items
+                .chunks(29)
+                .map(|chunk| {
+                    let mut group = chunk
+                        .iter()
+                        .map(|item| (key(item.mbr), item.pointer))
+                        .collect::<Vec<_>>();
+                    group.sort();
+                    group
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected = input
+            .iter()
+            .map(|item| (key(item.mbr), item.pointer))
+            .collect::<Vec<_>>();
+        expected.sort();
+        let packed = groups(&mut input);
+        assert_eq!(packed, groups(&mut reversed));
+        let mut actual = packed.into_iter().flatten().collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn spatial_bulk_compact_multilevel_reopen_and_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = open(dir.path(), true);
+        let count = CAPACITY * CAPACITY + 137;
+        let entries = (0..count).map(|i| {
+            let x = (i as f64) - 50000.;
+            let y = (i * 53 % 701) as f64;
+            (
+                [x, y, x, y].map(f64_to_order_u64),
+                RowId::new((i / 100 + 1) as u32, (i % 100) as u16),
+            )
+        });
+        tree.build_compact(entries).unwrap();
+        assert!(tree.meta().unwrap().height >= 3);
+        tree.validate().unwrap();
+        let extra = key(Mbr::new(-0.5, 4., -0.5, 4.));
+        let row = RowId::new(9999, 19);
+        tree.insert_many(0, vec![(extra.clone(), row)]).unwrap();
+        tree.flush().unwrap();
+        drop(tree);
+        let tree = open(dir.path(), false);
+        tree.validate().unwrap();
+        assert_eq!(tree.lookup(&extra).unwrap(), vec![row]);
+        assert_eq!(
+            tree.search(Mbr::new(-100., -1., 100., 702.)).unwrap().len(),
+            202
+        );
+        assert_eq!(
+            tree.search(Mbr::new(-50000., -1., count as f64, 702.))
+                .unwrap()
+                .len(),
+            count + 1
+        );
+    }
+
+    #[test]
     fn spatial_bulk_leaves_absorb_inserts_and_reject_stale_restore_routes() {
         let dir = directory();
         let tree = open(dir.path(), true);
@@ -3704,6 +4086,28 @@ mod tests {
     }
 
     #[test]
+    fn spatial_split_avoids_thin_strips_for_separated_point_clusters() {
+        // A horizontal split has zero area but makes even a small radius
+        // between the clusters visit both leaves.
+        let items = (0..=CAPACITY)
+            .map(|i| {
+                let x = (i / 2 + if i >= CAPACITY / 2 { 1000 } else { 0 }) as f64;
+                let y = (i % 2) as f64;
+                Item {
+                    mbr: Mbr::new(x, y, x, y),
+                    pointer: i as u64,
+                }
+            })
+            .collect();
+        let (left, right) = split(items);
+        let window = Mbr::new(495., -5., 505., 5.);
+        for items in [left, right] {
+            let node = Node { level: 0, items };
+            assert!(!node.cover().unwrap().intersects(&window));
+        }
+    }
+
+    #[test]
     fn spatial_split_matches_exhaustive_cover_recomputation() {
         let cover = |items: &[Item]| {
             items
@@ -3949,6 +4353,52 @@ mod tests {
         let actual = tree.entries().unwrap();
         assert_eq!(actual.len(), expected.len());
         assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+    }
+
+    #[test]
+    fn spatial_range_bounded_search_never_returns_a_partial_tree() {
+        let dir = directory();
+        let tree = open(dir.path(), true);
+        for i in 0..1024 {
+            tree.apply(0, [entry(i, WalIndexOpKind::Insert)]).unwrap();
+        }
+        let all: SearchWindow = Mbr::new(-1., -1., 2000., 2000.).into();
+        let full = tree.search(all).unwrap();
+        assert_eq!(full.len(), 1024);
+        assert!(full.pages_visited > 1);
+        assert!(tree
+            .search_bounded(all, full.len() - 1, full.pages_visited)
+            .unwrap()
+            .is_none());
+        assert!(tree
+            .search_bounded(all, full.len(), full.pages_visited - 1)
+            .unwrap()
+            .is_none());
+        let complete = tree
+            .search_bounded(all, full.len(), full.pages_visited)
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.rows, full.rows);
+        let miss = Mbr::new(-20., -20., -10., -10.).into();
+        assert!(tree.search_bounded(miss, 0, 1).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn spatial_root_miss_uses_borrowed_pages_and_charges_only_growing_buffers() {
+        let dir = directory();
+        let tree = open(dir.path(), true);
+        let ops = (0..3000).map(|i| entry(i, WalIndexOpKind::Insert));
+        for op in ops {
+            tree.apply(0, [op]).unwrap();
+        }
+        let miss = tree.search(Mbr::new(-100., -100., -99., -99.)).unwrap();
+        assert!(miss.is_empty());
+        assert_eq!(miss.pages_visited, 1);
+        assert_eq!(miss._charge.bytes(), 0);
+        let hits = tree.search(Mbr::new(-1., -1., 2000., 2000.)).unwrap();
+        assert_eq!(hits.len(), 3000);
+        assert!(hits.pages_visited > 5);
+        assert!(hits._charge.bytes() >= hits.capacity() * std::mem::size_of::<RowId>());
     }
 
     #[test]

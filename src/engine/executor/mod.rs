@@ -67,6 +67,7 @@ pub(crate) mod cte;
 pub(crate) mod cte_store;
 mod ddl_deprecation;
 mod dispatch;
+pub(crate) use dispatch::find_extent;
 pub(crate) mod graph;
 mod integer_range_text;
 mod salvage;
@@ -3520,6 +3521,7 @@ impl StorageQueryEngine {
         let _force_serial = (sequence_dependent
             || crate::planner::sql_mentions_user_var_assign(sql)
             || crate::planner::sql_mentions_load_file_fn(sql)
+            || crate::planner::sql_mentions_extent_lookup(sql)
             || _http_dependent)
             .then(crate::planner::force_serial_scope);
         // Publish the session's `group_concat_max_len` to the
@@ -5363,12 +5365,14 @@ impl QueryEngine for StorageQueryEngine {
         let _force_serial = (sequence_dependent
             || crate::planner::sql_mentions_user_var_assign(sql)
             || crate::planner::sql_mentions_load_file_fn(sql)
+            || crate::planner::sql_mentions_extent_lookup(sql)
             || _http_dependent)
             .then(crate::planner::force_serial_scope);
         let (result, metadata) = match statement.as_ref() {
             Statement::Select(select)
                 if !session.sysvars.wb_skip_corrupt_pages
                     && !crate::engine::ai::sql::sql_may_have_ai(sql)
+                    && !crate::planner::sql_mentions_extent_lookup(sql)
                     && session.sysvars.sql_select_limit == u64::MAX
                     && crate::engine::executor::select::const_operator_supported(select)
                     && !routines::select_references_stored_function(
@@ -5636,13 +5640,16 @@ impl QueryEngine for StorageQueryEngine {
                 let _force_serial = (sequence_dependent
                     || user_var_dependent
                     || crate::planner::sql_mentions_load_file_fn(sql)
+                    || crate::planner::sql_mentions_extent_lookup(sql)
                     || http_dependent)
                     .then(crate::planner::force_serial_scope);
                 // Prepared-statement EXECUTE bypasses `execute_statement` (which is
                 // where L8 quota enforcement normally runs). Charge the per-account
                 // budget here so sqlx / Connector/J prepared-binding apps don't sneak
                 // past the limit.
-                let full_dispatch = user_var_dependent
+                let full_dispatch = matches!(&statement,Statement::Select(s) if crate::parser::flatgeobuf_ddl(s))
+                    || user_var_dependent
+                    || crate::planner::sql_mentions_extent_lookup(sql)
                     || matches!(statement, Statement::Call(_))
                     || routines::statement_references_stored_function(
                         &self.db, session, &statement,
@@ -6409,6 +6416,7 @@ impl QueryEngine for StorageQueryEngine {
         let _force_serial = (sequence_dependent
             || crate::planner::sql_mentions_user_var_assign(sql)
             || crate::planner::sql_mentions_load_file_fn(sql)
+            || crate::planner::sql_mentions_extent_lookup(sql)
             || _http_dependent)
             .then(crate::planner::force_serial_scope);
         let fingerprint = match statement.as_ref() {

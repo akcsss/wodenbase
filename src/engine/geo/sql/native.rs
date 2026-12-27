@@ -170,6 +170,17 @@ fn result(op: &str, mut w: Workspace) -> Result<Geom, QueryError> {
             0 => {}
             _ => return Err(invalid_gis_data(op)),
         }
+    }
+    read_output(op, &mut w)
+}
+fn read_output(op: &str, w: &mut Workspace) -> Result<Geom, QueryError> {
+    if w.out.is_null() {
+        return Err(invalid_gis_data(op));
+    }
+    crate::engine::cancel::check_cancelled()?;
+    let (api, ctx) = (w.api, w.ctx);
+    // SAFETY: GEOS returns a WKB slice owned by this live workspace.
+    unsafe {
         let mut len = 0;
         w.bytes = (api.GEOSGeomToWKB_buf_r)(ctx, w.out, &mut len);
         if w.bytes.is_null() || len > 64 * 1024 * 1024 {
@@ -342,6 +353,8 @@ api!(Proj, "WB_PROJ_LIBRARY",
                          *mut f64, usize, usize, *mut f64, usize, usize) -> usize,
 );
 
+pub(super) mod pipeline;
+
 pub(super) fn proj_enabled() -> bool {
     std::env::var_os("WB_PROJ_LIBRARY").is_some()
 }
@@ -362,22 +375,23 @@ impl Drop for Projection {
     }
 }
 
+fn crs(d: &crate::engine::geo::srs::SrsDefinition) -> Result<CString, QueryError> {
+    if d.organization.as_deref() != Some("EPSG")
+        || d.organization_coordsys_id != Some(d.id)
+        || d.angular_unit
+            .is_some_and(|u| (u.radians_per_unit.to_degrees() - 1.).abs() > 1e-10)
+    {
+        return Err(failure(
+            "ST_Transform requires EPSG CRS with degree or projected axes",
+        ));
+    }
+    Ok(CString::new(format!("EPSG:{}", d.id)).unwrap())
+}
+
 pub(super) fn transform(g: &mut Geometry, target: u32) -> Result<(), QueryError> {
     use crate::engine::geo::srs::{require, AxisOrder};
     let source = require(g.srid, "ST_TRANSFORM")?;
     let dest = require(target, "ST_TRANSFORM")?;
-    let crs = |d: &crate::engine::geo::srs::SrsDefinition| {
-        if d.organization.as_deref() != Some("EPSG")
-            || d.organization_coordsys_id != Some(d.id)
-            || d.angular_unit
-                .is_some_and(|u| (u.radians_per_unit.to_degrees() - 1.).abs() > 1e-10)
-        {
-            return Err(failure(
-                "ST_Transform requires EPSG CRS with degree or projected axes",
-            ));
-        }
-        Ok(CString::new(format!("EPSG:{}", d.id)).unwrap())
-    };
     let from = crs(source)?;
     let to = crs(dest)?;
     transform_pair(
@@ -410,61 +424,118 @@ fn transform_pair(
 ) -> Result<(), QueryError> {
     let api = Proj::get()?;
     let _charge = constructive::reserve("ST_TRANSFORM", constructive::vertex_count(&g.geom))?;
-    // SAFETY: both strings are NUL-terminated, x/y point at distinct live
-    // doubles, and the context outlives both transformations.
-    unsafe {
-        let ctx = (api.proj_context_create)();
+    let mut projection = Projection::new(api)?;
+    projection.pair(&from, &to)?;
+    projection.apply(g, swap_in, swap_out, 1, None, "ST_TRANSFORM")
+}
+
+impl Projection {
+    fn new(api: &'static Proj) -> Result<Self, QueryError> {
+        // SAFETY: the context is private to this operation and freed by Drop.
+        let ctx = unsafe { (api.proj_context_create)() };
         if ctx.is_null() {
             return Err(failure("PROJ initialization failed"));
         }
-        let mut op = Projection {
+        Ok(Self {
             api,
             ctx,
             p: null_mut(),
+        })
+    }
+
+    fn pair(&mut self, from: &CString, to: &CString) -> Result<(), QueryError> {
+        // SAFETY: both definitions live through the call and are NUL-terminated.
+        self.p = unsafe {
+            (self.api.proj_create_crs_to_crs)(self.ctx, from.as_ptr(), to.as_ptr(), null_mut())
         };
-        let raw = (api.proj_create_crs_to_crs)(ctx, from.as_ptr(), to.as_ptr(), null_mut());
-        if raw.is_null() {
+        if self.p.is_null() {
             return Err(failure("PROJ cannot resolve this CRS pair"));
         }
-        op.p = (api.proj_normalize_for_visualization)(ctx, raw);
-        (api.proj_destroy)(raw);
-        if op.p.is_null() {
-            return Err(failure("PROJ axis normalization failed"));
+        self.normalize(true)
+    }
+
+    fn normalize(&mut self, required: bool) -> Result<(), QueryError> {
+        // SAFETY: p is owned by this context. Keep the raw operation when
+        // PROJ cannot normalize a user-defined pipeline with no CRS metadata.
+        unsafe {
+            let normalized = (self.api.proj_normalize_for_visualization)(self.ctx, self.p);
+            if normalized.is_null() {
+                if required {
+                    return Err(failure("PROJ axis normalization failed"));
+                }
+            } else if normalized != self.p {
+                (self.api.proj_destroy)(self.p);
+                self.p = normalized;
+            }
         }
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        g: &mut Geometry,
+        swap_in: bool,
+        swap_out: bool,
+        direction: i32,
+        sql: Option<&pipeline::OperationApi>,
+        name: &str,
+    ) -> Result<(), QueryError> {
         let mut status = Ok(());
-        g.geom.for_each_coord_mut(&mut |c| {
-            if status.is_err() {
-                return;
+        // SAFETY: p is a live, initialized operation. The x and y buffers
+        // are distinct and each contains exactly one writable double.
+        unsafe {
+            let radians_in = sql.is_some_and(|a| (a.angular_input)(self.p, direction) != 0);
+            let radians_out = sql.is_some_and(|a| (a.angular_output)(self.p, direction) != 0);
+            if let Some(a) = sql {
+                (a.errno_reset)(self.p);
             }
-            status = crate::engine::cancel::check_cancelled();
-            if swap_in {
-                std::mem::swap(&mut c.x, &mut c.y);
-            }
-            if (api.proj_trans_generic)(
-                op.p,
-                1,
-                &mut c.x,
-                8,
-                1,
-                &mut c.y,
-                8,
-                1,
-                null_mut(),
-                0,
-                0,
-                null_mut(),
-                0,
-                0,
-            ) != 1
-                || !c.x.is_finite()
-                || !c.y.is_finite()
-            {
-                status = Err(invalid_gis_data("ST_TRANSFORM"));
-            }
-            if swap_out {
-                std::mem::swap(&mut c.x, &mut c.y);
-            }
-        });
+            g.geom.for_each_coord_mut(&mut |c| {
+                if status.is_err() {
+                    return;
+                }
+                status = crate::engine::cancel::check_cancelled();
+                if status.is_err() {
+                    return;
+                }
+                if swap_in {
+                    std::mem::swap(&mut c.x, &mut c.y);
+                }
+                if radians_in {
+                    c.x = c.x.to_radians();
+                    c.y = c.y.to_radians();
+                }
+                let count = (self.api.proj_trans_generic)(
+                    self.p,
+                    direction,
+                    &mut c.x,
+                    8,
+                    1,
+                    &mut c.y,
+                    8,
+                    1,
+                    null_mut(),
+                    0,
+                    0,
+                    null_mut(),
+                    0,
+                    0,
+                );
+                if radians_out {
+                    c.x = c.x.to_degrees();
+                    c.y = c.y.to_degrees();
+                }
+                if count != 1
+                    || !c.x.is_finite()
+                    || !c.y.is_finite()
+                    || sql.is_some_and(|a| (a.errno)(self.p) != 0)
+                {
+                    status = Err(invalid_gis_data(name));
+                }
+                if swap_out {
+                    std::mem::swap(&mut c.x, &mut c.y);
+                }
+            });
+        }
         status
     }
 }
@@ -475,6 +546,8 @@ macro_rules! symbol {
                 .map_err(|_|failure(concat!("GEOS library lacks ",stringify!($name))))?
         }
     }
+
+pub(super) mod analysis;
 
 // Resolve optional symbols per operation. An older library can still run
 // overlays even when it lacks a newer detail or precision API.
@@ -527,6 +600,41 @@ pub(super) fn coverage(
     result(op, w).map(Some)
 }
 
+pub(super) fn build_area(g: &Geom) -> Result<Geom, QueryError> {
+    let mut w = workspace("ST_BUILDAREA", g, None)?;
+    // SAFETY: the workspace owns both input and newly allocated result.
+    unsafe {
+        w.out = (symbol!(w,GEOSBuildArea_r,(Ptr,Ptr)->Ptr))(w.ctx, w.a);
+    }
+    result("ST_BUILDAREA", w)
+}
+
+pub(super) fn split_at_cut(g: &Geom, blade: &Geom) -> Result<Geom, QueryError> {
+    let mut w = workspace("ST_WRAPX", g, Some(blade))?;
+    // SAFETY: the blade and input are distinct objects owned by w.
+    unsafe {
+        w.out = (symbol!(w,GEOSSplit_r,(Ptr,Ptr,Ptr)->Ptr))(w.ctx, w.a, w.b);
+    }
+    result("ST_WRAPX", w)
+}
+
+pub(super) fn clip_rect(g: &Geom, b: Mbr) -> Result<Option<Geom>, QueryError> {
+    let mut w = workspace("ST_CLIPBYBOX2D", g, None)?;
+    // SAFETY: the input and clip output live in this GEOS context.
+    unsafe {
+        w.out = (symbol!(w,GEOSClipByRect_r,(Ptr,Ptr,f64,f64,f64,f64)->Ptr))(
+            w.ctx, w.a, b.minx, b.miny, b.maxx, b.maxy,
+        );
+    }
+    // A failed clip (for example a self-intersecting input polygon)
+    // has SQL NULL semantics. Missing symbols and cancellation still error.
+    crate::engine::cancel::check_cancelled()?;
+    if w.out.is_null() {
+        return Ok(None);
+    }
+    result("ST_CLIPBYBOX2D", w).map(Some)
+}
+
 pub(super) fn advanced(
     op: &str,
     a: &Geometry,
@@ -545,7 +653,6 @@ pub(super) fn advanced(
         w.out = match op {
             "ST_NODE" => (symbol!(w,GEOSNode_r,(Ptr,Ptr)->Ptr))(ctx, w.a),
             "ST_SPLIT" => (symbol!(w,GEOSSplit_r,(Ptr,Ptr,Ptr)->Ptr))(ctx, w.a, w.b),
-            "ST_BUILDAREA" => (symbol!(w,GEOSBuildArea_r,(Ptr,Ptr)->Ptr))(ctx, w.a),
             "ST_POLYGONIZE" => {
                 (symbol!(w,GEOSPolygonize_r,(Ptr,*const Ptr,u32)->Ptr))(ctx, &w.a, 1)
             }
@@ -616,53 +723,71 @@ pub(super) fn advanced(
                 ));
             }
             "ST_ISVALIDDETAIL" | "ST_ISVALIDREASON" | "ST_ISSIMPLEDETAIL" => {
-                let mut reason = null_mut();
-                let simple = op == "ST_ISSIMPLEDETAIL";
-                let ok = if simple {
-                    (symbol!(w,GEOSisSimpleDetail_r,(Ptr,Ptr,i32,*mut Ptr)->c_char))(
-                        ctx, w.a, flag, &mut w.out,
-                    )
-                } else {
-                    (symbol!(w,GEOSisValidDetail_r,(Ptr,Ptr,i32,*mut *mut c_char,*mut Ptr)->c_char))(
-                        ctx,
-                        w.a,
-                        flag,
-                        &mut reason,
-                        &mut w.out,
-                    )
-                };
-                let reason = if !reason.is_null() {
-                    let s = std::ffi::CStr::from_ptr(reason)
-                        .to_string_lossy()
-                        .into_owned();
-                    (w.api.GEOSFree_r)(ctx, reason.cast());
-                    Some(s)
-                } else {
-                    None
-                };
-                if !matches!(ok, 0 | 1) {
-                    return Err(invalid_gis_data(op));
-                }
-                let location = if w.out.is_null() {
-                    None
-                } else {
-                    Some(result(op, w)?)
-                };
-                if op == "ST_ISVALIDREASON" {
-                    let mut text = reason.unwrap_or_else(|| "Valid Geometry".into());
-                    if let Some(Geom::Point(p)) = location {
-                        text.push_str(&format!("[{} {}]", p.x, p.y));
-                    }
-                    return Ok(Value::String(text));
-                }
-                let key = if simple { "simple" } else { "valid" };
-                let obj = serde_json::json!({(key):ok==1,"reason":reason,"location":location.as_ref().map(write_wkt),"srid":a.srid});
-                return Ok(Value::Json(crate::engine::json::from_serde(&obj)));
+                return validity(op, w, a.srid, flag, true);
             }
             _ => return Err(invalid_gis_data(op)),
         }
     }
     geom_to_value(Geometry::new(a.srid, result(op, w)?))
+}
+
+fn validity(
+    op: &str,
+    mut w: Workspace,
+    srid: u32,
+    flag: i32,
+    include_location: bool,
+) -> Result<Value, QueryError> {
+    let ctx = w.ctx;
+    // SAFETY: GEOS owns the diagnostic string until GEOSFree_r. The
+    // workspace owns the optional location even when it is not returned.
+    unsafe {
+        let mut reason = null_mut();
+        let simple = op == "ST_ISSIMPLEDETAIL";
+        let ok = if simple {
+            (symbol!(w,GEOSisSimpleDetail_r,(Ptr,Ptr,i32,*mut Ptr)->c_char))(
+                ctx, w.a, flag, &mut w.out,
+            )
+        } else {
+            (symbol!(w,GEOSisValidDetail_r,(Ptr,Ptr,i32,*mut *mut c_char,*mut Ptr)->c_char))(
+                ctx,
+                w.a,
+                flag,
+                &mut reason,
+                &mut w.out,
+            )
+        };
+        let reason = if !reason.is_null() {
+            let s = std::ffi::CStr::from_ptr(reason)
+                .to_string_lossy()
+                .into_owned();
+            (w.api.GEOSFree_r)(ctx, reason.cast());
+            Some(s)
+        } else {
+            None
+        };
+        if !matches!(ok, 0 | 1) {
+            return Err(invalid_gis_data(op));
+        }
+        if op == "ST_ISVALID" {
+            return Ok(Value::Int(i64::from(ok)));
+        }
+        let location = if !include_location || w.out.is_null() {
+            None
+        } else {
+            Some(result(op, w)?)
+        };
+        if op == "ST_ISVALIDREASON" {
+            let mut text = reason.unwrap_or_else(|| "Valid Geometry".into());
+            if let Some(Geom::Point(p)) = location {
+                text.push_str(&format!("[{} {}]", p.x, p.y));
+            }
+            return Ok(Value::String(text));
+        }
+        let key = if simple { "simple" } else { "valid" };
+        let obj = serde_json::json!({(key):ok==1,"reason":reason,"location":location.as_ref().map(write_wkt),"srid":srid});
+        return Ok(Value::Json(crate::engine::json::from_serde(&obj)));
+    }
 }
 
 pub(super) fn grid_overlay(op: &str, a: &Geom, b: &Geom, grid: f64) -> Result<Geom, QueryError> {
@@ -684,6 +809,50 @@ pub(super) fn grid_overlay(op: &str, a: &Geom, b: &Geom, grid: f64) -> Result<Ge
         w.out = f(w.ctx, w.a, w.b, grid);
     }
     result(op, w)
+}
+
+// GEOS 3.15 accepts one pointer per original edge. Borrow the children
+// of a single collection so all handles share a context and lifetime.
+pub(super) fn spanning_tree(g: &Geom) -> Result<Vec<usize>, QueryError> {
+    const OP: &str = "ST_MinimumSpanningTree";
+    let Geom::GeometryCollection(parts) = g else {
+        return Err(invalid_gis_data(OP));
+    };
+    let count = i32::try_from(parts.len()).map_err(|_| failure("Too many spatial window rows"))?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut w = workspace(OP, g, None)?;
+    let ctx = w.ctx;
+    let mut edges = Vec::with_capacity(parts.len());
+    // SAFETY: the collection owns every child until Workspace drops.
+    // GEOS allocates exactly count size_t values on success. Transfer
+    // ownership to Workspace before any cancellation or error return.
+    unsafe {
+        let get = symbol!(w,GEOSGetGeometryN_r,(Ptr,Ptr,i32)->Ptr);
+        let tree = symbol!(w,GEOSMinimumSpanningTree_r,(Ptr,*const Ptr,u32)->*mut usize);
+        for i in 0..count {
+            if i % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            let edge = get(ctx, w.a, i);
+            if edge.is_null() {
+                return Err(invalid_gis_data(OP));
+            }
+            edges.push(edge);
+        }
+        let ids = tree(ctx, edges.as_ptr(), count as u32);
+        if ids.is_null() {
+            return Err(invalid_gis_data(OP));
+        }
+        w.bytes = ids.cast();
+        crate::engine::cancel::check_cancelled()?;
+        let result = std::slice::from_raw_parts(ids, parts.len());
+        if result.iter().any(|id| *id > parts.len()) {
+            return Err(failure("Invalid GEOS tree ID"));
+        }
+        Ok(result.to_vec())
+    }
 }
 
 // The cluster object owns the member lists. Read them before releasing
@@ -766,4 +935,119 @@ pub(super) fn clean(g: &Geom, gap: f64, snap: f64, mode: i32) -> Result<Geom, Qu
         destroy(ctx, p);
     }
     result("ST_CoverageClean", w)
+}
+// Native operations with typed empty results. Reading their WKB directly
+// preserves empty lines, polygons and the two groups returned by SharedPaths.
+pub(super) fn shape(
+    op: &str,
+    a: &Geometry,
+    b: Option<&Geom>,
+    tolerance: f64,
+    flag: i32,
+) -> Result<Value, QueryError> {
+    let mut w = workspace(op, &a.geom, b)?;
+    let ctx = w.ctx;
+    // SAFETY: All signatures follow geos_c.h. The workspace owns inputs,
+    // results and the WKB buffer, including every error and cancellation exit.
+    unsafe {
+        w.out = match op {
+            "ST_ORIENTEDENVELOPE" => {
+                (symbol!(w,GEOSMinimumRotatedRectangle_r,(Ptr,Ptr)->Ptr))(ctx, w.a)
+            }
+            // Polygon interiors constrain the hull. The generic variant
+            // treats ring vertices as independent sites and can cut holes.
+            "ST_CONCAVEHULL" if matches!(&a.geom, Geom::Polygon(_) | Geom::MultiPolygon(_)) => {
+                (symbol!(w,GEOSConcaveHullOfPolygons_r,(Ptr,Ptr,f64,u32,u32)->Ptr))(
+                    ctx,
+                    w.a,
+                    tolerance,
+                    0,
+                    flag as u32,
+                )
+            }
+            "ST_CONCAVEHULL" => (symbol!(w,GEOSConcaveHull_r,(Ptr,Ptr,f64,u32)->Ptr))(
+                ctx,
+                w.a,
+                tolerance,
+                flag as u32,
+            ),
+            "ST_DELAUNAYTRIANGLES" => {
+                (symbol!(w,GEOSDelaunayTriangulation_r,(Ptr,Ptr,f64,i32)->Ptr))(
+                    ctx, w.a, tolerance, flag,
+                )
+            }
+            "ST_TRIANGULATEPOLYGON" => {
+                (symbol!(w,GEOSConstrainedDelaunayTriangulation_r,(Ptr,Ptr)->Ptr))(ctx, w.a)
+            }
+            "ST_VORONOIPOLYGONS" | "ST_VORONOILINES" => {
+                if constructive::vertex_count(&a.geom) < 2 {
+                    return geom_to_value(Geometry::new(
+                        a.srid,
+                        Geom::GeometryCollection(Vec::new()),
+                    ));
+                }
+                (symbol!(w,GEOSVoronoiDiagram_r,(Ptr,Ptr,Ptr,f64,i32)->Ptr))(
+                    ctx, w.a, w.b, tolerance, flag,
+                )
+            }
+            "ST_SHAREDPATHS" => (symbol!(w,GEOSSharedPaths_r,(Ptr,Ptr,Ptr)->Ptr))(ctx, w.a, w.b),
+            "ST_NORMALIZE" => {
+                if (symbol!(w,GEOSNormalize_r,(Ptr,Ptr)->i32))(ctx, w.a) != 0 {
+                    return Err(invalid_gis_data(op));
+                }
+                // GEOS normalizes in place. Transfer ownership exactly once.
+                std::mem::replace(&mut w.a, null_mut())
+            }
+            "ST_MINIMUMCLEARANCE" => {
+                let mut distance = 0.;
+                let status = (symbol!(w,GEOSMinimumClearance_r,(Ptr,Ptr,*mut f64)->i32))(
+                    ctx,
+                    w.a,
+                    &mut distance,
+                );
+                crate::engine::cancel::check_cancelled()?;
+                if status != 0 || distance.is_nan() || distance < 0. {
+                    return Err(invalid_gis_data(op));
+                }
+                return Ok(Value::Double(distance));
+            }
+            "ST_MINIMUMCLEARANCELINE" => {
+                (symbol!(w,GEOSMinimumClearanceLine_r,(Ptr,Ptr)->Ptr))(ctx, w.a)
+            }
+            _ => return Err(invalid_gis_data(op)),
+        };
+        // Coincident sites can produce a multilinestring containing
+        // an empty member. Canonicalize it before XY validation.
+        if op == "ST_VORONOILINES" && !w.out.is_null() && (w.api.GEOSisEmpty_r)(ctx, w.out) == 1 {
+            return geom_to_value(Geometry::new(a.srid, Geom::MultiLineString(Vec::new())));
+        }
+    }
+    geom_to_value(Geometry::new(a.srid, read_output(op, &mut w)?))
+}
+
+pub(super) fn radius_line(
+    op: &str,
+    a: &Geom,
+    boundary: Option<&Geom>,
+    tolerance: f64,
+) -> Result<(Coord, Coord), QueryError> {
+    let mut w = workspace(op, a, boundary)?;
+    // SAFETY: GEOS returns a newly allocated line. The workspace owns
+    // the optional boundary, the input and the resulting line.
+    unsafe {
+        w.out = if op == "ST_MAXIMUMINSCRIBEDCIRCLE"
+            && matches!(a, Geom::Polygon(_) | Geom::MultiPolygon(_))
+        {
+            (symbol!(w,GEOSMaximumInscribedCircle_r,(Ptr,Ptr,f64)->Ptr))(w.ctx, w.a, tolerance)
+        } else {
+            (symbol!(w,GEOSLargestEmptyCircle_r,(Ptr,Ptr,Ptr,f64)->Ptr))(w.ctx, w.a, w.b, tolerance)
+        };
+    }
+    let Geom::LineString(line) = read_output(op, &mut w)? else {
+        return Err(invalid_gis_data(op));
+    };
+    let [center, nearest] = line.as_slice() else {
+        return Err(invalid_gis_data(op));
+    };
+    Ok((*center, *nearest))
 }
