@@ -91,6 +91,16 @@ fn jobs(
         .collect())
 }
 
+// Direct readers share the dump planner's disjoint integer ranges but
+// send complete rows to one LOAD statement instead of publishing parts.
+pub(crate) fn filters(c: &mut Conn, cfg: &Config, t: &Table) -> Result<Vec<String>> {
+    c.query_drop(format!("USE {}", ident(&cfg.database)))?;
+    Ok(jobs(c, cfg, 0, t, 1, t.rows)?
+        .into_iter()
+        .map(|job| job.filter)
+        .collect())
+}
+
 // A dense composite key can have millions of rows in a few thousand
 // leading values. Statistics only size tasks. MIN/MAX define coverage.
 fn prefix_width(span: i128, estimate: u64, chunk: usize, threads: usize) -> i128 {
@@ -260,10 +270,26 @@ pub fn run(configs: &[Config]) -> Result<u64> {
 }
 
 fn plan(c: &mut Conn, cfg: &Config) -> Result<(Manifest, Vec<Job>)> {
+    let (m, estimates) = metadata(c, cfg)?;
+    let mut work = vec![];
+    for (i, (t, estimate)) in m.tables.iter().zip(estimates).enumerate() {
+        work.extend(jobs(c, cfg, i, t, m.tables.len(), estimate)?)
+    }
+    interleave(&mut work, cfg.threads);
+    eprintln!(
+        "dump: {} tables, {} jobs, {} workers",
+        m.tables.len(),
+        work.len(),
+        cfg.threads
+    );
+    Ok((m, work))
+}
+
+pub(crate) fn metadata(c: &mut Conn, cfg: &Config) -> Result<(Manifest, Vec<u64>)> {
     let ddl: String = schema::show(c, "DATABASE", &cfg.database)?
         .get(1)
         .context("missing database definition")?;
-    let create_db = Artifact::sql(&cfg.dir, "schema/database.sql".into(), &ddl)?;
+    let create_db = Artifact::sql(cfg, "schema/database.sql".into(), &ddl)?;
     let tables = schema::tables(c, cfg)?;
     let objects = schema::objects(c, cfg)?;
     creation::check_manifest(&objects)?;
@@ -276,25 +302,23 @@ fn plan(c: &mut Conn, cfg: &Config) -> Result<(Manifest, Vec<Job>)> {
         ))?
         .into_iter()
         .collect();
-    let mut work = vec![];
-    for (i, t) in tables.iter().enumerate() {
-        let estimate = estimates.get(&t.name).copied().flatten().unwrap_or(0);
-        work.extend(jobs(c, cfg, i, t, tables.len(), estimate)?)
-    }
-    interleave(&mut work, cfg.threads);
-    eprintln!(
-        "dump: {} tables, {} jobs, {} workers",
-        tables.len(),
-        work.len(),
-        cfg.threads
-    );
+    let rows = tables
+        .iter()
+        .map(|t| estimates.get(&t.name).copied().flatten().unwrap_or(0))
+        .collect();
     Ok((
         Manifest {
             target: Default::default(),
-            folded_source: c
+            folded_source: match c
                 .query_first::<String, _>("SELECT @@lower_case_table_names")?
                 .as_deref()
-                == Some("1"),
+            {
+                Some("1") => true,
+                // Mode 2 preserves spelling but resolves names without case.
+                // All direct dependencies come from the same live server.
+                Some("2") => matches!(cfg.command, config::Command::Copy),
+                _ => false,
+            },
             source_database: None,
             version: storage::MANIFEST_VERSION,
             database: cfg.database.clone(),
@@ -311,7 +335,7 @@ fn plan(c: &mut Conn, cfg: &Config) -> Result<(Manifest, Vec<Job>)> {
             auth,
             parts: vec![],
         },
-        work,
+        rows,
     ))
 }
 

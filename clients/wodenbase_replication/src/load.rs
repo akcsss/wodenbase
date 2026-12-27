@@ -1,3 +1,4 @@
+pub(crate) mod digest;
 mod generated;
 mod graph;
 mod triggers;
@@ -30,14 +31,7 @@ fn scan_where(c: &mut Conn, db: &str, t: &Table, predicate: &str) -> Result<Cont
     Ok(contents)
 }
 
-fn infile(
-    c: &mut Conn,
-    t: &Table,
-    root: &std::path::Path,
-    files: Vec<(Artifact, bool)>,
-    degree: Option<usize>,
-    lanes: usize,
-) -> Result<u64> {
+pub(crate) fn infile_sql(t: &Table, degree: Option<usize>, quoted: bool) -> String {
     let mut fields = vec![];
     let mut set = vec![];
     for (i, col) in t.columns.iter().enumerate() {
@@ -58,15 +52,26 @@ fn infile(
     // including empty strings and literal "NULL". Only the merged stream
     // needs client-side unquoting. Other loads send the original bytes.
     let (hint, enclosure) = match degree {
-        None if files.iter().all(|(_, quoted)| !quoted) => (String::new(), ""),
+        None if !quoted => (String::new(), ""),
         None => (String::new(), r#" ENCLOSED BY '"'"#),
         Some(n) => (format!("/*+ PARALLEL({n}) */ "), ""),
     };
-    let sql = format!(
+    format!(
         r#"LOAD DATA {hint}LOCAL INFILE 'wr-part' INTO TABLE {} CHARACTER SET utf8mb4 FIELDS TERMINATED BY ','{enclosure} ESCAPED BY '\\' LINES TERMINATED BY '\n' ({}){suffix}"#,
         ident(&t.name),
         fields.join(",")
-    );
+    )
+}
+
+fn infile(
+    c: &mut Conn,
+    t: &Table,
+    root: &std::path::Path,
+    files: Vec<(Artifact, bool)>,
+    degree: Option<usize>,
+    lanes: usize,
+) -> Result<u64> {
+    let sql = infile_sql(t, degree, files.iter().any(|(_, quoted)| *quoted));
     let mut files = Some(files);
     let root = root.to_path_buf();
     c.set_local_infile_handler(Some(LocalInfileHandler::new(move |requested, out| {
@@ -102,10 +107,12 @@ fn calendar_mode<R>(c: &mut Conn, f: impl FnOnce(&mut Conn) -> Result<R>) -> Res
     c.query_drop(
         "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO,ALLOW_INVALID_DATES'",
     )?;
-    let result = f(c);
-    let reset = c.query_drop(config::RESET_SQL_MODE);
-    let value = result?;
-    reset.context("resetting SQL mode after calendar table operation")?;
+    // An interrupted LOCAL callback leaves the peer waiting for upload
+    // packets. Never issue another query on this connection after failure.
+    // All callers propagate errors and discard the failed worker.
+    let value = f(c)?;
+    c.query_drop(config::RESET_SQL_MODE)
+        .context("resetting SQL mode after calendar table operation")?;
     Ok(value)
 }
 
@@ -588,10 +595,16 @@ fn restore_order(plans: &[Restore<'_>]) -> Result<Vec<usize>> {
 
 pub fn run(configs: &[Config]) -> Result<u64> {
     let start = Instant::now();
-    let mut group = read_group(configs)?;
-    let file_check = start.elapsed();
+    let direct = configs[0].source.is_some();
+    let mut group = if direct {
+        copy::plan(configs)?
+    } else {
+        read_group(configs)?
+    };
+    let input_time = start.elapsed();
     let mut c = configs[0].connect()?;
     let is_wb = names::bind(&mut c, &mut group, configs)? == names::Target::Wodenbase;
+    ensure!(!direct || is_wb, "copy requires a Wodenbase destination");
     let mut members = foreign::Members::new();
     if group.len() > 1 {
         for m in &group {
@@ -646,15 +659,22 @@ pub fn run(configs: &[Config]) -> Result<u64> {
                 .enumerate()
                 .any(|(i, t)| !p.pre.skip.contains(&i) && p.pre.tables.contains(&t.name))
     });
-    for p in &plans {
-        generated::preflight(&mut c, p, protect_group)?;
+    if !direct {
+        // Direct copy only creates fresh tables. There are no file parts
+        // to stage; their computed values are checked during full readback.
+        for p in &plans {
+            generated::preflight(&mut c, p, protect_group)?;
+        }
     }
     for p in &plans {
+        let input = if direct {
+            "direct stream".to_owned()
+        } else {
+            format!("{} parts", p.m.parts.len())
+        };
         eprintln!(
-            "preflight passed for {}: {} parts, LOCAL INFILE={}",
-            p.m.database,
-            p.m.parts.len(),
-            p.local
+            "preflight passed for {}: {input}, LOCAL INFILE={}",
+            p.m.database, p.local
         );
     }
     auth.create(&mut c)?;
@@ -746,10 +766,19 @@ pub fn run(configs: &[Config]) -> Result<u64> {
         data_done.as_secs_f64(),
         ready.as_secs_f64()
     );
-    eprintln!(
-        "verified {} tables during load",
-        plans.iter().map(|p| p.read_back.len()).sum::<usize>()
-    );
+    if !direct {
+        eprintln!(
+            "verified {} tables during load",
+            plans.iter().map(|p| p.read_back.len()).sum::<usize>()
+        );
+    }
+    if direct {
+        let copied: Vec<_> = plans
+            .iter()
+            .map(|p| (p.m, p.pre.expected.as_slice()))
+            .collect();
+        diff::run(configs, Some(&copied))?;
+    }
     for p in &plans {
         let remaining = (0..p.m.tables.len())
             .filter(|i| !p.pre.skip.contains(i))
@@ -757,10 +786,11 @@ pub fn run(configs: &[Config]) -> Result<u64> {
         verify_tables(p.cfg, &mut c, p.m, &p.pre.expected, remaining, &p.read_back)?;
     }
     let verified = start.elapsed();
+    let input = if direct { "source_metadata" } else { "files" };
     eprintln!(
-        "phase seconds: files={:.6} setup_and_write={:.6} indexes={:.6} readback={:.6}",
-        file_check.as_secs_f64(),
-        (data_done - file_check).as_secs_f64(),
+        "phase seconds: {input}={:.6} setup_and_write={:.6} indexes={:.6} readback={:.6}",
+        input_time.as_secs_f64(),
+        (data_done - input_time).as_secs_f64(),
         (ready - data_done).as_secs_f64(),
         (verified - ready).as_secs_f64()
     );
@@ -909,6 +939,7 @@ fn populate(
         // An isolated new table can be created and bulk-loaded on the same
         // worker. Avoid a serial DDL barrier for many independent tables.
         if wb
+            && cfg.source.is_none()
             && cfg.threads > 1
             && t.rows >= 10_000
             && !external.contains(&i)
@@ -947,6 +978,26 @@ fn populate(
     }
     for mut group in levels {
         group.sort_by_key(|&i| Reverse(m.tables[i].rows));
+        if let Some(source) = cfg.source.as_deref() {
+            let (workers, jobs) = copy::schedule(m, group, cfg.threads, local);
+            let results = parallel_limit(cfg, workers, jobs, |c, (i, readers)| {
+                let t = &m.tables[i];
+                c.query_drop(format!("USE {quoted}"))?;
+                let contents =
+                    with_calendar(c, t, |c| copy::table(c, source, m, t, local, readers))
+                        .with_context(|| {
+                            format!("copying {db}.{}; inspect target before retry", t.name)
+                        })?;
+                Ok((i, contents))
+            })?;
+            for (i, contents) in results {
+                expected[i] = contents;
+                total = total
+                    .checked_add(contents.0)
+                    .context("row count overflow")?;
+            }
+            continue;
+        }
         let mut jobs = Vec::new();
         let workers = if group.iter().all(|&i| streaming[i].is_some()) {
             wave_limit(cfg.threads, group.iter().map(|&i| m.tables[i].rows))
@@ -1207,7 +1258,10 @@ fn verify_database(cfg: &Config, c: &mut Conn, m: &Manifest) -> Result<u64> {
 }
 
 fn verify_one(c: &mut Conn, db: &str, t: &Table, expected: Contents) -> Result<()> {
-    let actual = scan(c, db, t)?;
+    compare_contents(t, scan(c, db, t)?, expected)
+}
+
+fn compare_contents(t: &Table, actual: Contents, expected: Contents) -> Result<()> {
     ensure!(
         actual == expected,
         "content mismatch: {} (expected {} rows, read {})",
@@ -1228,7 +1282,6 @@ fn verify_tables(
 ) -> Result<()> {
     let db = &m.database;
     remaining.sort_by_key(|&i| Reverse(m.tables[i].rows));
-    let verify = |c: &mut Conn, i: usize| verify_one(c, db, &m.tables[i], expected[i]);
     c.query_drop(format!("USE {}", ident(db)))?;
     let indexes = schema::indexes(c, db)?;
     let mut columns = schema::schema_columns(c, db)?;
@@ -1272,6 +1325,11 @@ fn verify_tables(
             matches!(cfg.command, config::Command::Verify) || cfg.existing != Existing::Append;
         definition::verify_table(c, t, &ddl, check_counter)?;
     }
+    // Direct copies already compared live rows (and any differences)
+    // against a fresh source scan. Keep the schema checks above.
+    if cfg.source.is_some() {
+        return Ok(());
+    }
     remaining.retain(|i| !read_back.contains(i));
     if cfg.threads > 1
         && remaining
@@ -1287,6 +1345,7 @@ fn verify_tables(
     // effects, so it can be restarted from row zero on a new connection.
     // Never retry a write, a mismatched digest or a transport failure here.
     while !remaining.is_empty() {
+        let verify = |conn: &mut Conn, i: usize| verify_one(conn, db, &m.tables[i], expected[i]);
         let retry = parallel_limit(cfg, limit, remaining, |conn, i| match verify(conn, i) {
             Ok(()) => Ok(None),
             Err(err) if limit > 1 && memory_pressure(&err) => Ok(Some(i)),

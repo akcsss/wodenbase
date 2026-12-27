@@ -291,6 +291,7 @@ mod tests {
                 Artifact {
                     path: name,
                     blake3: String::new(),
+                    inline: None,
                 },
                 true,
             ));

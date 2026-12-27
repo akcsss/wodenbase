@@ -2,11 +2,13 @@ mod auth;
 mod auth_scope;
 mod collation;
 mod config;
+mod copy;
 mod creation;
 mod csv_pipe;
 mod csv_scan;
 mod data;
 mod definition;
+mod diff;
 mod domain;
 mod dump;
 mod foreign;
@@ -31,13 +33,29 @@ use std::{
     time::Instant,
 };
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            if e.is::<diff::Mismatch>() {
+                std::process::ExitCode::from(2)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let configs = Config::read()?;
     let command = configs[0].command;
     let start = Instant::now();
     let rows = match command {
+        config::Command::Repair => diff::repair::run(&configs)?,
+        config::Command::Diff => diff::run(&configs, None)?,
         config::Command::Dump => dump::run(&configs)?,
-        config::Command::Load => load::run(&configs)?,
+        config::Command::Load | config::Command::Copy => load::run(&configs)?,
         config::Command::Verify => load::verify(&configs)?,
     };
     let elapsed = start.elapsed().as_secs_f64();
@@ -163,7 +181,10 @@ fn ddl_notice(code: u16, text: &str) -> bool {
         }
         1235 => text.starts_with("Descending key parts are retained as metadata;"),
         1287 => {
-            text.starts_with("'BINARY expr' is deprecated")
+            // InnoDB's default physical row format does not change the
+            // logical row. Keep reporting the server's metadata notice.
+            text == "table option ROW_FORMAT=DYNAMIC is retained as metadata only"
+                || text.starts_with("'BINARY expr' is deprecated")
                 || text.starts_with("'utf8mb3' is deprecated")
                 || LEGACY_CHARSETS.iter().any(|cs| {
                     text == format!("'{cs}' is deprecated and will be removed in a future release. Please use utf8mb4 instead")
@@ -199,6 +220,17 @@ fn spatial_index_notice_requires_the_optimizer_diagnostic() {
 
 #[test]
 fn no_suppression_of_data_warnings() {
+    let notice = "table option ROW_FORMAT=DYNAMIC is retained as metadata only";
+    assert!(ddl_notice(1287, notice));
+    assert!(!ddl_notice(1265, notice));
+    assert!(!ddl_notice(
+        1287,
+        "table option ROW_FORMAT=DYNAMIC was discarded"
+    ));
+    assert!(!ddl_notice(
+        1287,
+        "table option ENCRYPTION=Y is retained as metadata only"
+    ));
     assert!(ddl_notice(
         1681,
         "Deprecated numeric type declaration syntax"

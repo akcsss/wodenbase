@@ -8,15 +8,30 @@ metadata, warnings and concurrency behavior.
 
 Choose a transfer method based on how long the source can pause writes.
 
-- **Planned downtime.** Keep source writers stopped through export, import
-  and validation. The [wodenbase_replication client](../clients/wodenbase_replication/README.md)
-  transfers databases through CSV, Parquet or SQL files. Spatial columns
+- **Planned downtime.** Stop source writes, DDL and scheduled jobs, drain
+  active transactions and keep the source frozen through validation and cutover.
+  [`wodenbase_replication copy`](../clients/wodenbase_replication/README.md#direct-copy-from-mysql)
+  streams one or more databases directly to a fresh Wodenbase destination
+  and verifies them without client-side transfer files. Compatible targets
+  scan plain tables using [parallel row digests](statement/admin/checksum-table.md#logical-digest-for-direct-migration).
+  Other tables use full client-side readback. After loading, the client
+  rereads MySQL and reports any differing rows and fields. Run
+  [`wodenbase_replication diff`](../clients/wodenbase_replication/README.md#compare-live-databases)
+  to repeat the live data check without restoring anything. For row differences,
+  preview [`repair`](../clients/wodenbase_replication/README.md#repair-wodenbase-rows)
+  with `--input changes.json --dry-run` using a complete diff report. Applying
+  the plan rereads MySQL and can delete target-only rows. The default is one
+  transaction. [Parallel repair](../clients/wodenbase_replication/README.md#parallel-repair-and-large-reports)
+  uses separate commits and may require a new comparison after interruption.
+  Keep both endpoints
+  quiescent and repeat the full diff before cutover. To retain a reusable
+  export, use `dump` and `load` with CSV, Parquet or SQL files. Spatial columns
   retain the SRID and WKB. For JSON columns, review the
   [typed JSON transfer and per-row path discovery](../clients/wodenbase_replication/README.md#json-scalar-types).
   For non-UTF-8 text, check [character bytes and Unicode text](../clients/wodenbase_replication/README.md#character-bytes-and-unicode-text)
   and provide temporary table privileges before loading.
   For cross-database foreign keys, restore external
-  parents first or pass the related dump directories together. A grouped
+  parents first or transfer the related databases together. A grouped
   restore can bootstrap cyclic relationships in an empty destination.
   Check [identifier case and collisions](../clients/wodenbase_replication/README.md#identifier-case-and-collisions)
   before transferring schemas between servers with different name rules.

@@ -399,6 +399,23 @@ fn view(t: &[&str], kind: usize, db: &str) -> Result<Vec<String>> {
         result.extend(query.into_iter().map(normalized));
         return Ok(result);
     }
+    // MySQL may render FROM db.T AS t when the relation is stored in
+    // uppercase. After target case folding this is a redundant self-alias.
+    // Keep genuine aliases and the schema qualifier in the signature.
+    if query.get(from + 2) == Some(&".") {
+        if let Some(&name) = query.get(from + 3).filter(|s| s.starts_with('`')) {
+            let start = from + 4;
+            let alias = start
+                + usize::from(
+                    query
+                        .get(start)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("AS")),
+                );
+            if query.get(alias) == Some(&name) {
+                query.drain(start..=alias);
+            }
+        }
+    }
     // A simple single-table view is expanded by MySQL to table.column AS
     // column. Retain all qualifiers on joins, subqueries and aliased tables.
     let table = if query.get(from + 2).is_none_or(|s| {
@@ -680,7 +697,16 @@ pub fn declaration_signature(
                         }
                     }
                     if let Some(pair) = clause.windows(2).find(|p| p[0] == "COMMENT") {
-                        sig.extend(["comment".into(), pair[1].to_owned()]);
+                        // MySQL can print an escaped newline where Wodenbase
+                        // prints the literal character. Compare decoded text
+                        // during readback, preserving v3 dependency digests.
+                        let comment = if include_indexes_and_checks {
+                            string_literal(pair[1], false, true)
+                                .context("invalid column comment")?
+                        } else {
+                            pair[1].to_owned()
+                        };
+                        sig.extend(["comment".into(), comment]);
                     }
                     out.push(sig);
                     continue;
@@ -811,6 +837,25 @@ mod tests {
     }
 
     #[test]
+    fn folded_view_ignores_only_identical_relation_aliases() -> Result<()> {
+        let sig = |from: &str| {
+            target_signature(
+                &format!("CREATE VIEW `v` AS SELECT `s`.`t`.`x` FROM {from} WHERE `s`.`t`.`x`=1"),
+                "app",
+                "VIEW",
+                true,
+                names::Target::Wodenbase,
+            )
+        };
+        let plain = sig("`s`.`t`")?;
+        assert_eq!(plain, sig("`s`.`T` `t`")?);
+        assert_eq!(plain, sig("`s`.`T` AS `t`")?);
+        assert_ne!(plain, sig("`s`.`T` `other`")?);
+        assert_ne!(plain, sig("`other`.`T` `t`")?);
+        Ok(())
+    }
+
+    #[test]
     fn procedure_parameter_modes() -> Result<()> {
         let sig = |s: &str| object_signature(s, "app", "PROCEDURE", true);
         let sql = "CREATE PROCEDURE p(a DECIMAL(10,2),b VARCHAR(10),OUT c INT) SELECT a IN (1,2)";
@@ -834,6 +879,16 @@ mod tests {
         );
         assert!(tokens("SELECT 'bad", true).is_err());
         assert!(tokens("SELECT /* bad", true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn column_comments_compare_data_instead_of_sql_spelling() -> Result<()> {
+        let sig =
+            |text: &str| table_signature(&format!("CREATE TABLE t (`v` int COMMENT '{text}')"));
+        assert_eq!(sig(r"one\ntwo''s")?, sig("one\ntwo\\'s")?);
+        assert_ne!(sig(r"one\\ntwo")?, sig("one\ntwo")?);
+        assert_ne!(sig("one\ntwo")?, sig("one\nTwo")?);
         Ok(())
     }
 

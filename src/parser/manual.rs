@@ -2431,11 +2431,55 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
 
     // P1-C3: CHECKSUM TABLE <name1>, <name2>, ... [QUICK | EXTENDED]
     // Differs from CHECK/REPAIR/OPTIMIZE in the trailing-option vocabulary
-    // (only QUICK and EXTENDED), so it gets its own fast path.
+    // (including a versioned Wodenbase digest), so it gets its own fast path.
     if let Some(rest) = upper.strip_prefix("CHECKSUM TABLE ") {
         let _ = rest; // upper-cased view, not used below; we work off the
                       // case-preserving `normalized` slice.
         let body_view = normalized["CHECKSUM TABLE ".len()..].trim();
+        // The migration extension is mutually exclusive with QUICK and
+        // EXTENDED. A quoted identifier or a table after a comma is a name.
+        let upper_body = body_view.to_ascii_uppercase();
+        if let Some((prefix, params)) = upper_body.rsplit_once(" WB_DIGEST_V1 RANGES ") {
+            if let Some(tables) = parse_admin_object_name_list(body_view[..prefix.len()].trim_end())
+            {
+                let parse = || {
+                    let mut args = params.split_ascii_whitespace();
+                    let ranges = DigestRanges {
+                        column: args.next()?.parse().ok()?,
+                        start: args.next()?.parse().ok()?,
+                        width: args.next()?.parse().ok()?,
+                        count: args.next()?.parse().ok()?,
+                    };
+                    (args.next().is_none()
+                        && tables.len() == 1
+                        && ranges.column > 0
+                        && ranges.width > 0
+                        && (1..=4096).contains(&ranges.count)
+                        && (i64::MIN as i128..=u64::MAX as i128).contains(&ranges.start))
+                    .then_some(ranges)
+                };
+                let Some(ranges) = parse() else {
+                    return Some(unsupported_admin(sql, "invalid WB_DIGEST_V1 RANGES"));
+                };
+                return Some(Statement::ChecksumTable {
+                    tables,
+                    quick: false,
+                    wb_digest: true,
+                    ranges: Some(ranges),
+                });
+            }
+        }
+        if let Some(prefix) = upper_body.strip_suffix(" WB_DIGEST_V1") {
+            if let Some(tables) = parse_admin_object_name_list(body_view[..prefix.len()].trim_end())
+            {
+                return Some(Statement::ChecksumTable {
+                    tables,
+                    quick: false,
+                    wb_digest: true,
+                    ranges: None,
+                });
+            }
+        }
         let mut body = body_view.to_string();
         let mut quick = false;
         loop {
@@ -2464,7 +2508,12 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                 sql: sql.to_string(),
             });
         };
-        return Some(Statement::ChecksumTable { tables, quick });
+        return Some(Statement::ChecksumTable {
+            tables,
+            quick,
+            wb_digest: false,
+            ranges: None,
+        });
     }
 
     // P2-B3 — TABLESPACE / UNDO TABLESPACE DDL.

@@ -20,6 +20,8 @@
 //! when `degree <= 1` or `page_count` is too small for partitioning to
 //! be worthwhile.
 
+pub(in crate::engine::executor) mod digest;
+
 use super::super::*;
 use crate::parser::{Expr, OrderBy};
 use crate::planner::{ExchangeOrder, PhysicalPlan, PlanTable, RuntimeFilter};

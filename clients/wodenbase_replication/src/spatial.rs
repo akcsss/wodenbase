@@ -303,7 +303,7 @@ pub fn capture(
     if !catalog.is_empty() {
         let sql = catalog.sql()?;
         if !sql.is_empty() {
-            catalog.ddl = Some(Artifact::sql(&cfg.dir, "schema/spatial.sql".into(), &sql)?);
+            catalog.ddl = Some(Artifact::sql(cfg, "schema/spatial.sql".into(), &sql)?);
         }
         catalog.checksum = catalog.hash()?;
     }

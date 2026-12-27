@@ -215,6 +215,7 @@ mod tests {
             ddl: Artifact {
                 path: String::new(),
                 blake3: String::new(),
+                inline: None,
             },
             columns: vec![],
             generated: vec![],

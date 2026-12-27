@@ -1,4 +1,8 @@
-# Settings in [dump] or [load] override the shared dir and threads.
+# copy, diff and repair use [dump] as source and [load] as target. They ignore dir.
+# wodenbase_replication diff --config replication.example.toml -p
+# wodenbase_replication repair --config replication.example.toml -p --dry-run
+# For concurrent repair with separate commits, pass --parallel --threads 8.
+# File commands can override shared dir and threads in their own section.
 dir = "./dump"
 # threads = 8
 

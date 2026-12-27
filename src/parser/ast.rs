@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Fixed-width integer bins. The first and last include both open ends.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DigestRanges {
+    pub column: usize,
+    pub start: i128,
+    pub width: u64,
+    pub count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Statement {
@@ -161,15 +171,15 @@ pub enum Statement {
         tables: Vec<String>,
         no_write_to_binlog: bool,
     },
-    /// `CHECKSUM TABLE name [, name ...] [QUICK|EXTENDED]` — MySQL 8.0
-    /// integrity command. wodenbase computes a CRC32-of-CRC32s rollup over
-    /// each row's binary serialization for the named tables. The QUICK
-    /// option is honoured as a fast path that returns NULL when the
-    /// table never had a CHECKSUM=1 option (matching MySQL); we accept
-    /// EXTENDED as a synonym for the default. One row per table.
+    /// CHECKSUM TABLE keeps its native CRC32 by default. WB_DIGEST_V1
+    /// requests a versioned logical row digest for migration verification.
     ChecksumTable {
         tables: Vec<String>,
         quick: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wb_digest: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ranges: Option<DigestRanges>,
     },
     /// `CREATE TABLESPACE name [ADD DATAFILE 'path'] [...]` — MySQL 8.0
     /// general tablespace DDL. wodenbase does not segregate storage by
