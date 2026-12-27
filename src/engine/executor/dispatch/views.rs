@@ -198,6 +198,115 @@ fn bind_view_current_user(query: &mut Select, account: &str) {
     crate::parser::visit::visit_select_mut(&mut Bind(account), query);
 }
 
+// View expressions are evaluated after expansion in the caller's query.
+// Bind the view's own string values to their creation collation before
+// expanding nested views. Neither stored SQL nor the caller is modified.
+fn bind_view_literals(
+    query: &mut Select,
+    view: &ViewSchema,
+    session: &SessionContext,
+) -> Result<(), QueryError> {
+    if view.collation_connection.is_empty()
+        || view.collation_connection == session.collation_connection
+    {
+        return Ok(());
+    }
+    struct Bind(&'static str);
+    impl Bind {
+        fn literal(&self, e: &mut Expr) {
+            if matches!(e, Expr::Literal(Literal::String(_))) {
+                let value = std::mem::replace(e, Expr::Literal(Literal::Null));
+                *e = Expr::Function {
+                    name: "__COLLATED_CONST".into(),
+                    args: vec![
+                        value,
+                        Expr::Literal(Literal::String(self.0.into())),
+                        Expr::Literal(Literal::Int(4)),
+                    ],
+                    distinct: false,
+                };
+            }
+        }
+    }
+    impl crate::parser::visit::AstVisitorMut for Bind {
+        fn exit_select(&mut self, select: &mut Select) {
+            for item in &mut select.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    self.literal(expr);
+                }
+            }
+        }
+        fn exit_expr(&mut self, expr: &mut Expr) {
+            match expr {
+                Expr::Binary { left, right, op }
+                    if !matches!(
+                        op,
+                        crate::parser::BinaryOp::Arrow | crate::parser::BinaryOp::LongArrow
+                    ) =>
+                {
+                    self.literal(left);
+                    self.literal(right);
+                }
+                Expr::Like { expr, pattern, .. } => {
+                    self.literal(expr);
+                    self.literal(pattern);
+                }
+                Expr::Between {
+                    expr, low, high, ..
+                } => {
+                    self.literal(expr);
+                    self.literal(low);
+                    self.literal(high);
+                }
+                Expr::InList { expr, list, .. } => {
+                    self.literal(expr);
+                    for v in list {
+                        self.literal(v);
+                    }
+                }
+                Expr::Case {
+                    operand,
+                    conditions,
+                    results,
+                    else_result,
+                } => {
+                    if let Some(v) = operand {
+                        self.literal(v)
+                    }
+                    for v in conditions.iter_mut().chain(results) {
+                        self.literal(v);
+                    }
+                    if let Some(v) = else_result {
+                        self.literal(v)
+                    }
+                }
+                // CAST types, COLLATE names and other parser metadata are
+                // string nodes too. Only bind actual value arguments.
+                Expr::Function { name, args, .. } => match name.to_ascii_uppercase().as_str() {
+                    "COLLATION" | "CHARSET" | "COERCIBILITY" | "UPPER" | "LOWER" | "UCASE"
+                    | "LCASE" | "WEIGHT_STRING" | "HEX" | "LENGTH" | "OCTET_LENGTH"
+                    | "CHAR_LENGTH" => {
+                        if let Some(v) = args.first_mut() {
+                            self.literal(v);
+                        }
+                    }
+                    "CONCAT" | "CONCAT_WS" | "COALESCE" | "IF" | "IFNULL" | "NULLIF" | "LEAST"
+                    | "GREATEST" | "STRCMP" | "INSTR" | "LOCATE" | "REPLACE" | "FIELD" => {
+                        for v in args {
+                            self.literal(v)
+                        }
+                    }
+                    _ => (),
+                },
+                _ => (),
+            }
+        }
+    }
+    let collation = crate::charset::resolve_collation(&view.collation_connection)?;
+    crate::parser::visit::visit_select_mut(&mut Bind(collation.name), query);
+    Ok(())
+}
+
 fn expand_view_body(
     db: &Arc<Database>,
     session: &SessionContext,
@@ -207,6 +316,7 @@ fn expand_view_body(
     trail: &mut ViewTrail,
 ) -> Result<Select, QueryError> {
     let mut expanded = stored_view_query(view)?;
+    bind_view_literals(&mut expanded, view, session)?;
     bind_view_samples(&mut expanded);
     push_trail(trail, view, source)?;
     let _scope = ViewCurrentUserScope::enter(view);
@@ -1686,27 +1796,7 @@ fn simple_updatable_view_shape(
     if !wildcard && select.projection.len() != columns.len() {
         return Err("projection length mismatch");
     }
-    if select_projection_has_aggregate(&select.projection) {
-        return Err("aggregate projection");
-    }
-    let mut unsupported = false;
-    struct ProjectionShape<'a>(&'a mut bool);
-    impl crate::parser::visit::AstVisitor for ProjectionShape<'_> {
-        fn enter_expr(&mut self, expr: &Expr) {
-            *self.0 |= matches!(expr, Expr::WindowFunction { .. });
-        }
-    }
-    let mut has_direct = wildcard;
-    for item in &select.projection {
-        if let PSelectItem::Expr { expr, .. } = item {
-            has_direct |= writable_view_reference(db, current_database, select, expr).is_some();
-            unsupported |= super::super::prepared_dml::expr_contains_subquery(expr);
-            crate::parser::visit::visit_expr(&mut ProjectionShape(&mut unsupported), expr);
-        }
-    }
-    if unsupported || !has_direct {
-        return Err("projection has no writable row provenance");
-    }
+    check_writable_projection(db, current_database, select)?;
     let source = &select.from[0].name;
     if db.is_base_table(current_database, source) {
         return Ok(());
@@ -1718,6 +1808,43 @@ fn simple_updatable_view_shape(
         return Err("nested view is not updatable");
     }
     Err("view body does not reference an updatable source")
+}
+
+/// Scalar expressions can be read through a view as long as some
+/// projection still identifies a writable source column.
+fn check_writable_projection(
+    db: &Arc<Database>,
+    current_database: &str,
+    select: &Select,
+) -> Result<(), &'static str> {
+    if select_projection_has_aggregate(&select.projection) {
+        return Err("aggregate projection");
+    }
+    let mut unsupported = false;
+    struct ProjectionShape<'a>(&'a mut bool);
+    impl crate::parser::visit::AstVisitor for ProjectionShape<'_> {
+        fn enter_expr(&mut self, expr: &Expr) {
+            *self.0 |= matches!(expr, Expr::WindowFunction { .. });
+        }
+    }
+    let mut has_direct = false;
+    for item in &select.projection {
+        if matches!(
+            item,
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+        ) {
+            has_direct = true;
+        }
+        if let SelectItem::Expr { expr, .. } = item {
+            has_direct |= writable_view_reference(db, current_database, select, expr).is_some();
+            unsupported |= super::super::prepared_dml::expr_contains_subquery(expr);
+            crate::parser::visit::visit_expr(&mut ProjectionShape(&mut unsupported), expr);
+        }
+    }
+    if unsupported || !has_direct {
+        return Err("projection has no writable row provenance");
+    }
+    Ok(())
 }
 
 /// Shapes that can use the existing joined DML executor without materializing
@@ -1734,17 +1861,7 @@ fn mergeable_join_view_shape(db: &Arc<Database>, database: &str, body: &Select) 
         && !body.for_update
         && body.lock_clause.is_none()
         && body.named_windows.is_empty()
-        && body.projection.iter().all(|item| {
-            matches!(
-                item,
-                SelectItem::Wildcard
-                    | SelectItem::QualifiedWildcard(_)
-                    | SelectItem::Expr {
-                        expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
-                        ..
-                    }
-            )
-        })
+        && check_writable_projection(db, database, body).is_ok()
         && body.joins.iter().all(|j| {
             j.derived.is_none() && matches!(j.join_type, JoinType::Inner | JoinType::Cross)
         })
@@ -1753,7 +1870,10 @@ fn mergeable_join_view_shape(db: &Arc<Database>, database: &str, body: &Select) 
             .iter()
             .chain(body.joins.iter().map(|j| &j.table))
             .all(|source| {
-                if source.graph_table.is_some() {
+                if source.graph_table.is_some()
+                    || source.system_time.is_some()
+                    || source.sample.is_some()
+                {
                     return false;
                 }
                 db.is_base_table(database, &source.name)
@@ -2494,6 +2614,7 @@ fn resolve_updatable_view_schema(
         ));
     }
     let mut body = stored_view_query(&view)?;
+    bind_view_literals(&mut body, &view, session)?;
     bind_view_ai_calls(&mut body, &view.database, &effective_account)?;
     if !view.routine_dependencies.is_empty() {
         let mut context = session.clone();
@@ -3667,6 +3788,8 @@ fn rewrite_join_view_update(
         return Err(reject("join view is not mergeable for UPDATE"));
     }
     let account = effective_view_security_account(db, session, view, None)?;
+    bind_view_literals(&mut body, view, session)?;
+    bind_view_current_user(&mut body, &account.authenticated_as.current_user_value());
     bind_view_ai_calls(&mut body, &view.database, &account)?;
     let mut context = session.clone();
     context.current_database = view.database.clone();
@@ -3768,9 +3891,6 @@ fn rewrite_join_view_update(
         let SelectItem::Expr { expr, .. } = item else {
             return Err(reject("unexpanded join wildcard"));
         };
-        if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            return Err(reject("expression column in join view"));
-        }
         crate::parser::visit::visit_expr_mut(&mut source_rewriter, expr);
         projection.insert(column.name.to_ascii_lowercase(), expr.clone());
     }
@@ -3814,7 +3934,7 @@ fn rewrite_join_view_update(
             return Err(err.clone());
         }
         let Expr::CompoundIdentifier(parts) = target else {
-            return Err(reject("assignment is not a base column"));
+            return Err(non_writable_view_column(&assignment.column));
         };
         let source = aliases
             .iter()

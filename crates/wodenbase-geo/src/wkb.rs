@@ -22,11 +22,11 @@ pub fn read_geometry<E>(
         return Err(invalid_gis("internal geometry shorter than SRID prefix").into());
     }
     let srid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    // The caller may consult a registry or mutate its context. Validate
-    // the entire payload, including nested shapes, before invoking it.
+    // A context lookup may fail or have side effects. Only consult the
+    // caller after validating the complete WKB, including nested shapes.
     let mut geom = read_wkb(&buf[4..])?;
     if axis_swap(srid).map_err(CodecError::Context)? {
-        geom.for_each_coord_mut(&mut |c| std::mem::swap(&mut c.x, &mut c.y));
+        geom.for_each_coord_mut(&mut |coord| std::mem::swap(&mut coord.x, &mut coord.y));
     }
     Ok(Geometry { srid, geom })
 }

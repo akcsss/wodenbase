@@ -1325,3 +1325,25 @@ fn trigger_audit_expression_subqueries_use_trigger_database() {
     );
     assert_eq!(s.current_database, "test");
 }
+
+#[test]
+fn trigger_creation_collation_is_local_to_each_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for statement in [
+        "CREATE TABLE ctx_t(id INT PRIMARY KEY, v INT)",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_bin",
+        "CREATE TRIGGER tr_bin BEFORE INSERT ON ctx_t FOR EACH ROW SET NEW.v=('a'='A')",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TRIGGER tr_ci BEFORE INSERT ON ctx_t FOR EACH ROW FOLLOWS tr_bin SET NEW.v=NEW.v*10+('a'='A')",
+        "INSERT INTO ctx_t VALUES(1,0),(2,0)",
+    ] {exec(&engine,&mut session,statement).unwrap();}
+    let QueryResponse::ResultSet(rs) =
+        exec(&engine, &mut session, "SELECT v FROM ctx_t ORDER BY id").unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert_eq!(rs.rows, vec![vec![Value::Int(1)], vec![Value::Int(1)]]);
+    assert_eq!(session.collation_connection, "utf8mb4_0900_ai_ci");
+}

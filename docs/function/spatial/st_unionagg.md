@@ -2,7 +2,7 @@
 
 ## Description
 
-Dissolves a group of geometries using the aggregate form of [ST_Union](st_union.md).
+Aggregates non-NULL planar geometries into their union. This is an alias for the one-argument [ST_Union](st_union.md) aggregate. It requires GEOS for nonempty input.
 
 ## Syntax
 
@@ -12,13 +12,10 @@ ST_UnionAgg(geometry)
 
 ## Return Value
 
-Returns a geometry in the common planar SRID. NULL inputs are skipped.
-An empty group or a group containing only NULL values returns NULL.
-Nonempty input requires GEOS. DISTINCT, FILTER and OVER are unsupported.
+Returns a geometry with the common input SRID. An empty group or a group containing only NULL values returns NULL. DISTINCT, FILTER and window modifiers are unsupported.
 
-## Example
+## Examples
 
 ```sql
-SELECT ST_NumGeometries(ST_UnionAgg(POINT(n,0)))
-FROM generate_series(1,3) AS s(n);
+SELECT ST_AsText(ST_UnionAgg(POINT(n,0))) FROM generate_series(1,3) AS s(n);
 ```

@@ -8354,3 +8354,93 @@ fn spatial_extension_sql_results_and_library_contracts() {
     }
     check("SELECT ST_SRID(ST_IntersectionSpheroid(ST_GeomFromEWKT('SRID=4326;POLYGON((2 48,3 48,3 49,2 49,2 48))'),ST_Point(2.5,48.5,4326)))", "4326", geos && std::env::var_os("WB_PROJ_LIBRARY").is_some());
 }
+
+#[test]
+fn spatial_extension_scalar_and_row_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for (expr, expected) in [
+        ("ST_NDims(POINT(1,2))", "2"),
+        ("ST_CoordDim(POINT(1,2))", "2"),
+        ("ST_Azimuth(POINT(0,0),POINT(0,1))", "0"),
+        ("ST_AsText(ST_Project(POINT(1,2),3,0))", "POINT(1 5)"),
+        ("ST_AsText(ST_SnapToGrid(POINT(1.2,2.6),1))", "POINT(1 3)"),
+        ("ST_AsText(ST_Reverse(ST_GeomFromText('LINESTRING(0 1,2 3)')))", "LINESTRING(2 3,0 1)"),
+        ("ST_AsHexEWKB(POINT(1,2),'NDR')=HEX(ST_AsEWKB(POINT(1,2),'NDR'))", "1"),
+        ("ST_IsCollection(ST_ForceCollection(POINT(1,2)))", "1"),
+        ("ST_AsText(ST_CollectionHomogenize(ST_Multi(POINT(1,2))))", "POINT(1 2)"),
+        ("ST_NumGeometries(ST_CollectionExtract(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(0 1),POINT(1 2))'),1))", "2"),
+        ("ST_NRings(ST_MakePolygon(ST_GeomFromText('LINESTRING(0 0,3 0,3 4,0 0)')))", "1"),
+        ("ST_IsRing(ST_GeomFromText('LINESTRING(0 0,3 0,3 4,0 0)'))", "1"),
+        ("ST_AsText(ST_PointOnSurface(POINT(3,4)))", "POINT(3 4)"),
+        ("ST_NPoints(ST_Hexagon(1,0,0))", "7"),
+        ("ST_MVTFeature(POINT(1,2),'roads',4096,10,JSON_OBJECT('kind','road')) IS NOT NULL", "1"),
+    ] {
+        assert_eq!(cell(&e, &format!("SELECT {expr}")), expected, "{expr}");
+    }
+    assert_eq!(
+        cell(
+            &e,
+            "SELECT COUNT(*) FROM ST_DumpRings(ST_GeomFromText('POLYGON((0 0,3 0,3 4,0 0))')) d"
+        ),
+        "1"
+    );
+    assert_eq!(
+        cell(&e, "SELECT COUNT(*) FROM ST_SubdivideRows(NULL,5) d"),
+        "0"
+    );
+}
+
+#[test]
+fn spatial_extension_nulls_and_empty_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    // NULL short-circuiting must not depend on the presence of a native library.
+    for expr in [
+        "ST_BuildArea(NULL)",
+        "ST_ClosestPoint(NULL,POINT(1,2))",
+        "ST_CoverageClean(NULL,0)",
+        "ST_CoverageEdges(NULL,0)",
+        "ST_CoverageInvalidEdges(NULL,0)",
+        "ST_CoverageSimplify(NULL,0.1)",
+        "ST_IntersectionSpheroid(NULL,NULL)",
+        "ST_IsSimpleDetail(NULL)",
+        "ST_IsValidDetail(NULL)",
+        "ST_IsValidReason(NULL)",
+        "ST_LineMerge(NULL)",
+        "ST_Node(NULL)",
+        "ST_ReducePrecision(NULL,1)",
+        "ST_RemoveRepeatedPoints(NULL)",
+        "ST_ShortestLine(NULL,POINT(0,0))",
+        "ST_SimplifyPreserveTopology(NULL,1)",
+        "ST_Snap(NULL,POINT(1,2),1)",
+        "ST_Split(NULL,POINT(1,2))",
+    ] {
+        assert_eq!(cell(&e, &format!("SELECT {expr} IS NULL")), "1", "{expr}");
+    }
+    e.execute("CREATE TABLE empty_shapes(g GEOMETRY)").unwrap();
+    for expr in [
+        "ST_UnionAgg(g)",
+        "ST_ClusterWithin(g,1)",
+        "ST_ClusterIntersecting(g)",
+        "ST_CoverageUnion(g)",
+        "ST_Polygonize(g)",
+    ] {
+        assert_eq!(
+            cell(&e, &format!("SELECT {expr} IS NULL FROM empty_shapes")),
+            "1",
+            "{expr}"
+        );
+    }
+    for expr in [
+        "ST_ClusterDBSCAN(g,1,2)",
+        "ST_ClusterWithinWin(g,1)",
+        "ST_ClusterIntersectingWin(g)",
+        "ST_ClusterRelateWin(g,'T********')",
+    ] {
+        assert!(
+            rows(&e, &format!("SELECT {expr} OVER () FROM empty_shapes")).is_empty(),
+            "{expr}"
+        );
+    }
+}

@@ -393,7 +393,7 @@ wodenbase 支持预处理语句、二进制结果集、只读服务端游标，�
 - **事务语义**。默认隔离级别为 `READ COMMITTED`。`REPEATABLE READ` 使用快照隔离，不采用 InnoDB 的间隙锁和临键锁。依赖范围加锁的应用需要验证并发插入行为。
 - **复制方式**。wodenbase 可作为 MySQL binlog 源或接收端，要求 `ROW` 格式和 `FULL` 行镜像。接收端支持[并行回放](docs/configuration.md#parallel-mysql-replication)独立事务。搭建 wodenbase 物理备库可使用[原生 WAL 复制](docs/native-replication.md)。
 
-SQL 与协议支持范围见 [MySQL 8.0 兼容性矩阵](docs/mysql80-compatibility.md)。数据核验、切换和回退步骤见[迁移指南](docs/mysql-migration.md)。
+SQL 与协议支持范围见 [MySQL 8.0 兼容性矩阵](docs/mysql80-compatibility.md)。停写全量迁移可使用 [wodenbase_replication](clients/wodenbase_replication/README.md) 导出和导入 CSV、Parquet 或 SQL 文件。数据核验、切换和回退步骤见[迁移指南](docs/mysql-migration.md)。
 
 ## MySQL 之外的实用扩展
 

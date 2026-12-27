@@ -62,7 +62,6 @@ pub mod wait_events;
 #[cfg(test)]
 pub(crate) use core::commit_visibility_test_hook;
 pub(crate) use core::default_buffer_pool_bytes;
-pub(crate) use core::enum_set_numeric_assignment;
 pub(crate) use core::index_build_extended_perf_snapshot;
 pub(crate) use core::is_lock_wait_pending_error;
 pub(crate) use core::partition_reorg_streaming_enabled;
@@ -102,6 +101,7 @@ pub(crate) use core::{
     parse_datetime_to_micros, parse_time_to_micros, quantize_datetime_text_micros,
     CompiledDirectRowEncoder, ZoneMapProbe, ZoneMapWorkerBatch,
 };
+pub(crate) use core::{enum_set_numeric_assignment, set_mask};
 pub(crate) use core::{expand_changed_columns_for_generated, index_may_be_affected_by_columns};
 #[cfg(test)]
 pub(crate) use core::{

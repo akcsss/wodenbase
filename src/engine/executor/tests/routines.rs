@@ -3719,3 +3719,79 @@ fn routine_audit_1028_prepared_metadata_rebinds_after_return_type_ddl() {
     };
     assert_eq!(prepared, direct);
 }
+
+#[test]
+fn routine_creation_collation_survives_nested_calls_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for statement in [
+        "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE FUNCTION inner_ci() RETURNS INT DETERMINISTIC RETURN 'a'='A'",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_bin",
+        "CREATE FUNCTION outer_bin() RETURNS INT DETERMINISTIC RETURN inner_ci()*10 + ('a'='A')",
+        "CREATE PROCEDURE break_bin() SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='expected'",
+        "SET NAMES latin1 COLLATE latin1_swedish_ci",
+    ] {
+        exec(&engine, &mut session, statement).unwrap();
+    }
+    let QueryResponse::ResultSet(rs) = exec(
+        &engine,
+        &mut session,
+        "SELECT outer_bin(), inner_ci(), 'a'='A'",
+    )
+    .unwrap() else {
+        panic!("expected rows")
+    };
+    assert_eq!(
+        rs.rows[0],
+        vec![Value::Int(10), Value::Int(1), Value::Int(1)]
+    );
+    assert_eq!(session.collation_connection, "latin1_swedish_ci");
+    assert_eq!(
+        exec(&engine, &mut session, "CALL break_bin()")
+            .unwrap_err()
+            .code(),
+        1644
+    );
+    assert_eq!(session.character_set_client, "latin1");
+    assert_eq!(session.character_set_connection, "latin1");
+    assert_eq!(session.collation_connection, "latin1_swedish_ci");
+}
+
+#[test]
+fn routine_creation_collation_distinguishes_parameters_locals_and_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for statement in [
+        "CREATE DATABASE routine_bin CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+        "USE routine_bin",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE FUNCTION compare_db(s VARCHAR(10)) RETURNS INT DETERMINISTIC RETURN s='a'",
+        "CREATE PROCEDURE local_db(s VARCHAR(10)) BEGIN DECLARE b VARCHAR(10) DEFAULT 'A'; DECLARE ci CHAR(1) CHARACTER SET latin1 DEFAULT 'A'; SELECT s='a',b='a',COERCIBILITY(s),COLLATION(b),COLLATION(ci),'A'='a'; END",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_bin",
+    ] { exec(&engine, &mut session, statement).unwrap(); }
+    let QueryResponse::ResultSet(rs) = exec(
+        &engine,
+        &mut session,
+        "SELECT compare_db('A'),compare_db('a'),compare_db(NULL)",
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(rs.rows[0], vec![Value::Int(0), Value::Int(1), Value::Null]);
+    let QueryResponse::MultiResult(results) =
+        exec(&engine, &mut session, "CALL local_db('A')").unwrap()
+    else {
+        panic!("expected CALL result sets")
+    };
+    let QueryResponse::ResultSet(rs) = &results[0] else {
+        panic!("expected rows")
+    };
+    let row: Vec<_> = rs.rows[0].iter().map(Value::to_display_string).collect();
+    assert_eq!(
+        row,
+        ["0", "0", "2", "utf8mb4_bin", "latin1_swedish_ci", "1"]
+    );
+}

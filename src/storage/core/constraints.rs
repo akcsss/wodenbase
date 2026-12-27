@@ -37,8 +37,15 @@ enum BadDateShape {
     Garbage,
 }
 
-fn classify_bad_date(s: &str) -> BadDateShape {
+fn classify_bad_date(s: &str, datetime: bool) -> BadDateShape {
     match parse_ymd_fast(s.trim().as_bytes()) {
+        // With a nonzero clock this is an incomplete DATETIME, subject
+        // to NO_ZERO_IN_DATE. Only the exact zero uses the zero sentinel.
+        Some((0, 0, 0))
+            if datetime && parse_tagged_datetime(s).is_some_and(|t| t != (0, 0, 0, 0)) =>
+        {
+            BadDateShape::ZeroInDate
+        }
         Some((y, m, d)) => {
             if (m == 0 || d == 0) && !(y == 0 && m == 0 && d == 0) {
                 BadDateShape::ZeroInDate
@@ -64,7 +71,7 @@ fn invalid_temporal_components(
     let bits = crate::engine::expr::session_temporal_sql_mode_bits();
     let parts = parse_ymd_fast(s.trim().as_bytes())
         .and_then(|(year, month, day)| (year >= 0).then_some((year as u32, month, day)));
-    match classify_bad_date(s) {
+    match classify_bad_date(s, what == "datetime") {
         BadDateShape::ZeroInDate
             if allow_tagged && bits & crate::engine::api::TEMPORAL_MODE_NO_ZERO_IN_DATE == 0 =>
         {
@@ -1516,6 +1523,13 @@ fn coerce_column_value_for_schema(
             return Ok(enum_zero_value());
         }
     }
+    if let (Value::Bytes(_), DataTypeKind::Set { values }) = (&value, &column.data_type) {
+        if ENUM_FIELD_COPY_COERCION_DEPTH.with(|depth| depth.get() != 0)
+            && values.iter().any(String::is_empty)
+        {
+            return Ok(set_field_value(set_mask(&value, values)?, values));
+        }
+    }
     let value = if matches!(
         column.data_type,
         DataTypeKind::Binary { .. } | DataTypeKind::VarBinary { .. } | DataTypeKind::Blob { .. }
@@ -1719,7 +1733,7 @@ fn coerce_set_assignment(
     let allowed_mask = u64::MAX >> (64 - members.len().min(64).max(1));
     if crate::storage::is_numeric_value(&value) || matches!(value, Value::Year(_)) {
         let mask = enum_set_numeric_bits(value)?;
-        let result = Value::String(set_bitmask_to_csv(mask & allowed_mask, members));
+        let result = set_field_value(mask & allowed_mask, members);
         return if mask & !allowed_mask != 0 {
             enum_set_truncation(result, "SET", column)
         } else {
@@ -1768,7 +1782,7 @@ fn coerce_set_assignment(
             truncated = false;
         }
     }
-    let result = Value::String(set_bitmask_to_csv(mask, members));
+    let result = set_field_value(mask, members);
     if truncated {
         enum_set_truncation(result, "SET", column)
     } else {
@@ -2010,20 +2024,29 @@ pub(crate) fn enum_lookup_member(
     }
 }
 
-/// Render a SET bitmask as a canonical CSV string in declared-member
-/// order (single source of truth used by INSERT coercion, ALTER COPY
-/// lossy fallback, and binlog reverse decoding).
-pub(crate) fn set_bitmask_to_csv(mask: u64, members: &[String]) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for (idx, m) in members.iter().enumerate() {
-        if idx >= 64 {
-            break;
-        }
-        if mask & (1u64 << idx) != 0 {
-            parts.push(m.as_str());
+/// MySQL suppresses the separator after an empty first selected member.
+/// A stored SET uses Bytes only for this hidden bit. Both String and
+/// SmallString are normal text, interchangeable in vector projections.
+/// Typed binary inputs are decoded before assignment to a SET column.
+/// The row payload always remains the original fixed-width numeric mask.
+pub(crate) fn set_field_value(mask: u64, members: &[String]) -> Value {
+    let mut text = String::new();
+    let mut hidden_empty = false;
+    for (index, member) in members.iter().take(64).enumerate() {
+        if mask & (1u64 << index) != 0 {
+            if !text.is_empty() {
+                text.push(',');
+            } else if member.is_empty() {
+                hidden_empty = true;
+            }
+            text.push_str(member);
         }
     }
-    parts.join(",")
+    if hidden_empty {
+        Value::Bytes(text.into_bytes())
+    } else {
+        Value::String(text)
+    }
 }
 
 /// DDL-time member-list validation. MySQL 8.0 caps ENUM at 65 535 unique
@@ -2903,6 +2926,9 @@ pub(crate) fn enum_set_numeric_assignment(value: Value, source: &DataTypeKind) -
     if matches!(value, Value::Null | Value::Int(_) | Value::UInt(_)) {
         return Ok(value);
     }
+    if let DataTypeKind::Set { values } = source {
+        return set_mask(&value, values).map(Value::UInt);
+    }
     let text = match &value {
         Value::String(text) => text.as_str(),
         Value::SmallString(text) => std::str::from_utf8(text).expect("SmallString is UTF-8"),
@@ -2913,24 +2939,6 @@ pub(crate) fn enum_set_numeric_assignment(value: Value, source: &DataTypeKind) -
         DataTypeKind::Enum { values } => values.iter().position(|member| member == text)
             .map(|index| index as u64 + 1)
             .ok_or_else(||error(crate::error::catalog::WARN_DATA_TRUNCATED,"invalid ENUM field member"))?,
-        DataTypeKind::Set { values } => {
-            if values.iter().any(String::is_empty) {
-                return Err(error(crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                    "BIT assignment from SET with an empty member is not supported"));
-            }
-            let mut mask=0u64;
-            if !text.is_empty() {
-                for token in text.split(',') {
-                    let index=values.iter().position(|member|member==token)
-                        .ok_or_else(||error(crate::error::catalog::WARN_DATA_TRUNCATED,"invalid SET field member"))?;
-                    if index >= u64::BITS as usize {
-                        return Err(error(crate::error::catalog::WARN_DATA_TRUNCATED, "invalid SET field member"));
-                    }
-                    mask |= 1u64 << index;
-                }
-            }
-            mask
-        }
         _ => return Ok(value),
     };
     Ok(Value::UInt(number))

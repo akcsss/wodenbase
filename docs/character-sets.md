@@ -5,6 +5,21 @@ controls accepted input, representability, byte-oriented functions and protocol
 encoding. A collation controls equality, ordering and index keys. Binary columns
 retain octets and do not acquire text conversion or case folding.
 
+## Shift-JIS and CP932
+
+The `sjis` codec decodes 8160, 8161, 817C, 8191, 8192 and 81CA as
+`〜‖−¢£¬`. The same byte pairs in `cp932` decode as `～∥－￠￡￢`.
+Both spellings of these punctuation marks remain encodable in `sjis`
+so that older stored characters can still be read. Existing rows are
+not rewritten. Backslash mappings and noncanonical byte aliases still
+require care when moving between a byte-oriented character set and
+Unicode storage. Compare both HEX(column) and its character value.
+
+CP932 user-defined characters U+E000 through U+E757 map to lead bytes
+F0 through F9 and trails 40 through FC, excluding 7F. They round-trip as
+CP932, including when mixed with other text. This extension is specific
+to CP932.
+
 ## Mainstream support
 
 | Character set | Main collations | Behavior |

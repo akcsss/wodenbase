@@ -1,0 +1,843 @@
+use super::*;
+use config::Format;
+use mysql::Value;
+use parquet::{
+    basic::{Compression, Repetition, Type},
+    data_type::{ByteArray, ByteArrayType},
+    file::{
+        properties::WriterProperties,
+        reader::{FileReader, SerializedFileReader},
+        writer::SerializedFileWriter,
+    },
+    record::Field,
+    schema::types::Type as Schema,
+};
+use schema::Table;
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Write},
+    sync::Arc,
+};
+use storage::{Artifact, Output};
+
+const MAX_BATCH: usize = 1024 * 1024;
+// A zero-field Parquet row cannot carry a count. Use the same explicit
+// row marker in CSV and Parquet, but no writable values in an INSERT.
+const DEFAULT_ROW: &[u8] = b"DEFAULT";
+type Values = Vec<Value>;
+
+fn bytes(v: &Value) -> Option<&[u8]> {
+    match v {
+        Value::NULL => None,
+        Value::Bytes(b) => Some(b),
+        _ => unreachable!("text protocol"),
+    }
+}
+
+// A Unicode-backed source can retain two characters which produce the
+// same native octets. Keep the original Unicode spelling when decoding
+// those octets would change it. A plain HEX field never starts with '!'.
+fn text_alias(cs: &str, raw: &[u8], text: &[u8]) -> Result<Option<Vec<u8>>> {
+    if matches!(
+        cs,
+        "ascii" | "ucs2" | "utf16" | "utf16le" | "utf32" | "latin1"
+    ) {
+        return Ok(None);
+    }
+    let native = hex::decode(raw).context("malformed native text hex")?;
+    if wodenbase_charset::decode_bytes(cs, &native).is_ok_and(|s| s.as_bytes() == text) {
+        return Ok(None);
+    }
+    let value = std::str::from_utf8(text).context("invalid Unicode text")?;
+    ensure!(
+        wodenbase_charset::encode_string(cs, value)? == native,
+        "source text does not reproduce its {cs} bytes"
+    );
+    let mut field = Vec::with_capacity(2 + raw.len() + text.len() * 2);
+    field.push(b'!');
+    field.extend_from_slice(raw);
+    field.push(b':');
+    field.extend_from_slice(hex::encode(text).as_bytes());
+    Ok(Some(field))
+}
+
+fn alias_value(cs: &str, field: &[u8]) -> Result<Value> {
+    let parts = std::str::from_utf8(field)?
+        .strip_prefix('!')
+        .and_then(|s| s.split_once(':'))
+        .context("invalid text alias")?;
+    let text = hex::decode(parts.1)?;
+    let native = wodenbase_charset::encode_string(cs, std::str::from_utf8(&text)?)?;
+    ensure!(
+        native == hex::decode(parts.0)?,
+        "native bytes do not match Unicode text alias"
+    );
+    Ok(Value::Bytes(text))
+}
+
+// Hash the length-encoded row before the network buffer is released. Addition
+// modulo 2^128 is order independent but retains duplicate multiplicity.
+pub struct Decoder {
+    json: bool,
+    encoded_text: bool,
+    pub unicode_source: bool,
+    pub text_aliases: bool,
+    pub quoted: bool,
+    spatial: Vec<bool>,
+    pub srids: spatial::Ids,
+    canonical: Vec<u8>,
+}
+impl Decoder {
+    pub fn new(t: &Table) -> Self {
+        Self {
+            quoted: false,
+            spatial: if t.read_columns().any(schema::Column::spatial) {
+                t.read_columns().map(schema::Column::spatial).collect()
+            } else {
+                vec![]
+            },
+            srids: Default::default(),
+            unicode_source: false,
+            text_aliases: false,
+            encoded_text: t.has_encoded_text(),
+            json: t
+                .read_columns()
+                .any(|c| c.sql_type.eq_ignore_ascii_case("json")),
+            canonical: vec![],
+        }
+    }
+    pub fn consume(
+        &mut self,
+        packet: &[u8],
+        t: &Table,
+        mut writer: Option<&mut Writer>,
+    ) -> Result<u128> {
+        use mysql_common::io::{BufMutExt, ParseBuf};
+        if !self.json && !self.encoded_text && self.spatial.is_empty() && t.generated.is_empty() {
+            if let Some(Writer::Csv(w, block)) = &mut writer {
+                if csv_scan::plain_row(block, packet, t.columns.len()) {
+                    if block.len() >= MAX_BATCH {
+                        w.write_all(block)?;
+                        block.clear();
+                    }
+                    return Ok(xxhash_rust::xxh3::xxh3_128(packet));
+                }
+            }
+        }
+        if self.json || self.encoded_text || writer.is_some() || !t.generated.is_empty() {
+            self.canonical.clear();
+            let mut buf = ParseBuf(packet);
+            let mut values = vec![];
+
+            let mut next = || -> Result<Option<&[u8]>> {
+                match buf.0.first() {
+                    Some(0xfb) => {
+                        buf.eat_u8();
+                        Ok(None)
+                    }
+                    Some(0xff) | None => bail!("missing or invalid field"),
+                    _ => Ok(Some(
+                        buf.checked_eat_lenenc_str().context("truncated text row")?,
+                    )),
+                }
+            };
+            for (i, col) in t.read_columns().enumerate() {
+                let raw = next().with_context(|| format!("reading {}", col.name))?;
+                if writer.is_some() && self.spatial.get(i) == Some(&true) {
+                    if let Some(bytes) = raw {
+                        self.srids.insert(geometry(bytes)?.0);
+                    }
+                }
+                let encoded;
+                let value = if col.json() {
+                    let paths = t.json_paths.get(&col.name);
+                    encoded = json::encode(raw, paths, &mut next)
+                        .with_context(|| format!("reading JSON {}.{}", t.name, col.name))?;
+                    encoded.as_deref()
+                } else {
+                    raw
+                };
+                if self.json {
+                    match value {
+                        Some(b) => self.canonical.put_lenenc_str(b),
+                        None => self.canonical.push(0xfb),
+                    }
+                }
+                let mut alias = None;
+                if col.encoded_text() {
+                    let text = next().with_context(|| {
+                        format!("reading decoded text for {}.{}", t.name, col.name)
+                    })?;
+                    ensure!(
+                        raw.is_none() == text.is_none(),
+                        "inconsistent text NULL in {}.{}",
+                        t.name,
+                        col.name
+                    );
+                    if self.unicode_source && writer.is_some() && i < t.columns.len() {
+                        if let (Some(cs), Some(b), Some(text)) = (&col.charset, raw, text) {
+                            alias = text_alias(cs, b, text)?;
+                            self.text_aliases |= alias.is_some();
+                        }
+                    }
+                    // Non-JSON digests already cover both fields in the
+                    // complete wire packet. File encoding never changes the digest.
+                    if self.json {
+                        match text {
+                            Some(b) => self.canonical.put_lenenc_str(b),
+                            None => self.canonical.push(0xfb),
+                        }
+                    }
+                }
+                if i >= t.columns.len() {
+                    continue;
+                }
+                let value = alias.as_deref().or(value);
+                match &mut writer {
+                    Some(Writer::Csv(_, line)) => {
+                        if i != 0 {
+                            line.push(b',')
+                        }
+                        self.quoted |= csv_field(line, value)
+                    }
+                    Some(_) => values.push(value.map_or(Value::NULL, |b| Value::Bytes(b.to_vec()))),
+                    None => (),
+                }
+            }
+            ensure!(buf.0.is_empty(), "unexpected extra fields for {}", t.name);
+            match writer {
+                Some(Writer::Csv(w, line)) => {
+                    if t.columns.is_empty() {
+                        line.extend_from_slice(DEFAULT_ROW);
+                    }
+                    line.push(b'\n');
+                    if line.len() >= MAX_BATCH {
+                        w.write_all(line)?;
+                        line.clear();
+                    }
+                }
+                Some(w) => w.push(t, values)?,
+                None => (),
+            }
+        }
+        Ok(xxhash_rust::xxh3::xxh3_128(if self.json {
+            &self.canonical
+        } else {
+            packet
+        }))
+    }
+}
+
+fn csv_field(out: &mut Vec<u8>, v: Option<&[u8]>) -> bool {
+    let Some(b) = v else {
+        out.extend_from_slice(br"\N");
+        return false;
+    };
+    if !b.is_empty() && b != b"NULL" {
+        if !csv_scan::special(b) {
+            out.extend_from_slice(b);
+            return false;
+        }
+        // Commas need enclosing quotes but no changes to the payload.
+        if memchr::memchr3(b'\n', b'\r', 0, b).is_none()
+            && memchr::memchr2(b'\\', b'"', b).is_none()
+        {
+            out.push(b'"');
+            out.extend_from_slice(b);
+            out.push(b'"');
+            return true;
+        }
+    }
+    out.push(b'"');
+    for &ch in b {
+        match ch {
+            b'\n' => out.extend_from_slice(br"\n"),
+            b'\r' => out.extend_from_slice(br"\r"),
+            0 => out.extend_from_slice(br"\0"),
+            b'\\' | b'"' => {
+                out.push(b'\\');
+                out.push(ch)
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push(b'"');
+    true
+}
+
+fn csv_parse(mut line: &[u8]) -> Result<Values> {
+    let mut values = vec![];
+    loop {
+        if let Some(rest) = line.strip_prefix(br"\N") {
+            values.push(Value::NULL);
+            line = rest
+        } else if !line.starts_with(b"\"") {
+            let end = memchr::memchr2(b',', b'\n', line).context("truncated CSV")?;
+            values.push(Value::Bytes(line[..end].to_vec()));
+            line = &line[end..];
+        } else {
+            line = line.strip_prefix(b"\"").context("expected quoted field")?;
+            let mut out = vec![];
+            loop {
+                let (&b, rest) = line.split_first().context("unclosed CSV field")?;
+                line = rest;
+                match b {
+                    b'"' => break,
+                    b'\\' => {
+                        let (&ch, rest) = line.split_first().context("truncated escape")?;
+                        line = rest;
+                        out.push(match ch {
+                            b'n' => b'\n',
+                            b'r' => b'\r',
+                            b'0' => 0,
+                            b'"' | b'\\' => ch,
+                            _ => bail!("invalid CSV escape"),
+                        })
+                    }
+                    _ => out.push(b),
+                }
+            }
+            values.push(Value::Bytes(out));
+        }
+        if line == b"\n" {
+            return Ok(values);
+        }
+        line = line.strip_prefix(b",").context("expected CSV delimiter")?;
+    }
+}
+
+fn geometry(raw: &[u8]) -> Result<(u32, &[u8])> {
+    let colon = memchr::memchr(b':', raw).context("missing geometry SRID")?;
+    let srid = std::str::from_utf8(&raw[..colon])?.parse::<u32>()?;
+    Ok((srid, &raw[colon + 1..]))
+}
+
+pub(crate) struct Inserts {
+    prefix: String,
+    spatial: Vec<bool>,
+    domains: bool,
+    sql: String,
+    count: usize,
+}
+impl Inserts {
+    fn new(t: &Table) -> Self {
+        Self {
+            domains: t.has_domains(),
+            spatial: t.columns.iter().map(|column| column.spatial()).collect(),
+            prefix: format!("INSERT INTO {} ({}) VALUES ", ident(&t.name), t.names()),
+            sql: String::new(),
+            count: 0,
+        }
+    }
+    fn add(
+        &mut self,
+        t: &Table,
+        values: &[Value],
+        mut emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let zero = self.domains
+            && t.columns
+                .iter()
+                .zip(values)
+                .any(|(col, v)| domain::is_enum(col) && bytes(v) == Some(b"0"));
+        let mut helpers = vec![];
+        let mut expressions = vec![];
+        if !t.json_paths.is_empty() {
+            for (i, (col, value)) in t.columns.iter().zip(values).enumerate() {
+                if col.json() {
+                    if let Some(raw) = bytes(value).filter(|b| b.starts_with(b"!")) {
+                        expressions.push(json::expression(raw, i, t, &mut helpers)?);
+                    }
+                }
+            }
+        }
+        if zero || !helpers.is_empty() {
+            self.flush(&mut emit)?;
+        }
+        self.push(t, values, &expressions)?;
+        for helper in &helpers {
+            helper.setup(&mut emit)?;
+        }
+        if zero {
+            self.sql.insert_str("INSERT".len(), " IGNORE");
+        }
+        if zero || !helpers.is_empty() || self.full() {
+            self.flush(&mut emit)?;
+        }
+        for helper in &helpers {
+            emit(&helper.drop_sql())?;
+        }
+        Ok(())
+    }
+
+    fn file_row(
+        &mut self,
+        t: &Table,
+        values: &[Value],
+        emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        if t.columns.is_empty() {
+            ensure!(
+                values.len() == 1 && bytes(&values[0]) == Some(DEFAULT_ROW),
+                "invalid generated-only row marker"
+            );
+            self.add(t, &[], emit)
+        } else {
+            self.add(t, values, emit)
+        }
+    }
+
+    fn push(&mut self, t: &Table, values: &[Value], expressions: &[String]) -> Result<()> {
+        let mut expressions = expressions.iter();
+        ensure!(values.len() == t.columns.len(), "wrong column count");
+        if self.count == 0 {
+            self.sql.push_str(&self.prefix)
+        } else {
+            self.sql.push(',')
+        }
+        self.sql.push('(');
+        for (i, (col, v)) in t.columns.iter().zip(values).enumerate() {
+            if i != 0 {
+                self.sql.push(',')
+            }
+            if self.domains && domain::numeric(col) && *v != Value::NULL {
+                let raw = std::str::from_utf8(bytes(v).context("missing numeric domain value")?)?;
+                let n = raw
+                    .parse::<u64>()
+                    .context("invalid ENUM ordinal or SET mask")?;
+                ensure!(
+                    raw == n.to_string() && (!domain::is_enum(col) || n <= 65535),
+                    "invalid numeric domain for {}",
+                    col.name
+                );
+                self.sql.push_str(raw);
+            } else if col.json() && bytes(v).is_some_and(|b| b.starts_with(b"!")) {
+                self.sql
+                    .push_str(expressions.next().context("missing JSON expression")?);
+            } else if self.spatial[i] && *v != Value::NULL {
+                let raw = bytes(v).context("expected geometry bytes")?;
+                let (srid, wkb) = geometry(raw)?;
+                ensure!(
+                    wkb.len() >= 10
+                        && wkb.len().is_multiple_of(2)
+                        && wkb.iter().all(u8::is_ascii_hexdigit),
+                    "invalid WKB hex for {}",
+                    col.name
+                );
+                self.sql.push_str("ST_GeomFromWKB(UNHEX('");
+                self.sql.push_str(std::str::from_utf8(wkb)?);
+                self.sql.push_str("'),");
+                self.sql.push_str(&srid.to_string());
+                self.sql.push(')');
+            } else if col.encoded_text() && bytes(v).is_some_and(|v| v.starts_with(b"!")) {
+                let cs = col.charset.as_deref().context("missing alias charset")?;
+                self.sql
+                    .push_str(&alias_value(cs, bytes(v).context("invalid alias")?)?.as_sql(false));
+            } else if col.hex_input() && *v != Value::NULL {
+                self.sql.push_str("UNHEX(");
+                self.sql.push_str(&v.as_sql(false));
+                self.sql.push(')');
+            } else {
+                self.sql.push_str(&v.as_sql(false))
+            }
+        }
+        self.sql.push(')');
+        self.count += 1;
+        Ok(())
+    }
+    fn full(&self) -> bool {
+        self.count >= 1000 || self.sql.len() >= MAX_BATCH
+    }
+    fn flush(&mut self, mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        if self.count > 0 {
+            f(&self.sql)?;
+            self.sql.clear();
+            self.count = 0;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Parquet {
+    file: SerializedFileWriter<Output>,
+    rows: Vec<Values>,
+    size: usize,
+}
+impl Parquet {
+    fn new(file: Output, t: &Table) -> Result<Self> {
+        let fields = t
+            .columns
+            .iter()
+            .map(|col| col.name.as_str())
+            .chain(t.columns.is_empty().then_some("__wr_default"))
+            .map(|name| {
+                Schema::primitive_type_builder(name, Type::BYTE_ARRAY)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .map(Arc::new)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let schema = Schema::group_type_builder("row")
+            .with_fields(fields)
+            .build()?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        Ok(Self {
+            file: SerializedFileWriter::new(file, Arc::new(schema), Arc::new(props))?,
+            rows: vec![],
+            size: 0,
+        })
+    }
+    fn group(&mut self) -> Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        let mut group = self.file.next_row_group()?;
+        for i in 0..self.rows[0].len() {
+            let mut col = group.next_column()?.context("missing Parquet column")?;
+            let mut data = Vec::with_capacity(self.rows.len());
+            let mut levels = Vec::with_capacity(self.rows.len());
+            for row in &mut self.rows {
+                if let Value::Bytes(b) = std::mem::replace(&mut row[i], Value::NULL) {
+                    data.push(ByteArray::from(b));
+                    levels.push(1)
+                } else {
+                    levels.push(0)
+                }
+            }
+            col.typed::<ByteArrayType>()
+                .write_batch(&data, Some(&levels), None)?;
+            col.close()?;
+        }
+        group.close()?;
+        self.rows.clear();
+        self.size = 0;
+        Ok(())
+    }
+}
+
+pub enum Writer {
+    Csv(Output, Vec<u8>),
+    Sql(BufWriter<Output>, Box<Inserts>),
+    Parquet(Box<Parquet>),
+}
+impl Writer {
+    pub fn new(cfg: &Config, t: &Table, path: String) -> Result<Self> {
+        let out = Output::new(&cfg.dir, path)?;
+        Ok(match cfg.format {
+            Format::Csv => Self::Csv(out, Vec::with_capacity(MAX_BATCH + 4096)),
+            Format::Sql => Self::Sql(BufWriter::new(out), Box::new(Inserts::new(t))),
+            Format::Parquet => Self::Parquet(Box::new(Parquet::new(out, t)?)),
+        })
+    }
+    pub fn push(&mut self, t: &Table, values: Values) -> Result<()> {
+        match self {
+            Self::Csv(..) => unreachable!("CSV consumes borrowed fields"),
+            Self::Sql(w, b) => {
+                b.add(t, &values, |sql| Ok(writeln!(w, "{sql};")?))?;
+            }
+            Self::Parquet(p) => {
+                let values = if t.columns.is_empty() {
+                    vec![Value::Bytes(DEFAULT_ROW.to_vec())]
+                } else {
+                    values
+                };
+                p.size += values
+                    .iter()
+                    .map(|v| bytes(v).map_or(0, <[u8]>::len) + 32)
+                    .sum::<usize>();
+                p.rows.push(values);
+                if p.rows.len() >= 16384 || p.size >= 8 * MAX_BATCH {
+                    p.group()?
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> Result<Artifact> {
+        let out = match self {
+            Self::Csv(mut w, b) => {
+                w.write_all(&b)?;
+                w
+            }
+            Self::Sql(mut w, mut b) => {
+                b.flush(|sql| Ok(writeln!(w, "{sql};")?))?;
+                w.into_inner().map_err(|e| e.into_error())?
+            }
+            Self::Parquet(mut p) => {
+                p.group()?;
+                p.file.into_inner()?
+            }
+        };
+        out.finish()
+    }
+}
+
+pub fn insert_file(c: &mut Conn, t: &Table, format: Format, file: File) -> Result<u64> {
+    insert_file_named(c, t, format, file, t.file_name())
+}
+
+// During a preflight, only replace the exact generated INSERT header.
+// Never replace occurrences of the source name in column values.
+pub fn insert_file_named(
+    c: &mut Conn,
+    t: &Table,
+    format: Format,
+    file: File,
+    source: &str,
+) -> Result<u64> {
+    let mut total = 0;
+    let mut helpers = json::Helpers::default();
+    let mut insert = |sql: &str| -> Result<()> {
+        if !t.json_paths.is_empty() {
+            if let Some((id, action)) = json::helper_sql(sql) {
+                helpers.step(id, action)?;
+                checked(c, sql)?;
+                return Ok(());
+            }
+        }
+        total += if sql.starts_with("INSERT IGNORE ") {
+            domain::insert_zero(c, t, sql)?
+        } else {
+            checked(c, sql)?
+        };
+        Ok(())
+    };
+    let mut batch = Inserts::new(t);
+    if format == Format::Parquet {
+        let reader = SerializedFileReader::new(file)?;
+        for row in reader.get_row_iter(None)? {
+            let values = row?
+                .into_columns()
+                .into_iter()
+                .map(|(_, field)| match field {
+                    Field::Null => Ok(Value::NULL),
+                    Field::Bytes(b) => Ok(Value::Bytes(b.data().to_vec())),
+                    _ => bail!("unexpected Parquet physical type"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            batch.file_row(t, &values, &mut insert)?;
+        }
+    } else {
+        let mut reader = BufReader::with_capacity(MAX_BATCH, file);
+        let mut line = vec![];
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            if format == Format::Sql {
+                let sql = std::str::from_utf8(&line)?
+                    .strip_suffix(";\n")
+                    .context("unterminated INSERT")?;
+                if !t.json_paths.is_empty() && json::helper_sql(sql).is_some() {
+                    insert(sql)?;
+                    line.clear();
+                    continue;
+                }
+                let rewritten;
+                let sql = if source == t.name {
+                    sql
+                } else {
+                    let op = if sql.starts_with("INSERT IGNORE ") {
+                        "INSERT IGNORE"
+                    } else {
+                        "INSERT"
+                    };
+                    let prefix = format!("{op} INTO {} ({}) VALUES ", ident(source), t.names());
+                    let values = sql
+                        .strip_prefix(&prefix)
+                        .context("unexpected SQL header during preflight")?;
+                    rewritten = format!(
+                        "{op} INTO {} ({}) VALUES {values}",
+                        ident(&t.name),
+                        t.names()
+                    );
+                    &rewritten
+                };
+                ensure!(
+                    sql.starts_with(&batch.prefix)
+                        || (batch.domains && sql.starts_with("INSERT IGNORE ")),
+                    "invalid SQL file for {}",
+                    t.name
+                );
+                insert(sql)?;
+            } else {
+                batch.file_row(t, &csv_parse(&line)?, &mut insert)?;
+            }
+            line.clear();
+        }
+    }
+    batch.flush(&mut insert)?;
+    helpers.finish()?;
+    Ok(total)
+}
+
+#[test]
+fn alternate_spelling_matches_original_octets() -> Result<()> {
+    assert!(text_alias("sjis", b"8160", "〜".as_bytes())?.is_none());
+    let tagged = text_alias("sjis", b"8160", "～".as_bytes())?.unwrap();
+    assert_eq!(tagged, b"!8160:efbd9e");
+    assert_eq!(alias_value("sjis", &tagged)?, Value::from("～"));
+    assert!(alias_value("sjis", b"!8161:efbd9e").is_err());
+    assert!(alias_value("sjis", b"!8160:ff").is_err());
+    Ok(())
+}
+
+#[test]
+fn csv_roundtrip() {
+    let v = vec![
+        Value::NULL,
+        Value::Bytes(vec![]),
+        Value::from(r"\N"),
+        Value::from("a,\"\n\\\r\0字"),
+        Value::from("NULL"),
+    ];
+    let mut out = vec![];
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            out.push(b',')
+        }
+        csv_field(&mut out, bytes(x));
+    }
+    out.push(b'\n');
+    assert_eq!(csv_parse(&out).unwrap(), v);
+    assert!(csv_parse(b"\"unfinished").is_err())
+}
+
+#[test]
+fn malformed_packets_do_not_create_empty_fields() {
+    let t = Table {
+        json_paths: Default::default(),
+        json_checksum: None,
+        source_name: None,
+        name: "t".into(),
+        ddl: Artifact {
+            path: String::new(),
+            blake3: String::new(),
+        },
+        columns: vec![schema::Column {
+            name: "j".into(),
+            sql_type: "json".into(),
+            binary: false,
+            charset: None,
+        }],
+        generated: vec![],
+        split_key: None,
+        parents: vec![],
+        rows: 0,
+        indexes: vec![],
+    };
+    let mut decoder = Decoder::new(&t);
+    for packet in [b"".as_slice(), &[0xff], &[0xfd, 0], &[0xfb, 1], &[3, b'1']] {
+        assert!(decoder.consume(packet, &t, None).is_err());
+    }
+    assert_ne!(
+        decoder.consume(&[0xfb], &t, None).unwrap(),
+        decoder.consume(b"\x04null", &t, None).unwrap()
+    );
+}
+
+#[cfg(test)]
+mod generated_tests {
+    use super::*;
+    fn fixture(writable: bool) -> Table {
+        let col = |name: &str, ty: &str| schema::Column {
+            name: name.into(),
+            sql_type: ty.into(),
+            binary: false,
+            charset: None,
+        };
+        Table {
+            json_paths: Default::default(),
+            json_checksum: None,
+            source_name: None,
+            name: "t".into(),
+            ddl: Artifact {
+                path: String::new(),
+                blake3: String::new(),
+            },
+            columns: if writable {
+                vec![col("a", "int")]
+            } else {
+                vec![]
+            },
+            generated: vec![schema::Generated {
+                ordinal: if writable { 2 } else { 1 },
+                column: col("g", "json"),
+            }],
+            split_key: None,
+            parents: vec![],
+            rows: 0,
+            indexes: vec![],
+        }
+    }
+
+    #[test]
+    fn encoded_text_hash_checks_bytes_and_spelling_with_and_without_json() -> Result<()> {
+        let mut t = fixture(true);
+        t.columns[0].sql_type = "varchar(20)".into();
+        t.columns[0].charset = Some("cp932".into());
+        for json in [true, false] {
+            if !json {
+                t.generated.clear();
+            }
+            let mut d = Decoder::new(&t);
+            let hash = |decoder: &mut Decoder, fields: &[u8]| {
+                let mut row = fields.to_vec();
+                if json {
+                    row.extend_from_slice(b"\x02[]");
+                }
+                decoder.consume(&row, &t, None)
+            };
+            let reference = hash(&mut d, b"\x04EEEF\x03\xe2\x85\xb0")?;
+            assert_ne!(reference, hash(&mut d, b"\x04FA40\x03\xe2\x85\xb0")?);
+            assert_ne!(reference, hash(&mut d, b"\x04EEEF\x03\xe2\x85\xb1")?);
+            assert_ne!(hash(&mut d, b"\xfb\xfb")?, hash(&mut d, b"\x00\x00")?);
+            assert!(hash(&mut d, b"\xfb\x00").is_err());
+            assert!(hash(&mut d, b"\x04EEEF").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_json_is_in_the_row_digest_but_not_the_insert() -> Result<()> {
+        let t = fixture(true);
+        let mut d = Decoder::new(&t);
+        assert_eq!(t.names(), "`a`");
+        assert_eq!(t.select("db"), "SELECT `a`,`g` FROM `db`.`t`");
+        let h = d.consume(b"\x011\x03[1]", &t, None)?;
+        assert_eq!(h, d.consume(b"\x011\x05[ 1 ]", &t, None)?);
+        assert_ne!(h, d.consume(b"\x011\x03[2]", &t, None)?);
+        assert_ne!(h, d.consume(b"\x011\xfb", &t, None)?);
+        assert!(d.consume(b"\x011", &t, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_only_rows_have_no_insert_parameters() -> Result<()> {
+        let t = fixture(false);
+        let mut batch = Inserts::new(&t);
+        for _ in 0..3 {
+            batch.file_row(&t, &[Value::from("DEFAULT")], |_| unreachable!())?;
+        }
+        assert_eq!(batch.sql, "INSERT INTO `t` () VALUES (),(),()");
+        assert!(batch
+            .file_row(&t, &[Value::from("42")], |_| unreachable!())
+            .is_err());
+        assert!(batch
+            .file_row(&t, &[Value::NULL], |_| unreachable!())
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn layout_checks_the_original_column_order() -> Result<()> {
+        let mut t = fixture(true);
+        let sql =
+            "CREATE TABLE `t` (`a` int, `g` json GENERATED ALWAYS AS (json_array(`a`)) VIRTUAL)";
+        t.check_layout(sql)?;
+        t.generated[0].ordinal = 1;
+        assert!(t.check_layout(sql).is_err());
+        t.generated.clear();
+        assert!(t.check_layout(sql).is_err());
+        Ok(())
+    }
+}

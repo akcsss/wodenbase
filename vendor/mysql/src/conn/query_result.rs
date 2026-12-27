@@ -121,6 +121,7 @@ pub struct QueryResult<'c, 't, 'tc, T: crate::prelude::Protocol> {
     set_index: usize,
     protocol: PhantomData<T>,
     capture_metadata: bool,
+    text_scratch: Vec<u8>,
     completed_result: Option<OkPacket<'static>>,
 }
 
@@ -135,6 +136,7 @@ impl<'c, 't, 'tc, T: crate::prelude::Protocol> QueryResult<'c, 't, 'tc, T> {
             set_index: 0,
             protocol: PhantomData,
             capture_metadata: false,
+            text_scratch: Vec::new(),
             completed_result: None,
         }
     }
@@ -363,6 +365,32 @@ impl<T: crate::prelude::Protocol> Iterator for ResultSet<'_, '_, '_, '_, T> {
             self.inner.next()
         } else {
             None
+        }
+    }
+}
+
+impl QueryResult<'_, '_, '_, Text> {
+    /// Visit the next text row before its packet buffer is released. The visitor
+    /// sees length-encoded fields, including the 0xfb NULL marker. Like next(),
+    /// this stops at the first result-set boundary and captures its metadata.
+    pub fn next_text_packet<R>(&mut self, visit: impl FnOnce(&[u8]) -> R) -> Option<Result<R>> {
+        if !matches!(self.state, SetIteratorState::InSet(_)) {
+            return self.next().map(|row| row.map(|_| unreachable!()));
+        }
+        match self.conn.next_row_packet_into(&mut self.text_scratch) {
+            Ok(true) => Some(Ok(visit(&self.text_scratch))),
+            Ok(false) => {
+                self.capture_completed();
+                self.state = SetIteratorState::OnBoundary;
+                self.handle_next();
+                None
+            }
+            Err(e) => {
+                self.completed_result = None;
+                self.state = SetIteratorState::OnBoundary;
+                self.handle_next();
+                Some(Err(e))
+            }
         }
     }
 }

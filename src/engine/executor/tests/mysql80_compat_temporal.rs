@@ -834,6 +834,43 @@ fn invalid_calendar_dates_follow_strictness() {
 }
 
 #[test]
+fn zero_date_with_nonzero_clock_is_an_incomplete_datetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let run = |s: &mut SessionContext, sql: &str| engine.execute_with_session(s, sql);
+    run(
+        &mut s,
+        "CREATE TABLE z(id INT PRIMARY KEY, dt DATETIME(6), ts TIMESTAMP(6) NULL)",
+    )
+    .unwrap();
+    run(&mut s, "SET sql_mode='STRICT_ALL_TABLES,NO_ZERO_DATE'").unwrap();
+    run(&mut s, "INSERT INTO z(id,dt) VALUES(1,'0000-00-00 00:00:00.000001'),(2,'0000-00-00 12:34:56.123456')").unwrap();
+    let rows = all_rows_s(&engine, &mut s, "SELECT dt FROM z ORDER BY id");
+    assert_eq!(as_text(&rows[0][0]), "0000-00-00 00:00:00.000001");
+    assert_eq!(as_text(&rows[1][0]), "0000-00-00 12:34:56.123456");
+    for sql in [
+        "UPDATE z SET dt='0000-00-00 00:00:00.000000'",
+        "UPDATE z SET dt='0000-00-00 25:00:00'",
+        "UPDATE z SET ts='0000-00-00 00:00:00.000001'",
+    ] {
+        assert_eq!(run(&mut s, sql).unwrap_err().code(), 1292);
+    }
+    run(
+        &mut s,
+        "SET sql_mode='STRICT_ALL_TABLES,NO_ZERO_IN_DATE,ALLOW_INVALID_DATES'",
+    )
+    .unwrap();
+    run(&mut s, "UPDATE z SET dt='0000-00-00 00:00:00.000000'").unwrap();
+    assert_eq!(
+        run(&mut s, "UPDATE z SET dt='0000-00-00 00:00:00.000001'")
+            .unwrap_err()
+            .code(),
+        1292
+    );
+}
+
+#[test]
 fn allow_invalid_dates_preserves_components_and_heap_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());

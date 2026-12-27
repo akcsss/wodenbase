@@ -26,6 +26,29 @@ fn nextval(engine: &StorageQueryEngine, session: &mut SessionContext, seq: &str)
 }
 
 #[test]
+fn sequence_diagnostics_recheck_identity_after_concurrent_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let db = engine.database();
+    exec(&engine, &mut session, "CREATE SEQUENCE diag CACHE 1").unwrap();
+    let listed = db.list_sequences().unwrap().pop().unwrap();
+
+    // Force DDL between the listing and diagnostic phases of WB_SEQUENCES.
+    exec(&engine, &mut session, "ALTER SEQUENCE diag RESTART WITH 42").unwrap();
+    let row = db.sequence_diagnostic_row(&listed).unwrap().unwrap();
+    assert_ne!(row[8], Value::UInt(listed.counter_id));
+    assert_eq!(row[10], Value::Int(42));
+    assert_eq!(nextval(&engine, &mut session, "diag"), 42);
+
+    exec(&engine, &mut session, "DROP SEQUENCE diag").unwrap();
+    assert!(db.sequence_diagnostic_row(&listed).unwrap().is_none());
+    exec(&engine, &mut session, "CREATE SEQUENCE diag").unwrap();
+    assert!(db.sequence_diagnostic_row(&listed).unwrap().is_none());
+    assert_eq!(nextval(&engine, &mut session, "diag"), 1);
+}
+
+#[test]
 fn sequence_lastval_checks_identity_and_setval() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());

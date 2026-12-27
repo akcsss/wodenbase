@@ -8472,12 +8472,12 @@ fn eval_function_inner(
                     .position(|value| string_value(value) == needle)
                     .map_or(0, |index| index as i64 + 1)
             } else {
-                enum_ordinal_of(&values[0], &values[2..], true)
+                enum_ordinal_of(&values[0], &values[2..], false)
             };
             if ordinal <= 0 {
                 return Ok(Value::Int(0));
             }
-            let mask = set_bitmask_of(&string_value(&values[1]), &values[2..], binary);
+            let mask = set_bitmask_of(&values[1], &values[2..], binary);
             let present = mask & (1u64 << (ordinal as u32 - 1)) != 0;
             Ok(Value::Int(if present { ordinal } else { 0 }))
         }
@@ -8545,7 +8545,7 @@ fn eval_function_inner(
                 return Ok(Value::Null);
             }
             Ok(Value::UInt(set_bitmask_of(
-                &string_value(&values[0]),
+                &values[0],
                 &values[1..],
                 upper == "__SET_ORDINAL_BINARY",
             )))
@@ -14956,8 +14956,7 @@ pub(crate) fn eval_enum_set_comparison_values(
         (lhs, rhs)
     } else {
         let binary = upper == "__SET_CMP_BINARY";
-        let target = string_value(&values[0]);
-        let lhs = set_bitmask_of(&target, variants, binary) as f64;
+        let lhs = set_bitmask_of(&values[0], variants, binary) as f64;
         let rhs = match &values[1] {
             Value::Int(_)
             | Value::UInt(_)
@@ -14972,7 +14971,7 @@ pub(crate) fn eval_enum_set_comparison_values(
             | Value::DateTime(_)
             | Value::Timestamp(_)
             | Value::Year(_) => numeric(&values[1])?,
-            _ => set_bitmask_of(&string_value(&values[1]), variants, binary) as f64,
+            _ => set_bitmask_of(&values[1], variants, binary) as f64,
         };
         (lhs, rhs)
     };
@@ -14989,15 +14988,14 @@ pub(crate) fn eval_enum_set_comparison_values(
     Ok(Value::Int(matched as i64))
 }
 
-/// Stored ENUM and SET display strings are canonical. Only zero is
-/// empty, except that ENUM stores a declared empty member as SmallString
-/// and its error sentinel as String (see row_codec).
+/// For ENUM, Bytes represents ordinal zero. For SET, Bytes retains
+/// a selected empty member even if the display value is empty.
 pub(crate) fn enum_set_truth(value: &Value, is_enum: bool) -> Value {
     let nonzero = match value {
         Value::Null => return Value::Null,
         Value::SmallString(bytes) => is_enum || !bytes.is_empty(),
         Value::String(text) => !text.is_empty(),
-        Value::Bytes(bytes) => !bytes.is_empty(),
+        Value::Bytes(bytes) => !is_enum || !bytes.is_empty(),
         _ => predicate_truthy(value),
     };
     Value::Int(i64::from(nonzero))
@@ -15033,22 +15031,32 @@ fn enum_ordinal_of(target: &Value, variants: &[Value], stored_column: bool) -> i
 
 /// Member bitmask of a SET display string within `variants` (bit i set
 /// when member i+1 is present).
-fn set_bitmask_of(target: &str, variants: &[Value], binary_collation: bool) -> u64 {
-    let mut mask: u64 = 0;
-    for element in target.split(',') {
-        if element.is_empty() {
-            continue;
+fn set_bitmask_of(value: &Value, variants: &[Value], binary_collation: bool) -> u64 {
+    let target = string_value(value);
+    let mut mask = 0;
+    if matches!(value, Value::Bytes(_)) {
+        if let Some(i) = variants
+            .iter()
+            .take(64)
+            .position(|v| string_value(v).is_empty())
+        {
+            mask |= 1u64 << i;
         }
-        if let Some(pos) = variants.iter().take(u64::BITS as usize).position(|v| {
-            let variant = string_value(v);
-            if binary_collation {
-                crate::util::pad_space::pad_space_trim_end_str(&variant)
-                    == crate::util::pad_space::pad_space_trim_end_str(element)
-            } else {
-                default_strings_equal(&variant, element)
+    }
+    if !target.is_empty() {
+        for element in target.split(',') {
+            let pos = variants.iter().take(64).position(|v| {
+                let variant = string_value(v);
+                if binary_collation {
+                    crate::util::pad_space::pad_space_trim_end_str(&variant)
+                        == crate::util::pad_space::pad_space_trim_end_str(element)
+                } else {
+                    default_strings_equal(&variant, element)
+                }
+            });
+            if let Some(i) = pos {
+                mask |= 1u64 << i;
             }
-        }) {
-            mask |= 1u64 << pos;
         }
     }
     mask

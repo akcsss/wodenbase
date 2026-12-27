@@ -274,7 +274,7 @@ cancellation takes effect between library calls.
 | [`ST_ASWKT`](st_aswkt.md) | Serializes a geometry to WKT; an alias of `ST_ASTEXT`. |
 | [`ST_BUFFER`](st_buffer.md) | Builds the region within a distance of a planar geometry. |
 | [`ST_UNION`](st_union.md) | Combines two geometries or dissolves a group of geometries. |
-| [`ST_UNIONAGG`](st_unionagg.md) | Dissolves a group of geometries. Alias of unary ST_Union. |
+| [`ST_UNIONAGG`](st_unionagg.md) | Aggregate alias for the single-argument form of ST_Union. |
 | [`ST_INTERSECTION`](st_intersection.md) | Returns the part shared by both geometries. |
 | [`ST_DIFFERENCE`](st_difference.md) | Removes the second geometry from the first. |
 | [`ST_SYMDIFFERENCE`](st_symdifference.md) | Returns the parts that belong to only one input. |

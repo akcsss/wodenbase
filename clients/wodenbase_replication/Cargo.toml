@@ -1,0 +1,32 @@
+[package]
+name = "wodenbase_replication"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+description = "Parallel offline logical transfers between MySQL and Wodenbase"
+
+[workspace]
+
+[dependencies]
+wodenbase-charset = { path = "../../crates/wodenbase-charset" }
+anyhow = "1"
+base64 = "0.22.1"
+blake3 = "1"
+clap = { version = "4.6", features = ["derive"] }
+hex = "0.4"
+memchr = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+mysql = { version = "28.0.4", path = "../../vendor/mysql", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+mysql_common = { path = "../../vendor/mysql_common", default-features = false }
+parquet = { version = "60", default-features = false, features = ["snap"] }
+rpassword = "7.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = {version = "1", features = ["arbitrary_precision","raw_value"]}
+toml = "1.1"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

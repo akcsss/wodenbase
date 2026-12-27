@@ -7110,6 +7110,9 @@ fn value_i64(value: &Value) -> Result<i64, QueryError> {
 }
 
 fn enum_value_to_ordinal(column: &BinlogColumn, value: &Value) -> Result<u64, QueryError> {
+    if matches!(value, Value::Bytes(b) if b.is_empty()) {
+        return Ok(0);
+    }
     // Numeric inputs are the raw ordinal (0 = '' sentinel).
     match value {
         Value::UInt(v) => return Ok(*v),
@@ -7153,37 +7156,8 @@ fn set_value_to_bitmask(column: &BinlogColumn, value: &Value) -> Result<u64, Que
         Value::Int(v) if *v >= 0 => return Ok(*v as u64),
         _ => {}
     }
-    let s = match value {
-        Value::String(s) | Value::Decimal(s) => s.as_str(),
-        Value::SmallString(b) => unsafe { std::str::from_utf8_unchecked(b) },
-        Value::Bytes(b) => std::str::from_utf8(b).unwrap_or(""),
-        _ => return value_u64(value),
-    };
-    if s.is_empty() {
-        return Ok(0);
-    }
     if let Some(values) = column.enum_set_values.as_ref() {
-        let mut mask: u64 = 0;
-        for token in s.split(',') {
-            let trimmed = token.trim_end_matches(' ');
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(idx) = values.iter().position(|v| v == trimmed) {
-                if idx < 64 {
-                    mask |= 1u64 << idx;
-                }
-                continue;
-            }
-            return Err(error(
-                crate::error::catalog::WARN_DATA_TRUNCATED,
-                format!(
-                    "cannot map SET token {:?} for binlog column '{}'",
-                    trimmed, column.name
-                ),
-            ));
-        }
-        return Ok(mask);
+        return crate::storage::set_mask(value, values);
     }
     value_u64(value)
 }
@@ -9632,6 +9606,38 @@ mod tests {
 
         assert_eq!(row_events, 3);
         assert_eq!(decoded_images, 4);
+    }
+
+    #[test]
+    fn enum_set_hidden_members_retain_row_event_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::engine::StorageQueryEngine::open(dir.path()).unwrap();
+        engine
+            .execute("CREATE TABLE domain_wire(e ENUM('','x'),s SET('','x'))")
+            .unwrap();
+        let table = engine
+            .database_for_replication()
+            .table("test.domain_wire")
+            .unwrap();
+        let wire = binlog_table_from_schema(&table).unwrap();
+        let e = &wire.columns[0];
+        let s = &wire.columns[1];
+        assert_eq!(enum_value_to_ordinal(e, &Value::Bytes(vec![])).unwrap(), 0);
+        assert_eq!(
+            enum_value_to_ordinal(e, &Value::SmallString(Default::default())).unwrap(),
+            1
+        );
+        for (mask, v) in [
+            Value::String(String::new()),
+            Value::Bytes(vec![]),
+            Value::String("x".into()),
+            Value::Bytes(vec![b'x']),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(set_value_to_bitmask(s, v).unwrap(), mask as u64);
+        }
     }
 
     #[test]

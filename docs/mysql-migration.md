@@ -9,8 +9,20 @@ metadata, warnings and concurrency behavior.
 Choose a transfer method based on how long the source can pause writes.
 
 - **Planned downtime.** Keep source writers stopped through export, import
-  and validation. If the snapshot includes all final changes, skip the
-  replication channel and its shutdown commands.
+  and validation. The [wodenbase_replication client](../clients/wodenbase_replication/README.md)
+  transfers databases through CSV, Parquet or SQL files. Spatial columns
+  retain the SRID and WKB. For JSON columns, review the
+  [typed JSON transfer and per-row path discovery](../clients/wodenbase_replication/README.md#json-scalar-types).
+  For non-UTF-8 text, check [character bytes and Unicode text](../clients/wodenbase_replication/README.md#character-bytes-and-unicode-text)
+  and provide temporary table privileges before loading.
+  For cross-database foreign keys, restore external
+  parents first or pass the related dump directories together. A grouped
+  restore can bootstrap cyclic relationships in an empty destination.
+  Check [identifier case and collisions](../clients/wodenbase_replication/README.md#identifier-case-and-collisions)
+  before transferring schemas between servers with different name rules.
+  See [transferring related databases](../clients/wodenbase_replication/README.md#transferring-related-databases-together). Wodenbase native vectors and sequences
+  require a Wodenbase destination. If the snapshot includes all final
+  changes, skip the replication channel and its shutdown commands.
 - **Shorter cutover.** Load a consistent snapshot and use the built-in
   MySQL receiver to replay later ROW/FULL changes. [Parallel apply](configuration.md#parallel-mysql-replication)
   can help independent transactions catch up. Freeze source writes again for
@@ -28,8 +40,69 @@ Inventory tables, partitions, generated columns, character sets, collations,
 constraints, routines, triggers, events, accounts and grants. Reject or adapt
 unsupported TABLESPACE, RESOURCE GROUP, plugin and engine features before import.
 Check unsigned/DECIMAL precision, zero dates, TIMESTAMP ranges, JSON semantics and
-case-sensitive application assumptions. Disable destination scheduled events
+case-sensitive application assumptions. When migrating FLOAT, use a current
+exporter and preserve the original source. Older text dumps may have lost
+precision even if their original verification passed. Re-export and compare
+against the unchanged original before cutover. See [FLOAT precision and earlier
+dumps](../clients/wodenbase_replication/README.md#float-precision-and-earlier-dumps). Disable destination scheduled events
 while loading and ensure no independent destination writers are active.
+
+For geometry columns, inventory [spatial reference systems](../clients/wodenbase_replication/README.md#spatial-reference-systems).
+Freeze changes to the SRS catalog and compare coordinate axes on each
+target. Wodenbase requires matching built-in definitions. MySQL can
+create missing definitions with explicit `--create-missing-srs` permission.
+Conflicting definitions always stop the restore. Check application
+predicates against [spatial function limits](function/spatial/README.md).
+
+Review [calendar dates and timestamps](../clients/wodenbase_replication/README.md#calendar-dates-and-timestamps)
+before restoring date defaults or moving Wodenbase TIMESTAMP values to
+MySQL. The loader uses UTC and checks target support with temporary
+tables. Include existing tables in other selected schemas when planning
+for the extra staging space and readback.
+
+Use a current `wodenbase_replication` build at both ends. The client
+requires manifest version 3. Re-export earlier development dumps from the
+original database. The current format preserves creation settings and
+[ENUM ordinals and SET masks](../clients/wodenbase_replication/README.md#enum-ordinals-and-set-masks).
+For SET columns with empty members and for unique keys on ENUM columns
+with empty members, the Wodenbase loader needs permission to create
+temporary tables to check target behavior. A target that conflates
+distinct keys with identical display values fails this check.
+Confirm that the destination engine honors creation
+settings by executing representative queries as well as checking metadata.
+When replacing or appending to existing data, allow temporary tables for
+[generated column checks](../clients/wodenbase_replication/README.md#generated-columns).
+A stored expression can reflect a different historical SQL mode even
+when the current schema and writable fields match. Check the computed
+values before cutover.
+
+If an object's recorded database collation differs from today's schema
+default, the loader stops before replacement. An offline target can opt in
+to [restoring historical defaults](../clients/wodenbase_replication/README.md#restoring-historical-defaults)
+with `--restore-database-collations`. This requires ALTER and temporarily
+changes the default for the entire database. Keep the recovery SQL until
+the final default and object behavior have been checked.
+See [stored object settings and manifest versions](../clients/wodenbase_replication/README.md#stored-object-settings-and-manifest-versions).
+
+For [cross-database views](../clients/wodenbase_replication/README.md#cross-database-view-dependencies),
+include referenced databases in the same restore or install matching
+dependencies beforehand. The loader checks table layouts, view definitions
+and stored function signatures before replacing objects. Verify external
+data separately. Test DML through each view the application updates.
+
+Review [stored program dependencies](../clients/wodenbase_replication/README.md#stored-program-dependencies).
+A routine may be created successfully even if its external dependencies are
+unavailable. Restore the referenced schemas together, or install the external
+tables, views and routines first. Check dynamically constructed SQL with the
+application, and test event bodies before enabling schedules.
+
+Review [database grant patterns](../clients/wodenbase_replication/README.md#database-grant-patterns)
+and default roles before restoring identities. The default `related`
+scope narrows database grants to the selected schema. Full grants can
+have different effects across engines, especially for underscores in
+multibyte database names, overlapping patterns and different
+`partial_revokes` settings. Test both permitted and denied operations
+with a dedicated user before cutover.
 
 ## Consistent initial data
 
@@ -45,8 +118,13 @@ Export SHOW CREATE definitions and typed table data with a driver, then apply
 reviewed definitions and parameterized INSERTs on wodenbase. Keep exact numerics and
 binary values lossless. Load referenced tables before dependent ones. Import
 stored programs with whole-statement API requests (DELIMITER is a client command).
+For procedures using [prepared statements](../clients/wodenbase_replication/README.md#prepared-statements),
+include the referenced databases and check unresolved runtime SQL before cutover.
 Prevent trigger side effects from duplicating already-exported rows: install
-triggers after loading data. Install routines, events, users/grants and RLS only
+triggers after loading data. Check each table's trigger membership, timing
+and execution order before resuming writes. For partial restores see
+[trigger ownership and execution order](../clients/wodenbase_replication/README.md#trigger-ownership-and-execution-order).
+Install routines, events, users/grants and RLS only
 with reviewed semantics. Native features require separate handling.
 
 If you use `mysqldump`, inspect its GTID, lock, tablespace, definer and

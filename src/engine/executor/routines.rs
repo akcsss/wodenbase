@@ -2064,32 +2064,63 @@ impl RoutineLocals {
             None => value,
         }
     }
-    fn declare_collation(&mut self, key: &str, type_sql: &str) {
+    fn declare_collation(
+        &mut self,
+        key: &str,
+        kind: &DataTypeKind,
+        type_sql: &str,
+        database: &str,
+    ) -> Result<(), QueryError> {
         use crate::sql_lex::{SqlLexMode, SqlTokenCursor};
+        if !matches!(
+            kind,
+            DataTypeKind::Char { .. }
+                | DataTypeKind::VarChar { .. }
+                | DataTypeKind::Text { .. }
+                | DataTypeKind::Enum { .. }
+                | DataTypeKind::Set { .. }
+        ) {
+            // An inner declaration can shadow a character parameter.
+            self.collations.remove(key);
+            return Ok(());
+        }
+        // Character variables inherit the database collation at CREATE,
+        // independently of the connection collation used by literals.
+        // Explicit COLLATE takes precedence over the charset default.
         let mut cursor = SqlTokenCursor::new(
             type_sql,
             SqlLexMode::default(),
             crate::parser::MYSQL_VERSION_ID,
         );
-        let mut collation = None;
+        let mut collation = database;
+        let mut character = false;
         while let Ok(Some(token)) = cursor.next() {
-            if type_sql[token.span].eq_ignore_ascii_case("COLLATE") {
+            let word = &type_sql[token.span];
+            if word.eq_ignore_ascii_case("COLLATE") {
                 if let Ok(Some(token)) = cursor.next() {
-                    collation = Some(type_sql[token.span].trim_matches('`').to_string());
+                    collation = type_sql[token.span].trim_matches('`');
                 }
                 break;
             }
+            if word.eq_ignore_ascii_case("CHARSET")
+                || (character && word.eq_ignore_ascii_case("SET"))
+            {
+                if let Ok(Some(token)) = cursor.next() {
+                    collation = crate::charset::default_collation_for_charset(
+                        type_sql[token.span].trim_matches('`'),
+                    )?;
+                }
+            }
+            character = word.eq_ignore_ascii_case("CHARACTER");
         }
-        if let Some(collation) = collation {
-            self.collations.insert(key.to_string(), collation);
-        } else {
-            self.collations.remove(key);
-        }
+        self.collations.insert(key.into(), collation.into());
+        Ok(())
     }
 }
 
 #[derive(Debug, Default)]
 struct RoutineFrame {
+    database_collation: &'static str,
     locals: RoutineLocals,
     local_types: HashMap<String, (DataTypeKind, bool)>,
     conditions: HashMap<String, RoutineCondition>,
@@ -2167,6 +2198,9 @@ struct CursorState {
 #[derive(Debug)]
 struct RoutineInvocationSnapshot {
     current_database: String,
+    character_set_client: String,
+    character_set_connection: String,
+    collation_connection: String,
     sql_mode: String,
     temporal_sql_mode_bits: u16,
     authenticated_as: AccountKey,
@@ -2178,9 +2212,28 @@ struct RoutineInvocationSnapshot {
 }
 
 impl RoutineInvocationSnapshot {
-    fn capture(session: &mut SessionContext) -> Self {
-        Self {
+    fn enter(
+        session: &mut SessionContext,
+        client: &str,
+        collation: &str,
+    ) -> Result<Self, QueryError> {
+        // Resolve before touching caller state. The connection character
+        // set follows the captured collation and can differ from the client.
+        let connection = crate::charset::resolve_collation(collation)?.charset;
+        Ok(Self {
             current_database: session.current_database.clone(),
+            character_set_client: std::mem::replace(
+                &mut session.character_set_client,
+                client.into(),
+            ),
+            character_set_connection: std::mem::replace(
+                &mut session.character_set_connection,
+                connection.into(),
+            ),
+            collation_connection: std::mem::replace(
+                &mut session.collation_connection,
+                collation.into(),
+            ),
             sql_mode: session.sql_mode.clone(),
             temporal_sql_mode_bits: session.temporal_sql_mode_bits,
             authenticated_as: session.authenticated_as.clone(),
@@ -2191,11 +2244,14 @@ impl RoutineInvocationSnapshot {
             last_insert_id: session
                 .last_insert_id
                 .load(std::sync::atomic::Ordering::Relaxed),
-        }
+        })
     }
 
     fn restore(self, session: &mut SessionContext, restore_last_insert_id: bool) {
         session.current_database = self.current_database;
+        session.character_set_client = self.character_set_client;
+        session.character_set_connection = self.character_set_connection;
+        session.collation_connection = self.collation_connection;
         session.sql_mode = self.sql_mode;
         session.temporal_sql_mode_bits = self.temporal_sql_mode_bits;
         session.authenticated_as = self.authenticated_as;
@@ -2963,6 +3019,7 @@ fn execute_routine_inner(
         trigger_table: None,
     });
     let mut frame = RoutineFrame {
+        database_collation: crate::charset::resolve_collation(&routine.database_collation)?.name,
         locals: RoutineLocals::default(),
         local_types: HashMap::new(),
         conditions: HashMap::new(),
@@ -3040,7 +3097,12 @@ fn execute_routine_inner(
                 }
                 None => Value::Null,
             };
-            frame.locals.declare_collation(&name, &param.data_type_sql);
+            frame.locals.declare_collation(
+                &name,
+                &param.data_type,
+                &param.data_type_sql,
+                frame.database_collation,
+            )?;
             frame.locals.assign(name, value)?;
             if let Some(binding) = binding {
                 out_bindings.push((param.name.clone(), binding));
@@ -3051,7 +3113,11 @@ fn execute_routine_inner(
     if let Err(err) = parameter_result {
         return Err(err);
     }
-    let invocation_snapshot = RoutineInvocationSnapshot::capture(session);
+    let invocation_snapshot = RoutineInvocationSnapshot::enter(
+        session,
+        &routine.character_set_client,
+        &routine.collation_connection,
+    )?;
     // RETURN/IF/SET expressions can evaluate subqueries without dispatching
     // a separate SQL statement. Isolate the entire body from view bindings.
     // SAFETY: db, session and registry remain pinned throughout this call.
@@ -3248,6 +3314,7 @@ fn execute_trigger_body_inner(
     let _partition_scope = super::partition_router::suspend_pruned_partitions();
     let program = compile_trigger(trigger, table)?;
     let mut frame = RoutineFrame {
+        database_collation: crate::charset::resolve_collation(&trigger.database_collation)?.name,
         locals: RoutineLocals::default(),
         local_types: HashMap::new(),
         conditions: HashMap::new(),
@@ -3291,7 +3358,11 @@ fn execute_trigger_body_inner(
     // (division-by-zero, NO_ZERO_DATE, PIPES_AS_CONCAT, …) is independent of
     // the caller's session mode. Same enter/restore pattern as stored
     // routines. Empty is itself a captured mode and must override the caller.
-    let invocation_snapshot = RoutineInvocationSnapshot::capture(session);
+    let invocation_snapshot = RoutineInvocationSnapshot::enter(
+        session,
+        &trigger.character_set_client,
+        &trigger.collation_connection,
+    )?;
     // SAFETY: all pointers outlive the trigger body and its nested routines.
     let _function_context = unsafe {
         crate::engine::expr::install_stored_fn_context(
@@ -4104,7 +4175,12 @@ fn exec_stmt(
             };
             for name in names {
                 let key = normalize_local(name);
-                frame.locals.declare_collation(&key, data_type_sql);
+                frame.locals.declare_collation(
+                    &key,
+                    &data_type,
+                    data_type_sql,
+                    frame.database_collation,
+                )?;
                 frame
                     .local_types
                     .insert(key.clone(), (data_type.clone(), unsigned));

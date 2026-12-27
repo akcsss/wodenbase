@@ -6050,7 +6050,7 @@ fn sequence_rows(db: &Database) -> Result<Vec<Vec<Value>>, QueryError> {
                 || visibility.has_table_privilege(Privilege::Select, &def.database, &def.name)
                 || visibility.has_table_privilege(Privilege::Update, &def.database, &def.name)
         })
-        .map(|def| db.sequence_diagnostic_row(def))
+        .filter_map(|def| db.sequence_diagnostic_row(def).transpose())
         .collect()
 }
 

@@ -1758,7 +1758,7 @@ relation	576	576
 topic	577	ST_UNION	14	Combines two geometries or dissolves a group of geometries.	SELECT ST_AsText(ST_UNION(POINT(0,0),POINT(1,1)));	docs/function/spatial/st_union.md
 keyword	577	ST_UNION
 relation	577	577
-topic	578	ST_UNIONAGG	14	Dissolves a group of geometries using the aggregate form of [ST_Union](st_union.md).	SELECT ST_NumGeometries(ST_UnionAgg(POINT(n,0)))\nFROM generate_series(1,3) AS s(n);	docs/function/spatial/st_unionagg.md
+topic	578	ST_UNIONAGG	14	Aggregates non-NULL planar geometries into their union. This is an alias for the one-argument [ST_Union](st_union.md) aggregate. It requires GEOS for nonempty input.	SELECT ST_AsText(ST_UnionAgg(POINT(n,0))) FROM generate_series(1,3) AS s(n);	docs/function/spatial/st_unionagg.md
 keyword	578	ST_UNIONAGG
 relation	578	578
 topic	579	ST_VALIDATE	14	Checks topological validity. Returns the geometry unchanged when valid, or SQL NULL when invalid; it does not repair or normalize rings.	SELECT ST_ASTEXT(ST_VALIDATE(ST_GEOMFROMTEXT('POLYGON((0 0,2 2,0 2,2 0,0 0))')));	docs/function/spatial/st_validate.md

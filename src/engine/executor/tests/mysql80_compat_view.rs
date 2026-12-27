@@ -525,11 +525,8 @@ fn column_type_left_join_widens_nullable() {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 4: conservatively retain rejection of JOIN-view DML.
-//
-// Correct JOIN-view DML must preserve joins and update only key-preserved tables; it cannot
-// use single-base-table folding with flat column rewriting without silently modifying wrong rows.
-// Retain SELECT support and DML error 1288; see design phase 4.
+// JOIN-view DML must preserve join predicates and update a single
+// base table. Computed projections are read-only.
 // ---------------------------------------------------------------------------
 
 fn setup_join_view(engine: &StorageQueryEngine, session: &mut SessionContext) {
@@ -1235,5 +1232,74 @@ fn mysql_dump_complex_views_preserve_results_and_canonical_text() {
             rs.rows
         };
         assert_eq!(rows("v"),rows("r"));
+    }
+}
+
+#[test]
+fn view_creation_collation_is_local_to_each_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for statement in [
+        "SET NAMES utf8mb4 COLLATE utf8mb4_bin",
+        "CREATE VIEW bin_v AS SELECT 'a'='A' AS b,COLLATION('text') AS col, CAST('5' AS UNSIGNED) AS n",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE VIEW outer_v AS SELECT b, col, n, 'a'='A' AS ci FROM bin_v",
+    ] {exec(&engine,&mut session,statement).unwrap();}
+    let QueryResponse::ResultSet(rs) = exec(
+        &engine,
+        &mut session,
+        "SELECT b,col,n,ci,'a'='A' FROM outer_v",
+    )
+    .unwrap() else {
+        panic!("expected rows")
+    };
+    let text: Vec<_> = rs.rows[0].iter().map(Value::to_display_string).collect();
+    assert_eq!(text, ["0", "utf8mb4_bin", "5", "1", "1"]);
+    assert_eq!(session.collation_connection, "utf8mb4_0900_ai_ci");
+    assert!(!show_create_view(&engine, &mut session, "bin_v").contains("__COLLATED_CONST"));
+}
+
+#[test]
+fn join_view_update_with_computed_read_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    setup_join_view(&engine, &mut session);
+    for query in [
+        "SET NAMES utf8mb4 COLLATE utf8mb4_bin",
+        "CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW v_mix AS SELECT e.eid AS id,e.ename AS raw_name,d.dname AS dep,UPPER(e.ename) AS cap, 'a'='A' AS flag FROM emp e JOIN dept d ON e.did=d.did WHERE e.eid>0",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "UPDATE v_mix SET raw_name=CONCAT(cap,'!') WHERE cap='A' AND flag=0",
+    ] {exec(&engine,&mut session,query).unwrap();}
+    for (stmt, code) in [
+        ("UPDATE v_mix SET cap='x'", 1348),
+        ("UPDATE v_mix SET raw_name='x',dep='y'", 1393),
+    ] {
+        assert_eq!(exec(&engine, &mut session, stmt).unwrap_err().code(), code);
+    }
+    let QueryResponse::ResultSet(rs) = exec(
+        &engine,
+        &mut session,
+        "SELECT eid,ename FROM emp ORDER BY eid",
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        rs.rows,
+        vec![
+            vec![Value::Int(10), Value::String("A!".into())],
+            vec![Value::Int(11), Value::String("b".into())]
+        ]
+    );
+    for (name,body) in [
+        ("v_expr","SELECT UPPER(e.ename) AS u FROM emp e JOIN dept d ON e.did=d.did"),
+        ("v_window","SELECT e.eid,ROW_NUMBER() OVER (ORDER BY e.eid) AS rn FROM emp e JOIN dept d ON e.did=d.did"),
+        ("v_group","SELECT e.eid,COUNT(*) AS n FROM emp e JOIN dept d ON e.did=d.did GROUP BY e.eid"),
+    ]{
+        exec(&engine,&mut session,&format!("CREATE VIEW {name} AS {body}")).unwrap();
+        let QueryResponse::ResultSet(rs)=exec(&engine,&mut session,&format!("SELECT IS_UPDATABLE FROM information_schema.views WHERE table_schema='test' AND table_name='{name}'")).unwrap() else {panic!()};
+        assert_eq!(rs.rows[0][0].to_display_string(),"NO");
     }
 }

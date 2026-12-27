@@ -5923,7 +5923,12 @@ fn build_synthetic_escape_table(schema: &InputSchema) -> Arc<TableSchema> {
                 }
             }
             ColumnType::Blob if silent => crate::storage::DataTypeKind::Blob {
-                max_len: crate::storage::schema::DEFAULT_LOB_MAX,
+                max_len: match schema.bound_types[index].json_opaque_type {
+                    Some(249) => crate::storage::schema::TINY_LOB_MAX,
+                    Some(250) => crate::storage::schema::MEDIUM_LOB_MAX,
+                    Some(251) => crate::storage::schema::LONG_LOB_MAX,
+                    _ => crate::storage::schema::DEFAULT_LOB_MAX,
+                },
             },
             ColumnType::Blob => crate::storage::DataTypeKind::VarBinary {
                 len: schema.bound_types[index]
