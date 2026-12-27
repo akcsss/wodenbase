@@ -5,6 +5,12 @@ changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
 the destination build.
 
+The [1.2.0 upgrade checklist](release-notes-1.2.0.md#moving-from-115-to-120)
+covers versioned Jieba indexes, optional GIS libraries, SQL and character-set
+corrections, streaming result errors and migration repair. The global physical
+format registry matches 1.1.5; new Jieba definitions still require a compatible
+tokenizer implementation on every reader and restore target.
+
 The [1.1.5 upgrade checklist](release-notes-1.1.5.md#moving-from-114-to-115)
 covers strict WAL synchronization settings, Unix directory permissions,
 corrected SQL conversions and persisted expressions, metadata and multi-channel

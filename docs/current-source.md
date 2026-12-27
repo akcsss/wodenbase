@@ -1,15 +1,19 @@
 # Current Source Changes
 
-This checkout builds wodenbase **1.1.5**. See the
-[1.1.5 release notes](release-notes-1.1.5.md) for new features, performance
-improvements, fixes and upgrade checks since [1.1.4](release-notes-1.1.4.md).
+This checkout builds wodenbase **1.2.0**. The server and bundled CLI use
+this product version. The MySQL compatibility baseline remains **8.0.46**.
 
-The [official 1.1.5 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.5)
-was published on December 24, 2026. Its
-[distribution notes](release-notes-1.1.5.md#validation-and-distribution) describe
-PGO builds, platform validation and download verification.
-Physical compatibility is determined by the format versions below. For a
-downloaded package, use the documentation at its matching Git tag.
+The [1.2.0 release notes](release-notes-1.2.0.md) cover Jieba search,
+spatial SQL, the migration client, performance improvements and upgrade
+checks since [1.1.5](release-notes-1.1.5.md).
+The [official release](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)
+provides PGO packages, build information and SHA-256 checksums. See the
+[distribution notes](release-notes-1.2.0.md#validation-and-distribution)
+for platform and verification scope.
+
+Physical compatibility is determined by the format versions below, including
+per-index Jieba versions. For a downloaded package, use the documentation at
+its matching Git tag.
 
 ## Physical compatibility
 

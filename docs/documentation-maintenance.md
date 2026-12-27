@@ -5,12 +5,11 @@ documentation from the matching Git tag when operating a downloaded release.
 [Release notes](README.md#getting-started-and-deployment) and dated benchmark
 reports keep their identified versions, settings and evaluation boundaries.
 
-The current source package version is `1.1.5`.
-The [1.1.5 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.5)
-was published on December 24, 2026. It
+The current source package version is `1.2.0`; the bundled CLI uses the same
+version. The [1.2.0 release](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)
 provides PGO packages, build information and SHA-256 checksums. See the
-[1.1.5 release notes](release-notes-1.1.5.md) for changes and upgrade steps. Read
-[current source changes](current-source.md) and
+[release notes](release-notes-1.2.0.md) for changes, upgrade checks and
+validation scope. Read [current source changes](current-source.md) and
 [changing versions](changing-versions.md) before reusing a data directory,
 restoring a physical backup, or connecting native replicas. A product version
 string alone does not establish physical compatibility.
