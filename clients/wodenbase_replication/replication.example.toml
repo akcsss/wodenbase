@@ -1,0 +1,25 @@
+# Settings in [dump] or [load] override the shared dir and threads.
+dir = "./dump"
+# threads = 8
+
+[dump]
+host = "127.0.0.1"
+port = 3306
+user = "migrator"
+database = "app"
+# format = "csv"
+# users = "related"
+# chunk-rows = 250000
+# ssl-ca = "/path/to/source-ca.pem"
+
+[load]
+host = "127.0.0.1"
+port = 8738
+user = "migrator"
+# on-existing = "error"
+# Allow creation of missing server-wide SRS definitions on MySQL.
+# create-missing-srs = true
+# no-local-infile = true
+# Only for offline targets with historical object collations. Requires ALTER.
+# restore-database-collations = true
+# ssl-ca = "/path/to/target-ca.pem"
