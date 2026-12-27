@@ -392,7 +392,7 @@ impl RuntimeIndexScan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{executor::select::bloom::ExactIntKeySetBuilder, StorageQueryEngine};
+    use crate::engine::executor::select::bloom::ExactIntKeySetBuilder;
     struct Fallback {
         inner: MaterializedBatchOperator,
         pulls: Arc<AtomicUsize>,
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn sparse_nonleading_integer_domain_fetches_candidates_and_keeps_fallback_unopened() {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
-        let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+        let engine = Arc::new(open_for_manual_index_gc(dir.path()));
         let padding = (0..64)
             .map(|n| format!("p{n} BIGINT"))
             .collect::<Vec<_>>()
@@ -439,6 +439,7 @@ mod tests {
         let db = engine.db_for_tests();
         db.set_undo_retention_ms(0).unwrap();
         db.gc_committed_txn_slots();
+        assert!(!db.has_pending_index_repairs());
         let snapshot = db.visible_scn();
         let _snapshot_guard = db.register_statement_snapshot(snapshot);
         for mode in [

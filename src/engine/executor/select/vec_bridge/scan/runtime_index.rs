@@ -696,6 +696,18 @@ pub(super) fn wrap_filtered<'a>(
     }))
 }
 
+// These fixtures choose when retained repairs are purged. A background
+// maintenance pass can make the nonblocking purge decline and disable
+// optional RID access before a test reaches its scan assertions.
+#[cfg(test)]
+fn open_for_manual_index_gc(dir: &std::path::Path) -> crate::engine::StorageQueryEngine {
+    crate::engine::StorageQueryEngine::open_with_storage_config_without_background_workers(
+        dir,
+        crate::storage::StorageConfig::from_env(),
+    )
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,7 +746,6 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::engine::StorageQueryEngine;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Fallback {
@@ -760,11 +771,7 @@ mod integration_tests {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
         // This fixture advances the repair history horizon explicitly below.
         // A background purge must not retire it before the pending-state check.
-        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
-            dir.path(),
-            crate::storage::StorageConfig::from_env(),
-        )
-        .unwrap();
+        let engine = open_for_manual_index_gc(dir.path());
         engine
             .execute("CREATE TABLE runtime_rids (k BIGINT, v INT, INDEX by_k(k))")
             .unwrap();
@@ -795,6 +802,7 @@ mod integration_tests {
         // path. Model the quiescent read workload after its history horizon.
         db.set_undo_retention_ms(0).unwrap();
         db.gc_committed_txn_slots();
+        assert!(!db.has_pending_index_repairs());
         let budget = Arc::new(mem_budget::MemBudget::new(64 << 20));
         mem_budget::with_query_budget(budget.clone(), || {
             let mut builder = ExactIntKeySetBuilder::with_capacity(2).unwrap();
@@ -982,7 +990,7 @@ mod integration_tests {
     fn runtime_index_checks_actual_heap_page_coverage_before_output() {
         use crate::engine::executor::select::bloom::ExactIntKeySetBuilder;
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-        let engine = StorageQueryEngine::open(dir.path()).unwrap();
+        let engine = open_for_manual_index_gc(dir.path());
         let columns = (0..200)
             .map(|n| format!("v{n} BIGINT"))
             .collect::<Vec<_>>()
@@ -1007,6 +1015,7 @@ mod integration_tests {
         let db = engine.db_for_tests();
         db.set_undo_retention_ms(0).unwrap();
         db.gc_committed_txn_slots();
+        assert!(!db.has_pending_index_repairs());
         let budget = Arc::new(mem_budget::MemBudget::new(64 << 20));
         mem_budget::with_query_budget(budget.clone(), || {
             let mut builder = ExactIntKeySetBuilder::with_capacity(2).unwrap();
@@ -1130,7 +1139,7 @@ mod integration_tests {
 #[cfg(test)]
 mod residual_tests {
     use super::*;
-    use crate::engine::{executor::select::bloom::ExactIntKeySetBuilder, StorageQueryEngine};
+    use crate::engine::executor::select::bloom::ExactIntKeySetBuilder;
     struct Original {
         schema: Arc<BatchSchema>,
         pulls: Arc<std::sync::atomic::AtomicUsize>,
@@ -1151,13 +1160,7 @@ mod residual_tests {
     #[test]
     fn filtered_rid_candidates_recheck_local_predicate_and_decline_private_columns() {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
-        // This test controls the repair horizon. A concurrent maintenance pass
-        // can make the nonblocking purge decline and leave the index path disabled.
-        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
-            dir.path(),
-            crate::storage::StorageConfig::from_env(),
-        )
-        .unwrap();
+        let engine = open_for_manual_index_gc(dir.path());
         engine
             .execute("CREATE TABLE filtered_rids(k BIGINT,v BIGINT,INDEX by_k(k))")
             .unwrap();
