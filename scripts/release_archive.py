@@ -5,6 +5,8 @@ import shutil
 import tarfile
 import zipfile
 
+RELEASE_BINARIES = ('wodenbase', 'wodenbase-backup', 'wodenbase-cli', 'wodenbase_replication')
+
 BACKUP_LAUNCHER_MAX_BYTES = 2_000_000
 
 
@@ -29,6 +31,7 @@ def write_runtime_readme(payload, version, *, windows=False, linux=False):
     server = f'{command}wodenbase{suffix}'
     client = f'{command}wodenbase-cli{suffix}'
     backup = f'{command}wodenbase-backup{suffix}'
+    replication = f'{command}wodenbase_replication{suffix}'
     shell = 'powershell' if windows else 'sh'
     service = ''
     if linux:
@@ -87,7 +90,7 @@ See the [service guide](https://github.com/yzsind/wodenbase/blob/main/docs/windo
 
 A high-performance MySQL-compatible database for HTAP and AI agents.
 Use the included SQL client to run transactions, analyze live data and
-search vectors. This package includes the server, client and backup launcher.
+search vectors. This package includes the server, SQL client, backup launcher and migration client.
 
 Start with a fresh data directory. Before reusing existing data, check
 [version compatibility](https://github.com/yzsind/wodenbase/blob/main/docs/changing-versions.md).
@@ -131,6 +134,10 @@ to connect with your own MySQL driver.
 - `wodenbase-cli{suffix}`: SQL client; run `{client} --help` for options.
 - `wodenbase-backup{suffix}`: offline backup and restore launcher. Keep it next to
   `wodenbase{suffix}`. Run `{backup} --help` or `{server} backup --help`.
+- `wodenbase_replication{suffix}`: offline migration, comparison and repair client;
+  run `{replication} --help`. Supports `dump`, `load`, `verify`, `copy`, `diff`,
+  and `repair`. Quiesce writes, DDL and scheduled jobs at both endpoints before
+  migration or comparison. See the [migration guide](https://github.com/yzsind/wodenbase/blob/main/clients/wodenbase_replication/README.md).
 - `LICENSE` and `third-party/`: project and third-party license notices and sources.
 
 ## Documentation and verification
@@ -152,7 +159,7 @@ matching files and validation record with the package.
 
 def runtime_files(payload, *, windows=False, linux=False):
     suffix = '.exe' if windows else ''
-    names = [name + suffix for name in ('wodenbase', 'wodenbase-backup', 'wodenbase-cli')]
+    names = [name + suffix for name in RELEASE_BINARIES]
     names += ['README.md', 'LICENSE']
     if linux:
         names.append('install-systemd.sh')

@@ -38,7 +38,7 @@ wodenbase 兼容 MySQL 经典协议和常用 SQL，让**大部分应用无需改
 
 ## 快速开始
 
-下载 [wodenbase 1.2.0](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料。Linux 包包含 systemd 安装脚本，Windows 包包含原生服务安装脚本。请使用 `SHA256SUMS` 校验下载文件。
+下载 [wodenbase 1.2.0](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup`、`wodenbase_replication` 和许可材料。Linux 包包含 systemd 安装脚本，Windows 包包含原生服务安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 
 GitHub 与中国加速下载地址提供相同文件。
 

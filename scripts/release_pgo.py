@@ -10,6 +10,8 @@ import shutil
 import sys
 import subprocess
 import time
+from release_archive import RELEASE_BINARIES
+from release_migration import roundtrip
 
 
 def zig_arguments(arguments):
@@ -118,6 +120,7 @@ def train(binaries, work, env):
             raise RuntimeError('training rollback result mismatch')
         subprocess.run([str(binaries['wodenbase-backup']), '--help'], env=runtime,
                        cwd=work, check=True, stdout=subprocess.DEVNULL)
+        migration = roundtrip(binaries['wodenbase_replication'], sql, port, work / 'migration', runtime)
         repository = work / 'repository'
         subprocess.run([str(binaries['wodenbase-backup']), 'init', '--repository', str(repository)],
                        env=runtime, cwd=work, check=True, stdout=subprocess.DEVNULL)
@@ -143,7 +146,7 @@ def train(binaries, work, env):
     if server.returncode != 0:
         raise RuntimeError(f'training server exit {server.returncode}')
     return {'workload': 'isolated channels/profiles/events application',
-            'transactions': 500, 'committed_transactions': expected,
+            'migration': migration, 'transactions': 500, 'committed_transactions': expected,
             'checks': ['tls', 'typed-sql', 'joins', 'aggregation', 'null', 'commit', 'rollback', 'backup-cli']}
 
 
@@ -167,11 +170,14 @@ def build(root, build_dir, env, commands, target):
     suffix = '.exe' if 'windows' in target else ''
     binary_dir = build_dir / target / 'release'
     binaries = {name: binary_dir / (name + suffix)
-                for name in ('wodenbase', 'wodenbase-backup', 'wodenbase-cli')}
+                for name in RELEASE_BINARIES}
     training = train(binaries, work / 'training', generated)
     profiles = sorted(raw.glob('*.profraw'))
     if not profiles:
         raise RuntimeError('training produced no PGO counters')
+    migration_profiles = sorted(raw.glob('replication-*.profraw'))
+    if not migration_profiles:
+        raise RuntimeError('migration training produced no PGO counters')
     profile = work / 'release.profdata'
     subprocess.run([str(tool), 'merge', '-o', str(profile), *map(str, profiles)], env=env, check=True)
     summary = subprocess.check_output([str(tool), 'show', str(profile)], env=env, text=True)
@@ -188,9 +194,10 @@ def build(root, build_dir, env, commands, target):
             raise RuntimeError('instrumented executable remains after PGO use pass: ' + str(binary))
     return {'enabled': True, 'scope': 'all Rust release binaries and their Rust dependencies',
             'profile_sha256': hashlib.sha256(profile.read_bytes()).hexdigest(),
-            'raw_profiles': len(profiles), 'profile_summary': summary,
+            'migration_raw_profiles': len(migration_profiles), 'raw_profiles': len(profiles), 'profile_summary': summary,
             'generate_rustflags': generated['RUSTFLAGS'], 'use_rustflags': optimized['RUSTFLAGS'],
             'commands': commands, 'training': training,
+            'migration_workload_sha256': hashlib.sha256(Path(__file__).with_name('release_migration.py').read_bytes()).hexdigest(),
             'trainer_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
 
 

@@ -12,7 +12,7 @@ import tomllib
 
 from build_linux_glibc217 import source_hash
 from release_licenses import collect_third_party
-from release_archive import backup_executable_sizes, package_prefix, runtime_files, write_archive, write_runtime_readme
+from release_archive import RELEASE_BINARIES, backup_executable_sizes, package_prefix, runtime_files, write_archive, write_runtime_readme
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +59,7 @@ def main():
             parser.error("--build-dir must not already exist")
     env = dict(os.environ, TMPDIR="/tmp/mydb", CARGO_TARGET_DIR=str(build_dir))
     client_manifest = ROOT / "clients/wodenbase-cli/Cargo.toml"
+    replication_manifest = ROOT / "clients/wodenbase_replication/Cargo.toml"
     rust = command("rustc", "-vV")
     host = next(line.removeprefix("host: ") for line in rust.splitlines() if line.startswith("host: "))
     target_arg = args.target or host
@@ -67,18 +68,24 @@ def main():
                                   "--filter-platform", target, "--format-version", "1", env=env))
     client_metadata = json.loads(command("cargo", "metadata", "--manifest-path", str(client_manifest),
                                          "--locked", "--filter-platform", target, "--format-version", "1", env=env))
+    replication_metadata = json.loads(command("cargo", "metadata", "--manifest-path", str(replication_manifest),
+                                              "--locked", "--filter-platform", target, "--format-version", "1", env=env))
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+    for manifest_path in (client_manifest, replication_manifest):
+        if tomllib.loads(manifest_path.read_text())["package"]["version"] != version:
+            raise SystemExit(f"release version mismatch: {manifest_path}")
     prefix = package_prefix(version, target)
     with tempfile.TemporaryDirectory(prefix="candidate-", dir=destination.parent) as temporary:
         stage = Path(temporary)
         payload = stage / prefix
         payload.mkdir()
-        collect_third_party(ROOT, payload, metadata, extra_metadata=[client_metadata],
-                            extra_lockfiles=[ROOT / "clients/wodenbase-cli/Cargo.lock"])
+        collect_third_party(ROOT, payload, metadata, extra_metadata=[client_metadata, replication_metadata],
+                            extra_lockfiles=[client_manifest.with_name("Cargo.lock"), replication_manifest.with_name("Cargo.lock")])
         cargo_build = ["cargo", "zigbuild" if args.zig else "build"]
         commands = [[*cargo_build, "--locked", "--release", "--target", target_arg, "--features", "tools",
                      "--bin", "wodenbase", "--bin", "wodenbase-backup"],
-                    [*cargo_build, "--manifest-path", str(client_manifest), "--locked", "--release", "--target", target_arg]]
+                    [*cargo_build, "--manifest-path", str(client_manifest), "--locked", "--release", "--target", target_arg],
+                    [*cargo_build, "--manifest-path", str(replication_manifest), "--locked", "--release", "--target", target_arg]]
         pgo = {"enabled": False}
         if args.pgo:
             from release_pgo import build
@@ -87,7 +94,7 @@ def main():
             for build_command in commands:
                 subprocess.run(build_command, cwd=ROOT, env=env, check=True)
         binary_dir = Path(metadata["target_directory"]) / target / "release"
-        for name in ["wodenbase", "wodenbase-backup", "wodenbase-cli"]:
+        for name in RELEASE_BINARIES:
             executable = name + (".exe" if os.name == "nt" else "")
             shutil.copy2(binary_dir / executable, payload / executable)
         shutil.copy2(ROOT / "LICENSE", payload / "LICENSE")
@@ -104,15 +111,18 @@ def main():
                     "rustc": rust, "profile": "release", "features": ["default", "tools"],
                     "cargo_lock_sha256": sha256(ROOT / "Cargo.lock"),
                     "client_cargo_lock_sha256": sha256(ROOT / "clients/wodenbase-cli/Cargo.lock"),
-                    "release_binaries": ["wodenbase", "wodenbase-backup", "wodenbase-cli"],
+                    "replication_cargo_lock_sha256": sha256(replication_manifest.with_name("Cargo.lock")),
+                    "release_binaries": list(RELEASE_BINARIES),
                     "executable_sizes_bytes": executable_sizes,
                     "packager_sha256": sha256(Path(__file__).resolve()),
                     "archive_writer_sha256": sha256(Path(__file__).with_name("release_archive.py")),
+                    "migration_workload_sha256": sha256(Path(__file__).with_name("release_migration.py")),
                     "license_collector_sha256": sha256(Path(__file__).with_name("release_licenses.py")),
                     "files": {name: sha256(path) for name, path in sorted(contents.items())}}
         (stage / f"{prefix}.build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         shutil.copy2(ROOT / "Cargo.lock", stage / f"wodenbase-{version}.Cargo.lock")
         shutil.copy2(client_manifest.with_name("Cargo.lock"), stage / f"wodenbase-{version}-cli.Cargo.lock")
+        shutil.copy2(replication_manifest.with_name("Cargo.lock"), stage / f"wodenbase-{version}-replication.Cargo.lock")
         archive = stage / (prefix + (".zip" if os.name == "nt" else ".tar.gz"))
         write_archive(archive, prefix, contents)
         (stage / "SHA256SUMS").write_text(''.join(f"{sha256(p)}  {p.name}\n"

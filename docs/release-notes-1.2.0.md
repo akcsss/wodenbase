@@ -98,9 +98,9 @@ See the [spatial function guide](function/spatial/README.md),
 ### Parallel migration, live comparison and repair
 
 The independent [`wodenbase_replication` client](../clients/wodenbase_replication/README.md)
-adds offline transfer workflows over the MySQL protocol. Build it separately
-from `clients/wodenbase_replication`; inclusion in a 1.2.0 binary archive is
-not established by these source notes.
+adds offline transfer workflows over the MySQL protocol. The corrected 1.2.0
+packages include this client on all four platforms. Source builds use the
+independent manifest in `clients/wodenbase_replication`.
 
 - **File-based transfers.** Parallel `dump` and `load` move selected databases
   between MySQL and wodenbase. The client handles typed values, object creation
@@ -336,16 +336,22 @@ reverse new index definitions or SQL semantic changes.
 ## Validation and distribution
 
 All four platform packages use two-pass profile-guided optimization (PGO) for
-the server, CLI, backup launcher and their Rust dependencies. Builds use the
+the server, CLI, backup launcher, migration client and their Rust dependencies. Builds use the
 pinned Rust 1.95.0 toolchain and the existing release profile. Training runs an
 isolated general SQL application covering TLS, typed values, joins, aggregation,
-NULLs, commits, rollbacks and backup commands.
+NULLs, commits, rollbacks and backup commands. Migration training additionally
+exports, loads and verifies CSV, SQL and Parquet, exercises INSERT fallback, and
+checks corrupt-input rejection before DDL. Copy/diff/repair are outside the PGO
+training workload.
 
 Each archive contains one top-level directory with `wodenbase`,
-`wodenbase-cli`, `wodenbase-backup`, a runtime README and license materials.
+`wodenbase-cli`, `wodenbase-backup`, `wodenbase_replication`, a runtime README and
+license materials.
 Linux archives include the systemd installer; Windows includes the native
-service installer. The independently built migration client is documented
-separately and is not included in these archives.
+service installer. The original 1.2.0 archives omitted the migration executable;
+the packaging correction replaces all four archives and updates checksums and
+build information without moving the published `v1.2.0` source tag. Build
+information identifies the correction source revision and completed validation.
 
 Linux x86_64 and ARM64 packages are built on the designated Ubuntu x86_64
 server for glibc 2.17 or newer. ARM64 training and runtime verification use
@@ -356,7 +362,8 @@ Build information records the exact source revision and fingerprint, compiler,
 PGO profile and training, executable hashes, archive contents, source regression
 and package validation. Package checks cover extracted file hashes, versions,
 TLS, SQL types, transaction rollback, online indexes, crash recovery and
-physical backup/restore. Linux validation also includes ELF ABI inspection and
+physical backup/restore, and migration dump/load/verify roundtrips in all three
+formats. Linux validation also includes ELF ABI inspection and
 isolated glibc 2.17 runtime checks. Cross-version acceptance uses the published
 1.1.5 binary and the packaged 1.2.0 binary.
 

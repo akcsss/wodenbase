@@ -45,7 +45,7 @@ indexes alongside native vector search.
 ## Quick Start
 
 Download [wodenbase 1.2.0](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0).
-Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup` and license
+Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup`, `wodenbase_replication` and license
 materials. Linux packages include the systemd installer. Windows packages include
 the native service installer. Verify downloads with `SHA256SUMS`.
 

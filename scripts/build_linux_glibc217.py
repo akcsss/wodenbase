@@ -17,7 +17,7 @@ import tarfile
 import tomllib
 import urllib.request
 from urllib.parse import urlsplit
-from release_archive import backup_executable_sizes, package_prefix, runtime_files, write_archive, write_runtime_readme
+from release_archive import RELEASE_BINARIES, backup_executable_sizes, package_prefix, runtime_files, write_archive, write_runtime_readme
 
 IMAGE = 'quay.io/pypa/manylinux2014_x86_64@sha256:f6a6f153c9cf45470507ebbc27013e5db14ce21331b62fd2c540561f25e5f0a5'
 RUST = '1.95.0'
@@ -178,8 +178,13 @@ def build_release_notices(source, artifacts):
         'cargo', 'metadata', '--manifest-path', 'clients/wodenbase-cli/Cargo.toml', '--locked',
         '--filter-platform', 'x86_64-unknown-linux-gnu', '--format-version', '1',
     ], cwd=source, text=True))
-    collect_third_party(source, artifacts, metadata, extra_metadata=[client_metadata],
-                        extra_lockfiles=[source / 'clients/wodenbase-cli/Cargo.lock'])
+    replication_metadata = json.loads(subprocess.check_output([
+        'cargo', 'metadata', '--manifest-path', 'clients/wodenbase_replication/Cargo.toml', '--locked',
+        '--filter-platform', 'x86_64-unknown-linux-gnu', '--format-version', '1',
+    ], cwd=source, text=True))
+    collect_third_party(source, artifacts, metadata, extra_metadata=[client_metadata, replication_metadata],
+                        extra_lockfiles=[source / 'clients/wodenbase-cli/Cargo.lock',
+                                         source / 'clients/wodenbase_replication/Cargo.lock'])
 
 
 def inside(args):
@@ -215,7 +220,9 @@ def inside(args):
     call(command, cwd=args.source)
     call(['cargo', 'build', '--manifest-path', 'clients/wodenbase-cli/Cargo.toml', '--release',
           '--locked', *(['--offline'] if args.offline else [])], cwd=args.source)
-    binaries.append('wodenbase-cli')
+    call(['cargo', 'build', '--manifest-path', 'clients/wodenbase_replication/Cargo.toml', '--release',
+          '--locked', *(['--offline'] if args.offline else [])], cwd=args.source)
+    binaries.extend(['wodenbase-cli', 'wodenbase_replication'])
     artifacts = args.output / 'bin'
     artifacts.mkdir(exist_ok=True)
     for binary in binaries:
@@ -253,13 +260,15 @@ def inside(args):
                 'source_sha256': fingerprint, 'cargo_lock_sha256': hashlib.sha256((args.source / 'Cargo.lock').read_bytes()).hexdigest(),
                 'client_cargo_lock_sha256': file_sha256(args.source / 'clients/wodenbase-cli/Cargo.lock'),
                 'features': ['default', 'tools'], 'profile': 'release', 'build_timezone': 'UTC',
-                'release_binaries': ['wodenbase', 'wodenbase-backup', 'wodenbase-cli'],
+                'replication_cargo_lock_sha256': file_sha256(args.source / 'clients/wodenbase_replication/Cargo.lock'),
+                'release_binaries': list(RELEASE_BINARIES),
                 'executable_sizes_bytes': executable_sizes,
                 'test_artifacts': test_artifacts,
                 'test_build': test_build,
                 'builder_sha256': file_sha256(Path(__file__)),
                 'centos_vault_mirror': getattr(args, 'centos_vault_mirror', None),
                 'archive_writer_sha256': file_sha256(Path(__file__).with_name('release_archive.py')),
+                "migration_workload_sha256": file_sha256(Path(__file__).with_name("release_migration.py")),
                 'license_collector_sha256': file_sha256(Path(__file__).with_name('release_licenses.py')),
                 'files': {name: file_sha256(path) for name, path in sorted(contents.items())},
                 'artifacts': {str(path.relative_to(artifacts)): file_sha256(path)
@@ -271,7 +280,8 @@ def inside(args):
     evidence = [(args.output / f'{prefix}.build-manifest.json', args.output / 'build-manifest.json'),
                 (args.output / f'{prefix}.abi.json', args.output / 'abi.json'),
                 (args.output / f'wodenbase-{version}.Cargo.lock', args.source / 'Cargo.lock'),
-                (args.output / f'wodenbase-{version}-cli.Cargo.lock', args.source / 'clients/wodenbase-cli/Cargo.lock')]
+                (args.output / f'wodenbase-{version}-cli.Cargo.lock', args.source / 'clients/wodenbase-cli/Cargo.lock'),
+                (args.output / f'wodenbase-{version}-replication.Cargo.lock', args.source / 'clients/wodenbase_replication/Cargo.lock')]
     for destination, source in evidence:
         shutil.copy2(source, destination)
     (args.output / 'SHA256SUMS').write_text(''.join(f'{file_sha256(p)}  {p.name}\n'

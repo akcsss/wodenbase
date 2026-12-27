@@ -175,13 +175,15 @@ class RuntimeSetupTests(unittest.TestCase):
             (source / 'LICENSE').write_text('fixture license\n')
             (source / 'clients/wodenbase-cli').mkdir(parents=True)
             (source / 'clients/wodenbase-cli/Cargo.lock').write_text('version = 4\n')
+            (source / 'clients/wodenbase_replication').mkdir(parents=True)
+            (source / 'clients/wodenbase_replication/Cargo.lock').write_text('version = 4\n')
             (source / 'assets').mkdir()
             (source / 'assets/wodenbase-architecture.svg').write_text('<svg/>\n')
             artifacts = output / 'bin'
             artifacts.mkdir()
             target = output / 'target/release'
             target.mkdir(parents=True)
-            for binary in ['wodenbase', 'wodenbase-backup', 'wodenbase-test-seed', 'wodenbase-cli']:
+            for binary in ['wodenbase', 'wodenbase-backup', 'wodenbase-test-seed', 'wodenbase-cli', 'wodenbase_replication']:
                 (target / binary).write_bytes(b'fixture binary')
             (artifacts / 'third-party').mkdir()
             (artifacts / 'third-party/packages.json').write_text('[]\n')
@@ -206,12 +208,12 @@ class RuntimeSetupTests(unittest.TestCase):
             with tarfile.open(output / 'wodenbase-1.0.0-linux-x86_64.tar.gz') as package:
                 self.assertIn('wodenbase-1.0.0-linux-x86_64/wodenbase-cli', package.getnames())
                 files = {m.name.removeprefix('wodenbase-1.0.0-linux-x86_64/') for m in package.getmembers()}
-                self.assertEqual(files, {'wodenbase', 'wodenbase-backup', 'wodenbase-cli', 'README.md', 'LICENSE',
+                self.assertEqual(files, {'wodenbase', 'wodenbase-backup', 'wodenbase-cli', 'wodenbase_replication', 'README.md', 'LICENSE',
                                          'third-party/packages.json', 'install-systemd.sh'})
                 manifest = json.loads((output / 'wodenbase-1.0.0-linux-x86_64.build-manifest.json').read_text())
                 self.assertEqual(set(manifest['files']), files)
             for name in ['wodenbase-1.0.0-linux-x86_64.abi.json', 'wodenbase-1.0.0.Cargo.lock',
-                         'wodenbase-1.0.0-cli.Cargo.lock']:
+                         'wodenbase-1.0.0-cli.Cargo.lock', 'wodenbase-1.0.0-replication.Cargo.lock']:
                 self.assertTrue((output / name).is_file(), name)
             release = next(c for c in call.call_args_list if c.args[0][:2] == ['cargo', 'build'])
             archive = next(c for c in call.call_args_list if c.args[0][0] == 'cargo-nextest')
@@ -239,6 +241,25 @@ class RuntimeSetupTests(unittest.TestCase):
 
 
 class PackageLayoutTests(unittest.TestCase):
+    def test_migration_executable_is_mandatory_on_every_release_target(self):
+        from release_archive import runtime_files, write_runtime_readme
+        with tempfile.TemporaryDirectory(dir='/tmp/mydb') as temporary:
+            for windows, linux in [(False, False), (False, True), (True, False)]:
+                payload = Path(temporary) / str((windows, linux))
+                payload.mkdir()
+                suffix = '.exe' if windows else ''
+                for name in ['wodenbase', 'wodenbase-cli', 'wodenbase-backup']:
+                    (payload / (name + suffix)).write_bytes(b'binary')
+                (payload / 'LICENSE').write_text('license')
+                (payload / 'third-party').mkdir()
+                (payload / 'third-party/packages.json').write_text('[]')
+                write_runtime_readme(payload, '1.2.0', windows=windows, linux=linux)
+                with self.assertRaisesRegex(ValueError, 'wodenbase_replication'):
+                    runtime_files(payload, windows=windows, linux=linux)
+                (payload / ('wodenbase_replication' + suffix)).write_bytes(b'migration')
+                self.assertIn('wodenbase_replication' + suffix,
+                              runtime_files(payload, windows=windows, linux=linux))
+
     def test_slim_packages_and_external_manifests(self):
         import hashlib
         import sys
@@ -248,6 +269,7 @@ class PackageLayoutTests(unittest.TestCase):
             root = Path(temporary)
             for target, suffix in [('aarch64-apple-darwin', '.tar.gz'),
                                    ('x86_64-unknown-linux-gnu', '.tar.gz'),
+                                   ('aarch64-unknown-linux-gnu', '.tar.gz'),
                                    ('x86_64-pc-windows-msvc', '.zip')]:
                 with self.subTest(target=target):
                     prefix = package_prefix('1.0.0', target)
@@ -256,7 +278,7 @@ class PackageLayoutTests(unittest.TestCase):
                     windows = 'windows' in target
                     linux = 'linux' in target
                     binary_suffix = '.exe' if windows else ''
-                    for name in ['wodenbase', 'wodenbase-backup', 'wodenbase-cli']:
+                    for name in ['wodenbase', 'wodenbase-backup', 'wodenbase-cli', 'wodenbase_replication']:
                         (payload / (name + binary_suffix)).write_bytes(b'fixture binary')
                     (payload / 'LICENSE').write_text('project license')
                     (payload / 'third-party').mkdir()
@@ -267,7 +289,7 @@ class PackageLayoutTests(unittest.TestCase):
                     (payload / 'docs/configuration.md').write_text('full documentation')
                     write_runtime_readme(payload, '1.0.0', windows=windows, linux=linux)
                     contents = runtime_files(payload, windows=windows, linux=linux)
-                    self.assertEqual(len(contents), 7 if linux or windows else 6)
+                    self.assertEqual(len(contents), 8 if linux or windows else 7)
                     self.assertEqual('install-systemd.sh' in contents, linux)
                     installer = 'install-windows-service.ps1'
                     self.assertEqual(installer in contents, windows)
@@ -289,7 +311,8 @@ class PackageLayoutTests(unittest.TestCase):
                     self.assertNotIn('/releases/tag/v1.0.0', readme)
                     lock_hashes = {}
                     for name, package, key in [('wodenbase-1.0.0.Cargo.lock', 'wodenbase', 'cargo_lock_sha256'),
-                                               ('wodenbase-1.0.0-cli.Cargo.lock', 'wodenbase-cli', 'client_cargo_lock_sha256')]:
+                                               ('wodenbase-1.0.0-cli.Cargo.lock', 'wodenbase-cli', 'client_cargo_lock_sha256'),
+                                               ('wodenbase-1.0.0-replication.Cargo.lock', 'wodenbase_replication', 'replication_cargo_lock_sha256')]:
                         path = root / name
                         path.write_text(f'version = 4\n[[package]]\nname = "{package}"\nversion = "1.0.0"\n')
                         lock_hashes[key] = hashlib.sha256(path.read_bytes()).hexdigest()

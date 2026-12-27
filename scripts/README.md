@@ -20,13 +20,26 @@ extension. `release_archive.py` shares naming and layout between native and port
 Linux builds; `verify_release_package.py` checks this layout before extraction.
 The release workflows also prefix downloadable GitHub Actions artifact names
 with `wodenbase-`.
-Runtime archives contain the three executables, a short `README.md`, `LICENSE`,
+Runtime archives contain `wodenbase`, `wodenbase-cli`, `wodenbase-backup`,
+`wodenbase_replication`, a short `README.md`, `LICENSE`,
 and `third-party/`. Linux archives include `install-systemd.sh` and Windows
 archives include `install-windows-service.ps1`. For local builds, platform `*.build-manifest.json`, Linux `*.abi.json`, and
-`wodenbase-VERSION.Cargo.lock` and `wodenbase-VERSION-cli.Cargo.lock` are separate attachments;
+`wodenbase-VERSION.Cargo.lock`, `wodenbase-VERSION-cli.Cargo.lock` and
+`wodenbase-VERSION-replication.Cargo.lock` are separate attachments;
 `SHA256SUMS` covers the archives and build evidence. The verifier reads the matching
 manifest and lockfiles beside the archive. Use `--files-only` for another platform's
-archive; native execution checks remain enabled by default.
+archive; native execution checks remain enabled by default. Every release path
+builds the migration client's independent manifest with `--locked`, includes its
+complete dependency license graph, and rejects archives missing its executable.
+Keep the root package, SQL client and migration client versions in sync.
+
+PGO trains all four executables. In addition to the SQL workload, the migration
+client exports, restores and verifies CSV, SQL and Parquet data with NULL, UTF-8,
+binary, decimal and JSON values. It also exercises INSERT fallback and rejects
+corrupt input before destructive DDL. Migration counters are recorded separately
+and merged into the shared profile. The extracted-package verifier repeats these
+operations using the shipped executable. Copy/diff/repair are not part of this
+training workload; their source integration tests remain separate checks.
 
 ## Common entry points
 
