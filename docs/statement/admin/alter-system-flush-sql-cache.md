@@ -15,6 +15,7 @@ Clears parsed statements, shared execution plans, prepared DML plans and batches
 - The caller drops its expression L1 and clears the shared L2. Other workers discard old L1 programs on their next expression cache access. Reading statistics leaves stale entries and their charges intact. A compilation started before the flush cannot repopulate the new L2 generation.
 - Plans that use views are invalidated with other plans. View definitions remain in the catalog. Function caches such as compiled regular expressions and JSON paths have independent lifetimes and can be reclaimed under memory pressure.
 - Prepared statement definitions and user data are not deleted; subsequent executions re-parse/re-plan on demand.
+- Repeated concurrent flushes can invalidate a plan while a MySQL statement waits for workload admission. If the plan fails eight consecutive validity checks during admission, the server returns `ER_NEED_REPREPARE` (1615) before executing the statement. This can also affect plain text queries.
 - This is for the wodenbase SQL cache, not the deprecated MySQL query cache commands.
 
 ## Privileges, Transaction, and Result Details

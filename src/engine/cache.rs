@@ -4,6 +4,7 @@
 //! artifacts use a typed structural fingerprint plus database/session
 //! semantics and validate catalog dependencies on every shared-cache hit.
 
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -623,17 +624,46 @@ struct CacheByteLease {
 // eviction retain their charges, but never the objects themselves. Reap on
 // pressure, observation and subsequent cache admissions. The common path
 // where the cache holds the last reference never enters this list.
-type RetiredCharges = Vec<(Weak<dyn Send + Sync>, ControlledMemoryCharge)>;
-static RETIRED: Mutex<RetiredCharges> = Mutex::new(Vec::new());
+type RetiredCharges = VecDeque<(Weak<dyn Send + Sync>, ControlledMemoryCharge)>;
+static RETIRED: Mutex<RetiredCharges> = Mutex::new(VecDeque::new());
 static RETIRED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn reap_retired_charges() {
+/// Pressure and memory snapshots need a full sweep. Return whether a failed
+/// reservation could now fit without evicting another cache entry.
+pub(crate) fn reap_retired_charges() -> bool {
     if RETIRED_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+        return false;
     }
     let mut charges = RETIRED.lock();
+    let before = charges.len();
     charges.retain(|(weak, _)| weak.strong_count() != 0);
     RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
+    charges.len() != before
+}
+
+/// Readers can keep thousands of retired ASTs alive across a flush. Ordinary
+/// inserts must not serialize on a full walk. Rotate survivors so a long-lived
+/// owner at the head cannot hide expired owners behind it.
+#[cold]
+fn reap_retired_batch() {
+    const BATCH: usize = 8;
+    let Some(mut charges) = RETIRED.try_lock() else {
+        return;
+    };
+    let mut expired = SmallVec::<[_; BATCH]>::new();
+    for _ in 0..charges.len().min(BATCH) {
+        let entry = charges.pop_front().unwrap();
+        if entry.0.strong_count() == 0 {
+            expired.push(entry);
+        } else {
+            charges.push_back(entry);
+        }
+    }
+    if !expired.is_empty() {
+        RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
+    }
+    drop(charges);
+    drop(expired);
 }
 
 impl CacheByteLease {
@@ -671,7 +701,9 @@ impl CacheByteQuota {
     }
 
     fn charge(&self, bytes: u64) -> Option<ControlledMemoryCharge> {
-        reap_retired_charges();
+        if RETIRED_COUNT.load(Ordering::Acquire) != 0 {
+            reap_retired_batch();
+        }
         let charge = usize::try_from(bytes).ok().and_then(|n| {
             ControlledMemoryCharge::try_new_optional(ControlledMemoryCategory::DerivedCache, n)
         });
@@ -701,7 +733,7 @@ impl Drop for CacheByteLease {
         if let (Some(owner), Some(charge)) = (self.shared.take(), self.charge.take()) {
             if owner.strong_count() != 0 {
                 let mut charges = RETIRED.lock();
-                charges.push((owner, charge));
+                charges.push_back((owner, charge));
                 RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
             }
         }
@@ -2922,6 +2954,88 @@ mod tests {
             })
             .is_none());
         assert!(b.get(&k, |_| true).is_some());
+    }
+
+    #[test]
+    fn cache_admission_does_not_wait_for_retired_ast_sweep() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = ParsedStatementCache::new(8);
+        let first = ParsedStatementKey::new("SELECT 1", 0);
+        let owner = cache.insert(first, Arc::new(parse_statement("SELECT 1").unwrap()));
+        cache.clear();
+        let next = ParsedStatementKey::new("SELECT 2", 0);
+        let stmt = Arc::new(parse_statement("SELECT 2").unwrap());
+        let (tx, rx) = mpsc::channel();
+        let guard = RETIRED.lock();
+        assert!(!guard.is_empty());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                cache.insert(next.clone(), stmt);
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(guard);
+            result.expect("an ordinary cache insert blocked on the retired list");
+        });
+        assert!(cache.get(&next).is_some());
+        drop(owner);
+        reap_retired_charges();
+    }
+
+    #[test]
+    fn cache_admission_rotates_past_retained_asts_without_a_full_sweep() {
+        let cache = ParsedStatementCache::new(128);
+        let mut owners: Vec<_> = (0..64)
+            .map(|i| {
+                let sql = format!("SELECT {i}");
+                let ast = Arc::new(parse_statement(&sql).unwrap());
+                let owner = cache.insert(ParsedStatementKey::new(&sql, 0), ast);
+                cache.clear();
+                owner
+            })
+            .collect();
+        // Keep one owner pinned across multiple incremental passes.
+        owners.truncate(1);
+        let quota = CacheByteQuota::new(1024);
+        drop(quota.charge(64).unwrap());
+        let remaining = RETIRED_COUNT.load(Ordering::Acquire);
+        assert!(remaining > 1 && remaining < 64);
+        for _ in 0..64 {
+            drop(quota.charge(64).unwrap());
+        }
+        assert_eq!(RETIRED_COUNT.load(Ordering::Acquire), 1);
+        drop(owners);
+        drop(quota.charge(64).unwrap());
+        assert_eq!(RETIRED_COUNT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cache_admission_reclaims_expired_owners_behind_live_ones() {
+        use crate::engine::executor::mem_budget::{
+            controlled_memory_snapshot, with_test_effective_memory_limit,
+        };
+
+        let before = controlled_memory_snapshot().2[3];
+        let quota = CacheByteQuota::new(1024 * 1024);
+        let pin = |bytes| {
+            let owner = Arc::new(());
+            let mut lease = quota.reserve(bytes).unwrap().govern().unwrap();
+            lease.track(&owner);
+            owner
+        };
+        let live: Vec<_> = (0..64).map(|_| pin(64)).collect();
+        drop(pin(65536));
+        // Only the expired tail can make room for another large entry.
+        with_test_effective_memory_limit(120000, || {
+            let replacement = quota.reserve(65536).unwrap().govern().unwrap();
+            assert_eq!(controlled_memory_snapshot().2[3], before + 64 * 64 + 65536);
+            drop(replacement);
+        });
+        drop(live);
+        assert_eq!(controlled_memory_snapshot().2[3], before);
+        assert_eq!(quota.denied.load(Ordering::Relaxed), 0);
     }
 
     #[test]
