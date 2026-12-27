@@ -1458,1522 +1458,1525 @@ relation	476	476
 topic	477	ST_UNION	14	Combines two geometries or dissolves a group of geometries.	SELECT ST_AsText(ST_UNION(POINT(0,0),POINT(1,1)));	docs/function/spatial/st_union.md
 keyword	477	ST_UNION
 relation	477	477
-topic	478	ST_VALIDATE	14	Checks topological validity. Returns the geometry unchanged when valid, or SQL NULL when invalid; it does not repair or normalize rings.	SELECT ST_ASTEXT(ST_VALIDATE(ST_GEOMFROMTEXT('POLYGON((0 0,2 2,0 2,2 0,0 0))')));	docs/function/spatial/st_validate.md
-keyword	478	ST_VALIDATE
+topic	478	ST_UNIONAGG	14	Aggregates non-NULL planar geometries into their union. This is an alias for the one-argument [ST_Union](st_union.md) aggregate. It requires GEOS for nonempty input.	SELECT ST_AsText(ST_UnionAgg(POINT(n,0))) FROM generate_series(1,3) AS s(n);	docs/function/spatial/st_unionagg.md
+keyword	478	ST_UNIONAGG
 relation	478	478
-topic	479	ST_WITHIN	14	Determines whether the first geometry is within the second geometry.	SELECT ST_WITHIN(ST_GEOMFROMTEXT('POINT(1 2)'),ST_GEOMFROMTEXT('POINT(2 3)'));	docs/function/spatial/st_within.md
-keyword	479	ST_WITHIN
+topic	479	ST_VALIDATE	14	Checks topological validity. Returns the geometry unchanged when valid, or SQL NULL when invalid; it does not repair or normalize rings.	SELECT ST_ASTEXT(ST_VALIDATE(ST_GEOMFROMTEXT('POLYGON((0 0,2 2,0 2,2 0,0 0))')));	docs/function/spatial/st_validate.md
+keyword	479	ST_VALIDATE
 relation	479	479
-topic	480	ST_X	14	Returns the X coordinate of a point, or returns the point with the X coordinate set.	SELECT ST_X(ST_GEOMFROMTEXT('POINT(1 2)'));	docs/function/spatial/st_x.md
-keyword	480	ST_X
+topic	480	ST_WITHIN	14	Determines whether the first geometry is within the second geometry.	SELECT ST_WITHIN(ST_GEOMFROMTEXT('POINT(1 2)'),ST_GEOMFROMTEXT('POINT(2 3)'));	docs/function/spatial/st_within.md
+keyword	480	ST_WITHIN
 relation	480	480
-topic	481	ST_Y	14	Returns the Y coordinate of a point, or returns the point with the Y coordinate set.	SELECT ST_Y(ST_GEOMFROMTEXT('POINT(1 2)'));	docs/function/spatial/st_y.md
-keyword	481	ST_Y
+topic	481	ST_X	14	Returns the X coordinate of a point, or returns the point with the X coordinate set.	SELECT ST_X(ST_GEOMFROMTEXT('POINT(1 2)'));	docs/function/spatial/st_x.md
+keyword	481	ST_X
 relation	481	481
-topic	482	ASCII	15	Returns the ASCII code of the first character of a string.	SELECT ASCII(''), ASCII('A');	docs/function/string/ascii.md
-keyword	482	ASCII
+topic	482	ST_Y	14	Returns the Y coordinate of a point, or returns the point with the Y coordinate set.	SELECT ST_Y(ST_GEOMFROMTEXT('POINT(1 2)'));	docs/function/spatial/st_y.md
+keyword	482	ST_Y
 relation	482	482
-topic	483	BIT_LENGTH	15	Returns the length of a string in bits.	SELECT BIT_LENGTH('wodenbase');	docs/function/string/bit_length.md
-keyword	483	BIT_LENGTH
+topic	483	ASCII	15	Returns the ASCII code of the first character of a string.	SELECT ASCII(''), ASCII('A');	docs/function/string/ascii.md
+keyword	483	ASCII
 relation	483	483
-topic	484	CHAR	15	Converts a sequence of integer code values into a string.	SELECT HEX(CHAR(65,NULL,256));	docs/function/string/char.md
-keyword	484	CHAR
+topic	484	BIT_LENGTH	15	Returns the length of a string in bits.	SELECT BIT_LENGTH('wodenbase');	docs/function/string/bit_length.md
+keyword	484	BIT_LENGTH
 relation	484	484
-topic	485	CHAR_LENGTH	15	Returns the number of characters in a string.	SELECT CHAR_LENGTH('é'), LENGTH('é');	docs/function/string/char_length.md
-keyword	485	CHAR_LENGTH
+topic	485	CHAR	15	Converts a sequence of integer code values into a string.	SELECT HEX(CHAR(65,NULL,256));	docs/function/string/char.md
+keyword	485	CHAR
 relation	485	485
-topic	486	CHARACTER_LENGTH	15	Returns the number of characters in a string; an alias of `CHAR_LENGTH`. This function shares the same implementation and semantics as [`CHAR_LENGTH`](char_length.md).	SELECT CHARACTER_LENGTH('wodenbase');	docs/function/string/character_length.md
-keyword	486	CHARACTER_LENGTH
+topic	486	CHAR_LENGTH	15	Returns the number of characters in a string.	SELECT CHAR_LENGTH('é'), LENGTH('é');	docs/function/string/char_length.md
+keyword	486	CHAR_LENGTH
 relation	486	486
-topic	487	CONCAT	15	Concatenates all arguments in order.	SELECT CONCAT('woden', 'base');	docs/function/string/concat.md
-keyword	487	CONCAT
+topic	487	CHARACTER_LENGTH	15	Returns the number of characters in a string; an alias of `CHAR_LENGTH`. This function shares the same implementation and semantics as [`CHAR_LENGTH`](char_length.md).	SELECT CHARACTER_LENGTH('wodenbase');	docs/function/string/character_length.md
+keyword	487	CHARACTER_LENGTH
 relation	487	487
-topic	488	CONCAT_WS	15	Concatenates the remaining non-`NULL` arguments using the first argument as the separator.	SELECT CONCAT_WS(':','a',NULL,'','b');	docs/function/string/concat_ws.md
-keyword	488	CONCAT_WS
+topic	488	CONCAT	15	Concatenates all arguments in order.	SELECT CONCAT('woden', 'base');	docs/function/string/concat.md
+keyword	488	CONCAT
 relation	488	488
-topic	489	EXPORT_SET	15	Selects the on/off strings according to an integer bitmap and concatenates the result.	SELECT EXPORT_SET(5, 'Y', 'N', ',', 3);	docs/function/string/export_set.md
-keyword	489	EXPORT_SET
+topic	489	CONCAT_WS	15	Concatenates the remaining non-`NULL` arguments using the first argument as the separator.	SELECT CONCAT_WS(':','a',NULL,'','b');	docs/function/string/concat_ws.md
+keyword	489	CONCAT_WS
 relation	489	489
-topic	490	FIND_IN_SET	15	Returns the position of a string within a comma-separated set.	SELECT FIND_IN_SET('wodenbase', 'wodenbase');	docs/function/string/find_in_set.md
-keyword	490	FIND_IN_SET
+topic	490	EXPORT_SET	15	Selects the on/off strings according to an integer bitmap and concatenates the result.	SELECT EXPORT_SET(5, 'Y', 'N', ',', 3);	docs/function/string/export_set.md
+keyword	490	EXPORT_SET
 relation	490	490
-topic	491	FORMAT	15	Formats a number with a given number of decimals and an optional locale.	SELECT FORMAT(1234.5, 2);	docs/function/string/format.md
-keyword	491	FORMAT
+topic	491	FIND_IN_SET	15	Returns the position of a string within a comma-separated set.	SELECT FIND_IN_SET('wodenbase', 'wodenbase');	docs/function/string/find_in_set.md
+keyword	491	FIND_IN_SET
 relation	491	491
-topic	492	HEX	15	Returns a hexadecimal representation of a string's bytes or an integer.	SELECT HEX(2);	docs/function/string/hex.md
-keyword	492	HEX
+topic	492	FORMAT	15	Formats a number with a given number of decimals and an optional locale.	SELECT FORMAT(1234.5, 2);	docs/function/string/format.md
+keyword	492	FORMAT
 relation	492	492
-topic	493	INSERT()	15	Replaces a portion of a string starting at a specified position.	SELECT INSERT('wodenbase', 2, 2, 'x');	docs/function/string/insert.md
-keyword	493	INSERT
+topic	493	HEX	15	Returns a hexadecimal representation of a string's bytes or an integer.	SELECT HEX(2);	docs/function/string/hex.md
+keyword	493	HEX
 relation	493	493
-topic	494	INSTR	15	Returns the position of the first occurrence of a substring within a string.	SELECT INSTR('wodenbase', 'base');	docs/function/string/instr.md
-keyword	494	INSTR
+topic	494	INSERT()	15	Replaces a portion of a string starting at a specified position.	SELECT INSERT('wodenbase', 2, 2, 'x');	docs/function/string/insert.md
+keyword	494	INSERT
 relation	494	494
-topic	495	LCASE	15	Converts a string to lowercase; an alias of `LOWER`. This function shares the same implementation and semantics as [`LOWER`](lower.md).	SELECT LCASE('Wodenbase');	docs/function/string/lcase.md
-keyword	495	LCASE
+topic	495	INSTR	15	Returns the position of the first occurrence of a substring within a string.	SELECT INSTR('wodenbase', 'base');	docs/function/string/instr.md
+keyword	495	INSTR
 relation	495	495
-topic	496	LEFT	15	Returns the leftmost given number of characters of a string.	SELECT LEFT('wodenbase', 2);	docs/function/string/left.md
-keyword	496	LEFT
+topic	496	LCASE	15	Converts a string to lowercase; an alias of `LOWER`. This function shares the same implementation and semantics as [`LOWER`](lower.md).	SELECT LCASE('Wodenbase');	docs/function/string/lcase.md
+keyword	496	LCASE
 relation	496	496
-topic	497	LENGTH	15	Returns the length of a string in bytes.	SELECT LENGTH('wodenbase');	docs/function/string/length.md
-keyword	497	LENGTH
+topic	497	LEFT	15	Returns the leftmost given number of characters of a string.	SELECT LEFT('wodenbase', 2);	docs/function/string/left.md
+keyword	497	LEFT
 relation	497	497
-topic	498	LIST_ADD	15	Appends an element to a comma-separated list if it is not already present.	SELECT LIST_ADD('a,b', 'c');	docs/function/string/list_add.md
-keyword	498	LIST_ADD
+topic	498	LENGTH	15	Returns the length of a string in bytes.	SELECT LENGTH('wodenbase');	docs/function/string/length.md
+keyword	498	LENGTH
 relation	498	498
-topic	499	LIST_DROP	15	Removes a given element from a comma-separated list.	SELECT LIST_DROP('a,b,c', 'b');	docs/function/string/list_drop.md
-keyword	499	LIST_DROP
+topic	499	LIST_ADD	15	Appends an element to a comma-separated list if it is not already present.	SELECT LIST_ADD('a,b', 'c');	docs/function/string/list_add.md
+keyword	499	LIST_ADD
 relation	499	499
-topic	500	LOCATE	15	Returns the position of a substring within a string, optionally from a given starting position.	SELECT LOCATE('base', 'wodenbase');	docs/function/string/locate.md
-keyword	500	LOCATE
+topic	500	LIST_DROP	15	Removes a given element from a comma-separated list.	SELECT LIST_DROP('a,b,c', 'b');	docs/function/string/list_drop.md
+keyword	500	LIST_DROP
 relation	500	500
-topic	501	LOWER	15	Converts a string to lowercase.	SELECT LOWER('Wodenbase');	docs/function/string/lower.md
-keyword	501	LOWER
+topic	501	LOCATE	15	Returns the position of a substring within a string, optionally from a given starting position.	SELECT LOCATE('base', 'wodenbase');	docs/function/string/locate.md
+keyword	501	LOCATE
 relation	501	501
-topic	502	LPAD	15	Left-pads a string to a specified length.	SELECT LPAD('wodenbase', 11, '0');	docs/function/string/lpad.md
-keyword	502	LPAD
+topic	502	LOWER	15	Converts a string to lowercase.	SELECT LOWER('Wodenbase');	docs/function/string/lower.md
+keyword	502	LOWER
 relation	502	502
-topic	503	LTRIM	15	Removes leading spaces from a string.	SELECT CONCAT('[',LTRIM('  WodenBase  '),']');	docs/function/string/ltrim.md
-keyword	503	LTRIM
+topic	503	LPAD	15	Left-pads a string to a specified length.	SELECT LPAD('wodenbase', 11, '0');	docs/function/string/lpad.md
+keyword	503	LPAD
 relation	503	503
-topic	504	MAKE_SET	15	Selects arguments according to a bitmap and joins them into a comma-separated string.	SELECT MAKE_SET(5, 'a', 'b', 'c');	docs/function/string/make_set.md
-keyword	504	MAKE_SET
+topic	504	LTRIM	15	Removes leading spaces from a string.	SELECT CONCAT('[',LTRIM('  WodenBase  '),']');	docs/function/string/ltrim.md
+keyword	504	LTRIM
 relation	504	504
-topic	505	MID	15	Extracts a substring; an alias of `SUBSTRING`. This function shares the same implementation and semantics as [`SUBSTRING`](substring.md).	SELECT MID('wodenbase', 3, 2);	docs/function/string/mid.md
-keyword	505	MID
+topic	505	MAKE_SET	15	Selects arguments according to a bitmap and joins them into a comma-separated string.	SELECT MAKE_SET(5, 'a', 'b', 'c');	docs/function/string/make_set.md
+keyword	505	MAKE_SET
 relation	505	505
-topic	506	OCTET_LENGTH	15	Returns the length of a string in bytes; an alias of `LENGTH`. This function shares the same implementation and semantics as [`LENGTH`](length.md).	SELECT OCTET_LENGTH('wodenbase');	docs/function/string/octet_length.md
-keyword	506	OCTET_LENGTH
+topic	506	MID	15	Extracts a substring; an alias of `SUBSTRING`. This function shares the same implementation and semantics as [`SUBSTRING`](substring.md).	SELECT MID('wodenbase', 3, 2);	docs/function/string/mid.md
+keyword	506	MID
 relation	506	506
-topic	507	ORD	15	Returns the multi-byte encoded value of the first character of a string.	SELECT ORD('wodenbase');	docs/function/string/ord.md
-keyword	507	ORD
+topic	507	OCTET_LENGTH	15	Returns the length of a string in bytes; an alias of `LENGTH`. This function shares the same implementation and semantics as [`LENGTH`](length.md).	SELECT OCTET_LENGTH('wodenbase');	docs/function/string/octet_length.md
+keyword	507	OCTET_LENGTH
 relation	507	507
-topic	508	POSITION	15	Returns the position of the first occurrence of a substring within a string.	SELECT POSITION('base' IN 'wodenbase');	docs/function/string/position.md
-keyword	508	POSITION
+topic	508	ORD	15	Returns the multi-byte encoded value of the first character of a string.	SELECT ORD('wodenbase');	docs/function/string/ord.md
+keyword	508	ORD
 relation	508	508
-topic	509	QUOTE	15	Escapes a string into single-quoted text suitable for embedding in SQL.	SELECT QUOTE('wodenbase');	docs/function/string/quote.md
-keyword	509	QUOTE
+topic	509	POSITION	15	Returns the position of the first occurrence of a substring within a string.	SELECT POSITION('base' IN 'wodenbase');	docs/function/string/position.md
+keyword	509	POSITION
 relation	509	509
-topic	510	QUOTE_IDENTIFIER	15	Quotes and escapes an SQL identifier.	SELECT QUOTE_IDENTIFIER('a`b');	docs/function/string/quote_identifier.md
-keyword	510	QUOTE_IDENTIFIER
+topic	510	QUOTE	15	Escapes a string into single-quoted text suitable for embedding in SQL.	SELECT QUOTE('wodenbase');	docs/function/string/quote.md
+keyword	510	QUOTE
 relation	510	510
-topic	511	REGEXP_INSTR	15	Returns the position of a regular expression match.	SELECT REGEXP_INSTR('wodenbase', 'base');	docs/function/string/regexp_instr.md
-keyword	511	REGEXP_INSTR
+topic	511	QUOTE_IDENTIFIER	15	Quotes and escapes an SQL identifier.	SELECT QUOTE_IDENTIFIER('a`b');	docs/function/string/quote_identifier.md
+keyword	511	QUOTE_IDENTIFIER
 relation	511	511
-topic	512	REGEXP_LIKE	15	Determines whether a string matches a regular expression.	SELECT REGEXP_LIKE('wodenbase', '^woden');	docs/function/string/regexp_like.md
-keyword	512	REGEXP_LIKE
+topic	512	REGEXP_INSTR	15	Returns the position of a regular expression match.	SELECT REGEXP_INSTR('wodenbase', 'base');	docs/function/string/regexp_instr.md
+keyword	512	REGEXP_INSTR
 relation	512	512
-topic	513	REGEXP_REPLACE	15	Replaces regular expression matches with replacement text.	SELECT REGEXP_REPLACE('wodenbase', 'woden', 'your');	docs/function/string/regexp_replace.md
-keyword	513	REGEXP_REPLACE
+topic	513	REGEXP_LIKE	15	Determines whether a string matches a regular expression.	SELECT REGEXP_LIKE('wodenbase', '^woden');	docs/function/string/regexp_like.md
+keyword	513	REGEXP_LIKE
 relation	513	513
-topic	514	REGEXP_SUBSTR	15	Returns the substring matched by a regular expression.	SELECT REGEXP_SUBSTR('wodenbase', 'd.');	docs/function/string/regexp_substr.md
-keyword	514	REGEXP_SUBSTR
+topic	514	REGEXP_REPLACE	15	Replaces regular expression matches with replacement text.	SELECT REGEXP_REPLACE('wodenbase', 'woden', 'your');	docs/function/string/regexp_replace.md
+keyword	514	REGEXP_REPLACE
 relation	514	514
-topic	515	REPEAT()	15	Repeats a string a given number of times.	SELECT REPEAT('wodenbase', 2);	docs/function/string/repeat.md
-keyword	515	REPEAT
+topic	515	REGEXP_SUBSTR	15	Returns the substring matched by a regular expression.	SELECT REGEXP_SUBSTR('wodenbase', 'd.');	docs/function/string/regexp_substr.md
+keyword	515	REGEXP_SUBSTR
 relation	515	515
-topic	516	REPLACE()	15	Replaces all occurrences of a given substring within a string with new content.	SELECT REPLACE('wodenbase', 'base', 'x');	docs/function/string/replace.md
-keyword	516	REPLACE
+topic	516	REPEAT()	15	Repeats a string a given number of times.	SELECT REPEAT('wodenbase', 2);	docs/function/string/repeat.md
+keyword	516	REPEAT
 relation	516	516
-topic	517	REVERSE	15	Reverses a string.	SELECT REVERSE('wodenbase');	docs/function/string/reverse.md
-keyword	517	REVERSE
+topic	517	REPLACE()	15	Replaces all occurrences of a given substring within a string with new content.	SELECT REPLACE('wodenbase', 'base', 'x');	docs/function/string/replace.md
+keyword	517	REPLACE
 relation	517	517
-topic	518	RIGHT	15	Returns the rightmost given number of characters of a string.	SELECT RIGHT('wodenbase', 4);	docs/function/string/right.md
-keyword	518	RIGHT
+topic	518	REVERSE	15	Reverses a string.	SELECT REVERSE('wodenbase');	docs/function/string/reverse.md
+keyword	518	REVERSE
 relation	518	518
-topic	519	RPAD	15	Right-pads a string to a specified length.	SELECT RPAD('wodenbase', 11, '0');	docs/function/string/rpad.md
-keyword	519	RPAD
+topic	519	RIGHT	15	Returns the rightmost given number of characters of a string.	SELECT RIGHT('wodenbase', 4);	docs/function/string/right.md
+keyword	519	RIGHT
 relation	519	519
-topic	520	RTRIM	15	Removes trailing spaces from a string.	SELECT CONCAT('[',RTRIM('  wodenbase  '),']');	docs/function/string/rtrim.md
-keyword	520	RTRIM
+topic	520	RPAD	15	Right-pads a string to a specified length.	SELECT RPAD('wodenbase', 11, '0');	docs/function/string/rpad.md
+keyword	520	RPAD
 relation	520	520
-topic	521	SOUNDEX	15	Returns the Soundex phonetic code of a string.	SELECT SOUNDEX('wodenbase');	docs/function/string/soundex.md
-keyword	521	SOUNDEX
+topic	521	RTRIM	15	Removes trailing spaces from a string.	SELECT CONCAT('[',RTRIM('  wodenbase  '),']');	docs/function/string/rtrim.md
+keyword	521	RTRIM
 relation	521	521
-topic	522	SPACE	15	Returns a string of a given number of spaces.	SELECT LENGTH(SPACE(3)), HEX(SPACE(3));	docs/function/string/space.md
-keyword	522	SPACE
+topic	522	SOUNDEX	15	Returns the Soundex phonetic code of a string.	SELECT SOUNDEX('wodenbase');	docs/function/string/soundex.md
+keyword	522	SOUNDEX
 relation	522	522
-topic	523	STRCMP	15	Compares two strings and returns -1, 0, or 1.	SELECT STRCMP('a','b'), STRCMP('b','a'), STRCMP('a','a');	docs/function/string/strcmp.md
-keyword	523	STRCMP
+topic	523	SPACE	15	Returns a string of a given number of spaces.	SELECT LENGTH(SPACE(3)), HEX(SPACE(3));	docs/function/string/space.md
+keyword	523	SPACE
 relation	523	523
-topic	524	SUBSTR	15	Extracts a substring; an alias of `SUBSTRING`. This function shares the same implementation and semantics as [`SUBSTRING`](substring.md).	SELECT SUBSTR('wodenbase', 3, 2);	docs/function/string/substr.md
-keyword	524	SUBSTR
+topic	524	STRCMP	15	Compares two strings and returns -1, 0, or 1.	SELECT STRCMP('a','b'), STRCMP('b','a'), STRCMP('a','a');	docs/function/string/strcmp.md
+keyword	524	STRCMP
 relation	524	524
-topic	525	SUBSTRING	15	Extracts a substring from a specified position, optionally with a given length.	SELECT SUBSTRING('wodenbase',6,4), SUBSTRING('wodenbase',-4), LENGTH(SUBSTRING('wodenbase',0));	docs/function/string/substring.md
-keyword	525	SUBSTRING
+topic	525	SUBSTR	15	Extracts a substring; an alias of `SUBSTRING`. This function shares the same implementation and semantics as [`SUBSTRING`](substring.md).	SELECT SUBSTR('wodenbase', 3, 2);	docs/function/string/substr.md
+keyword	525	SUBSTR
 relation	525	525
-topic	526	SUBSTRING_INDEX	15	Returns one side of a string split by a delimiter occurrence count.	SELECT SUBSTRING_INDEX('a/b/c','/',2), SUBSTRING_INDEX('a/b/c','/',-1);	docs/function/string/substring_index.md
-keyword	526	SUBSTRING_INDEX
+topic	526	SUBSTRING	15	Extracts a substring from a specified position, optionally with a given length.	SELECT SUBSTRING('wodenbase',6,4), SUBSTRING('wodenbase',-4), LENGTH(SUBSTRING('wodenbase',0));	docs/function/string/substring.md
+keyword	526	SUBSTRING
 relation	526	526
-topic	527	TRIM	15	Removes spaces or a given character sequence from both ends or a specified direction of a string.	SELECT TRIM(BOTH 'x' FROM 'xwodenbasex');	docs/function/string/trim.md
-keyword	527	TRIM
+topic	527	SUBSTRING_INDEX	15	Returns one side of a string split by a delimiter occurrence count.	SELECT SUBSTRING_INDEX('a/b/c','/',2), SUBSTRING_INDEX('a/b/c','/',-1);	docs/function/string/substring_index.md
+keyword	527	SUBSTRING_INDEX
 relation	527	527
-topic	528	UCASE	15	Converts a string to uppercase; an alias of `UPPER`. This function shares the same implementation and semantics as [`UPPER`](upper.md).	SELECT UCASE('wodenbase');	docs/function/string/ucase.md
-keyword	528	UCASE
+topic	528	TRIM	15	Removes spaces or a given character sequence from both ends or a specified direction of a string.	SELECT TRIM(BOTH 'x' FROM 'xwodenbasex');	docs/function/string/trim.md
+keyword	528	TRIM
 relation	528	528
-topic	529	UNHEX	15	Decodes hexadecimal text into a byte string.	SELECT HEX(UNHEX('6D796462'));	docs/function/string/unhex.md
-keyword	529	UNHEX
+topic	529	UCASE	15	Converts a string to uppercase; an alias of `UPPER`. This function shares the same implementation and semantics as [`UPPER`](upper.md).	SELECT UCASE('wodenbase');	docs/function/string/ucase.md
+keyword	529	UCASE
 relation	529	529
-topic	530	UPPER	15	Converts a string to uppercase.	SELECT UPPER('wodenbase');	docs/function/string/upper.md
-keyword	530	UPPER
+topic	530	UNHEX	15	Decodes hexadecimal text into a byte string.	SELECT HEX(UNHEX('6D796462'));	docs/function/string/unhex.md
+keyword	530	UNHEX
 relation	530	530
-topic	531	COSINE_DISTANCE	16	Computes the cosine distance between two vectors.	SELECT COSINE_DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/cosine_distance.md
-keyword	531	COSINE_DISTANCE
+topic	531	UPPER	15	Converts a string to uppercase.	SELECT UPPER('wodenbase');	docs/function/string/upper.md
+keyword	531	UPPER
 relation	531	531
-topic	532	DISTANCE	16	Computes the distance between two vectors using the specified metric, defaulting to L2 for numeric vectors and HAMMING for BINARY.	SELECT DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/distance.md
-keyword	532	DISTANCE
+topic	532	COSINE_DISTANCE	16	Computes the cosine distance between two vectors.	SELECT COSINE_DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/cosine_distance.md
+keyword	532	COSINE_DISTANCE
 relation	532	532
-topic	533	DOT_PRODUCT	16	Computes the dot product of two vectors.	SELECT DOT_PRODUCT(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/dot_product.md
-keyword	533	DOT_PRODUCT
+topic	533	DISTANCE	16	Computes the distance between two vectors using the specified metric, defaulting to L2 for numeric vectors and HAMMING for BINARY.	SELECT DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/distance.md
+keyword	533	DISTANCE
 relation	533	533
-topic	534	FROM_VECTOR	16	Converts a vector to its text representation; an alias of `VECTOR_TO_STRING`. This function shares the same implementation and semantics as [`VECTOR_TO_STRING`](vector_to_string.md).	SELECT FROM_VECTOR(STRING_TO_VECTOR('[1,2]'));	docs/function/vector/from_vector.md
-keyword	534	FROM_VECTOR
+topic	534	DOT_PRODUCT	16	Computes the dot product of two vectors.	SELECT DOT_PRODUCT(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/dot_product.md
+keyword	534	DOT_PRODUCT
 relation	534	534
-topic	535	HAMMING_DISTANCE	16	Returns the number of differing bits of two BINARY vectors with equal bit dimensions, as a double-precision value. Array text is interpreted as bits in this function. Numeric VECTOR operands are rejected.	SELECT HAMMING_DISTANCE(TO_VECTOR('[1,0,1]','BINARY'),TO_VECTOR('[0,0,1]','BINARY')); -- 1	docs/function/vector/hamming_distance.md
-keyword	535	HAMMING_DISTANCE
+topic	535	FROM_VECTOR	16	Converts a vector to its text representation; an alias of `VECTOR_TO_STRING`. This function shares the same implementation and semantics as [`VECTOR_TO_STRING`](vector_to_string.md).	SELECT FROM_VECTOR(STRING_TO_VECTOR('[1,2]'));	docs/function/vector/from_vector.md
+keyword	535	FROM_VECTOR
 relation	535	535
-topic	536	INNER_PRODUCT	16	Computes the inner product of two vectors; an alias of `DOT_PRODUCT`. This function shares the same implementation and semantics as [`DOT_PRODUCT`](dot_product.md).	SELECT INNER_PRODUCT(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/inner_product.md
-keyword	536	INNER_PRODUCT
+topic	536	HAMMING_DISTANCE	16	Returns the number of differing bits of two BINARY vectors with equal bit dimensions, as a double-precision value. Array text is interpreted as bits in this function. Numeric VECTOR operands are rejected.	SELECT HAMMING_DISTANCE(TO_VECTOR('[1,0,1]','BINARY'),TO_VECTOR('[0,0,1]','BINARY')); -- 1	docs/function/vector/hamming_distance.md
+keyword	536	HAMMING_DISTANCE
 relation	536	536
-topic	537	JACCARD_DISTANCE	16	Returns `1 - popcount(a AND b)/popcount(a OR b)` for equal-dimension BINARY vectors, as a double-precision value. Two all-zero vectors have distance zero. Array text is interpreted as bits in this function; numeric VECTOR operands are rejected.	SELECT JACCARD_DISTANCE(TO_VECTOR('[1,0,1]','BINARY'),TO_VECTOR('[0,0,1]','BINARY')); -- 0.5	docs/function/vector/jaccard_distance.md
-keyword	537	JACCARD_DISTANCE
+topic	537	INNER_PRODUCT	16	Computes the inner product of two vectors; an alias of `DOT_PRODUCT`. This function shares the same implementation and semantics as [`DOT_PRODUCT`](dot_product.md).	SELECT INNER_PRODUCT(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/inner_product.md
+keyword	537	INNER_PRODUCT
 relation	537	537
-topic	538	L2_DISTANCE	16	Computes the Euclidean distance between two vectors.	SELECT L2_DISTANCE(STRING_TO_VECTOR('[0,0]'), STRING_TO_VECTOR('[3,4]'));	docs/function/vector/l2_distance.md
-keyword	538	L2_DISTANCE
+topic	538	JACCARD_DISTANCE	16	Returns `1 - popcount(a AND b)/popcount(a OR b)` for equal-dimension BINARY vectors, as a double-precision value. Two all-zero vectors have distance zero. Array text is interpreted as bits in this function; numeric VECTOR operands are rejected.	SELECT JACCARD_DISTANCE(TO_VECTOR('[1,0,1]','BINARY'),TO_VECTOR('[0,0,1]','BINARY')); -- 0.5	docs/function/vector/jaccard_distance.md
+keyword	538	JACCARD_DISTANCE
 relation	538	538
-topic	539	L2_NORMALIZE	16	Normalizes a vector to a unit vector.	SELECT VECTOR_TO_STRING(L2_NORMALIZE(STRING_TO_VECTOR('[1,2]')));	docs/function/vector/l2_normalize.md
-keyword	539	L2_NORMALIZE
+topic	539	L2_DISTANCE	16	Computes the Euclidean distance between two vectors.	SELECT L2_DISTANCE(STRING_TO_VECTOR('[0,0]'), STRING_TO_VECTOR('[3,4]'));	docs/function/vector/l2_distance.md
+keyword	539	L2_DISTANCE
 relation	539	539
-topic	540	MAX_INNER_PRODUCT_DISTANCE	16	Returns the negation of the inner product, used for maximum inner product nearest-neighbor ordering.	SELECT MAX_INNER_PRODUCT_DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/max_inner_product_distance.md
-keyword	540	MAX_INNER_PRODUCT_DISTANCE
+topic	540	L2_NORMALIZE	16	Normalizes a vector to a unit vector.	SELECT VECTOR_TO_STRING(L2_NORMALIZE(STRING_TO_VECTOR('[1,2]')));	docs/function/vector/l2_normalize.md
+keyword	540	L2_NORMALIZE
 relation	540	540
-topic	541	STRING_TO_VECTOR	16	Parses a nonempty bracketed array, or converts an existing numeric VECTOR, into the requested native datatype. TO_VECTOR is an alias.	SELECT VECTOR_DATATYPE(TO_VECTOR('[1,2.5,-3]','FLOAT16')),\n       VECTOR_DIM(TO_VECTOR('[1,0,1]','BINARY'));	docs/function/vector/string_to_vector.md
-keyword	541	STRING_TO_VECTOR
+topic	541	MAX_INNER_PRODUCT_DISTANCE	16	Returns the negation of the inner product, used for maximum inner product nearest-neighbor ordering.	SELECT MAX_INNER_PRODUCT_DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/max_inner_product_distance.md
+keyword	541	MAX_INNER_PRODUCT_DISTANCE
 relation	541	541
-topic	542	SUBVECTOR	16	Extracts a subvector by start position and length.	SELECT VECTOR_TO_STRING(SUBVECTOR(STRING_TO_VECTOR('[1,2]'), 1, 2));	docs/function/vector/subvector.md
-keyword	542	SUBVECTOR
+topic	542	STRING_TO_VECTOR	16	Parses a nonempty bracketed array, or converts an existing numeric VECTOR, into the requested native datatype. TO_VECTOR is an alias.	SELECT VECTOR_DATATYPE(TO_VECTOR('[1,2.5,-3]','FLOAT16')),\n       VECTOR_DIM(TO_VECTOR('[1,0,1]','BINARY'));	docs/function/vector/string_to_vector.md
+keyword	542	STRING_TO_VECTOR
 relation	542	542
-topic	543	TO_VECTOR	16	Parses a text representation into a vector; an alias of `STRING_TO_VECTOR`. This function shares the same implementation and semantics as [`STRING_TO_VECTOR`](string_to_vector.md).	SELECT VECTOR_DIM(TO_VECTOR('[1,2,3]'));	docs/function/vector/to_vector.md
-keyword	543	TO_VECTOR
+topic	543	SUBVECTOR	16	Extracts a subvector by start position and length.	SELECT VECTOR_TO_STRING(SUBVECTOR(STRING_TO_VECTOR('[1,2]'), 1, 2));	docs/function/vector/subvector.md
+keyword	543	SUBVECTOR
 relation	543	543
-topic	544	VEC_DISTANCE	16	Computes the vector distance using the specified metric; an alias of `DISTANCE`. This function shares the same implementation and semantics as [`DISTANCE`](distance.md).	SELECT VEC_DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/vec_distance.md
-keyword	544	VEC_DISTANCE
+topic	544	TO_VECTOR	16	Parses a text representation into a vector; an alias of `STRING_TO_VECTOR`. This function shares the same implementation and semantics as [`STRING_TO_VECTOR`](string_to_vector.md).	SELECT VECTOR_DIM(TO_VECTOR('[1,2,3]'));	docs/function/vector/to_vector.md
+keyword	544	TO_VECTOR
 relation	544	544
-topic	545	VECTOR_DATATYPE	16	Returns `FLOAT32`, `FLOAT16`, `BFLOAT16`, `INT8` or `BINARY`. Plain array text is parsed as FLOAT32; typed vectors retain their datatype.	SELECT VECTOR_DATATYPE(TO_VECTOR('[1,2]', 'FLOAT16')); -- FLOAT16	docs/function/vector/vector_datatype.md
-keyword	545	VECTOR_DATATYPE
+topic	545	VEC_DISTANCE	16	Computes the vector distance using the specified metric; an alias of `DISTANCE`. This function shares the same implementation and semantics as [`DISTANCE`](distance.md).	SELECT VEC_DISTANCE(STRING_TO_VECTOR('[1,2]'), STRING_TO_VECTOR('[1,2]'));	docs/function/vector/vec_distance.md
+keyword	545	VEC_DISTANCE
 relation	545	545
-topic	546	VECTOR_DIM	16	Returns the dimension of a vector.	SELECT VECTOR_DIM(STRING_TO_VECTOR('[1,2,3]'));	docs/function/vector/vector_dim.md
-keyword	546	VECTOR_DIM
+topic	546	VECTOR_DATATYPE	16	Returns `FLOAT32`, `FLOAT16`, `BFLOAT16`, `INT8` or `BINARY`. Plain array text is parsed as FLOAT32; typed vectors retain their datatype.	SELECT VECTOR_DATATYPE(TO_VECTOR('[1,2]', 'FLOAT16')); -- FLOAT16	docs/function/vector/vector_datatype.md
+keyword	546	VECTOR_DATATYPE
 relation	546	546
-topic	547	VECTOR_FROM_BINARY	16	Constructs a typed vector from binary payload bytes. Datatype and dimension are mandatory; byte length is never used to guess the datatype. Numeric values use little endian IEEE binary32, IEEE binary16, bfloat16 or signed two's-complement INT8. BINARY packs bit i into bit i%8 of byte i/8. Length, dimension, finite floats and zero tail padding are validated.	SELECT VECTOR_TO_STRING(VECTOR_FROM_BINARY(X'0501','BINARY',9)); -- [1,0,1,0,0,0,0,0,1]	docs/function/vector/vector_from_binary.md
-keyword	547	VECTOR_FROM_BINARY
+topic	547	VECTOR_DIM	16	Returns the dimension of a vector.	SELECT VECTOR_DIM(STRING_TO_VECTOR('[1,2,3]'));	docs/function/vector/vector_dim.md
+keyword	547	VECTOR_DIM
 relation	547	547
-topic	548	VECTOR_NORM	16	Returns the L2 norm of a vector.	SELECT VECTOR_NORM(STRING_TO_VECTOR('[1,2]'));	docs/function/vector/vector_norm.md
-keyword	548	VECTOR_NORM
+topic	548	VECTOR_FROM_BINARY	16	Constructs a typed vector from binary payload bytes. Datatype and dimension are mandatory; byte length is never used to guess the datatype. Numeric values use little endian IEEE binary32, IEEE binary16, bfloat16 or signed two's-complement INT8. BINARY packs bit i into bit i%8 of byte i/8. Length, dimension, finite floats and zero tail padding are validated.	SELECT VECTOR_TO_STRING(VECTOR_FROM_BINARY(X'0501','BINARY',9)); -- [1,0,1,0,0,0,0,0,1]	docs/function/vector/vector_from_binary.md
+keyword	548	VECTOR_FROM_BINARY
 relation	548	548
-topic	549	VECTOR_TO_BINARY	16	Returns native payload bytes without a version/type envelope. Use `VECTOR_DATATYPE` and `VECTOR_DIM` alongside the payload when transporting it. Reconstruction requires explicit datatype and dimension.	SELECT HEX(VECTOR_TO_BINARY(TO_VECTOR('[-128,0,127]','INT8'))); -- 80007F	docs/function/vector/vector_to_binary.md
-keyword	549	VECTOR_TO_BINARY
+topic	549	VECTOR_NORM	16	Returns the L2 norm of a vector.	SELECT VECTOR_NORM(STRING_TO_VECTOR('[1,2]'));	docs/function/vector/vector_norm.md
+keyword	549	VECTOR_NORM
 relation	549	549
-topic	550	VECTOR_TO_STRING	16	Converts a vector to its text representation.	SELECT VECTOR_TO_STRING(STRING_TO_VECTOR('[1,2]'));	docs/function/vector/vector_to_string.md
-keyword	550	VECTOR_TO_STRING
+topic	550	VECTOR_TO_BINARY	16	Returns native payload bytes without a version/type envelope. Use `VECTOR_DATATYPE` and `VECTOR_DIM` alongside the payload when transporting it. Reconstruction requires explicit datatype and dimension.	SELECT HEX(VECTOR_TO_BINARY(TO_VECTOR('[-128,0,127]','INT8'))); -- 80007F	docs/function/vector/vector_to_binary.md
+keyword	550	VECTOR_TO_BINARY
 relation	550	550
-topic	551	EXTRACTVALUE	17	Returns direct child text of selected nodes, joined in document order with spaces, or a scalar XPath result as text. A valid path with no text returns an empty string.	SELECT EXTRACTVALUE('<a><b>X</b><b>Y</b></a>','//b');	docs/function/xml/extractvalue.md
-keyword	551	EXTRACTVALUE
+topic	551	VECTOR_TO_STRING	16	Converts a vector to its text representation.	SELECT VECTOR_TO_STRING(STRING_TO_VECTOR('[1,2]'));	docs/function/vector/vector_to_string.md
+keyword	551	VECTOR_TO_STRING
 relation	551	551
-topic	552	UPDATEXML	17	Returns XML text with exactly one selected node replaced. Zero or multiple selected nodes preserve the input; a scalar XPath result returns SQL NULL. Replacement text is inserted verbatim without XML validation.	SELECT UPDATEXML('<a><b>X</b></a>','/a/b','<c>Y</c>');	docs/function/xml/updatexml.md
-keyword	552	UPDATEXML
+topic	552	EXTRACTVALUE	17	Returns direct child text of selected nodes, joined in document order with spaces, or a scalar XPath result as text. A valid path with no text returns an empty string.	SELECT EXTRACTVALUE('<a><b>X</b><b>Y</b></a>','//b');	docs/function/xml/extractvalue.md
+keyword	552	EXTRACTVALUE
 relation	552	552
-topic	553	ALTER USER	18	Modifies the authentication, password policy, SSL, resource, lock status, or default authentication attributes of one or more accounts.	ALTER USER 'app'@'10.%' IDENTIFIED BY 'new-secret'\nRETAIN CURRENT PASSWORD;\n\nALTER USER IF EXISTS 'report'@'%' ACCOUNT UNLOCK;	docs/statement/account/alter-user.md
-keyword	553	ALTER
+topic	553	UPDATEXML	17	Returns XML text with exactly one selected node replaced. Zero or multiple selected nodes preserve the input; a scalar XPath result returns SQL NULL. Replacement text is inserted verbatim without XML validation.	SELECT UPDATEXML('<a><b>X</b></a>','/a/b','<c>Y</c>');	docs/function/xml/updatexml.md
+keyword	553	UPDATEXML
 relation	553	553
-keyword	554	ALTER USER
-relation	553	554
-relation	553	182
-topic	554	CREATE API KEY	18	Creates a REST credential owned by an account.	CREATE API KEY 'backend';\nCREATE API KEY 'temporary' EXPIRES AT '2027-01-01 00:00:00';	docs/statement/account/create-api-key.md
-keyword	555	API
+topic	554	ALTER USER	18	Modifies the authentication, password policy, SSL, resource, lock status, or default authentication attributes of one or more accounts.	ALTER USER 'app'@'10.%' IDENTIFIED BY 'new-secret'\nRETAIN CURRENT PASSWORD;\n\nALTER USER IF EXISTS 'report'@'%' ACCOUNT UNLOCK;	docs/statement/account/alter-user.md
+keyword	554	ALTER
+relation	554	554
+keyword	555	ALTER USER
 relation	554	555
-keyword	556	CREATE
-relation	554	556
-keyword	557	CREATE API KEY
-relation	554	557
-keyword	558	KEY
-relation	554	558
-topic	555	CREATE ROLE	18	Creates one or more role accounts.	CREATE ROLE 'reader', 'writer';\nCREATE ROLE IF NOT EXISTS 'auditor';	docs/statement/account/create-role.md
+relation	554	182
+topic	555	CREATE API KEY	18	Creates a REST credential owned by an account.	CREATE API KEY 'backend';\nCREATE API KEY 'temporary' EXPIRES AT '2027-01-01 00:00:00';	docs/statement/account/create-api-key.md
+keyword	556	API
 relation	555	556
-keyword	559	CREATE ROLE
+keyword	557	CREATE
+relation	555	557
+keyword	558	CREATE API KEY
+relation	555	558
+keyword	559	KEY
 relation	555	559
-keyword	560	ROLE
-relation	555	560
-topic	556	CREATE USER	18	Atomically creates one or more accounts, configuring the authentication plugin, password policy, SSL, resource limits, lock status, and default roles.	CREATE USER 'app'@'10.%' IDENTIFIED BY 'strong-secret'\nREQUIRE SSL\nWITH MAX_USER_CONNECTIONS 20;\n\nCREATE USER IF NOT EXISTS 'report'@'%'\nIDENTIFIED WITH caching_sha2_password BY RANDOM PASSWORD\nACCOUNT LOCK;	docs/statement/account/create-user.md
-relation	556	556
-keyword	561	CREATE USER
+topic	556	CREATE ROLE	18	Creates one or more role accounts.	CREATE ROLE 'reader', 'writer';\nCREATE ROLE IF NOT EXISTS 'auditor';	docs/statement/account/create-role.md
+relation	556	557
+keyword	560	CREATE ROLE
+relation	556	560
+keyword	561	ROLE
 relation	556	561
-relation	556	182
-topic	557	DROP API KEY	18	Revokes and removes an existing credential.	DROP API KEY 'temporary';	docs/statement/account/drop-api-key.md
-relation	557	555
-keyword	562	DROP
+topic	557	CREATE USER	18	Atomically creates one or more accounts, configuring the authentication plugin, password policy, SSL, resource limits, lock status, and default roles.	CREATE USER 'app'@'10.%' IDENTIFIED BY 'strong-secret'\nREQUIRE SSL\nWITH MAX_USER_CONNECTIONS 20;\n\nCREATE USER IF NOT EXISTS 'report'@'%'\nIDENTIFIED WITH caching_sha2_password BY RANDOM PASSWORD\nACCOUNT LOCK;	docs/statement/account/create-user.md
+relation	557	557
+keyword	562	CREATE USER
 relation	557	562
-keyword	563	DROP API KEY
-relation	557	563
-relation	557	558
-topic	558	DROP ROLE	18	Drops one or more roles and the related edges in the role graph.	DROP ROLE 'legacy_reader';	docs/statement/account/drop-role.md
-relation	558	562
-keyword	564	DROP ROLE
+relation	557	182
+topic	558	DROP API KEY	18	Revokes and removes an existing credential.	DROP API KEY 'temporary';	docs/statement/account/drop-api-key.md
+relation	558	556
+keyword	563	DROP
+relation	558	563
+keyword	564	DROP API KEY
 relation	558	564
-relation	558	560
-topic	559	DROP USER	18	Atomically drops one or more accounts and their direct grants.	DROP USER 'old_app'@'%', 'temp'@'localhost';\nDROP USER IF EXISTS 'missing'@'%';	docs/statement/account/drop-user.md
-relation	559	562
-keyword	565	DROP USER
+relation	558	559
+topic	559	DROP ROLE	18	Drops one or more roles and the related edges in the role graph.	DROP ROLE 'legacy_reader';	docs/statement/account/drop-role.md
+relation	559	563
+keyword	565	DROP ROLE
 relation	559	565
-relation	559	182
-topic	560	GRANT	18	Grants object or administrative privileges, or grants roles to accounts.	GRANT SELECT, INSERT ON app.* TO 'writer'@'%';\nGRANT 'reader' TO 'report'@'%' WITH ADMIN OPTION;	docs/statement/account/grant.md
-keyword	566	GRANT
+relation	559	561
+topic	560	DROP USER	18	Atomically drops one or more accounts and their direct grants.	DROP USER 'old_app'@'%', 'temp'@'localhost';\nDROP USER IF EXISTS 'missing'@'%';	docs/statement/account/drop-user.md
+relation	560	563
+keyword	566	DROP USER
 relation	560	566
-topic	561	RENAME USER	18	Atomically renames one or more account identifiers.	RENAME USER 'app'@'localhost' TO 'app'@'10.%';	docs/statement/account/rename-user.md
-keyword	567	RENAME
+relation	560	182
+topic	561	GRANT	18	Grants object or administrative privileges, or grants roles to accounts.	GRANT SELECT, INSERT ON app.* TO 'writer'@'%';\nGRANT 'reader' TO 'report'@'%' WITH ADMIN OPTION;	docs/statement/account/grant.md
+keyword	567	GRANT
 relation	561	567
-keyword	568	RENAME USER
-relation	561	568
-relation	561	182
-topic	562	REVOKE	18	Revokes direct object/administrative privileges, GRANT OPTION or roles from the named accounts.	REVOKE INSERT ON app.* FROM 'writer'@'%';\nREVOKE 'reader' FROM 'report'@'%';	docs/statement/account/revoke.md
-keyword	569	REVOKE
+topic	562	RENAME USER	18	Atomically renames one or more account identifiers.	RENAME USER 'app'@'localhost' TO 'app'@'10.%';	docs/statement/account/rename-user.md
+keyword	568	RENAME
+relation	562	568
+keyword	569	RENAME USER
 relation	562	569
-topic	563	ALTER INSTANCE ROTATE API KEY MASTER KEY	18	Rewraps encrypted API credentials under the configured active REST master key.	ALTER INSTANCE ROTATE API KEY MASTER KEY;	docs/statement/account/rotate-api-key-master-key.md
-relation	563	553
-keyword	570	ALTER INSTANCE ROTATE API KEY MASTER KEY
+relation	562	182
+topic	563	REVOKE	18	Revokes direct object/administrative privileges, GRANT OPTION or roles from the named accounts.	REVOKE INSERT ON app.* FROM 'writer'@'%';\nREVOKE 'reader' FROM 'report'@'%';	docs/statement/account/revoke.md
+keyword	570	REVOKE
 relation	563	570
-relation	563	555
-keyword	571	INSTANCE
-relation	563	571
-relation	563	558
-keyword	572	MASTER
-relation	563	572
-keyword	573	ROTATE
-relation	563	573
-topic	564	SET DEFAULT ROLE	18	Configures the roles activated by default after an account logs in.	SET DEFAULT ROLE 'reader' TO 'report'@'%';\nSET DEFAULT ROLE ALL TO 'app'@'10.%';	docs/statement/account/set-default-role.md
-keyword	574	DEFAULT
+topic	564	ALTER INSTANCE ROTATE API KEY MASTER KEY	18	Rewraps encrypted API credentials under the configured active REST master key.	ALTER INSTANCE ROTATE API KEY MASTER KEY;	docs/statement/account/rotate-api-key-master-key.md
+relation	564	554
+keyword	571	ALTER INSTANCE ROTATE API KEY MASTER KEY
+relation	564	571
+relation	564	556
+keyword	572	INSTANCE
+relation	564	572
+relation	564	559
+keyword	573	MASTER
+relation	564	573
+keyword	574	ROTATE
 relation	564	574
-relation	564	560
-keyword	575	SET
-relation	564	575
-keyword	576	SET DEFAULT ROLE
-relation	564	576
-topic	565	SET PASSWORD	18	Changes the password of the current account or a specified account, supporting old-password confirmation, random passwords, and dual-credential rotation.	SET PASSWORD = 'new-secret' REPLACE 'old-secret';\nSET PASSWORD FOR 'app'@'10.%' TO RANDOM\nRETAIN CURRENT PASSWORD;	docs/statement/account/set-password.md
-keyword	577	PASSWORD
-relation	565	577
+topic	565	SET DEFAULT ROLE	18	Configures the roles activated by default after an account logs in.	SET DEFAULT ROLE 'reader' TO 'report'@'%';\nSET DEFAULT ROLE ALL TO 'app'@'10.%';	docs/statement/account/set-default-role.md
+keyword	575	DEFAULT
 relation	565	575
-keyword	578	SET PASSWORD
-relation	565	578
-topic	566	SET ROLE	18	Selects the set of roles active in the current session.	SET ROLE DEFAULT;\nSET ROLE 'reader', 'auditor';\nSET ROLE ALL EXCEPT 'writer';	docs/statement/account/set-role.md
-relation	566	560
-relation	566	575
-keyword	579	SET ROLE
+relation	565	561
+keyword	576	SET
+relation	565	576
+keyword	577	SET DEFAULT ROLE
+relation	565	577
+topic	566	SET PASSWORD	18	Changes the password of the current account or a specified account, supporting old-password confirmation, random passwords, and dual-credential rotation.	SET PASSWORD = 'new-secret' REPLACE 'old-secret';\nSET PASSWORD FOR 'app'@'10.%' TO RANDOM\nRETAIN CURRENT PASSWORD;	docs/statement/account/set-password.md
+keyword	578	PASSWORD
+relation	566	578
+relation	566	576
+keyword	579	SET PASSWORD
 relation	566	579
-topic	567	SHOW API KEY	18	Reveals an existing API credential and its metadata.	SHOW API KEY 'backend';	docs/statement/account/show-api-key.md
-relation	567	555
-relation	567	558
-keyword	580	SHOW
+topic	567	SET ROLE	18	Selects the set of roles active in the current session.	SET ROLE DEFAULT;\nSET ROLE 'reader', 'auditor';\nSET ROLE ALL EXCEPT 'writer';	docs/statement/account/set-role.md
+relation	567	561
+relation	567	576
+keyword	580	SET ROLE
 relation	567	580
-keyword	581	SHOW API KEY
-relation	567	581
-topic	568	SHOW API KEYS	18	Lists an account's API keys without revealing credentials.	SHOW API KEYS;	docs/statement/account/show-api-keys.md
-relation	568	555
-keyword	582	KEYS
+topic	568	SHOW API KEY	18	Reveals an existing API credential and its metadata.	SHOW API KEY 'backend';	docs/statement/account/show-api-key.md
+relation	568	556
+relation	568	559
+keyword	581	SHOW
+relation	568	581
+keyword	582	SHOW API KEY
 relation	568	582
-relation	568	580
-keyword	583	SHOW API KEYS
-relation	568	583
-topic	569	SHOW CREATE USER	18	Displays the account's authentication plugin and policy attributes as `CREATE USER` text.	SHOW CREATE USER CURRENT_USER();\nSHOW CREATE USER 'app'@'10.%';	docs/statement/account/show-create-user.md
+topic	569	SHOW API KEYS	18	Lists an account's API keys without revealing credentials.	SHOW API KEYS;	docs/statement/account/show-api-keys.md
 relation	569	556
-relation	569	580
-keyword	584	SHOW CREATE USER
+keyword	583	KEYS
+relation	569	583
+relation	569	581
+keyword	584	SHOW API KEYS
 relation	569	584
-relation	569	182
-topic	570	SHOW GRANTS	18	Displays grants for the current authorization account or a specified account.	SHOW GRANTS;\nSHOW GRANTS FOR 'report'@'%' USING 'reader';	docs/statement/account/show-grants.md
-keyword	585	GRANTS
+topic	570	SHOW CREATE USER	18	Displays the account's authentication plugin and policy attributes as `CREATE USER` text.	SHOW CREATE USER CURRENT_USER();\nSHOW CREATE USER 'app'@'10.%';	docs/statement/account/show-create-user.md
+relation	570	557
+relation	570	581
+keyword	585	SHOW CREATE USER
 relation	570	585
-relation	570	580
-keyword	586	SHOW GRANTS
-relation	570	586
-topic	571	SHOW PRIVILEGES	18	Lists privilege names, contexts, and descriptions for client compatibility.	SHOW PRIVILEGES;	docs/statement/account/show-privileges.md
-keyword	587	PRIVILEGES
+relation	570	182
+topic	571	SHOW GRANTS	18	Displays grants for the current authorization account or a specified account.	SHOW GRANTS;\nSHOW GRANTS FOR 'report'@'%' USING 'reader';	docs/statement/account/show-grants.md
+keyword	586	GRANTS
+relation	571	586
+relation	571	581
+keyword	587	SHOW GRANTS
 relation	571	587
-relation	571	580
-keyword	588	SHOW PRIVILEGES
-relation	571	588
-topic	572	ALTER RESOURCE GROUP	19	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below exists to recognize these statements and return an explicit error.	ALTER RESOURCE GROUP batch VCPU=4-7 ENABLE;	docs/statement/admin/alter-resource-group.md
-relation	572	553
-keyword	589	ALTER RESOURCE GROUP
+topic	572	SHOW PRIVILEGES	18	Lists privilege names, contexts, and descriptions for client compatibility.	SHOW PRIVILEGES;	docs/statement/account/show-privileges.md
+keyword	588	PRIVILEGES
+relation	572	588
+relation	572	581
+keyword	589	SHOW PRIVILEGES
 relation	572	589
-keyword	590	GROUP
-relation	572	590
-keyword	591	RESOURCE
-relation	572	591
-topic	573	ALTER SYSTEM CHECKPOINT	19	Requests the storage engine to checkpoint immediately.	ALTER SYSTEM CHECKPOINT;	docs/statement/admin/alter-system-checkpoint.md
-relation	573	553
-keyword	592	ALTER SYSTEM CHECKPOINT
+topic	573	ALTER RESOURCE GROUP	19	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below exists to recognize these statements and return an explicit error.	ALTER RESOURCE GROUP batch VCPU=4-7 ENABLE;	docs/statement/admin/alter-resource-group.md
+relation	573	554
+keyword	590	ALTER RESOURCE GROUP
+relation	573	590
+keyword	591	GROUP
+relation	573	591
+keyword	592	RESOURCE
 relation	573	592
-keyword	593	CHECKPOINT
-relation	573	593
-keyword	594	SYSTEM
-relation	573	594
-topic	574	ALTER SYSTEM FLUSH DATA_CACHE	19	Reclaims evictable data page cache.	ALTER SYSTEM FLUSH DATA_CACHE;	docs/statement/admin/alter-system-flush-data-cache.md
-relation	574	553
-keyword	595	ALTER SYSTEM FLUSH DATA_CACHE
-relation	574	595
-keyword	596	DATA_CACHE
-relation	574	596
-keyword	597	FLUSH
-relation	574	597
+topic	574	ALTER SYSTEM CHECKPOINT	19	Requests the storage engine to checkpoint immediately.	ALTER SYSTEM CHECKPOINT;	docs/statement/admin/alter-system-checkpoint.md
+relation	574	554
+keyword	593	ALTER SYSTEM CHECKPOINT
+relation	574	593
+keyword	594	CHECKPOINT
 relation	574	594
-topic	575	ALTER SYSTEM FLUSH SQL_CACHE	19	Clears the statement, plan, view resolution, prepared DML (single and batch), and expression compilation caches.	ALTER SYSTEM FLUSH SQL_CACHE;	docs/statement/admin/alter-system-flush-sql-cache.md
-relation	575	553
-keyword	598	ALTER SYSTEM FLUSH SQL_CACHE
-relation	575	598
+keyword	595	SYSTEM
+relation	574	595
+topic	575	ALTER SYSTEM FLUSH DATA_CACHE	19	Reclaims evictable data page cache.	ALTER SYSTEM FLUSH DATA_CACHE;	docs/statement/admin/alter-system-flush-data-cache.md
+relation	575	554
+keyword	596	ALTER SYSTEM FLUSH DATA_CACHE
+relation	575	596
+keyword	597	DATA_CACHE
 relation	575	597
-keyword	599	SQL_CACHE
-relation	575	599
-relation	575	594
-topic	576	ANALYZE TABLE	19	Samples table statistics, or creates/drops column histograms.	ANALYZE TABLE orders, customer;\nANALYZE TABLE orders UPDATE HISTOGRAM ON customer_id WITH 128 BUCKETS;\nANALYZE TABLE orders DROP HISTOGRAM ON customer_id;	docs/statement/admin/analyze-table.md
-keyword	600	ANALYZE
+keyword	598	FLUSH
+relation	575	598
+relation	575	595
+topic	576	ALTER SYSTEM FLUSH SQL_CACHE	19	Clears the statement, plan, view resolution, prepared DML (single and batch), and expression compilation caches.	ALTER SYSTEM FLUSH SQL_CACHE;	docs/statement/admin/alter-system-flush-sql-cache.md
+relation	576	554
+keyword	599	ALTER SYSTEM FLUSH SQL_CACHE
+relation	576	599
+relation	576	598
+keyword	600	SQL_CACHE
 relation	576	600
-keyword	601	ANALYZE TABLE
-relation	576	601
-keyword	602	TABLE
-relation	576	602
-topic	577	CANCEL DDL JOB	19	Requests cancellation of a specific job before an online DDL performs its final catalog swap.	SELECT * FROM information_schema.WB_DDL_JOBS;\nCANCEL DDL JOB 42;	docs/statement/admin/cancel-ddl-job.md
-keyword	603	CANCEL
+relation	576	595
+topic	577	ANALYZE TABLE	19	Samples table statistics, or creates/drops column histograms.	ANALYZE TABLE orders, customer;\nANALYZE TABLE orders UPDATE HISTOGRAM ON customer_id WITH 128 BUCKETS;\nANALYZE TABLE orders DROP HISTOGRAM ON customer_id;	docs/statement/admin/analyze-table.md
+keyword	601	ANALYZE
+relation	577	601
+keyword	602	ANALYZE TABLE
+relation	577	602
+keyword	603	TABLE
 relation	577	603
-keyword	604	CANCEL DDL JOB
-relation	577	604
-keyword	605	DDL
-relation	577	605
-keyword	606	JOB
-relation	577	606
-topic	578	CHECK TABLE	19	Checks the implemented table definition, LOB and index consistency invariants for the named tables.	CHECK TABLE orders EXTENDED;\nCHECK TABLE customer, orders QUICK;	docs/statement/admin/check-table.md
-keyword	607	CHECK
+topic	578	CANCEL DDL JOB	19	Requests cancellation of a specific job before an online DDL performs its final catalog swap.	SELECT * FROM information_schema.WB_DDL_JOBS;\nCANCEL DDL JOB 42;	docs/statement/admin/cancel-ddl-job.md
+keyword	604	CANCEL
+relation	578	604
+keyword	605	CANCEL DDL JOB
+relation	578	605
+keyword	606	DDL
+relation	578	606
+keyword	607	JOB
 relation	578	607
-keyword	608	CHECK TABLE
-relation	578	608
-relation	578	602
-topic	579	CHECKSUM TABLE	19	Computes a stable checksum digest over the binary serialization of table rows.	CHECKSUM TABLE orders EXTENDED;\nCHECKSUM TABLE customer QUICK;	docs/statement/admin/checksum-table.md
-keyword	609	CHECKSUM
+topic	579	CHECK TABLE	19	Checks the implemented table definition, LOB and index consistency invariants for the named tables.	CHECK TABLE orders EXTENDED;\nCHECK TABLE customer, orders QUICK;	docs/statement/admin/check-table.md
+keyword	608	CHECK
+relation	579	608
+keyword	609	CHECK TABLE
 relation	579	609
-keyword	610	CHECKSUM TABLE
-relation	579	610
-relation	579	602
-topic	580	CREATE RESOURCE GROUP	19	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below exists to recognize these statements and return an explicit error.	CREATE RESOURCE GROUP batch TYPE=USER VCPU=0-3 THREAD_PRIORITY=-5 DISABLE;	docs/statement/admin/create-resource-group.md
-relation	580	556
-keyword	611	CREATE RESOURCE GROUP
+relation	579	603
+topic	580	CHECKSUM TABLE	19	Computes a stable checksum digest over the binary serialization of table rows.	CHECKSUM TABLE orders EXTENDED;\nCHECKSUM TABLE customer QUICK;	docs/statement/admin/checksum-table.md
+keyword	610	CHECKSUM
+relation	580	610
+keyword	611	CHECKSUM TABLE
 relation	580	611
-relation	580	590
-relation	580	591
-topic	581	DROP RESOURCE GROUP	19	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below exists to recognize these statements and return an explicit error.	DROP RESOURCE GROUP batch FORCE;	docs/statement/admin/drop-resource-group.md
-relation	581	562
-keyword	612	DROP RESOURCE GROUP
+relation	580	603
+topic	581	CREATE RESOURCE GROUP	19	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below exists to recognize these statements and return an explicit error.	CREATE RESOURCE GROUP batch TYPE=USER VCPU=0-3 THREAD_PRIORITY=-5 DISABLE;	docs/statement/admin/create-resource-group.md
+relation	581	557
+keyword	612	CREATE RESOURCE GROUP
 relation	581	612
-relation	581	590
 relation	581	591
-topic	582	FLUSH HOSTS	19	Clears host failure state and unblocks hosts blocked due to connection errors.	FLUSH HOSTS;	docs/statement/admin/flush-hosts.md
-relation	582	597
-keyword	613	FLUSH HOSTS
+relation	581	592
+topic	582	DROP RESOURCE GROUP	19	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below exists to recognize these statements and return an explicit error.	DROP RESOURCE GROUP batch FORCE;	docs/statement/admin/drop-resource-group.md
+relation	582	563
+keyword	613	DROP RESOURCE GROUP
 relation	582	613
-keyword	614	HOSTS
-relation	582	614
-topic	583	FLUSH LOGS	19	Reopens/rotates all logs or a specified text log.	FLUSH LOGS;\nFLUSH SLOW LOGS;	docs/statement/admin/flush-logs.md
-relation	583	597
-keyword	615	FLUSH LOGS
+relation	582	591
+relation	582	592
+topic	583	FLUSH HOSTS	19	Clears host failure state and unblocks hosts blocked due to connection errors.	FLUSH HOSTS;	docs/statement/admin/flush-hosts.md
+relation	583	598
+keyword	614	FLUSH HOSTS
+relation	583	614
+keyword	615	HOSTS
 relation	583	615
-keyword	616	LOGS
-relation	583	616
-topic	584	FLUSH PRIVILEGES	19	Refreshes privilege-related runtime state.	FLUSH PRIVILEGES;	docs/statement/admin/flush-privileges.md
-relation	584	597
-keyword	617	FLUSH PRIVILEGES
+topic	584	FLUSH LOGS	19	Reopens/rotates all logs or a specified text log.	FLUSH LOGS;\nFLUSH SLOW LOGS;	docs/statement/admin/flush-logs.md
+relation	584	598
+keyword	616	FLUSH LOGS
+relation	584	616
+keyword	617	LOGS
 relation	584	617
-relation	584	587
-topic	585	FLUSH / RESET QUERY CACHE	19	Provides compatibility for the query cache commands found in legacy MySQL initialization scripts.	FLUSH QUERY CACHE;\nSHOW WARNINGS;\nALTER SYSTEM FLUSH SQL_CACHE;	docs/statement/admin/flush-query-cache.md
-keyword	618	CACHE
+topic	585	FLUSH PRIVILEGES	19	Refreshes privilege-related runtime state.	FLUSH PRIVILEGES;	docs/statement/admin/flush-privileges.md
+relation	585	598
+keyword	618	FLUSH PRIVILEGES
 relation	585	618
-relation	585	597
-keyword	619	FLUSH / RESET QUERY CACHE
-relation	585	619
-keyword	620	QUERY
-relation	585	620
-keyword	621	RESET
-relation	585	621
-topic	586	FLUSH STATUS	19	Resets process/session status counters that have a well-defined zero point.	FLUSH STATUS;\nSHOW GLOBAL STATUS LIKE 'Max_used_connections';	docs/statement/admin/flush-status.md
-relation	586	597
-keyword	622	FLUSH STATUS
+relation	585	588
+topic	586	FLUSH / RESET QUERY CACHE	19	Provides compatibility for the query cache commands found in legacy MySQL initialization scripts.	FLUSH QUERY CACHE;\nSHOW WARNINGS;\nALTER SYSTEM FLUSH SQL_CACHE;	docs/statement/admin/flush-query-cache.md
+keyword	619	CACHE
+relation	586	619
+relation	586	598
+keyword	620	FLUSH / RESET QUERY CACHE
+relation	586	620
+keyword	621	QUERY
+relation	586	621
+keyword	622	RESET
 relation	586	622
-keyword	623	STATUS
-relation	586	623
-topic	587	FLUSH TABLES	19	Flushes dirty pages globally. `FLUSH TABLE` and `FLUSH TABLES` accept the same optional table list and lock clauses.	FLUSH TABLES;\nFLUSH TABLES orders, customer;\nFLUSH TABLES WITH READ LOCK;\nUNLOCK TABLES;	docs/statement/admin/flush-tables.md
-relation	587	597
-keyword	624	FLUSH TABLES
+topic	587	FLUSH STATUS	19	Resets process/session status counters that have a well-defined zero point.	FLUSH STATUS;\nSHOW GLOBAL STATUS LIKE 'Max_used_connections';	docs/statement/admin/flush-status.md
+relation	587	598
+keyword	623	FLUSH STATUS
+relation	587	623
+keyword	624	STATUS
 relation	587	624
-keyword	625	TABLES
-relation	587	625
-topic	588	FLUSH USER_RESOURCES	19	Resets the resource quota counters of all accounts.	FLUSH USER_RESOURCES;	docs/statement/admin/flush-user-resources.md
-relation	588	597
-keyword	626	FLUSH USER_RESOURCES
+topic	588	FLUSH TABLES	19	Flushes dirty pages globally. `FLUSH TABLE` and `FLUSH TABLES` accept the same optional table list and lock clauses.	FLUSH TABLES;\nFLUSH TABLES orders, customer;\nFLUSH TABLES WITH READ LOCK;\nUNLOCK TABLES;	docs/statement/admin/flush-tables.md
+relation	588	598
+keyword	625	FLUSH TABLES
+relation	588	625
+keyword	626	TABLES
 relation	588	626
-keyword	627	USER_RESOURCES
-relation	588	627
-topic	589	INSTALL COMPONENT	19	Installs supported built-in components.	INSTALL COMPONENT 'file://component_validate_password';	docs/statement/admin/install-component.md
-keyword	628	COMPONENT
+topic	589	FLUSH USER_RESOURCES	19	Resets the resource quota counters of all accounts.	FLUSH USER_RESOURCES;	docs/statement/admin/flush-user-resources.md
+relation	589	598
+keyword	627	FLUSH USER_RESOURCES
+relation	589	627
+keyword	628	USER_RESOURCES
 relation	589	628
-keyword	629	INSTALL
-relation	589	629
-keyword	630	INSTALL COMPONENT
-relation	589	630
-topic	590	KILL	19	Terminates a connection or cancels its current query.	KILL QUERY 123;\nKILL CONNECTION 124;	docs/statement/admin/kill.md
-keyword	631	KILL
+topic	590	INSTALL COMPONENT	19	Installs supported built-in components.	INSTALL COMPONENT 'file://component_validate_password';	docs/statement/admin/install-component.md
+keyword	629	COMPONENT
+relation	590	629
+keyword	630	INSTALL
+relation	590	630
+keyword	631	INSTALL COMPONENT
 relation	590	631
-topic	591	OPTIMIZE TABLE	19	Rebuilds a table online to reclaim heap, index, and LOB space, refresh statistics, and rebuild Zone Maps and special indexes.	OPTIMIZE TABLE orders, customer;	docs/statement/admin/optimize-table.md
-keyword	632	OPTIMIZE
+topic	591	KILL	19	Terminates a connection or cancels its current query.	KILL QUERY 123;\nKILL CONNECTION 124;	docs/statement/admin/kill.md
+keyword	632	KILL
 relation	591	632
-keyword	633	OPTIMIZE TABLE
-relation	591	633
-relation	591	602
-topic	592	REPAIR TABLE	19	Rebuilds GLOBAL B-tree indexes on partitioned tables or rebuilds tables with FULLTEXT indexes. Reports repair support per table.	REPAIR TABLE orders;	docs/statement/admin/repair-table.md
-keyword	634	REPAIR
+topic	592	OPTIMIZE TABLE	19	Rebuilds a table online to reclaim heap, index, and LOB space, refresh statistics, and rebuild Zone Maps and special indexes.	OPTIMIZE TABLE orders, customer;	docs/statement/admin/optimize-table.md
+keyword	633	OPTIMIZE
+relation	592	633
+keyword	634	OPTIMIZE TABLE
 relation	592	634
-keyword	635	REPAIR TABLE
-relation	592	635
-relation	592	602
-topic	593	REPAIR ZONE MAP	19	Rebuilds Zone Map summaries for one heap or partition leaf using fresh read-committed snapshots. Table statistics and indexes remain unchanged. This is a wodenbase extension.	CREATE TABLE repair_demo(id INT, pad VARCHAR(700)) ZONE_SIZE=64K;\nINSERT INTO repair_demo SELECT n, REPEAT('x',600) FROM generate_series(1,1000) AS g(n);\nREPAIR ZONE MAP repair_demo ZONES 0 TO 2 LIMIT 1;\nREPAIR ZONE MAP repair_demo STATUS;\nREPAIR ZONE MAP repair_demo RESUME;\nDROP TABLE repair_demo;	docs/statement/admin/repair-zone-map.md
-keyword	636	MAP
+relation	592	603
+topic	593	REPAIR TABLE	19	Rebuilds GLOBAL B-tree indexes on partitioned tables or rebuilds tables with FULLTEXT indexes. Reports repair support per table.	REPAIR TABLE orders;	docs/statement/admin/repair-table.md
+keyword	635	REPAIR
+relation	593	635
+keyword	636	REPAIR TABLE
 relation	593	636
-relation	593	634
-keyword	637	REPAIR ZONE MAP
-relation	593	637
-keyword	638	ZONE
-relation	593	638
-topic	594	RESTART	19	Requests a controlled shutdown followed by relaunching the same server executable.	RESTART;	docs/statement/admin/restart.md
-keyword	639	RESTART
+relation	593	603
+topic	594	REPAIR ZONE MAP	19	Rebuilds Zone Map summaries for one heap or partition leaf using fresh read-committed snapshots. Table statistics and indexes remain unchanged. This is a wodenbase extension.	CREATE TABLE repair_demo(id INT, pad VARCHAR(700)) ZONE_SIZE=64K;\nINSERT INTO repair_demo SELECT n, REPEAT('x',600) FROM generate_series(1,1000) AS g(n);\nREPAIR ZONE MAP repair_demo ZONES 0 TO 2 LIMIT 1;\nREPAIR ZONE MAP repair_demo STATUS;\nREPAIR ZONE MAP repair_demo RESUME;\nDROP TABLE repair_demo;	docs/statement/admin/repair-zone-map.md
+keyword	637	MAP
+relation	594	637
+relation	594	635
+keyword	638	REPAIR ZONE MAP
+relation	594	638
+keyword	639	ZONE
 relation	594	639
-topic	595	SHUTDOWN	19	Requests a controlled server shutdown.	SHUTDOWN;	docs/statement/admin/shutdown.md
-keyword	640	SHUTDOWN
+topic	595	RESTART	19	Requests a controlled shutdown followed by relaunching the same server executable.	RESTART;	docs/statement/admin/restart.md
+keyword	640	RESTART
 relation	595	640
-topic	596	UNINSTALL COMPONENT	19	Uninstalls supported installed built-in components.	UNINSTALL COMPONENT 'file://component_validate_password';	docs/statement/admin/uninstall-component.md
-relation	596	628
-keyword	641	UNINSTALL
+topic	596	SHUTDOWN	19	Requests a controlled server shutdown.	SHUTDOWN;	docs/statement/admin/shutdown.md
+keyword	641	SHUTDOWN
 relation	596	641
-keyword	642	UNINSTALL COMPONENT
-relation	596	642
-topic	597	CANCEL WB BACKUP	20	Requests cancellation of a specified running online backup job.	SHOW WB BACKUP JOBS;\nCANCEL WB BACKUP 'job-uuid';	docs/statement/backup/cancel-backup.md
-keyword	643	BACKUP
+topic	597	UNINSTALL COMPONENT	19	Uninstalls supported installed built-in components.	UNINSTALL COMPONENT 'file://component_validate_password';	docs/statement/admin/uninstall-component.md
+relation	597	629
+keyword	642	UNINSTALL
+relation	597	642
+keyword	643	UNINSTALL COMPONENT
 relation	597	643
-relation	597	603
-keyword	644	CANCEL WB BACKUP
-relation	597	644
-keyword	645	WB
-relation	597	645
-topic	598	ALTER DATABASE	21	Changes a database's default character set and collation. `ALTER SCHEMA` is a synonym.	ALTER DATABASE app DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;\nUSE app;\nALTER SCHEMA DEFAULT COLLATE utf8mb4_0900_ai_ci;	docs/statement/ddl/alter-database.md
-relation	598	553
-keyword	646	ALTER DATABASE
+topic	598	CANCEL WB BACKUP	20	Requests cancellation of a specified running online backup job.	SHOW WB BACKUP JOBS;\nCANCEL WB BACKUP 'job-uuid';	docs/statement/backup/cancel-backup.md
+keyword	644	BACKUP
+relation	598	644
+relation	598	604
+keyword	645	CANCEL WB BACKUP
+relation	598	645
+keyword	646	WB
 relation	598	646
-relation	598	146
-topic	599	ALTER SEQUENCE	21	Modifies sequence options, restarts the current value, or renames a sequence.	CREATE SEQUENCE invoice_seq START 1000;\nALTER SEQUENCE invoice_seq INCREMENT BY 10 RESTART WITH 2000;\nSELECT NEXTVAL('invoice_seq'); -- 2000\nALTER SEQUENCE invoice_seq RENAME TO invoice_number_seq;\nDROP SEQUENCE invoice_number_seq;	docs/statement/ddl/alter-sequence.md
-relation	599	553
-keyword	647	ALTER SEQUENCE
+topic	599	ALTER DATABASE	21	Changes a database's default character set and collation. `ALTER SCHEMA` is a synonym.	ALTER DATABASE app DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;\nUSE app;\nALTER SCHEMA DEFAULT COLLATE utf8mb4_0900_ai_ci;	docs/statement/ddl/alter-database.md
+relation	599	554
+keyword	647	ALTER DATABASE
 relation	599	647
-keyword	648	SEQUENCE
-relation	599	648
-topic	600	ALTER TABLE	21	Modifies table structure, constraints, indexes, partitions, and table options.	ALTER TABLE customer ADD COLUMN last_seen_at TIMESTAMP NULL;\nALTER TABLE orders ADD INDEX idx_orders_customer_created (customer_id, created_at);\nALTER TABLE sales DROP PARTITION p2024;\nCREATE TABLE customer_without_pk(id BIGINT NOT NULL);\nALTER TABLE customer_without_pk ADD PRIMARY KEY(id), ALGORITHM=INPLACE, LOCK=NONE;	docs/statement/ddl/alter-table.md
-relation	600	553
-keyword	649	ALTER TABLE
+relation	599	146
+topic	600	ALTER SEQUENCE	21	Modifies sequence options, restarts the current value, or renames a sequence.	CREATE SEQUENCE invoice_seq START 1000;\nALTER SEQUENCE invoice_seq INCREMENT BY 10 RESTART WITH 2000;\nSELECT NEXTVAL('invoice_seq'); -- 2000\nALTER SEQUENCE invoice_seq RENAME TO invoice_number_seq;\nDROP SEQUENCE invoice_number_seq;	docs/statement/ddl/alter-sequence.md
+relation	600	554
+keyword	648	ALTER SEQUENCE
+relation	600	648
+keyword	649	SEQUENCE
 relation	600	649
-relation	600	602
-topic	601	ALTER TABLESPACE / ALTER UNDO TABLESPACE	21	wodenbase does not currently support TABLESPACE; valid statements return error 1235. The syntax below exists to recognize the statement and return an explicit error.	ALTER TABLESPACE ts_archive RENAME TO ts_cold;\nALTER UNDO TABLESPACE undo_1 ENCRYPTION='Y';	docs/statement/ddl/alter-tablespace.md
-relation	601	553
-keyword	650	ALTER TABLESPACE / ALTER UNDO TABLESPACE
+topic	601	ALTER TABLE	21	Modifies table structure, constraints, indexes, partitions, and table options.	ALTER TABLE customer ADD COLUMN last_seen_at TIMESTAMP NULL;\nALTER TABLE orders ADD INDEX idx_orders_customer_created (customer_id, created_at);\nALTER TABLE sales DROP PARTITION p2024;\nCREATE TABLE customer_without_pk(id BIGINT NOT NULL);\nALTER TABLE customer_without_pk ADD PRIMARY KEY(id), ALGORITHM=INPLACE, LOCK=NONE;	docs/statement/ddl/alter-table.md
+relation	601	554
+keyword	650	ALTER TABLE
 relation	601	650
-keyword	651	TABLESPACE
-relation	601	651
-keyword	652	UNDO
-relation	601	652
-topic	602	ALTER VIEW	21	Replaces the query definition or attributes of an existing view.	ALTER SQL SECURITY INVOKER VIEW active_customer AS\nSELECT id, email, last_login FROM customer WHERE disabled = 0;	docs/statement/ddl/alter-view.md
-relation	602	553
-keyword	653	ALTER VIEW
+relation	601	603
+topic	602	ALTER TABLESPACE / ALTER UNDO TABLESPACE	21	wodenbase does not currently support TABLESPACE; valid statements return error 1235. The syntax below exists to recognize the statement and return an explicit error.	ALTER TABLESPACE ts_archive RENAME TO ts_cold;\nALTER UNDO TABLESPACE undo_1 ENCRYPTION='Y';	docs/statement/ddl/alter-tablespace.md
+relation	602	554
+keyword	651	ALTER TABLESPACE / ALTER UNDO TABLESPACE
+relation	602	651
+keyword	652	TABLESPACE
+relation	602	652
+keyword	653	UNDO
 relation	602	653
-keyword	654	VIEW
-relation	602	654
-topic	603	CREATE DATABASE / SCHEMA	21	Creates a database and registers its default character set and collation. `SCHEMA` is a synonym.	CREATE DATABASE app DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;\nCREATE DATABASE IF NOT EXISTS app;	docs/statement/ddl/create-database.md
-relation	603	556
-keyword	655	CREATE DATABASE / SCHEMA
+topic	603	ALTER VIEW	21	Replaces the query definition or attributes of an existing view.	ALTER SQL SECURITY INVOKER VIEW active_customer AS\nSELECT id, email, last_login FROM customer WHERE disabled = 0;	docs/statement/ddl/alter-view.md
+relation	603	554
+keyword	654	ALTER VIEW
+relation	603	654
+keyword	655	VIEW
 relation	603	655
-relation	603	146
-relation	603	174
-topic	604	CREATE INDEX	21	Creates the supported forms of regular, unique, full-text, spatial, functional, covering, or vector indexes on an existing table.	CREATE INDEX idx_order_customer ON orders (customer_id, created_at DESC);\nCREATE INDEX idx_order_created ON orders (created_at) ALGORITHM=INPLACE LOCK=NONE;\nCREATE UNIQUE INDEX uk_customer_email ON customer (email);\nCREATE UNIQUE INDEX uk_external ON event (external_id) INCLUDE (created_at);\nCREATE UNIQUE INDEX uk_alias ON event ((CAST(aliases AS UNSIGNED ARRAY)));\nCREATE INDEX idx_payload_cover ON event (kind) INCLUDE (created_at, payload);\nCREATE INDEX idx_ready_job ON jobs (created_at) WHERE state = 'ready';\nCREATE UNIQUE INDEX uq_external ON partitioned_orders (external_id) GLOBAL\n    ALGORITHM=INPLACE LOCK=NONE;	docs/statement/ddl/create-index.md
-relation	604	556
-keyword	656	CREATE INDEX
+topic	604	CREATE DATABASE / SCHEMA	21	Creates a database and registers its default character set and collation. `SCHEMA` is a synonym.	CREATE DATABASE app DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;\nCREATE DATABASE IF NOT EXISTS app;	docs/statement/ddl/create-database.md
+relation	604	557
+keyword	656	CREATE DATABASE / SCHEMA
 relation	604	656
-keyword	657	INDEX
-relation	604	657
-topic	605	CREATE SEQUENCE	21	Creates a PostgreSQL-style sequence object for use with nextval/currval/lastval/setval.	CREATE SEQUENCE invoice_seq START WITH 1000 INCREMENT BY 1 CACHE 32;\nSELECT NEXTVAL('invoice_seq'); -- 1000\nSELECT CURRVAL('invoice_seq'); -- 1000\nSHOW CREATE SEQUENCE invoice_seq;\n\nCREATE TABLE invoice_owner(id BIGINT);\nALTER SEQUENCE invoice_seq OWNED BY invoice_owner.id;\nALTER SEQUENCE invoice_seq OWNED BY NONE;\nDROP TABLE invoice_owner;\nDROP SEQUENCE invoice_seq;	docs/statement/ddl/create-sequence.md
-relation	605	556
-keyword	658	CREATE SEQUENCE
+relation	604	146
+relation	604	174
+topic	605	CREATE INDEX	21	Creates the supported forms of regular, unique, full-text, spatial, functional, covering, or vector indexes on an existing table.	CREATE INDEX idx_order_customer ON orders (customer_id, created_at DESC);\nCREATE INDEX idx_order_created ON orders (created_at) ALGORITHM=INPLACE LOCK=NONE;\nCREATE UNIQUE INDEX uk_customer_email ON customer (email);\nCREATE UNIQUE INDEX uk_external ON event (external_id) INCLUDE (created_at);\nCREATE UNIQUE INDEX uk_alias ON event ((CAST(aliases AS UNSIGNED ARRAY)));\nCREATE INDEX idx_payload_cover ON event (kind) INCLUDE (created_at, payload);\nCREATE INDEX idx_ready_job ON jobs (created_at) WHERE state = 'ready';\nCREATE UNIQUE INDEX uq_external ON partitioned_orders (external_id) GLOBAL\n    ALGORITHM=INPLACE LOCK=NONE;	docs/statement/ddl/create-index.md
+relation	605	557
+keyword	657	CREATE INDEX
+relation	605	657
+keyword	658	INDEX
 relation	605	658
-relation	605	648
-topic	606	CREATE TABLE AS SELECT	21	Creates a table and loads the query result into it; columns, constraints, table options, and partitions can be declared explicitly.	CREATE TABLE active_customer AS\nSELECT id, email FROM customer WHERE disabled = 0;\n\nCREATE TABLE event_copy (UNIQUE KEY uk (event_id) GLOBAL)\n  PARTITION BY HASH (tenant_id) PARTITIONS 4\n  AS SELECT tenant_id, event_id FROM event;\n\nCREATE TABLE daily_total (\n  day DATE PRIMARY KEY,\n  amount DECIMAL(20,2) NOT NULL\n) AS\nSELECT DATE(created_at) AS day, SUM(total) AS amount\nFROM orders GROUP BY DATE(created_at);	docs/statement/ddl/create-table-as-select.md
-keyword	659	AS
+topic	606	CREATE SEQUENCE	21	Creates a PostgreSQL-style sequence object for use with nextval/currval/lastval/setval.	CREATE SEQUENCE invoice_seq START WITH 1000 INCREMENT BY 1 CACHE 32;\nSELECT NEXTVAL('invoice_seq'); -- 1000\nSELECT CURRVAL('invoice_seq'); -- 1000\nSHOW CREATE SEQUENCE invoice_seq;\n\nCREATE TABLE invoice_owner(id BIGINT);\nALTER SEQUENCE invoice_seq OWNED BY invoice_owner.id;\nALTER SEQUENCE invoice_seq OWNED BY NONE;\nDROP TABLE invoice_owner;\nDROP SEQUENCE invoice_seq;	docs/statement/ddl/create-sequence.md
+relation	606	557
+keyword	659	CREATE SEQUENCE
 relation	606	659
-relation	606	556
-keyword	660	CREATE TABLE AS SELECT
-relation	606	660
-keyword	661	SELECT
-relation	606	661
-relation	606	602
-topic	607	CREATE TABLE LIKE	21	Creates a new table from the definition of an existing table, without copying rows.	CREATE TABLE customer_archive LIKE customer;\nCREATE TEMPORARY TABLE tmp_orders LIKE orders ON COMMIT DROP;	docs/statement/ddl/create-table-like.md
-relation	607	556
-keyword	662	CREATE TABLE LIKE
+relation	606	649
+topic	607	CREATE TABLE AS SELECT	21	Creates a table and loads the query result into it; columns, constraints, table options, and partitions can be declared explicitly.	CREATE TABLE active_customer AS\nSELECT id, email FROM customer WHERE disabled = 0;\n\nCREATE TABLE event_copy (UNIQUE KEY uk (event_id) GLOBAL)\n  PARTITION BY HASH (tenant_id) PARTITIONS 4\n  AS SELECT tenant_id, event_id FROM event;\n\nCREATE TABLE daily_total (\n  day DATE PRIMARY KEY,\n  amount DECIMAL(20,2) NOT NULL\n) AS\nSELECT DATE(created_at) AS day, SUM(total) AS amount\nFROM orders GROUP BY DATE(created_at);	docs/statement/ddl/create-table-as-select.md
+keyword	660	AS
+relation	607	660
+relation	607	557
+keyword	661	CREATE TABLE AS SELECT
+relation	607	661
+keyword	662	SELECT
 relation	607	662
-keyword	663	LIKE
-relation	607	663
-relation	607	602
-topic	608	CREATE TABLE	21	Creates a persistent table or a session temporary table, defining columns, constraints, indexes, partitions, and table options.	CREATE TABLE customer (\n  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,\n  email VARCHAR(255) NOT NULL,\n  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY (id),\n  UNIQUE KEY uk_customer_email (email)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n\nCREATE TEMPORARY TABLE work_queue (\n  id BIGINT PRIMARY KEY,\n  payload JSON\n) ON COMMIT DELETE ROWS;\n\nCREATE TABLE partitioned_orders (\n  id BIGINT NOT NULL,\n  order_day DATE NOT NULL,\n  external_id VARCHAR(64),\n  PRIMARY KEY (id) GLOBAL,\n  UNIQUE KEY uq_external (external_id) GLOBAL,\n  KEY ix_order_day (order_day) LOCAL\n) PARTITION BY RANGE COLUMNS (order_day) (\n  PARTITION older VALUES LESS THAN ('2027-01-01'),\n  PARTITION latest VALUES LESS THAN (MAXVALUE)\n);	docs/statement/ddl/create-table.md
-relation	608	556
-keyword	664	CREATE TABLE
+relation	607	603
+topic	608	CREATE TABLE LIKE	21	Creates a new table from the definition of an existing table, without copying rows.	CREATE TABLE customer_archive LIKE customer;\nCREATE TEMPORARY TABLE tmp_orders LIKE orders ON COMMIT DROP;	docs/statement/ddl/create-table-like.md
+relation	608	557
+keyword	663	CREATE TABLE LIKE
+relation	608	663
+keyword	664	LIKE
 relation	608	664
-relation	608	602
-topic	609	CREATE TABLESPACE / CREATE UNDO TABLESPACE	21	wodenbase does not currently support TABLESPACE; valid statements return error 1235. The syntax below exists to recognize the statement and return an explicit error.	CREATE TABLESPACE ts_archive ADD DATAFILE 'archive.ibd' ENGINE=InnoDB;\nCREATE UNDO TABLESPACE undo_1 ADD DATAFILE 'undo_1.ibu';	docs/statement/ddl/create-tablespace.md
-relation	609	556
-keyword	665	CREATE TABLESPACE / CREATE UNDO TABLESPACE
+relation	608	603
+topic	609	CREATE TABLE	21	Creates a persistent table or a session temporary table, defining columns, constraints, indexes, partitions, and table options.	CREATE TABLE customer (\n  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,\n  email VARCHAR(255) NOT NULL,\n  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY (id),\n  UNIQUE KEY uk_customer_email (email)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n\nCREATE TEMPORARY TABLE work_queue (\n  id BIGINT PRIMARY KEY,\n  payload JSON\n) ON COMMIT DELETE ROWS;\n\nCREATE TABLE partitioned_orders (\n  id BIGINT NOT NULL,\n  order_day DATE NOT NULL,\n  external_id VARCHAR(64),\n  PRIMARY KEY (id) GLOBAL,\n  UNIQUE KEY uq_external (external_id) GLOBAL,\n  KEY ix_order_day (order_day) LOCAL\n) PARTITION BY RANGE COLUMNS (order_day) (\n  PARTITION older VALUES LESS THAN ('2027-01-01'),\n  PARTITION latest VALUES LESS THAN (MAXVALUE)\n);	docs/statement/ddl/create-table.md
+relation	609	557
+keyword	665	CREATE TABLE
 relation	609	665
-relation	609	651
-relation	609	652
-topic	610	CREATE VIEW	21	Saves a query definition and creates a logical view.	CREATE VIEW active_customer AS\nSELECT id, email FROM customer WHERE disabled = 0;\n\nCREATE SQL SECURITY INVOKER VIEW order_summary (customer_id, amount) AS\nSELECT customer_id, SUM(total) FROM orders GROUP BY customer_id;	docs/statement/ddl/create-view.md
-relation	610	556
-keyword	666	CREATE VIEW
+relation	609	603
+topic	610	CREATE TABLESPACE / CREATE UNDO TABLESPACE	21	wodenbase does not currently support TABLESPACE; valid statements return error 1235. The syntax below exists to recognize the statement and return an explicit error.	CREATE TABLESPACE ts_archive ADD DATAFILE 'archive.ibd' ENGINE=InnoDB;\nCREATE UNDO TABLESPACE undo_1 ADD DATAFILE 'undo_1.ibu';	docs/statement/ddl/create-tablespace.md
+relation	610	557
+keyword	666	CREATE TABLESPACE / CREATE UNDO TABLESPACE
 relation	610	666
-relation	610	654
-topic	611	DROP DATABASE / SCHEMA	21	Deletes a database and all objects in it. `SCHEMA` is a synonym.	DROP DATABASE obsolete_app;\nDROP DATABASE IF EXISTS scratch;	docs/statement/ddl/drop-database.md
-relation	611	146
-relation	611	562
-keyword	667	DROP DATABASE / SCHEMA
+relation	610	652
+relation	610	653
+topic	611	CREATE VIEW	21	Saves a query definition and creates a logical view.	CREATE VIEW active_customer AS\nSELECT id, email FROM customer WHERE disabled = 0;\n\nCREATE SQL SECURITY INVOKER VIEW order_summary (customer_id, amount) AS\nSELECT customer_id, SUM(total) FROM orders GROUP BY customer_id;	docs/statement/ddl/create-view.md
+relation	611	557
+keyword	667	CREATE VIEW
 relation	611	667
-relation	611	174
-topic	612	DROP INDEX	21	Drops a named index from a table.	DROP INDEX idx_order_customer ON orders;	docs/statement/ddl/drop-index.md
-relation	612	562
-keyword	668	DROP INDEX
+relation	611	655
+topic	612	DROP DATABASE / SCHEMA	21	Deletes a database and all objects in it. `SCHEMA` is a synonym.	DROP DATABASE obsolete_app;\nDROP DATABASE IF EXISTS scratch;	docs/statement/ddl/drop-database.md
+relation	612	146
+relation	612	563
+keyword	668	DROP DATABASE / SCHEMA
 relation	612	668
-relation	612	657
-topic	613	DROP SEQUENCE	21	Drops one or more sequence objects.	DROP SEQUENCE invoice_seq, legacy_seq;\nDROP SEQUENCE IF EXISTS missing_seq;	docs/statement/ddl/drop-sequence.md
-relation	613	562
-keyword	669	DROP SEQUENCE
+relation	612	174
+topic	613	DROP INDEX	21	Drops a named index from a table.	DROP INDEX idx_order_customer ON orders;	docs/statement/ddl/drop-index.md
+relation	613	563
+keyword	669	DROP INDEX
 relation	613	669
-relation	613	648
-topic	614	DROP TABLE	21	Drops one or more persistent or temporary tables.	DROP TABLE old_orders, old_customer;\nDROP TEMPORARY TABLE IF EXISTS tmp_result;	docs/statement/ddl/drop-table.md
-relation	614	562
-keyword	670	DROP TABLE
+relation	613	658
+topic	614	DROP SEQUENCE	21	Drops one or more sequence objects.	DROP SEQUENCE invoice_seq, legacy_seq;\nDROP SEQUENCE IF EXISTS missing_seq;	docs/statement/ddl/drop-sequence.md
+relation	614	563
+keyword	670	DROP SEQUENCE
 relation	614	670
-relation	614	602
-topic	615	DROP TABLESPACE / DROP UNDO TABLESPACE	21	wodenbase does not currently support TABLESPACE; valid statements return error 1235. The syntax below exists to recognize the statement and return an explicit error.	DROP TABLESPACE ts_archive ENGINE=InnoDB;\nDROP UNDO TABLESPACE undo_1;	docs/statement/ddl/drop-tablespace.md
-relation	615	562
-keyword	671	DROP TABLESPACE / DROP UNDO TABLESPACE
+relation	614	649
+topic	615	DROP TABLE	21	Drops one or more persistent or temporary tables.	DROP TABLE old_orders, old_customer;\nDROP TEMPORARY TABLE IF EXISTS tmp_result;	docs/statement/ddl/drop-table.md
+relation	615	563
+keyword	671	DROP TABLE
 relation	615	671
-relation	615	651
-relation	615	652
-topic	616	DROP VIEW	21	Drops one or more view definitions.	DROP VIEW active_customer, order_summary;\nDROP VIEW IF EXISTS old_report;	docs/statement/ddl/drop-view.md
-relation	616	562
-keyword	672	DROP VIEW
+relation	615	603
+topic	616	DROP TABLESPACE / DROP UNDO TABLESPACE	21	wodenbase does not currently support TABLESPACE; valid statements return error 1235. The syntax below exists to recognize the statement and return an explicit error.	DROP TABLESPACE ts_archive ENGINE=InnoDB;\nDROP UNDO TABLESPACE undo_1;	docs/statement/ddl/drop-tablespace.md
+relation	616	563
+keyword	672	DROP TABLESPACE / DROP UNDO TABLESPACE
 relation	616	672
-relation	616	654
-topic	617	RENAME TABLE	21	Atomically renames one or more tables in the declared order.	RENAME TABLE current_orders TO old_orders,\n             next_orders TO current_orders;	docs/statement/ddl/rename-table.md
-relation	617	567
-keyword	673	RENAME TABLE
+relation	616	652
+relation	616	653
+topic	617	DROP VIEW	21	Drops one or more view definitions.	DROP VIEW active_customer, order_summary;\nDROP VIEW IF EXISTS old_report;	docs/statement/ddl/drop-view.md
+relation	617	563
+keyword	673	DROP VIEW
 relation	617	673
-relation	617	602
-topic	618	TRUNCATE TABLE	21	Quickly empties a table and resets state tied to the table lifecycle.	TRUNCATE TABLE staging_event;	docs/statement/ddl/truncate-table.md
-relation	618	602
-relation	618	289
-keyword	674	TRUNCATE TABLE
+relation	617	655
+topic	618	RENAME TABLE	21	Atomically renames one or more tables in the declared order.	RENAME TABLE current_orders TO old_orders,\n             next_orders TO current_orders;	docs/statement/ddl/rename-table.md
+relation	618	568
+keyword	674	RENAME TABLE
 relation	618	674
-topic	619	DELETE	22	Deletes rows that match the condition. Supports single-table deletes, MySQL multi-table DELETE, CTEs, ORDER BY, LIMIT, partitions, and RETURNING.	DELETE FROM session_token WHERE expires_at < NOW() LIMIT 1000;\n\nDELETE o\nFROM orders AS o\nJOIN customer AS c ON c.id = o.customer_id\nWHERE c.disabled = 1;\n\nDELETE FROM audit_log\nWHERE created_at < '2025-01-01'\nRETURNING OLD.id, OLD.created_at;	docs/statement/dml/delete.md
-keyword	675	DELETE
+relation	618	603
+topic	619	TRUNCATE TABLE	21	Quickly empties a table and resets state tied to the table lifecycle.	TRUNCATE TABLE staging_event;	docs/statement/ddl/truncate-table.md
+relation	619	603
+relation	619	289
+keyword	675	TRUNCATE TABLE
 relation	619	675
-topic	620	INSERT	22	Inserts rows into a table or an updatable view. Supports VALUES, SET, INSERT SELECT, multiple rows, IGNORE, partitions, ON DUPLICATE KEY UPDATE, target aliases, and PostgreSQL-style RETURNING.	INSERT INTO customer (id, customer_id, name, email)\nVALUES (3, 3, 'Mira', 'mira@example.invalid');\n\nINSERT INTO customer (id, customer_id, name, email)\nVALUES (1, 1, 'Ada Lovelace', 'ada@example.invalid'),\n       (2, 2, 'Lin', 'lin@example.invalid') AS incoming\nON DUPLICATE KEY UPDATE name = incoming.name;\n\nINSERT INTO archive_order (id, customer_id, total)\nSELECT id, customer_id, total FROM orders WHERE total >= 100;\n\nINSERT INTO counter (id, value) VALUES (1, 1)\nON DUPLICATE KEY UPDATE value = value + 1\nRETURNING OLD.value, NEW.value;	docs/statement/dml/insert.md
-relation	620	493
-topic	621	LOAD DATA	22	Parses text records in bulk from a server-side file or a client LOCAL stream and inserts them into a table, with support for field/line delimiters, character sets, column mapping, user variables, and SET transformations.	LOAD DATA INFILE '/var/lib/wodenbase-files/customer.csv'\nINTO TABLE customer\nFIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'\nLINES TERMINATED BY '\\n'\nIGNORE 1 LINES\n(id, name, @created)\nSET created_at = STR_TO_DATE(@created, '%Y-%m-%d');\n\nLOAD DATA LOCAL INFILE 'orders.tsv'\nREPLACE INTO TABLE orders\nFIELDS TERMINATED BY '\\t';	docs/statement/dml/load-data.md
-keyword	676	DATA
-relation	621	676
-keyword	677	LOAD
-relation	621	677
-keyword	678	LOAD DATA
-relation	621	678
-topic	622	LOAD XML	22	Extracts fields from row elements in an XML file and bulk-inserts them into a table, reusing the LOAD DATA paths for privileges, conflict handling, and DML constraints.	LOAD XML INFILE '/var/lib/wodenbase-files/customer.xml'\nINTO TABLE customer\nROWS IDENTIFIED BY '<customer>';\n\nLOAD XML LOCAL INFILE 'customer.xml'\nIGNORE INTO TABLE customer (id, name);	docs/statement/dml/load-xml.md
+topic	620	DELETE	22	Deletes rows that match the condition. Supports single-table deletes, MySQL multi-table DELETE, CTEs, ORDER BY, LIMIT, partitions, and RETURNING.	DELETE FROM session_token WHERE expires_at < NOW() LIMIT 1000;\n\nDELETE o\nFROM orders AS o\nJOIN customer AS c ON c.id = o.customer_id\nWHERE c.disabled = 1;\n\nDELETE FROM audit_log\nWHERE created_at < '2025-01-01'\nRETURNING OLD.id, OLD.created_at;	docs/statement/dml/delete.md
+keyword	676	DELETE
+relation	620	676
+topic	621	INSERT	22	Inserts rows into a table or an updatable view. Supports VALUES, SET, INSERT SELECT, multiple rows, IGNORE, partitions, ON DUPLICATE KEY UPDATE, target aliases, and PostgreSQL-style RETURNING.	INSERT INTO customer (id, customer_id, name, email)\nVALUES (3, 3, 'Mira', 'mira@example.invalid');\n\nINSERT INTO customer (id, customer_id, name, email)\nVALUES (1, 1, 'Ada Lovelace', 'ada@example.invalid'),\n       (2, 2, 'Lin', 'lin@example.invalid') AS incoming\nON DUPLICATE KEY UPDATE name = incoming.name;\n\nINSERT INTO archive_order (id, customer_id, total)\nSELECT id, customer_id, total FROM orders WHERE total >= 100;\n\nINSERT INTO counter (id, value) VALUES (1, 1)\nON DUPLICATE KEY UPDATE value = value + 1\nRETURNING OLD.value, NEW.value;	docs/statement/dml/insert.md
+relation	621	494
+topic	622	LOAD DATA	22	Parses text records in bulk from a server-side file or a client LOCAL stream and inserts them into a table, with support for field/line delimiters, character sets, column mapping, user variables, and SET transformations.	LOAD DATA INFILE '/var/lib/wodenbase-files/customer.csv'\nINTO TABLE customer\nFIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'\nLINES TERMINATED BY '\\n'\nIGNORE 1 LINES\n(id, name, @created)\nSET created_at = STR_TO_DATE(@created, '%Y-%m-%d');\n\nLOAD DATA LOCAL INFILE 'orders.tsv'\nREPLACE INTO TABLE orders\nFIELDS TERMINATED BY '\\t';	docs/statement/dml/load-data.md
+keyword	677	DATA
 relation	622	677
-keyword	679	LOAD XML
+keyword	678	LOAD
+relation	622	678
+keyword	679	LOAD DATA
 relation	622	679
-keyword	680	XML
-relation	622	680
-topic	623	REPLACE	22	Inserts a new row; on a primary-key or unique-key conflict, it first deletes all conflicting old rows, then inserts the new row. It is not an alias of UPDATE.	REPLACE INTO settings (name, value) VALUES ('theme', 'dark');\n\nREPLACE INTO snapshot (id, payload)\nSELECT id, payload FROM staging_snapshot\nRETURNING OLD.id, NEW.id;	docs/statement/dml/replace.md
-relation	623	516
-topic	624	UPDATE	22	Modifies rows that match the condition. Supports single-table and joined/multi-table targets, CTEs, IGNORE, ORDER BY, LIMIT, partitions, and RETURNING.	UPDATE account SET balance = balance - 10 WHERE id = 1;\n\nUPDATE jobs\nSET state = 'expired'\nWHERE state = 'ready'\nORDER BY created_at\nLIMIT 100;\n\nWITH delta AS (SELECT 1 AS id, 5 AS amount)\nUPDATE counter AS c JOIN delta AS d ON d.id = c.id\nSET c.value = c.value + d.amount\nRETURNING OLD.value, NEW.value;	docs/statement/dml/update.md
-keyword	681	UPDATE
-relation	624	681
-topic	625	ALTER AI CONNECTION	23	Replaces attributes of an AI connection.	ALTER AI CONNECTION local_models WITH CONFIG '{\n  "protocol":"ollama",\n  "base_url":"http://127.0.0.1:11434",\n  "auth":{"type":"none"}\n}';	docs/statement/integration/alter-ai-connection.md
-keyword	682	AI
+topic	623	LOAD XML	22	Extracts fields from row elements in an XML file and bulk-inserts them into a table, reusing the LOAD DATA paths for privileges, conflict handling, and DML constraints.	LOAD XML INFILE '/var/lib/wodenbase-files/customer.xml'\nINTO TABLE customer\nROWS IDENTIFIED BY '<customer>';\n\nLOAD XML LOCAL INFILE 'customer.xml'\nIGNORE INTO TABLE customer (id, name);	docs/statement/dml/load-xml.md
+relation	623	678
+keyword	680	LOAD XML
+relation	623	680
+keyword	681	XML
+relation	623	681
+topic	624	REPLACE	22	Inserts a new row; on a primary-key or unique-key conflict, it first deletes all conflicting old rows, then inserts the new row. It is not an alias of UPDATE.	REPLACE INTO settings (name, value) VALUES ('theme', 'dark');\n\nREPLACE INTO snapshot (id, payload)\nSELECT id, payload FROM staging_snapshot\nRETURNING OLD.id, NEW.id;	docs/statement/dml/replace.md
+relation	624	517
+topic	625	UPDATE	22	Modifies rows that match the condition. Supports single-table and joined/multi-table targets, CTEs, IGNORE, ORDER BY, LIMIT, partitions, and RETURNING.	UPDATE account SET balance = balance - 10 WHERE id = 1;\n\nUPDATE jobs\nSET state = 'expired'\nWHERE state = 'ready'\nORDER BY created_at\nLIMIT 100;\n\nWITH delta AS (SELECT 1 AS id, 5 AS amount)\nUPDATE counter AS c JOIN delta AS d ON d.id = c.id\nSET c.value = c.value + d.amount\nRETURNING OLD.value, NEW.value;	docs/statement/dml/update.md
+keyword	682	UPDATE
 relation	625	682
-relation	625	553
-keyword	683	ALTER AI CONNECTION
-relation	625	683
-keyword	684	CONNECTION
-relation	625	684
-topic	626	ALTER AI MODEL	23	Replaces attributes of an AI model.	ALTER AI MODEL statement_examples.local_chat WITH CONFIG '{\n  "kind":"text_generation",\n  "remote_model":"qwen3:0.6b",\n  "model_revision":"qwen3-local-v1",\n  "capabilities":{"messages":true,"temperature":true,"json_schema":true},\n  "defaults":{"max_output_tokens":256,"provider_options":{"think":false}},\n  "provider_options_allowed":["think"]\n}';	docs/statement/integration/alter-ai-model.md
-relation	626	682
-relation	626	553
-keyword	685	ALTER AI MODEL
+topic	626	ALTER AI CONNECTION	23	Replaces attributes of an AI connection.	ALTER AI CONNECTION local_models WITH CONFIG '{\n  "protocol":"ollama",\n  "base_url":"http://127.0.0.1:11434",\n  "auth":{"type":"none"}\n}';	docs/statement/integration/alter-ai-connection.md
+keyword	683	AI
+relation	626	683
+relation	626	554
+keyword	684	ALTER AI CONNECTION
+relation	626	684
+keyword	685	CONNECTION
 relation	626	685
-keyword	686	MODEL
-relation	626	686
-topic	627	ALTER AI SECRET	23	Replaces attributes of an AI secret.	PREPARE change_key FROM 'ALTER AI SECRET provider_key VALUE ?';\n-- Bind @provider_key securely in a TLS session before executing.\nEXECUTE change_key USING @provider_key;\nDEALLOCATE PREPARE change_key;	docs/statement/integration/alter-ai-secret.md
-relation	627	682
-relation	627	553
-keyword	687	ALTER AI SECRET
+topic	627	ALTER AI MODEL	23	Replaces attributes of an AI model.	ALTER AI MODEL statement_examples.local_chat WITH CONFIG '{\n  "kind":"text_generation",\n  "remote_model":"qwen3:0.6b",\n  "model_revision":"qwen3-local-v1",\n  "capabilities":{"messages":true,"temperature":true,"json_schema":true},\n  "defaults":{"max_output_tokens":256,"provider_options":{"think":false}},\n  "provider_options_allowed":["think"]\n}';	docs/statement/integration/alter-ai-model.md
+relation	627	683
+relation	627	554
+keyword	686	ALTER AI MODEL
+relation	627	686
+keyword	687	MODEL
 relation	627	687
-keyword	688	SECRET
-relation	627	688
-topic	628	CREATE AI CONNECTION	23	Creates an AI connection.	CREATE AI CONNECTION local_models WITH CONFIG '{\n  "protocol":"ollama",\n  "base_url":"http://127.0.0.1:11434",\n  "auth":{"type":"none"}\n}';	docs/statement/integration/create-ai-connection.md
-relation	628	682
-relation	628	684
-relation	628	556
-keyword	689	CREATE AI CONNECTION
+topic	628	ALTER AI SECRET	23	Replaces attributes of an AI secret.	PREPARE change_key FROM 'ALTER AI SECRET provider_key VALUE ?';\n-- Bind @provider_key securely in a TLS session before executing.\nEXECUTE change_key USING @provider_key;\nDEALLOCATE PREPARE change_key;	docs/statement/integration/alter-ai-secret.md
+relation	628	683
+relation	628	554
+keyword	688	ALTER AI SECRET
+relation	628	688
+keyword	689	SECRET
 relation	628	689
-topic	629	CREATE AI MODEL	23	Creates an AI model.	CREATE AI MODEL statement_examples.local_chat USING local_models WITH CONFIG '{\n  "kind":"text_generation",\n  "remote_model":"qwen3:0.6b",\n  "model_revision":"qwen3-local-v1",\n  "capabilities":{"messages":true,"temperature":true,"json_schema":true},\n  "defaults":{"max_output_tokens":256,"provider_options":{"think":false}},\n  "provider_options_allowed":["think"]\n}';	docs/statement/integration/create-ai-model.md
-relation	629	682
-relation	629	556
-keyword	690	CREATE AI MODEL
+topic	629	CREATE AI CONNECTION	23	Creates an AI connection.	CREATE AI CONNECTION local_models WITH CONFIG '{\n  "protocol":"ollama",\n  "base_url":"http://127.0.0.1:11434",\n  "auth":{"type":"none"}\n}';	docs/statement/integration/create-ai-connection.md
+relation	629	683
+relation	629	685
+relation	629	557
+keyword	690	CREATE AI CONNECTION
 relation	629	690
-relation	629	686
-topic	630	CREATE AI SECRET	23	Creates an AI secret.	PREPARE change_key FROM 'CREATE AI SECRET provider_key VALUE ?';\n-- Bind @provider_key securely in a TLS session before executing.\nEXECUTE change_key USING @provider_key;\nDEALLOCATE PREPARE change_key;	docs/statement/integration/create-ai-secret.md
-relation	630	682
-relation	630	556
-keyword	691	CREATE AI SECRET
+topic	630	CREATE AI MODEL	23	Creates an AI model.	CREATE AI MODEL statement_examples.local_chat USING local_models WITH CONFIG '{\n  "kind":"text_generation",\n  "remote_model":"qwen3:0.6b",\n  "model_revision":"qwen3-local-v1",\n  "capabilities":{"messages":true,"temperature":true,"json_schema":true},\n  "defaults":{"max_output_tokens":256,"provider_options":{"think":false}},\n  "provider_options_allowed":["think"]\n}';	docs/statement/integration/create-ai-model.md
+relation	630	683
+relation	630	557
+keyword	691	CREATE AI MODEL
 relation	630	691
-relation	630	688
-topic	631	DROP AI CONNECTION	23	Drops an AI connection.	DROP AI CONNECTION IF EXISTS local_models;	docs/statement/integration/drop-ai-connection.md
-relation	631	682
-relation	631	684
-relation	631	562
-keyword	692	DROP AI CONNECTION
+relation	630	687
+topic	631	CREATE AI SECRET	23	Creates an AI secret.	PREPARE change_key FROM 'CREATE AI SECRET provider_key VALUE ?';\n-- Bind @provider_key securely in a TLS session before executing.\nEXECUTE change_key USING @provider_key;\nDEALLOCATE PREPARE change_key;	docs/statement/integration/create-ai-secret.md
+relation	631	683
+relation	631	557
+keyword	692	CREATE AI SECRET
 relation	631	692
-topic	632	DROP AI MODEL	23	Drops an AI model.	DROP AI MODEL IF EXISTS statement_examples.local_chat;	docs/statement/integration/drop-ai-model.md
-relation	632	682
-relation	632	562
-keyword	693	DROP AI MODEL
+relation	631	689
+topic	632	DROP AI CONNECTION	23	Drops an AI connection.	DROP AI CONNECTION IF EXISTS local_models;	docs/statement/integration/drop-ai-connection.md
+relation	632	683
+relation	632	685
+relation	632	563
+keyword	693	DROP AI CONNECTION
 relation	632	693
-relation	632	686
-topic	633	DROP AI SECRET	23	Drops an AI secret.	DROP AI SECRET IF EXISTS provider_key;	docs/statement/integration/drop-ai-secret.md
-relation	633	682
-relation	633	562
-keyword	694	DROP AI SECRET
+topic	633	DROP AI MODEL	23	Drops an AI model.	DROP AI MODEL IF EXISTS statement_examples.local_chat;	docs/statement/integration/drop-ai-model.md
+relation	633	683
+relation	633	563
+keyword	694	DROP AI MODEL
 relation	633	694
-relation	633	688
-topic	634	ALTER SYSTEM RELOAD AI CONFIG	23	Updates node-local external-call configuration or key wrapping.	ALTER SYSTEM RELOAD AI CONFIG;	docs/statement/integration/reload-ai-config.md
-relation	634	682
-relation	634	553
-keyword	695	ALTER SYSTEM RELOAD AI CONFIG
+relation	633	687
+topic	634	DROP AI SECRET	23	Drops an AI secret.	DROP AI SECRET IF EXISTS provider_key;	docs/statement/integration/drop-ai-secret.md
+relation	634	683
+relation	634	563
+keyword	695	DROP AI SECRET
 relation	634	695
-keyword	696	CONFIG
-relation	634	696
-keyword	697	RELOAD
-relation	634	697
-relation	634	594
-topic	635	ALTER SYSTEM RELOAD HTTP CONFIG	23	Updates node-local external-call configuration or key wrapping.	ALTER SYSTEM RELOAD HTTP CONFIG;	docs/statement/integration/reload-http-config.md
-relation	635	553
-keyword	698	ALTER SYSTEM RELOAD HTTP CONFIG
-relation	635	698
+relation	634	689
+topic	635	ALTER SYSTEM RELOAD AI CONFIG	23	Updates node-local external-call configuration or key wrapping.	ALTER SYSTEM RELOAD AI CONFIG;	docs/statement/integration/reload-ai-config.md
+relation	635	683
+relation	635	554
+keyword	696	ALTER SYSTEM RELOAD AI CONFIG
 relation	635	696
-keyword	699	HTTP
-relation	635	699
+keyword	697	CONFIG
 relation	635	697
-relation	635	594
-topic	636	ALTER SYSTEM ROTATE AI ENCRYPTION KEY	23	Updates node-local external-call configuration or key wrapping.	ALTER SYSTEM ROTATE AI ENCRYPTION KEY;	docs/statement/integration/rotate-ai-encryption-key.md
-relation	636	682
-relation	636	553
-keyword	700	ALTER SYSTEM ROTATE AI ENCRYPTION KEY
+keyword	698	RELOAD
+relation	635	698
+relation	635	595
+topic	636	ALTER SYSTEM RELOAD HTTP CONFIG	23	Updates node-local external-call configuration or key wrapping.	ALTER SYSTEM RELOAD HTTP CONFIG;	docs/statement/integration/reload-http-config.md
+relation	636	554
+keyword	699	ALTER SYSTEM RELOAD HTTP CONFIG
+relation	636	699
+relation	636	697
+keyword	700	HTTP
 relation	636	700
-keyword	701	ENCRYPTION
-relation	636	701
-relation	636	558
-relation	636	573
-relation	636	594
-topic	637	SHOW AI CONNECTIONS	23	Reads AI object metadata.	SHOW AI CONNECTIONS;	docs/statement/integration/show-ai-connections.md
-relation	637	682
-keyword	702	CONNECTIONS
+relation	636	698
+relation	636	595
+topic	637	ALTER SYSTEM ROTATE AI ENCRYPTION KEY	23	Updates node-local external-call configuration or key wrapping.	ALTER SYSTEM ROTATE AI ENCRYPTION KEY;	docs/statement/integration/rotate-ai-encryption-key.md
+relation	637	683
+relation	637	554
+keyword	701	ALTER SYSTEM ROTATE AI ENCRYPTION KEY
+relation	637	701
+keyword	702	ENCRYPTION
 relation	637	702
-relation	637	580
-keyword	703	SHOW AI CONNECTIONS
-relation	637	703
-topic	638	SHOW AI MODELS	23	Reads AI object metadata.	SHOW AI MODELS;	docs/statement/integration/show-ai-models.md
-relation	638	682
-keyword	704	MODELS
+relation	637	559
+relation	637	574
+relation	637	595
+topic	638	SHOW AI CONNECTIONS	23	Reads AI object metadata.	SHOW AI CONNECTIONS;	docs/statement/integration/show-ai-connections.md
+relation	638	683
+keyword	703	CONNECTIONS
+relation	638	703
+relation	638	581
+keyword	704	SHOW AI CONNECTIONS
 relation	638	704
-relation	638	580
-keyword	705	SHOW AI MODELS
-relation	638	705
-topic	639	SHOW AI SECRETS	23	Reads AI object metadata.	SHOW AI SECRETS;	docs/statement/integration/show-ai-secrets.md
-relation	639	682
-keyword	706	SECRETS
+topic	639	SHOW AI MODELS	23	Reads AI object metadata.	SHOW AI MODELS;	docs/statement/integration/show-ai-models.md
+relation	639	683
+keyword	705	MODELS
+relation	639	705
+relation	639	581
+keyword	706	SHOW AI MODELS
 relation	639	706
-relation	639	580
-keyword	707	SHOW AI SECRETS
-relation	639	707
-topic	640	SHOW CREATE AI CONNECTION	23	Reads AI object metadata.	SHOW CREATE AI CONNECTION local_models;	docs/statement/integration/show-create-ai-connection.md
-relation	640	682
-relation	640	684
-relation	640	556
-relation	640	580
-keyword	708	SHOW CREATE AI CONNECTION
+topic	640	SHOW AI SECRETS	23	Reads AI object metadata.	SHOW AI SECRETS;	docs/statement/integration/show-ai-secrets.md
+relation	640	683
+keyword	707	SECRETS
+relation	640	707
+relation	640	581
+keyword	708	SHOW AI SECRETS
 relation	640	708
-topic	641	SHOW CREATE AI MODEL	23	Reads AI object metadata.	SHOW CREATE AI MODEL statement_examples.local_chat;	docs/statement/integration/show-create-ai-model.md
-relation	641	682
-relation	641	556
-relation	641	686
-relation	641	580
-keyword	709	SHOW CREATE AI MODEL
+topic	641	SHOW CREATE AI CONNECTION	23	Reads AI object metadata.	SHOW CREATE AI CONNECTION local_models;	docs/statement/integration/show-create-ai-connection.md
+relation	641	683
+relation	641	685
+relation	641	557
+relation	641	581
+keyword	709	SHOW CREATE AI CONNECTION
 relation	641	709
-topic	642	SHOW CREATE AI SECRET	23	Reads AI object metadata.	SHOW CREATE AI SECRET provider_key;	docs/statement/integration/show-create-ai-secret.md
-relation	642	682
-relation	642	556
-relation	642	688
-relation	642	580
-keyword	710	SHOW CREATE AI SECRET
+topic	642	SHOW CREATE AI MODEL	23	Reads AI object metadata.	SHOW CREATE AI MODEL statement_examples.local_chat;	docs/statement/integration/show-create-ai-model.md
+relation	642	683
+relation	642	557
+relation	642	687
+relation	642	581
+keyword	710	SHOW CREATE AI MODEL
 relation	642	710
-topic	643	SHOW HTTP STATUS	23	Reads aggregate HTTP SQL runtime counters.	SHOW HTTP STATUS;	docs/statement/integration/show-http-status.md
-relation	643	699
-relation	643	580
-keyword	711	SHOW HTTP STATUS
+topic	643	SHOW CREATE AI SECRET	23	Reads AI object metadata.	SHOW CREATE AI SECRET provider_key;	docs/statement/integration/show-create-ai-secret.md
+relation	643	683
+relation	643	557
+relation	643	689
+relation	643	581
+keyword	711	SHOW CREATE AI SECRET
 relation	643	711
-relation	643	623
-topic	644	SHOW CHARACTER SET	24	Lists the supported character sets; CHARSET is a synonym.	SHOW CHARACTER SET LIKE 'utf8%';	docs/statement/metadata/show-character-set.md
-keyword	712	CHARACTER
+topic	644	SHOW HTTP STATUS	23	Reads aggregate HTTP SQL runtime counters.	SHOW HTTP STATUS;	docs/statement/integration/show-http-status.md
+relation	644	700
+relation	644	581
+keyword	712	SHOW HTTP STATUS
 relation	644	712
-relation	644	575
-relation	644	580
-keyword	713	SHOW CHARACTER SET
-relation	644	713
-topic	645	SHOW COLLATION	24	Lists the supported collations.	SHOW COLLATION WHERE Charset = 'utf8mb4';	docs/statement/metadata/show-collation.md
-relation	645	42
-relation	645	580
-keyword	714	SHOW COLLATION
+relation	644	624
+topic	645	SHOW CHARACTER SET	24	Lists the supported character sets; CHARSET is a synonym.	SHOW CHARACTER SET LIKE 'utf8%';	docs/statement/metadata/show-character-set.md
+keyword	713	CHARACTER
+relation	645	713
+relation	645	576
+relation	645	581
+keyword	714	SHOW CHARACTER SET
 relation	645	714
-topic	646	SHOW COLUMNS	24	Shows the column definitions of a table or view; FIELDS is a synonym.	SHOW FULL COLUMNS FROM app.customer LIKE 'email';	docs/statement/metadata/show-columns.md
-keyword	715	COLUMNS
+topic	646	SHOW COLLATION	24	Lists the supported collations.	SHOW COLLATION WHERE Charset = 'utf8mb4';	docs/statement/metadata/show-collation.md
+relation	646	42
+relation	646	581
+keyword	715	SHOW COLLATION
 relation	646	715
-relation	646	580
-keyword	716	SHOW COLUMNS
-relation	646	716
-topic	647	SHOW CREATE DATABASE	24	Returns the SQL to recreate the database along with its default character set/collation.	SHOW CREATE DATABASE app;\nSHOW CREATE DATABASE IF NOT EXISTS app;	docs/statement/metadata/show-create-database.md
-relation	647	556
-relation	647	146
-relation	647	580
-keyword	717	SHOW CREATE DATABASE
+topic	647	SHOW COLUMNS	24	Shows the column definitions of a table or view; FIELDS is a synonym.	SHOW FULL COLUMNS FROM app.customer LIKE 'email';	docs/statement/metadata/show-columns.md
+keyword	716	COLUMNS
+relation	647	716
+relation	647	581
+keyword	717	SHOW COLUMNS
 relation	647	717
-topic	648	SHOW CREATE EVENT	24	Returns the canonical CREATE statement and status of a scheduled event.	SHOW CREATE EVENT purge_sessions;	docs/statement/metadata/show-create-event.md
-relation	648	556
-keyword	718	EVENT
+topic	648	SHOW CREATE DATABASE	24	Returns the SQL to recreate the database along with its default character set/collation.	SHOW CREATE DATABASE app;\nSHOW CREATE DATABASE IF NOT EXISTS app;	docs/statement/metadata/show-create-database.md
+relation	648	557
+relation	648	146
+relation	648	581
+keyword	718	SHOW CREATE DATABASE
 relation	648	718
-relation	648	580
-keyword	719	SHOW CREATE EVENT
-relation	648	719
-topic	649	SHOW CREATE PROCEDURE / FUNCTION	24	Returns a stored procedure's or function's definition, sql_mode, and character set metadata.	SHOW CREATE PROCEDURE transfer;\nSHOW CREATE FUNCTION add_tax;	docs/statement/metadata/show-create-routine.md
-relation	649	556
-keyword	720	FUNCTION
+topic	649	SHOW CREATE EVENT	24	Returns the canonical CREATE statement and status of a scheduled event.	SHOW CREATE EVENT purge_sessions;	docs/statement/metadata/show-create-event.md
+relation	649	557
+keyword	719	EVENT
+relation	649	719
+relation	649	581
+keyword	720	SHOW CREATE EVENT
 relation	649	720
-keyword	721	PROCEDURE
-relation	649	721
-relation	649	580
-keyword	722	SHOW CREATE PROCEDURE / FUNCTION
-relation	649	722
-topic	650	SHOW CREATE SEQUENCE	24	Returns the SQL that recreates a sequence's current definition.	SHOW CREATE SEQUENCE invoice_seq;	docs/statement/metadata/show-create-sequence.md
-relation	650	556
-relation	650	648
-relation	650	580
-keyword	723	SHOW CREATE SEQUENCE
+topic	650	SHOW CREATE PROCEDURE / FUNCTION	24	Returns a stored procedure's or function's definition, sql_mode, and character set metadata.	SHOW CREATE PROCEDURE transfer;\nSHOW CREATE FUNCTION add_tax;	docs/statement/metadata/show-create-routine.md
+relation	650	557
+keyword	721	FUNCTION
+relation	650	721
+keyword	722	PROCEDURE
+relation	650	722
+relation	650	581
+keyword	723	SHOW CREATE PROCEDURE / FUNCTION
 relation	650	723
-topic	651	SHOW CREATE TABLE / VIEW	24	Returns the canonical DDL to recreate a table, temporary table, or view.	SHOW CREATE TABLE orders;\nSHOW CREATE VIEW active_customer;	docs/statement/metadata/show-create-table.md
-relation	651	556
-relation	651	580
-keyword	724	SHOW CREATE TABLE / VIEW
+topic	651	SHOW CREATE SEQUENCE	24	Returns the SQL that recreates a sequence's current definition.	SHOW CREATE SEQUENCE invoice_seq;	docs/statement/metadata/show-create-sequence.md
+relation	651	557
+relation	651	649
+relation	651	581
+keyword	724	SHOW CREATE SEQUENCE
 relation	651	724
-relation	651	602
-relation	651	654
-topic	652	SHOW CREATE TRIGGER	24	Returns a trigger's canonical CREATE statement plus character set/sql_mode metadata.	SHOW CREATE TRIGGER orders_bi;	docs/statement/metadata/show-create-trigger.md
-relation	652	556
-relation	652	580
-keyword	725	SHOW CREATE TRIGGER
+topic	652	SHOW CREATE TABLE / VIEW	24	Returns the canonical DDL to recreate a table, temporary table, or view.	SHOW CREATE TABLE orders;\nSHOW CREATE VIEW active_customer;	docs/statement/metadata/show-create-table.md
+relation	652	557
+relation	652	581
+keyword	725	SHOW CREATE TABLE / VIEW
 relation	652	725
-keyword	726	TRIGGER
-relation	652	726
-topic	653	SHOW DATABASES / SCHEMAS	24	Lists the databases visible to the current account.	SHOW DATABASES;\nSHOW DATABASES LIKE 'app%';	docs/statement/metadata/show-databases.md
-keyword	727	DATABASES
+relation	652	603
+relation	652	655
+topic	653	SHOW CREATE TRIGGER	24	Returns a trigger's canonical CREATE statement plus character set/sql_mode metadata.	SHOW CREATE TRIGGER orders_bi;	docs/statement/metadata/show-create-trigger.md
+relation	653	557
+relation	653	581
+keyword	726	SHOW CREATE TRIGGER
+relation	653	726
+keyword	727	TRIGGER
 relation	653	727
-keyword	728	SCHEMAS
-relation	653	728
-relation	653	580
-keyword	729	SHOW DATABASES / SCHEMAS
-relation	653	729
-topic	654	SHOW WARNINGS / ERRORS	24	Reads the warnings/errors from the current session's diagnostics area, or returns their count.	INSERT IGNORE INTO customer(id, email) VALUES (1, NULL);\nSHOW WARNINGS LIMIT 10;\nSHOW COUNT(*) WARNINGS;	docs/statement/metadata/show-diagnostics.md
-keyword	730	ERRORS
+topic	654	SHOW DATABASES / SCHEMAS	24	Lists the databases visible to the current account.	SHOW DATABASES;\nSHOW DATABASES LIKE 'app%';	docs/statement/metadata/show-databases.md
+keyword	728	DATABASES
+relation	654	728
+keyword	729	SCHEMAS
+relation	654	729
+relation	654	581
+keyword	730	SHOW DATABASES / SCHEMAS
 relation	654	730
-relation	654	580
-keyword	731	SHOW WARNINGS / ERRORS
-relation	654	731
-keyword	732	WARNINGS
-relation	654	732
-topic	655	SHOW ENGINE	24	Returns a concise report of the native wodenbase engine, or its mutex metadata. `InnoDB` is a compatibility alias for the native engine monitor.		docs/statement/metadata/show-engine.md
-keyword	733	ENGINE
+topic	655	SHOW WARNINGS / ERRORS	24	Reads the warnings/errors from the current session's diagnostics area, or returns their count.	INSERT IGNORE INTO customer(id, email) VALUES (1, NULL);\nSHOW WARNINGS LIMIT 10;\nSHOW COUNT(*) WARNINGS;	docs/statement/metadata/show-diagnostics.md
+keyword	731	ERRORS
+relation	655	731
+relation	655	581
+keyword	732	SHOW WARNINGS / ERRORS
+relation	655	732
+keyword	733	WARNINGS
 relation	655	733
-relation	655	580
-keyword	734	SHOW ENGINE
-relation	655	734
-topic	656	SHOW ENGINES	24	Lists the storage engine compatibility catalog. `SHOW STORAGE ENGINES` is a synonym.	SHOW ENGINES;	docs/statement/metadata/show-engines.md
-keyword	735	ENGINES
+topic	656	SHOW ENGINE	24	Returns a concise report of the native wodenbase engine, or its mutex metadata. `InnoDB` is a compatibility alias for the native engine monitor.		docs/statement/metadata/show-engine.md
+keyword	734	ENGINE
+relation	656	734
+relation	656	581
+keyword	735	SHOW ENGINE
 relation	656	735
-relation	656	580
-keyword	736	SHOW ENGINES
-relation	656	736
-topic	657	SHOW EVENTS	24	Lists the visible scheduled events in a database.	SHOW EVENTS FROM app WHERE Status = 'ENABLED';	docs/statement/metadata/show-events.md
-keyword	737	EVENTS
+topic	657	SHOW ENGINES	24	Lists the storage engine compatibility catalog. `SHOW STORAGE ENGINES` is a synonym.	SHOW ENGINES;	docs/statement/metadata/show-engines.md
+keyword	736	ENGINES
+relation	657	736
+relation	657	581
+keyword	737	SHOW ENGINES
 relation	657	737
-relation	657	580
-keyword	738	SHOW EVENTS
-relation	657	738
-topic	658	SHOW INDEX	24	Shows a table's index definitions and estimated cardinality; KEYS and INDEXES are synonyms.	SHOW INDEX FROM orders WHERE Key_name = 'idx_order_customer';	docs/statement/metadata/show-index.md
-relation	658	657
-relation	658	580
-keyword	739	SHOW INDEX
+topic	658	SHOW EVENTS	24	Lists the visible scheduled events in a database.	SHOW EVENTS FROM app WHERE Status = 'ENABLED';	docs/statement/metadata/show-events.md
+keyword	738	EVENTS
+relation	658	738
+relation	658	581
+keyword	739	SHOW EVENTS
 relation	658	739
-topic	659	SHOW OPEN TABLES	24	Shows a compatibility view of the table cache/open state.	SHOW OPEN TABLES FROM app WHERE In_use > 0;	docs/statement/metadata/show-open-tables.md
-keyword	740	OPEN
+topic	659	SHOW INDEX	24	Shows a table's index definitions and estimated cardinality; KEYS and INDEXES are synonyms.	SHOW INDEX FROM orders WHERE Key_name = 'idx_order_customer';	docs/statement/metadata/show-index.md
+relation	659	658
+relation	659	581
+keyword	740	SHOW INDEX
 relation	659	740
-relation	659	580
-keyword	741	SHOW OPEN TABLES
-relation	659	741
-relation	659	625
-topic	660	SHOW PLUGINS	24	Lists the compatibility catalog of plugins/components visible to the server.	SHOW PLUGINS;	docs/statement/metadata/show-plugins.md
-keyword	742	PLUGINS
+topic	660	SHOW OPEN TABLES	24	Shows a compatibility view of the table cache/open state.	SHOW OPEN TABLES FROM app WHERE In_use > 0;	docs/statement/metadata/show-open-tables.md
+keyword	741	OPEN
+relation	660	741
+relation	660	581
+keyword	742	SHOW OPEN TABLES
 relation	660	742
-relation	660	580
-keyword	743	SHOW PLUGINS
-relation	660	743
-topic	661	SHOW PROCESSLIST	24	Lists current connections, commands, run time, state, and SQL summary.	SHOW FULL PROCESSLIST;	docs/statement/metadata/show-processlist.md
-keyword	744	PROCESSLIST
+relation	660	626
+topic	661	SHOW PLUGINS	24	Lists the compatibility catalog of plugins/components visible to the server.	SHOW PLUGINS;	docs/statement/metadata/show-plugins.md
+keyword	743	PLUGINS
+relation	661	743
+relation	661	581
+keyword	744	SHOW PLUGINS
 relation	661	744
-relation	661	580
-keyword	745	SHOW PROCESSLIST
-relation	661	745
-topic	662	SHOW PROCEDURE / FUNCTION STATUS	24	Lists the status of visible stored procedures or functions.	SHOW PROCEDURE STATUS WHERE Db = 'app';	docs/statement/metadata/show-routine-status.md
-relation	662	720
-relation	662	721
-relation	662	580
-keyword	746	SHOW PROCEDURE / FUNCTION STATUS
+topic	662	SHOW PROCESSLIST	24	Lists current connections, commands, run time, state, and SQL summary.	SHOW FULL PROCESSLIST;	docs/statement/metadata/show-processlist.md
+keyword	745	PROCESSLIST
+relation	662	745
+relation	662	581
+keyword	746	SHOW PROCESSLIST
 relation	662	746
-relation	662	623
-topic	663	SHOW SEQUENCES	24	Lists the sequence objects in a database.	SHOW SEQUENCES FROM app LIKE 'invoice%';	docs/statement/metadata/show-sequences.md
-keyword	747	SEQUENCES
+topic	663	SHOW PROCEDURE / FUNCTION STATUS	24	Lists the status of visible stored procedures or functions.	SHOW PROCEDURE STATUS WHERE Db = 'app';	docs/statement/metadata/show-routine-status.md
+relation	663	721
+relation	663	722
+relation	663	581
+keyword	747	SHOW PROCEDURE / FUNCTION STATUS
 relation	663	747
-relation	663	580
-keyword	748	SHOW SEQUENCES
-relation	663	748
-topic	664	SHOW STATUS	24	Shows session or global runtime status counters.	SHOW GLOBAL STATUS LIKE 'Connections';\nSHOW SESSION STATUS LIKE 'Rows_%';	docs/statement/metadata/show-status.md
-relation	664	580
-keyword	749	SHOW STATUS
+relation	663	624
+topic	664	SHOW SEQUENCES	24	Lists the sequence objects in a database.	SHOW SEQUENCES FROM app LIKE 'invoice%';	docs/statement/metadata/show-sequences.md
+keyword	748	SEQUENCES
+relation	664	748
+relation	664	581
+keyword	749	SHOW SEQUENCES
 relation	664	749
-relation	664	623
-topic	665	SHOW TABLE STATUS	24	Returns table-level status such as engine, row count, size, collation, timestamps, and options.	SHOW TABLE STATUS FROM app LIKE 'orders%';	docs/statement/metadata/show-table-status.md
-relation	665	580
-keyword	750	SHOW TABLE STATUS
+topic	665	SHOW STATUS	24	Shows session or global runtime status counters.	SHOW GLOBAL STATUS LIKE 'Connections';\nSHOW SESSION STATUS LIKE 'Rows_%';	docs/statement/metadata/show-status.md
+relation	665	581
+keyword	750	SHOW STATUS
 relation	665	750
-relation	665	623
-relation	665	602
-topic	666	SHOW TABLES	24	Lists the visible tables and views in a database.	SHOW FULL TABLES FROM app WHERE Table_type = 'BASE TABLE';	docs/statement/metadata/show-tables.md
-relation	666	580
-keyword	751	SHOW TABLES
+relation	665	624
+topic	666	SHOW TABLE STATUS	24	Returns table-level status such as engine, row count, size, collation, timestamps, and options.	SHOW TABLE STATUS FROM app LIKE 'orders%';	docs/statement/metadata/show-table-status.md
+relation	666	581
+keyword	751	SHOW TABLE STATUS
 relation	666	751
-relation	666	625
-topic	667	SHOW TRIGGERS	24	Lists the visible triggers in a database.	SHOW TRIGGERS FROM app LIKE 'orders%';	docs/statement/metadata/show-triggers.md
-relation	667	580
-keyword	752	SHOW TRIGGERS
+relation	666	624
+relation	666	603
+topic	667	SHOW TABLES	24	Lists the visible tables and views in a database.	SHOW FULL TABLES FROM app WHERE Table_type = 'BASE TABLE';	docs/statement/metadata/show-tables.md
+relation	667	581
+keyword	752	SHOW TABLES
 relation	667	752
-keyword	753	TRIGGERS
-relation	667	753
-topic	668	SHOW VARIABLES	24	Shows session or global system variables.	SHOW VARIABLES LIKE 'wb_%';\nSHOW GLOBAL VARIABLES WHERE Variable_name = 'max_connections';	docs/statement/metadata/show-variables.md
-relation	668	580
-keyword	754	SHOW VARIABLES
+relation	667	626
+topic	668	SHOW TRIGGERS	24	Lists the visible triggers in a database.	SHOW TRIGGERS FROM app LIKE 'orders%';	docs/statement/metadata/show-triggers.md
+relation	668	581
+keyword	753	SHOW TRIGGERS
+relation	668	753
+keyword	754	TRIGGERS
 relation	668	754
-keyword	755	VARIABLES
-relation	668	755
-topic	669	SHOW WB MEMORY SESSIONS	24	Shows per-connection execution, retained cache and in-flight response memory.	SHOW WB MEMORY SESSIONS;	docs/statement/metadata/show-wb-memory-sessions.md
-keyword	756	MEMORY
+topic	669	SHOW VARIABLES	24	Shows session or global system variables.	SHOW VARIABLES LIKE 'wb_%';\nSHOW GLOBAL VARIABLES WHERE Variable_name = 'max_connections';	docs/statement/metadata/show-variables.md
+relation	669	581
+keyword	755	SHOW VARIABLES
+relation	669	755
+keyword	756	VARIABLES
 relation	669	756
-keyword	757	SESSIONS
-relation	669	757
-relation	669	580
-keyword	758	SHOW WB MEMORY SESSIONS
-relation	669	758
-relation	669	645
-topic	670	USE	24	Switches the default database of the current connection.	USE app;	docs/statement/metadata/use.md
-keyword	759	USE
+topic	670	SHOW WB MEMORY SESSIONS	24	Shows per-connection execution, retained cache and in-flight response memory.	SHOW WB MEMORY SESSIONS;	docs/statement/metadata/show-wb-memory-sessions.md
+keyword	757	MEMORY
+relation	670	757
+keyword	758	SESSIONS
+relation	670	758
+relation	670	581
+keyword	759	SHOW WB MEMORY SESSIONS
 relation	670	759
-topic	671	ALTER EVENT	25	Modifies an event's schedule, state, name, attributes, or routine body.	ALTER EVENT purge_sessions\nON SCHEDULE EVERY 30 MINUTE\nENABLE;	docs/statement/programmatic/alter-event.md
-relation	671	553
-keyword	760	ALTER EVENT
+relation	670	646
+topic	671	USE	24	Switches the default database of the current connection.	USE app;	docs/statement/metadata/use.md
+keyword	760	USE
 relation	671	760
-relation	671	718
-topic	672	ALTER FUNCTION	25	Modifies stored function characteristics.	ALTER FUNCTION add_tax DETERMINISTIC SQL SECURITY INVOKER;	docs/statement/programmatic/alter-function.md
-relation	672	553
-keyword	761	ALTER FUNCTION
+topic	672	ALTER EVENT	25	Modifies an event's schedule, state, name, attributes, or routine body.	ALTER EVENT purge_sessions\nON SCHEDULE EVERY 30 MINUTE\nENABLE;	docs/statement/programmatic/alter-event.md
+relation	672	554
+keyword	761	ALTER EVENT
 relation	672	761
-relation	672	720
-topic	673	ALTER PROCEDURE	25	Modifies stored procedure characteristics without replacing parameters or the routine body.	ALTER PROCEDURE transfer SQL SECURITY INVOKER COMMENT 'account transfer';	docs/statement/programmatic/alter-procedure.md
-relation	673	553
-keyword	762	ALTER PROCEDURE
+relation	672	719
+topic	673	ALTER FUNCTION	25	Modifies stored function characteristics.	ALTER FUNCTION add_tax DETERMINISTIC SQL SECURITY INVOKER;	docs/statement/programmatic/alter-function.md
+relation	673	554
+keyword	762	ALTER FUNCTION
 relation	673	762
 relation	673	721
-topic	674	BEGIN ... END	25	Establishes a compound statement block and local declaration scope inside a stored procedure, function, trigger, or event.	main: BEGIN\n  DECLARE v_count BIGINT DEFAULT 0;\n  SELECT COUNT(*) INTO v_count FROM orders;\nEND main;	docs/statement/programmatic/begin-end.md
-keyword	763	BEGIN
+topic	674	ALTER PROCEDURE	25	Modifies stored procedure characteristics without replacing parameters or the routine body.	ALTER PROCEDURE transfer SQL SECURITY INVOKER COMMENT 'account transfer';	docs/statement/programmatic/alter-procedure.md
+relation	674	554
+keyword	763	ALTER PROCEDURE
 relation	674	763
-keyword	764	BEGIN ... END
-relation	674	764
-keyword	765	END
-relation	674	765
-topic	675	CALL	25	Invokes a stored procedure with IN/OUT/INOUT arguments and may return multiple result sets plus an OUT parameter result.	SET @new_balance = NULL;\nCALL transfer(1, 2, 10.00);\nCALL get_balance(1, @new_balance);\nSELECT @new_balance;	docs/statement/programmatic/call.md
-keyword	766	CALL
+relation	674	722
+topic	675	BEGIN ... END	25	Establishes a compound statement block and local declaration scope inside a stored procedure, function, trigger, or event.	main: BEGIN\n  DECLARE v_count BIGINT DEFAULT 0;\n  SELECT COUNT(*) INTO v_count FROM orders;\nEND main;	docs/statement/programmatic/begin-end.md
+keyword	764	BEGIN
+relation	675	764
+keyword	765	BEGIN ... END
+relation	675	765
+keyword	766	END
 relation	675	766
-topic	676	CASE STATEMENT	25	Selects a stored program branch by value or search condition.	CASE v_state\n  WHEN 'new' THEN SET v_code = 1;\n  WHEN 'done' THEN SET v_code = 2;\n  ELSE SET v_code = 0;\nEND CASE;	docs/statement/programmatic/case.md
-keyword	767	CASE
+topic	676	CALL	25	Invokes a stored procedure with IN/OUT/INOUT arguments and may return multiple result sets plus an OUT parameter result.	SET @new_balance = NULL;\nCALL transfer(1, 2, 10.00);\nCALL get_balance(1, @new_balance);\nSELECT @new_balance;	docs/statement/programmatic/call.md
+keyword	767	CALL
 relation	676	767
-keyword	768	CASE STATEMENT
-relation	676	768
-keyword	769	STATEMENT
-relation	676	769
-topic	677	CLOSE SQL CURSOR	25	Closes a session-level SQL cursor and releases its snapshot, scan state, and memory reservation.	CLOSE recent_orders;	docs/statement/programmatic/close-cursor.md
-keyword	770	CLOSE
+topic	677	CASE STATEMENT	25	Selects a stored program branch by value or search condition.	CASE v_state\n  WHEN 'new' THEN SET v_code = 1;\n  WHEN 'done' THEN SET v_code = 2;\n  ELSE SET v_code = 0;\nEND CASE;	docs/statement/programmatic/case.md
+keyword	768	CASE
+relation	677	768
+keyword	769	CASE STATEMENT
+relation	677	769
+keyword	770	STATEMENT
 relation	677	770
-keyword	771	CLOSE SQL CURSOR
-relation	677	771
-keyword	772	CURSOR
-relation	677	772
-keyword	773	SQL
-relation	677	773
-topic	678	CLOSE (STORED PROGRAM)	25	Closes an open stored program cursor.	CLOSE c;	docs/statement/programmatic/close.md
-relation	678	770
-keyword	774	CLOSE (STORED PROGRAM)
+topic	678	CLOSE SQL CURSOR	25	Closes a session-level SQL cursor and releases its snapshot, scan state, and memory reservation.	CLOSE recent_orders;	docs/statement/programmatic/close-cursor.md
+keyword	771	CLOSE
+relation	678	771
+keyword	772	CLOSE SQL CURSOR
+relation	678	772
+keyword	773	CURSOR
+relation	678	773
+keyword	774	SQL
 relation	678	774
-keyword	775	PROGRAM
-relation	678	775
-keyword	776	STORED
-relation	678	776
-topic	679	CREATE EVENT	25	Creates a one-time or recurring scheduled event with its SQL routine body.	CREATE EVENT purge_sessions\nON SCHEDULE EVERY 1 HOUR\nDO DELETE FROM session_token WHERE expires_at < NOW();	docs/statement/programmatic/create-event.md
-relation	679	556
-keyword	777	CREATE EVENT
+topic	679	CLOSE (STORED PROGRAM)	25	Closes an open stored program cursor.	CLOSE c;	docs/statement/programmatic/close.md
+relation	679	771
+keyword	775	CLOSE (STORED PROGRAM)
+relation	679	775
+keyword	776	PROGRAM
+relation	679	776
+keyword	777	STORED
 relation	679	777
-relation	679	718
-topic	680	CREATE FUNCTION	25	Creates or replaces an SQL stored function, declaring parameters, the return type, characteristics, and the RETURN path.	DELIMITER //\nCREATE FUNCTION add_tax(p_amount DECIMAL(20,2))\nRETURNS DECIMAL(20,2)\nDETERMINISTIC\nNO SQL\nBEGIN\n  RETURN p_amount * 1.06;\nEND//\nDELIMITER ;	docs/statement/programmatic/create-function.md
-relation	680	556
-keyword	778	CREATE FUNCTION
+topic	680	CREATE EVENT	25	Creates a one-time or recurring scheduled event with its SQL routine body.	CREATE EVENT purge_sessions\nON SCHEDULE EVERY 1 HOUR\nDO DELETE FROM session_token WHERE expires_at < NOW();	docs/statement/programmatic/create-event.md
+relation	680	557
+keyword	778	CREATE EVENT
 relation	680	778
-relation	680	720
-topic	681	CREATE PROCEDURE	25	Creates or replaces a stored procedure and saves its parameters, characteristics, definer, and routine body.	DELIMITER //\nCREATE PROCEDURE transfer(IN p_from BIGINT, IN p_to BIGINT, IN p_amount DECIMAL(20,2))\nMODIFIES SQL DATA\nBEGIN\n  UPDATE account SET balance = balance - p_amount WHERE id = p_from;\n  UPDATE account SET balance = balance + p_amount WHERE id = p_to;\nEND//\nDELIMITER ;	docs/statement/programmatic/create-procedure.md
-relation	681	556
-keyword	779	CREATE PROCEDURE
+relation	680	719
+topic	681	CREATE FUNCTION	25	Creates or replaces an SQL stored function, declaring parameters, the return type, characteristics, and the RETURN path.	DELIMITER //\nCREATE FUNCTION add_tax(p_amount DECIMAL(20,2))\nRETURNS DECIMAL(20,2)\nDETERMINISTIC\nNO SQL\nBEGIN\n  RETURN p_amount * 1.06;\nEND//\nDELIMITER ;	docs/statement/programmatic/create-function.md
+relation	681	557
+keyword	779	CREATE FUNCTION
 relation	681	779
 relation	681	721
-topic	682	CREATE TRIGGER	25	Creates a row-level BEFORE/AFTER INSERT, UPDATE, or DELETE trigger.	DELIMITER //\nCREATE TRIGGER orders_bi BEFORE INSERT ON orders FOR EACH ROW\nBEGIN\n  SET NEW.created_at = COALESCE(NEW.created_at, CURRENT_TIMESTAMP);\nEND//\nDELIMITER ;	docs/statement/programmatic/create-trigger.md
-relation	682	556
-keyword	780	CREATE TRIGGER
+topic	682	CREATE PROCEDURE	25	Creates or replaces a stored procedure and saves its parameters, characteristics, definer, and routine body.	DELIMITER //\nCREATE PROCEDURE transfer(IN p_from BIGINT, IN p_to BIGINT, IN p_amount DECIMAL(20,2))\nMODIFIES SQL DATA\nBEGIN\n  UPDATE account SET balance = balance - p_amount WHERE id = p_from;\n  UPDATE account SET balance = balance + p_amount WHERE id = p_to;\nEND//\nDELIMITER ;	docs/statement/programmatic/create-procedure.md
+relation	682	557
+keyword	780	CREATE PROCEDURE
 relation	682	780
-relation	682	726
-topic	683	DEALLOCATE PREPARE	25	Releases a named prepared statement. `DROP PREPARE` is a synonymous form.	DEALLOCATE PREPARE find_customer;	docs/statement/programmatic/deallocate-prepare.md
-keyword	781	DEALLOCATE
+relation	682	722
+topic	683	CREATE TRIGGER	25	Creates a row-level BEFORE/AFTER INSERT, UPDATE, or DELETE trigger.	DELIMITER //\nCREATE TRIGGER orders_bi BEFORE INSERT ON orders FOR EACH ROW\nBEGIN\n  SET NEW.created_at = COALESCE(NEW.created_at, CURRENT_TIMESTAMP);\nEND//\nDELIMITER ;	docs/statement/programmatic/create-trigger.md
+relation	683	557
+keyword	781	CREATE TRIGGER
 relation	683	781
-keyword	782	DEALLOCATE PREPARE
-relation	683	782
-keyword	783	PREPARE
-relation	683	783
-topic	684	DECLARE CONDITION	25	Declares a local condition name for an SQLSTATE or MySQL errno.	DECLARE duplicate_key CONDITION FOR 1062;\nDECLARE bad_state CONDITION FOR SQLSTATE '45000';	docs/statement/programmatic/declare-condition.md
-keyword	784	CONDITION
+relation	683	727
+topic	684	DEALLOCATE PREPARE	25	Releases a named prepared statement. `DROP PREPARE` is a synonymous form.	DEALLOCATE PREPARE find_customer;	docs/statement/programmatic/deallocate-prepare.md
+keyword	782	DEALLOCATE
+relation	684	782
+keyword	783	DEALLOCATE PREPARE
+relation	684	783
+keyword	784	PREPARE
 relation	684	784
-keyword	785	DECLARE
-relation	684	785
-keyword	786	DECLARE CONDITION
-relation	684	786
-topic	685	DECLARE CURSOR	25	Declares a wodenbase SQL cursor at session top level and associates it with a read-only query.	DECLARE recent_orders CURSOR FOR\nSELECT id, total FROM orders ORDER BY created_at DESC;	docs/statement/programmatic/declare-cursor.md
-relation	685	772
+topic	685	DECLARE CONDITION	25	Declares a local condition name for an SQLSTATE or MySQL errno.	DECLARE duplicate_key CONDITION FOR 1062;\nDECLARE bad_state CONDITION FOR SQLSTATE '45000';	docs/statement/programmatic/declare-condition.md
+keyword	785	CONDITION
 relation	685	785
-keyword	787	DECLARE CURSOR
+keyword	786	DECLARE
+relation	685	786
+keyword	787	DECLARE CONDITION
 relation	685	787
-topic	686	DECLARE HANDLER	25	Declares a CONTINUE or EXIT condition handler.	DECLARE done BOOLEAN DEFAULT FALSE;\nDECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;	docs/statement/programmatic/declare-handler.md
-relation	686	785
-keyword	788	DECLARE HANDLER
+topic	686	DECLARE CURSOR	25	Declares a wodenbase SQL cursor at session top level and associates it with a read-only query.	DECLARE recent_orders CURSOR FOR\nSELECT id, total FROM orders ORDER BY created_at DESC;	docs/statement/programmatic/declare-cursor.md
+relation	686	773
+relation	686	786
+keyword	788	DECLARE CURSOR
 relation	686	788
-keyword	789	HANDLER
-relation	686	789
-topic	687	DECLARE CURSOR (STORED PROGRAM)	25	Declares a read-only cursor inside a stored program.	DECLARE c CURSOR FOR SELECT id, total FROM orders ORDER BY id;	docs/statement/programmatic/declare-routine-cursor.md
-relation	687	772
-relation	687	785
-keyword	790	DECLARE CURSOR (STORED PROGRAM)
+topic	687	DECLARE HANDLER	25	Declares a CONTINUE or EXIT condition handler.	DECLARE done BOOLEAN DEFAULT FALSE;\nDECLARE CONTINUE HANDLER FOR NOT FOUND SET done = TRUE;	docs/statement/programmatic/declare-handler.md
+relation	687	786
+keyword	789	DECLARE HANDLER
+relation	687	789
+keyword	790	HANDLER
 relation	687	790
-relation	687	775
-relation	687	776
-topic	688	DECLARE VARIABLE	25	Declares one or more local variables, optionally with a DEFAULT expression.	DECLARE v_total DECIMAL(20,2) DEFAULT 0;\nDECLARE v_done, v_retry BOOLEAN DEFAULT FALSE;	docs/statement/programmatic/declare-variable.md
-relation	688	785
-keyword	791	DECLARE VARIABLE
+topic	688	DECLARE CURSOR (STORED PROGRAM)	25	Declares a read-only cursor inside a stored program.	DECLARE c CURSOR FOR SELECT id, total FROM orders ORDER BY id;	docs/statement/programmatic/declare-routine-cursor.md
+relation	688	773
+relation	688	786
+keyword	791	DECLARE CURSOR (STORED PROGRAM)
 relation	688	791
-keyword	792	VARIABLE
-relation	688	792
-topic	689	DROP EVENT	25	Drops a scheduled event.	DROP EVENT IF EXISTS purge_sessions;	docs/statement/programmatic/drop-event.md
-relation	689	562
-keyword	793	DROP EVENT
+relation	688	776
+relation	688	777
+topic	689	DECLARE VARIABLE	25	Declares one or more local variables, optionally with a DEFAULT expression.	DECLARE v_total DECIMAL(20,2) DEFAULT 0;\nDECLARE v_done, v_retry BOOLEAN DEFAULT FALSE;	docs/statement/programmatic/declare-variable.md
+relation	689	786
+keyword	792	DECLARE VARIABLE
+relation	689	792
+keyword	793	VARIABLE
 relation	689	793
-relation	689	718
-topic	690	DROP FUNCTION	25	Drops an SQL stored function.	DROP FUNCTION IF EXISTS add_tax;	docs/statement/programmatic/drop-function.md
-relation	690	562
-keyword	794	DROP FUNCTION
+topic	690	DROP EVENT	25	Drops a scheduled event.	DROP EVENT IF EXISTS purge_sessions;	docs/statement/programmatic/drop-event.md
+relation	690	563
+keyword	794	DROP EVENT
 relation	690	794
-relation	690	720
-topic	691	DROP PROCEDURE	25	Drops a stored procedure.	DROP PROCEDURE IF EXISTS transfer;	docs/statement/programmatic/drop-procedure.md
-relation	691	562
-keyword	795	DROP PROCEDURE
+relation	690	719
+topic	691	DROP FUNCTION	25	Drops an SQL stored function.	DROP FUNCTION IF EXISTS add_tax;	docs/statement/programmatic/drop-function.md
+relation	691	563
+keyword	795	DROP FUNCTION
 relation	691	795
 relation	691	721
-topic	692	DROP TRIGGER	25	Drops a named trigger.	DROP TRIGGER IF EXISTS orders_bi;	docs/statement/programmatic/drop-trigger.md
-relation	692	562
-keyword	796	DROP TRIGGER
+topic	692	DROP PROCEDURE	25	Drops a stored procedure.	DROP PROCEDURE IF EXISTS transfer;	docs/statement/programmatic/drop-procedure.md
+relation	692	563
+keyword	796	DROP PROCEDURE
 relation	692	796
-relation	692	726
-topic	693	EXECUTE	25	Executes a named prepared statement, supplying arguments from user variables.	SET @id = 42;\nEXECUTE find_customer USING @id;	docs/statement/programmatic/execute.md
-keyword	797	EXECUTE
+relation	692	722
+topic	693	DROP TRIGGER	25	Drops a named trigger.	DROP TRIGGER IF EXISTS orders_bi;	docs/statement/programmatic/drop-trigger.md
+relation	693	563
+keyword	797	DROP TRIGGER
 relation	693	797
-topic	694	FETCH SQL CURSOR	25	Reads the next row, or the next N rows, from a session-level SQL cursor.	FETCH NEXT FROM recent_orders;\nFETCH 100 FROM recent_orders;	docs/statement/programmatic/fetch-cursor.md
-relation	694	772
-keyword	798	FETCH
+relation	693	727
+topic	694	EXECUTE	25	Executes a named prepared statement, supplying arguments from user variables.	SET @id = 42;\nEXECUTE find_customer USING @id;	docs/statement/programmatic/execute.md
+keyword	798	EXECUTE
 relation	694	798
-keyword	799	FETCH SQL CURSOR
-relation	694	799
-relation	694	773
-topic	695	FETCH (STORED PROGRAM)	25	Fetches the next row from a stored program cursor into local/user variables.	FETCH NEXT FROM c INTO v_id, v_total;	docs/statement/programmatic/fetch.md
-relation	695	798
-keyword	800	FETCH (STORED PROGRAM)
+topic	695	FETCH SQL CURSOR	25	Reads the next row, or the next N rows, from a session-level SQL cursor.	FETCH NEXT FROM recent_orders;\nFETCH 100 FROM recent_orders;	docs/statement/programmatic/fetch-cursor.md
+relation	695	773
+keyword	799	FETCH
+relation	695	799
+keyword	800	FETCH SQL CURSOR
 relation	695	800
-relation	695	775
-relation	695	776
-topic	696	GET DIAGNOSTICS	25	Reads the current diagnostics area at top level or in a stored program; STACKED reads the active handler condition and is only valid inside a handler.	GET DIAGNOSTICS v_rows = ROW_COUNT, v_count = NUMBER;\nGET STACKED DIAGNOSTICS CONDITION 1\n  v_errno = MYSQL_ERRNO, v_message = MESSAGE_TEXT;	docs/statement/programmatic/get-diagnostics.md
-keyword	801	DIAGNOSTICS
+relation	695	774
+topic	696	FETCH (STORED PROGRAM)	25	Fetches the next row from a stored program cursor into local/user variables.	FETCH NEXT FROM c INTO v_id, v_total;	docs/statement/programmatic/fetch.md
+relation	696	799
+keyword	801	FETCH (STORED PROGRAM)
 relation	696	801
-keyword	802	GET
-relation	696	802
-keyword	803	GET DIAGNOSTICS
-relation	696	803
-topic	697	IF	25	Executes stored program statement branches conditionally.	IF v_total > 1000 THEN\n  SET v_level = 'large';\nELSEIF v_total > 0 THEN\n  SET v_level = 'normal';\nELSE\n  SET v_level = 'empty';\nEND IF;	docs/statement/programmatic/if.md
-relation	697	130
-topic	698	ITERATE	25	Jumps to the next iteration of a named loop.	IF v_skip THEN ITERATE read_loop; END IF;	docs/statement/programmatic/iterate.md
-keyword	804	ITERATE
-relation	698	804
-topic	699	LEAVE	25	Exits a named LOOP, WHILE, REPEAT, or BEGIN block.	IF done THEN LEAVE read_loop; END IF;	docs/statement/programmatic/leave.md
-keyword	805	LEAVE
+relation	696	776
+relation	696	777
+topic	697	GET DIAGNOSTICS	25	Reads the current diagnostics area at top level or in a stored program; STACKED reads the active handler condition and is only valid inside a handler.	GET DIAGNOSTICS v_rows = ROW_COUNT, v_count = NUMBER;\nGET STACKED DIAGNOSTICS CONDITION 1\n  v_errno = MYSQL_ERRNO, v_message = MESSAGE_TEXT;	docs/statement/programmatic/get-diagnostics.md
+keyword	802	DIAGNOSTICS
+relation	697	802
+keyword	803	GET
+relation	697	803
+keyword	804	GET DIAGNOSTICS
+relation	697	804
+topic	698	IF	25	Executes stored program statement branches conditionally.	IF v_total > 1000 THEN\n  SET v_level = 'large';\nELSEIF v_total > 0 THEN\n  SET v_level = 'normal';\nELSE\n  SET v_level = 'empty';\nEND IF;	docs/statement/programmatic/if.md
+relation	698	130
+topic	699	ITERATE	25	Jumps to the next iteration of a named loop.	IF v_skip THEN ITERATE read_loop; END IF;	docs/statement/programmatic/iterate.md
+keyword	805	ITERATE
 relation	699	805
-topic	700	LOOP	25	Repeats statements unconditionally; typically exited with LEAVE.	read_loop: LOOP\n  FETCH c INTO v_id;\n  IF done THEN LEAVE read_loop; END IF;\nEND LOOP read_loop;	docs/statement/programmatic/loop.md
-keyword	806	LOOP
+topic	700	LEAVE	25	Exits a named LOOP, WHILE, REPEAT, or BEGIN block.	IF done THEN LEAVE read_loop; END IF;	docs/statement/programmatic/leave.md
+keyword	806	LEAVE
 relation	700	806
-topic	701	OPEN	25	Opens a declared stored program cursor.	OPEN c;	docs/statement/programmatic/open.md
-relation	701	740
-topic	702	PREPARE	25	Creates a session-level named prepared statement from a string or user variable.	PREPARE find_customer FROM 'SELECT id, name FROM customer WHERE id = ?';	docs/statement/programmatic/prepare.md
-relation	702	783
-topic	703	REPEAT	25	Executes statements first, then ends when the UNTIL condition is true.	REPEAT\n  SET v_i = v_i + 1;\nUNTIL v_i >= 10\nEND REPEAT;	docs/statement/programmatic/repeat.md
-relation	703	515
-topic	704	RESIGNAL	25	Re-raises the current condition inside a handler, optionally overriding diagnostic items.	RESIGNAL SET MESSAGE_TEXT = 'transfer failed';	docs/statement/programmatic/resignal.md
-keyword	807	RESIGNAL
-relation	704	807
-topic	705	RETURN	25	Ends a stored function and returns the expression value.	RETURN ROUND(p_amount * 1.06, 2);	docs/statement/programmatic/return.md
-keyword	808	RETURN
+topic	701	LOOP	25	Repeats statements unconditionally; typically exited with LEAVE.	read_loop: LOOP\n  FETCH c INTO v_id;\n  IF done THEN LEAVE read_loop; END IF;\nEND LOOP read_loop;	docs/statement/programmatic/loop.md
+keyword	807	LOOP
+relation	701	807
+topic	702	OPEN	25	Opens a declared stored program cursor.	OPEN c;	docs/statement/programmatic/open.md
+relation	702	741
+topic	703	PREPARE	25	Creates a session-level named prepared statement from a string or user variable.	PREPARE find_customer FROM 'SELECT id, name FROM customer WHERE id = ?';	docs/statement/programmatic/prepare.md
+relation	703	784
+topic	704	REPEAT	25	Executes statements first, then ends when the UNTIL condition is true.	REPEAT\n  SET v_i = v_i + 1;\nUNTIL v_i >= 10\nEND REPEAT;	docs/statement/programmatic/repeat.md
+relation	704	516
+topic	705	RESIGNAL	25	Re-raises the current condition inside a handler, optionally overriding diagnostic items.	RESIGNAL SET MESSAGE_TEXT = 'transfer failed';	docs/statement/programmatic/resignal.md
+keyword	808	RESIGNAL
 relation	705	808
-topic	706	SET (STORED PROGRAM)	25	Assigns values to local variables, user variables, or permitted targets.	SET v_total = v_total + p_amount, @last_total = v_total;	docs/statement/programmatic/routine-set.md
-relation	706	775
-relation	706	575
-keyword	809	SET (STORED PROGRAM)
+topic	706	RETURN	25	Ends a stored function and returns the expression value.	RETURN ROUND(p_amount * 1.06, 2);	docs/statement/programmatic/return.md
+keyword	809	RETURN
 relation	706	809
-relation	706	776
-topic	707	SELECT INTO (STORED PROGRAM)	25	Assigns a single-row SELECT result to local or user variables.	SELECT total, state INTO v_total, v_state\nFROM orders WHERE id = p_id;	docs/statement/programmatic/select-into.md
-keyword	810	INTO
-relation	707	810
-relation	707	775
-relation	707	661
-keyword	811	SELECT INTO (STORED PROGRAM)
-relation	707	811
+topic	707	SET (STORED PROGRAM)	25	Assigns values to local variables, user variables, or permitted targets.	SET v_total = v_total + p_amount, @last_total = v_total;	docs/statement/programmatic/routine-set.md
 relation	707	776
-topic	708	SIGNAL	25	Actively raises an SQLSTATE/named condition and sets diagnostic information.	SIGNAL SQLSTATE '45000'\nSET MYSQL_ERRNO = 1644, MESSAGE_TEXT = 'invalid account state';	docs/statement/programmatic/signal.md
-keyword	812	SIGNAL
+relation	707	576
+keyword	810	SET (STORED PROGRAM)
+relation	707	810
+relation	707	777
+topic	708	SELECT INTO (STORED PROGRAM)	25	Assigns a single-row SELECT result to local or user variables.	SELECT total, state INTO v_total, v_state\nFROM orders WHERE id = p_id;	docs/statement/programmatic/select-into.md
+keyword	811	INTO
+relation	708	811
+relation	708	776
+relation	708	662
+keyword	812	SELECT INTO (STORED PROGRAM)
 relation	708	812
-topic	709	WHILE	25	Repeats stored program statements while the condition is true.	WHILE v_i < 10 DO\n  SET v_i = v_i + 1;\nEND WHILE;	docs/statement/programmatic/while.md
-keyword	813	WHILE
+relation	708	777
+topic	709	SIGNAL	25	Actively raises an SQLSTATE/named condition and sets diagnostic information.	SIGNAL SQLSTATE '45000'\nSET MYSQL_ERRNO = 1644, MESSAGE_TEXT = 'invalid account state';	docs/statement/programmatic/signal.md
+keyword	813	SIGNAL
 relation	709	813
-topic	710	DO	26	Evaluates one or more expressions and discards the results; it is well suited to invoking functions with session side effects without returning a result set.	DO 1 + 1;\nDO SLEEP(0.05), RELEASE_LOCK('nightly-job');	docs/statement/query/do.md
-keyword	814	DO
+topic	710	WHILE	25	Repeats stored program statements while the condition is true.	WHILE v_i < 10 DO\n  SET v_i = v_i + 1;\nEND WHILE;	docs/statement/programmatic/while.md
+keyword	814	WHILE
 relation	710	814
-topic	711	EXPLAIN FOR CONNECTION	26	Reads the SQL currently registered on another active connection and produces its execution plan in the format requested by this session.	SHOW PROCESSLIST;\nEXPLAIN FORMAT=TREE FOR CONNECTION 123;	docs/statement/query/explain-for-connection.md
-relation	711	684
-keyword	815	EXPLAIN
+topic	711	DO	26	Evaluates one or more expressions and discards the results; it is well suited to invoking functions with session side effects without returning a result set.	DO 1 + 1;\nDO SLEEP(0.05), RELEASE_LOCK('nightly-job');	docs/statement/query/do.md
+keyword	815	DO
 relation	711	815
-keyword	816	EXPLAIN FOR CONNECTION
-relation	711	816
-keyword	817	FOR
-relation	711	817
-topic	712	EXPLAIN	26	Shows the physical plan of a SELECT or DML statement, or previews the execution strategy of ALTER TABLE. `EXPLAIN ANALYZE` actually executes the target and returns observed row counts and timings.	EXPLAIN SELECT * FROM orders WHERE customer_id = 42;\nEXPLAIN FORMAT=JSON SELECT * FROM orders ORDER BY created_at DESC LIMIT 10;\nEXPLAIN ANALYZE SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id;	docs/statement/query/explain.md
-relation	712	815
-topic	713	SELECT ... INTO OUTFILE / DUMPFILE	26	Has the server write query results directly to a file. `OUTFILE` exports with row and field formatting; `DUMPFILE` concatenates the raw fields of at most one row without delimiters.	SELECT id, name\nFROM customer\nORDER BY id\nINTO OUTFILE '/var/lib/wodenbase-files/customer.tsv'\nFIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\'\nLINES TERMINATED BY '\\n';\n\nSELECT payload\nINTO DUMPFILE '/var/lib/wodenbase-files/object.bin'\nFROM blobs WHERE id = 7;	docs/statement/query/select-into-file.md
-keyword	818	DUMPFILE
-relation	713	818
-relation	713	810
-keyword	819	OUTFILE
-relation	713	819
-relation	713	661
-keyword	820	SELECT ... INTO OUTFILE / DUMPFILE
-relation	713	820
-topic	714	SELECT	26	Reads tables, views, table functions, or tableless expressions and returns a result set. wodenbase supports CTEs/recursive CTEs, joins, subqueries, set operations, aggregation, windows, ROLLUP/CUBE/GROUPING SETS, ordering and paging, table-level time travel, and locking reads.	SELECT 1 AS answer;\n\nWITH RECURSIVE n(x) AS (\n  SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5\n)\nSELECT x FROM n ORDER BY x;\n\nSELECT c.customer_id, SUM(o.total) AS amount\nFROM customer AS c\nJOIN orders AS o ON o.customer_id = c.customer_id\nGROUP BY c.customer_id\nHAVING SUM(o.total) > 100\nORDER BY amount DESC\nLIMIT 10;\n\nSTART TRANSACTION;\nSELECT * FROM jobs WHERE state = 'ready' LIMIT 1 FOR UPDATE SKIP LOCKED;\nCOMMIT;	docs/statement/query/select.md
-relation	714	661
-topic	715	CHANGE REPLICATION SOURCE TO	27	Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprecated alias.	CHANGE REPLICATION SOURCE TO\n  SOURCE_HOST='mysql.example',\n  SOURCE_PORT=3306,\n  SOURCE_USER='repl',\n  SOURCE_PASSWORD='secret',\n  SOURCE_AUTO_POSITION=1,\n  SOURCE_SSL_MODE='VERIFY_IDENTITY'\nFOR CHANNEL 'main';	docs/statement/replication/change-replication-source.md
-keyword	821	CHANGE
-relation	715	821
-keyword	822	CHANGE REPLICATION SOURCE TO
-relation	715	822
-keyword	823	REPLICATION
-relation	715	823
-keyword	824	SOURCE
-relation	715	824
-keyword	825	TO
-relation	715	825
-topic	716	CHANGE WB MASTER TO	27	Configures the master endpoint of a native replica.	STOP WB REPLICATION;\nCHANGE WB MASTER TO HOST='db-primary.example', PORT=3317;	docs/statement/replication/change-wb-master.md
-relation	716	821
-keyword	826	CHANGE WB MASTER TO
-relation	716	826
-relation	716	572
+topic	712	EXPLAIN FOR CONNECTION	26	Reads the SQL currently registered on another active connection and produces its execution plan in the format requested by this session.	SHOW PROCESSLIST;\nEXPLAIN FORMAT=TREE FOR CONNECTION 123;	docs/statement/query/explain-for-connection.md
+relation	712	685
+keyword	816	EXPLAIN
+relation	712	816
+keyword	817	EXPLAIN FOR CONNECTION
+relation	712	817
+keyword	818	FOR
+relation	712	818
+topic	713	EXPLAIN	26	Shows the physical plan of a SELECT or DML statement, or previews the execution strategy of ALTER TABLE. `EXPLAIN ANALYZE` actually executes the target and returns observed row counts and timings.	EXPLAIN SELECT * FROM orders WHERE customer_id = 42;\nEXPLAIN FORMAT=JSON SELECT * FROM orders ORDER BY created_at DESC LIMIT 10;\nEXPLAIN ANALYZE SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id;	docs/statement/query/explain.md
+relation	713	816
+topic	714	SELECT ... INTO OUTFILE / DUMPFILE	26	Has the server write query results directly to a file. `OUTFILE` exports with row and field formatting; `DUMPFILE` concatenates the raw fields of at most one row without delimiters.	SELECT id, name\nFROM customer\nORDER BY id\nINTO OUTFILE '/var/lib/wodenbase-files/customer.tsv'\nFIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\'\nLINES TERMINATED BY '\\n';\n\nSELECT payload\nINTO DUMPFILE '/var/lib/wodenbase-files/object.bin'\nFROM blobs WHERE id = 7;	docs/statement/query/select-into-file.md
+keyword	819	DUMPFILE
+relation	714	819
+relation	714	811
+keyword	820	OUTFILE
+relation	714	820
+relation	714	662
+keyword	821	SELECT ... INTO OUTFILE / DUMPFILE
+relation	714	821
+topic	715	SELECT	26	Reads tables, views, table functions, or tableless expressions and returns a result set. wodenbase supports CTEs/recursive CTEs, joins, subqueries, set operations, aggregation, windows, ROLLUP/CUBE/GROUPING SETS, ordering and paging, table-level time travel, and locking reads.	SELECT 1 AS answer;\n\nWITH RECURSIVE n(x) AS (\n  SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5\n)\nSELECT x FROM n ORDER BY x;\n\nSELECT c.customer_id, SUM(o.total) AS amount\nFROM customer AS c\nJOIN orders AS o ON o.customer_id = c.customer_id\nGROUP BY c.customer_id\nHAVING SUM(o.total) > 100\nORDER BY amount DESC\nLIMIT 10;\n\nSTART TRANSACTION;\nSELECT * FROM jobs WHERE state = 'ready' LIMIT 1 FOR UPDATE SKIP LOCKED;\nCOMMIT;	docs/statement/query/select.md
+relation	715	662
+topic	716	CHANGE REPLICATION SOURCE TO	27	Configures a MySQL→wodenbase row replica channel; CHANGE MASTER TO is a deprecated alias.	CHANGE REPLICATION SOURCE TO\n  SOURCE_HOST='mysql.example',\n  SOURCE_PORT=3306,\n  SOURCE_USER='repl',\n  SOURCE_PASSWORD='secret',\n  SOURCE_AUTO_POSITION=1,\n  SOURCE_SSL_MODE='VERIFY_IDENTITY'\nFOR CHANNEL 'main';	docs/statement/replication/change-replication-source.md
+keyword	822	CHANGE
+relation	716	822
+keyword	823	CHANGE REPLICATION SOURCE TO
+relation	716	823
+keyword	824	REPLICATION
+relation	716	824
+keyword	825	SOURCE
 relation	716	825
-relation	716	645
-topic	717	DEMOTE TO REPLICA	27	Demotes a frozen native master and makes it follow a new master.	DEMOTE TO REPLICA WITH MASTER='new-primary.example:3317';	docs/statement/replication/demote-to-replica.md
-keyword	827	DEMOTE
+keyword	826	TO
+relation	716	826
+topic	717	CHANGE WB MASTER TO	27	Configures the master endpoint of a native replica.	STOP WB REPLICATION;\nCHANGE WB MASTER TO HOST='db-primary.example', PORT=3317;	docs/statement/replication/change-wb-master.md
+relation	717	822
+keyword	827	CHANGE WB MASTER TO
 relation	717	827
-keyword	828	DEMOTE TO REPLICA
-relation	717	828
-keyword	829	REPLICA
-relation	717	829
-relation	717	825
-topic	718	DROP WB REPLICA	27	Drops the retention slot of the specified replica UUID on the native master.	DROP WB REPLICA '550e8400-e29b-41d4-a716-446655440000';	docs/statement/replication/drop-wb-replica.md
-relation	718	562
-keyword	830	DROP WB REPLICA
-relation	718	830
+relation	717	573
+relation	717	826
+relation	717	646
+topic	718	DEMOTE TO REPLICA	27	Demotes a frozen native master and makes it follow a new master.	DEMOTE TO REPLICA WITH MASTER='new-primary.example:3317';	docs/statement/replication/demote-to-replica.md
+keyword	828	DEMOTE
+relation	718	828
+keyword	829	DEMOTE TO REPLICA
 relation	718	829
-relation	718	645
-topic	719	FLUSH BINARY LOGS	27	Rotates the current binlog file.	FLUSH BINARY LOGS;\nSHOW BINARY LOG STATUS;	docs/statement/replication/flush-binary-logs.md
-keyword	831	BINARY
+keyword	830	REPLICA
+relation	718	830
+relation	718	826
+topic	719	DROP WB REPLICA	27	Drops the retention slot of the specified replica UUID on the native master.	DROP WB REPLICA '550e8400-e29b-41d4-a716-446655440000';	docs/statement/replication/drop-wb-replica.md
+relation	719	563
+keyword	831	DROP WB REPLICA
 relation	719	831
-relation	719	597
-keyword	832	FLUSH BINARY LOGS
-relation	719	832
-relation	719	616
-topic	720	PROMOTE TO MASTER	27	Promotes a standalone node, or a native replica that has caught up and is safely fenced, to master.	PROMOTE TO MASTER AT LSN 481516\nFENCE_TOKEN='550e8400-e29b-41d4-a716-446655440000'\nWAIT 60;	docs/statement/replication/promote-to-master.md
-relation	720	572
-keyword	833	PROMOTE
+relation	719	830
+relation	719	646
+topic	720	FLUSH BINARY LOGS	27	Rotates the current binlog file.	FLUSH BINARY LOGS;\nSHOW BINARY LOG STATUS;	docs/statement/replication/flush-binary-logs.md
+keyword	832	BINARY
+relation	720	832
+relation	720	598
+keyword	833	FLUSH BINARY LOGS
 relation	720	833
-keyword	834	PROMOTE TO MASTER
-relation	720	834
-relation	720	825
-topic	721	PURGE BINARY LOGS	27	Purges old binlog files by target file or time; MASTER LOGS is a deprecated alias.	PURGE BINARY LOGS TO 'wodenbase-bin.000010';\nPURGE BINARY LOGS BEFORE '2026-08-01 00:00:00';	docs/statement/replication/purge-binary-logs.md
-relation	721	831
-relation	721	616
-keyword	835	PURGE
+relation	720	617
+topic	721	PROMOTE TO MASTER	27	Promotes a standalone node, or a native replica that has caught up and is safely fenced, to master.	PROMOTE TO MASTER AT LSN 481516\nFENCE_TOKEN='550e8400-e29b-41d4-a716-446655440000'\nWAIT 60;	docs/statement/replication/promote-to-master.md
+relation	721	573
+keyword	834	PROMOTE
+relation	721	834
+keyword	835	PROMOTE TO MASTER
 relation	721	835
-keyword	836	PURGE BINARY LOGS
-relation	721	836
-topic	722	RESET BINARY LOGS AND GTIDS	27	Resets binlog files and GTID execution state; RESET MASTER is a deprecated alias.	RESET BINARY LOGS AND GTIDS;	docs/statement/replication/reset-binary-logs.md
-keyword	837	AND
+relation	721	826
+topic	722	PURGE BINARY LOGS	27	Purges old binlog files by target file or time; MASTER LOGS is a deprecated alias.	PURGE BINARY LOGS TO 'wodenbase-bin.000010';\nPURGE BINARY LOGS BEFORE '2026-08-01 00:00:00';	docs/statement/replication/purge-binary-logs.md
+relation	722	832
+relation	722	617
+keyword	836	PURGE
+relation	722	836
+keyword	837	PURGE BINARY LOGS
 relation	722	837
-relation	722	831
-keyword	838	GTIDS
-relation	722	838
-relation	722	616
-relation	722	621
-keyword	839	RESET BINARY LOGS AND GTIDS
-relation	722	839
-topic	723	RESET REPLICA	27	Resets a channel's relay/progress state; RESET SLAVE is a deprecated alias.	STOP REPLICA FOR CHANNEL 'main';\nRESET REPLICA ALL FOR CHANNEL 'main';	docs/statement/replication/reset-replica.md
-relation	723	829
-relation	723	621
-keyword	840	RESET REPLICA
+topic	723	RESET BINARY LOGS AND GTIDS	27	Resets binlog files and GTID execution state; RESET MASTER is a deprecated alias.	RESET BINARY LOGS AND GTIDS;	docs/statement/replication/reset-binary-logs.md
+keyword	838	AND
+relation	723	838
+relation	723	832
+keyword	839	GTIDS
+relation	723	839
+relation	723	617
+relation	723	622
+keyword	840	RESET BINARY LOGS AND GTIDS
 relation	723	840
-topic	724	RESET WB REPLICATION	27	Stops the native receiver and clears its progress, stored source endpoint, and resync marker. The node keeps its role. A physical replica remains read-only.	STOP WB REPLICATION;\nRESET WB REPLICATION;	docs/statement/replication/reset-wb-replication.md
-relation	724	823
-relation	724	621
-keyword	841	RESET WB REPLICATION
+topic	724	RESET REPLICA	27	Resets a channel's relay/progress state; RESET SLAVE is a deprecated alias.	STOP REPLICA FOR CHANNEL 'main';\nRESET REPLICA ALL FOR CHANNEL 'main';	docs/statement/replication/reset-replica.md
+relation	724	830
+relation	724	622
+keyword	841	RESET REPLICA
 relation	724	841
-relation	724	645
-topic	725	RESUME MASTER WRITES	27	Cancels the native master write fence and resumes writes.	RESUME MASTER WRITES;	docs/statement/replication/resume-master-writes.md
-relation	725	572
-keyword	842	RESUME
+topic	725	RESET WB REPLICATION	27	Stops the native receiver and clears its progress, stored source endpoint, and resync marker. The node keeps its role. A physical replica remains read-only.	STOP WB REPLICATION;\nRESET WB REPLICATION;	docs/statement/replication/reset-wb-replication.md
+relation	725	824
+relation	725	622
+keyword	842	RESET WB REPLICATION
 relation	725	842
-keyword	843	RESUME MASTER WRITES
-relation	725	843
-keyword	844	WRITES
-relation	725	844
-topic	726	SHOW BINARY LOG STATUS	27	Shows the current MySQL row binlog file, position, and GTID state; SHOW MASTER STATUS is a deprecated alias.	SHOW BINARY LOG STATUS;	docs/statement/replication/show-binary-log-status.md
-relation	726	831
-relation	726	272
-relation	726	580
-keyword	845	SHOW BINARY LOG STATUS
+relation	725	646
+topic	726	RESUME MASTER WRITES	27	Cancels the native master write fence and resumes writes.	RESUME MASTER WRITES;	docs/statement/replication/resume-master-writes.md
+relation	726	573
+keyword	843	RESUME
+relation	726	843
+keyword	844	RESUME MASTER WRITES
+relation	726	844
+keyword	845	WRITES
 relation	726	845
-relation	726	623
-topic	727	SHOW BINARY LOGS	27	Lists available binlog files with their sizes; SHOW MASTER LOGS is an alias.	SHOW BINARY LOGS;	docs/statement/replication/show-binary-logs.md
-relation	727	831
-relation	727	616
-relation	727	580
-keyword	846	SHOW BINARY LOGS
+topic	727	SHOW BINARY LOG STATUS	27	Shows the current MySQL row binlog file, position, and GTID state; SHOW MASTER STATUS is a deprecated alias.	SHOW BINARY LOG STATUS;	docs/statement/replication/show-binary-log-status.md
+relation	727	832
+relation	727	272
+relation	727	581
+keyword	846	SHOW BINARY LOG STATUS
 relation	727	846
-topic	728	SHOW BINLOG EVENTS	27	Shows the binlog event catalog by file and position.	SHOW BINLOG EVENTS IN 'wodenbase-bin.000001' FROM 4 LIMIT 0, 100;	docs/statement/replication/show-binlog-events.md
-keyword	847	BINLOG
+relation	727	624
+topic	728	SHOW BINARY LOGS	27	Lists available binlog files with their sizes; SHOW MASTER LOGS is an alias.	SHOW BINARY LOGS;	docs/statement/replication/show-binary-logs.md
+relation	728	832
+relation	728	617
+relation	728	581
+keyword	847	SHOW BINARY LOGS
 relation	728	847
-relation	728	737
-relation	728	580
-keyword	848	SHOW BINLOG EVENTS
-relation	728	848
-topic	729	SHOW PROFILES / PROFILE	27	Show elapsed times for completed statements retained by the current session. Enable session profiling before preparing or running either command.	SET SESSION profiling = 1;\nSELECT 42;\nSHOW PROFILES;\nSHOW PROFILE;\nSET SESSION profiling = 0;	docs/statement/replication/show-profiles.md
-keyword	849	PROFILE
+topic	729	SHOW BINLOG EVENTS	27	Shows the binlog event catalog by file and position.	SHOW BINLOG EVENTS IN 'wodenbase-bin.000001' FROM 4 LIMIT 0, 100;	docs/statement/replication/show-binlog-events.md
+keyword	848	BINLOG
+relation	729	848
+relation	729	738
+relation	729	581
+keyword	849	SHOW BINLOG EVENTS
 relation	729	849
-keyword	850	PROFILES
-relation	729	850
-relation	729	580
-keyword	851	SHOW PROFILES / PROFILE
-relation	729	851
-topic	730	SHOW RELAYLOG EVENTS	27	Shows the event frames of a specified channel's relay log.	SHOW RELAYLOG STATUS FOR CHANNEL 'main';\nSHOW RELAYLOG EVENTS IN 'main.relay.jsonl'\nFROM 0 LIMIT 100 FOR CHANNEL 'main';	docs/statement/replication/show-relaylog-events.md
-relation	730	737
-keyword	852	RELAYLOG
+topic	730	SHOW PROFILES / PROFILE	27	Show elapsed times for completed statements retained by the current session. Enable session profiling before preparing or running either command.	SET SESSION profiling = 1;\nSELECT 42;\nSHOW PROFILES;\nSHOW PROFILE;\nSET SESSION profiling = 0;	docs/statement/replication/show-profiles.md
+keyword	850	PROFILE
+relation	730	850
+keyword	851	PROFILES
+relation	730	851
+relation	730	581
+keyword	852	SHOW PROFILES / PROFILE
 relation	730	852
-relation	730	580
-keyword	853	SHOW RELAYLOG EVENTS
-relation	730	853
-topic	731	SHOW REPLICA STATUS	27	Shows the thread, source, position, GTID, filter, and error state of a MySQL→wodenbase channel; SHOW SLAVE STATUS is a deprecated alias.	SHOW REPLICA STATUS FOR CHANNEL 'main';	docs/statement/replication/show-replica-status.md
-relation	731	829
-relation	731	580
-keyword	854	SHOW REPLICA STATUS
+topic	731	SHOW RELAYLOG EVENTS	27	Shows the event frames of a specified channel's relay log.	SHOW RELAYLOG STATUS FOR CHANNEL 'main';\nSHOW RELAYLOG EVENTS IN 'main.relay.jsonl'\nFROM 0 LIMIT 100 FOR CHANNEL 'main';	docs/statement/replication/show-relaylog-events.md
+relation	731	738
+keyword	853	RELAYLOG
+relation	731	853
+relation	731	581
+keyword	854	SHOW RELAYLOG EVENTS
 relation	731	854
-relation	731	623
-topic	732	SHOW REPLICAS	27	Lists replicas connected to this instance's binlog source; SHOW SLAVE HOSTS is a deprecated alias.	SHOW REPLICAS;	docs/statement/replication/show-replicas.md
-keyword	855	REPLICAS
+topic	732	SHOW REPLICA STATUS	27	Shows the thread, source, position, GTID, filter, and error state of a MySQL→wodenbase channel; SHOW SLAVE STATUS is a deprecated alias.	SHOW REPLICA STATUS FOR CHANNEL 'main';	docs/statement/replication/show-replica-status.md
+relation	732	830
+relation	732	581
+keyword	855	SHOW REPLICA STATUS
 relation	732	855
-relation	732	580
-keyword	856	SHOW REPLICAS
-relation	732	856
-topic	733	SHOW WB MASTER STATUS	27	Shows the cluster, timeline, LSN, and generation of a wodenbase native physical replication master.	SHOW WB MASTER STATUS;	docs/statement/replication/show-wb-master-status.md
-relation	733	572
-relation	733	580
-keyword	857	SHOW WB MASTER STATUS
+relation	732	624
+topic	733	SHOW REPLICAS	27	Lists replicas connected to this instance's binlog source; SHOW SLAVE HOSTS is a deprecated alias.	SHOW REPLICAS;	docs/statement/replication/show-replicas.md
+keyword	856	REPLICAS
+relation	733	856
+relation	733	581
+keyword	857	SHOW REPLICAS
 relation	733	857
-relation	733	623
-relation	733	645
-topic	734	SHOW WB REPLICA STATUS	27	Shows the source, receive, apply, and durable LSN state of this node as a wodenbase native replica.	SHOW WB REPLICA STATUS;	docs/statement/replication/show-wb-replica-status.md
-relation	734	829
-relation	734	580
-keyword	858	SHOW WB REPLICA STATUS
+topic	734	SHOW WB MASTER STATUS	27	Shows the cluster, timeline, LSN, and generation of a wodenbase native physical replication master.	SHOW WB MASTER STATUS;	docs/statement/replication/show-wb-master-status.md
+relation	734	573
+relation	734	581
+keyword	858	SHOW WB MASTER STATUS
 relation	734	858
-relation	734	623
-relation	734	645
-topic	735	SHOW WB REPLICAS	27	Lists registered replica slots with their connection and retention state on the native master.	SHOW WB REPLICAS;	docs/statement/replication/show-wb-replicas.md
-relation	735	855
-relation	735	580
-keyword	859	SHOW WB REPLICAS
+relation	734	624
+relation	734	646
+topic	735	SHOW WB REPLICA STATUS	27	Shows the source, receive, apply, and durable LSN state of this node as a wodenbase native replica.	SHOW WB REPLICA STATUS;	docs/statement/replication/show-wb-replica-status.md
+relation	735	830
+relation	735	581
+keyword	859	SHOW WB REPLICA STATUS
 relation	735	859
-relation	735	645
-topic	736	START REPLICA	27	Starts the IO/SQL threads of a MySQL→wodenbase channel; START SLAVE is a deprecated alias.	START REPLICA FOR CHANNEL 'main';\nSTART REPLICA SQL_THREAD UNTIL SQL_AFTER_GTIDS='11111111-1111-4111-8111-111111111111:1-100'\nFOR CHANNEL 'main';	docs/statement/replication/start-replica.md
-relation	736	829
-keyword	860	START
+relation	735	624
+relation	735	646
+topic	736	SHOW WB REPLICAS	27	Lists registered replica slots with their connection and retention state on the native master.	SHOW WB REPLICAS;	docs/statement/replication/show-wb-replicas.md
+relation	736	856
+relation	736	581
+keyword	860	SHOW WB REPLICAS
 relation	736	860
-keyword	861	START REPLICA
-relation	736	861
-topic	737	START WB REPLICATION	27	Starts the native replica receiver/apply pipeline.	START WB REPLICATION;	docs/statement/replication/start-wb-replication.md
-relation	737	823
-relation	737	860
-keyword	862	START WB REPLICATION
+relation	736	646
+topic	737	START REPLICA	27	Starts the IO/SQL threads of a MySQL→wodenbase channel; START SLAVE is a deprecated alias.	START REPLICA FOR CHANNEL 'main';\nSTART REPLICA SQL_THREAD UNTIL SQL_AFTER_GTIDS='11111111-1111-4111-8111-111111111111:1-100'\nFOR CHANNEL 'main';	docs/statement/replication/start-replica.md
+relation	737	830
+keyword	861	START
+relation	737	861
+keyword	862	START REPLICA
 relation	737	862
-relation	737	645
-topic	738	STOP MASTER WRITES	27	Freezes new writes on the native master, waits for active writers to drain, and returns the fence LSN/token.	STOP MASTER WRITES WAIT 60;	docs/statement/replication/stop-master-writes.md
-relation	738	572
-keyword	863	STOP
+topic	738	START WB REPLICATION	27	Starts the native replica receiver/apply pipeline.	START WB REPLICATION;	docs/statement/replication/start-wb-replication.md
+relation	738	824
+relation	738	861
+keyword	863	START WB REPLICATION
 relation	738	863
-keyword	864	STOP MASTER WRITES
-relation	738	864
-relation	738	844
-topic	739	STOP REPLICA	27	Stops the IO/SQL threads of a MySQL→wodenbase channel; STOP SLAVE is a deprecated alias.	STOP REPLICA SQL_THREAD FOR CHANNEL 'main';\nSTOP REPLICA FOR CHANNEL 'main';	docs/statement/replication/stop-replica.md
-relation	739	829
-relation	739	863
-keyword	865	STOP REPLICA
+relation	738	646
+topic	739	STOP MASTER WRITES	27	Freezes new writes on the native master, waits for active writers to drain, and returns the fence LSN/token.	STOP MASTER WRITES WAIT 60;	docs/statement/replication/stop-master-writes.md
+relation	739	573
+keyword	864	STOP
+relation	739	864
+keyword	865	STOP MASTER WRITES
 relation	739	865
-topic	740	STOP WB REPLICATION	27	Stops the native replica receiver.	STOP WB REPLICATION;	docs/statement/replication/stop-wb-replication.md
-relation	740	823
-relation	740	863
-keyword	866	STOP WB REPLICATION
+relation	739	845
+topic	740	STOP REPLICA	27	Stops the IO/SQL threads of a MySQL→wodenbase channel; STOP SLAVE is a deprecated alias.	STOP REPLICA SQL_THREAD FOR CHANNEL 'main';\nSTOP REPLICA FOR CHANNEL 'main';	docs/statement/replication/stop-replica.md
+relation	740	830
+relation	740	864
+keyword	866	STOP REPLICA
 relation	740	866
-relation	740	645
-topic	741	ALTER POLICY	28	Manages or inspects row-security policy metadata.	ALTER POLICY tenant_access ON accounts RENAME TO account_access;	docs/statement/security/alter-policy.md
-relation	741	553
-keyword	867	ALTER POLICY
+topic	741	STOP WB REPLICATION	27	Stops the native replica receiver.	STOP WB REPLICATION;	docs/statement/replication/stop-wb-replication.md
+relation	741	824
+relation	741	864
+keyword	867	STOP WB REPLICATION
 relation	741	867
-keyword	868	POLICY
-relation	741	868
-topic	742	ALTER TABLE ENABLE / DISABLE ROW LEVEL SECURITY	28	Manages or inspects row-security policy metadata.	ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;	docs/statement/security/alter-row-security.md
-relation	742	553
-keyword	869	ALTER TABLE ENABLE / DISABLE ROW LEVEL SECURITY
+relation	741	646
+topic	742	ALTER POLICY	28	Manages or inspects row-security policy metadata.	ALTER POLICY tenant_access ON accounts RENAME TO account_access;	docs/statement/security/alter-policy.md
+relation	742	554
+keyword	868	ALTER POLICY
+relation	742	868
+keyword	869	POLICY
 relation	742	869
-keyword	870	DISABLE
-relation	742	870
-keyword	871	ENABLE
-relation	742	871
-keyword	872	LEVEL
-relation	742	872
-keyword	873	ROW
-relation	742	873
-keyword	874	SECURITY
-relation	742	874
-relation	742	602
-topic	743	CREATE POLICY	28	Manages or inspects row-security policy metadata.	CREATE POLICY tenant_access ON accounts FOR ALL TO PUBLIC\nUSING (tenant_id=CAST(RLS_CONTEXT('tenant_id') AS UNSIGNED))\nWITH CHECK (tenant_id=CAST(RLS_CONTEXT('tenant_id') AS UNSIGNED));	docs/statement/security/create-policy.md
-relation	743	556
-keyword	875	CREATE POLICY
+topic	743	ALTER TABLE ENABLE / DISABLE ROW LEVEL SECURITY	28	Manages or inspects row-security policy metadata.	ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;	docs/statement/security/alter-row-security.md
+relation	743	554
+keyword	870	ALTER TABLE ENABLE / DISABLE ROW LEVEL SECURITY
+relation	743	870
+keyword	871	DISABLE
+relation	743	871
+keyword	872	ENABLE
+relation	743	872
+keyword	873	LEVEL
+relation	743	873
+keyword	874	ROW
+relation	743	874
+keyword	875	SECURITY
 relation	743	875
-relation	743	868
-topic	744	DROP POLICY	28	Manages or inspects row-security policy metadata.	DROP POLICY IF EXISTS account_access ON accounts;	docs/statement/security/drop-policy.md
-relation	744	562
-keyword	876	DROP POLICY
+relation	743	603
+topic	744	CREATE POLICY	28	Manages or inspects row-security policy metadata.	CREATE POLICY tenant_access ON accounts FOR ALL TO PUBLIC\nUSING (tenant_id=CAST(RLS_CONTEXT('tenant_id') AS UNSIGNED))\nWITH CHECK (tenant_id=CAST(RLS_CONTEXT('tenant_id') AS UNSIGNED));	docs/statement/security/create-policy.md
+relation	744	557
+keyword	876	CREATE POLICY
 relation	744	876
-relation	744	868
-topic	745	RESET RLS CONTEXT	28	Changes trusted row-security context for the current session.	RESET RLS CONTEXT;	docs/statement/security/reset-rls-context.md
-keyword	877	CONTEXT
+relation	744	869
+topic	745	DROP POLICY	28	Manages or inspects row-security policy metadata.	DROP POLICY IF EXISTS account_access ON accounts;	docs/statement/security/drop-policy.md
+relation	745	563
+keyword	877	DROP POLICY
 relation	745	877
-relation	745	621
-keyword	878	RESET RLS CONTEXT
-relation	745	878
-keyword	879	RLS
-relation	745	879
-topic	746	SET [LOCAL] RLS CONTEXT	28	Changes trusted row-security context for the current session.	START TRANSACTION;\nSET LOCAL RLS CONTEXT 'tenant_id'='42';\nSELECT RLS_CONTEXT('tenant_id');\nROLLBACK;	docs/statement/security/set-rls-context.md
-relation	746	877
-keyword	880	LOCAL
-relation	746	880
+relation	745	869
+topic	746	RESET RLS CONTEXT	28	Changes trusted row-security context for the current session.	RESET RLS CONTEXT;	docs/statement/security/reset-rls-context.md
+keyword	878	CONTEXT
+relation	746	878
+relation	746	622
+keyword	879	RESET RLS CONTEXT
 relation	746	879
-relation	746	575
-keyword	881	SET [LOCAL] RLS CONTEXT
-relation	746	881
-topic	747	SHOW CREATE POLICY	28	Manages or inspects row-security policy metadata.	SHOW CREATE POLICY tenant_access ON accounts;	docs/statement/security/show-create-policy.md
-relation	747	556
-relation	747	868
-relation	747	580
-keyword	882	SHOW CREATE POLICY
+keyword	880	RLS
+relation	746	880
+topic	747	SET [LOCAL] RLS CONTEXT	28	Changes trusted row-security context for the current session.	START TRANSACTION;\nSET LOCAL RLS CONTEXT 'tenant_id'='42';\nSELECT RLS_CONTEXT('tenant_id');\nROLLBACK;	docs/statement/security/set-rls-context.md
+relation	747	878
+keyword	881	LOCAL
+relation	747	881
+relation	747	880
+relation	747	576
+keyword	882	SET [LOCAL] RLS CONTEXT
 relation	747	882
-topic	748	COMMIT	29	Commits the current transaction, publishing its writes and releasing transaction locks. Crash durability is determined by the configured durability mode.	COMMIT;\nCOMMIT AND CHAIN;\nCOMMIT WORK AND NO CHAIN NO RELEASE;	docs/statement/transaction/commit.md
-keyword	883	COMMIT
+topic	748	SHOW CREATE POLICY	28	Manages or inspects row-security policy metadata.	SHOW CREATE POLICY tenant_access ON accounts;	docs/statement/security/show-create-policy.md
+relation	748	557
+relation	748	869
+relation	748	581
+keyword	883	SHOW CREATE POLICY
 relation	748	883
-topic	749	LOCK TABLES	29	Declares explicit table locks and access modes for the current session.	LOCK TABLES customer READ, orders AS o WRITE;\nLOCK TABLES `app`.`orders` AS o WRITE;\nUNLOCK TABLES;	docs/statement/transaction/lock-tables.md
-keyword	884	LOCK
+topic	749	COMMIT	29	Commits the current transaction, publishing its writes and releasing transaction locks. Crash durability is determined by the configured durability mode.	COMMIT;\nCOMMIT AND CHAIN;\nCOMMIT WORK AND NO CHAIN NO RELEASE;	docs/statement/transaction/commit.md
+keyword	884	COMMIT
 relation	749	884
-keyword	885	LOCK TABLES
-relation	749	885
-relation	749	625
-topic	750	RELEASE SAVEPOINT	29	Removes a named savepoint without undoing data.	RELEASE SAVEPOINT after_debit;	docs/statement/transaction/release-savepoint.md
-keyword	886	RELEASE
+topic	750	LOCK TABLES	29	Declares explicit table locks and access modes for the current session.	LOCK TABLES customer READ, orders AS o WRITE;\nLOCK TABLES `app`.`orders` AS o WRITE;\nUNLOCK TABLES;	docs/statement/transaction/lock-tables.md
+keyword	885	LOCK
+relation	750	885
+keyword	886	LOCK TABLES
 relation	750	886
-keyword	887	RELEASE SAVEPOINT
-relation	750	887
-keyword	888	SAVEPOINT
-relation	750	888
-topic	751	RESET PERSIST	29	Removes one or all persisted system variable entries.	RESET PERSIST wb_buffer_pool_pages;\nRESET PERSIST IF EXISTS obsolete_variable;\nRESET PERSIST;	docs/statement/transaction/reset-persist.md
-keyword	889	PERSIST
+relation	750	626
+topic	751	RELEASE SAVEPOINT	29	Removes a named savepoint without undoing data.	RELEASE SAVEPOINT after_debit;	docs/statement/transaction/release-savepoint.md
+keyword	887	RELEASE
+relation	751	887
+keyword	888	RELEASE SAVEPOINT
+relation	751	888
+keyword	889	SAVEPOINT
 relation	751	889
-relation	751	621
-keyword	890	RESET PERSIST
-relation	751	890
-topic	752	ROLLBACK TO SAVEPOINT	29	Undoes changes made after the specified savepoint while keeping the transaction active.	ROLLBACK TO SAVEPOINT after_debit;\nROLLBACK TO after_debit;	docs/statement/transaction/rollback-to-savepoint.md
-keyword	891	ROLLBACK
+topic	752	RESET PERSIST	29	Removes one or all persisted system variable entries.	RESET PERSIST wb_buffer_pool_pages;\nRESET PERSIST IF EXISTS obsolete_variable;\nRESET PERSIST;	docs/statement/transaction/reset-persist.md
+keyword	890	PERSIST
+relation	752	890
+relation	752	622
+keyword	891	RESET PERSIST
 relation	752	891
-keyword	892	ROLLBACK TO SAVEPOINT
-relation	752	892
-relation	752	888
-relation	752	825
-topic	753	ROLLBACK	29	Rolls back the current transaction, undoing uncommitted writes and releasing locks.	ROLLBACK;\nROLLBACK WORK AND CHAIN;	docs/statement/transaction/rollback.md
-relation	753	891
-topic	754	SAVEPOINT	29	Creates or replaces a named savepoint within the current transaction.	START TRANSACTION;\nUPDATE account SET balance = balance - 10 WHERE id = 1;\nSAVEPOINT after_debit;	docs/statement/transaction/savepoint.md
-relation	754	888
-topic	755	SET AUTOCOMMIT	29	Enables or disables autocommit for the session.	SET autocommit = 0;\nUPDATE counter SET value = value + 1 WHERE id = 1;\nCOMMIT;\nSET autocommit = 1;	docs/statement/transaction/set-autocommit.md
-keyword	893	AUTOCOMMIT
-relation	755	893
-relation	755	575
-keyword	894	SET AUTOCOMMIT
-relation	755	894
-topic	756	SET CHARACTER SET / SET CHARSET	29	Sets the client and result character sets. The current implementation preserves character_set_connection and collation_connection; it does not rebind them to the selected database defaults.	SET CHARACTER SET latin1;\nSET CHARSET DEFAULT;	docs/statement/transaction/set-character-set.md
-relation	756	712
-relation	756	39
-relation	756	575
-keyword	895	SET CHARACTER SET / SET CHARSET
+topic	753	ROLLBACK TO SAVEPOINT	29	Undoes changes made after the specified savepoint while keeping the transaction active.	ROLLBACK TO SAVEPOINT after_debit;\nROLLBACK TO after_debit;	docs/statement/transaction/rollback-to-savepoint.md
+keyword	892	ROLLBACK
+relation	753	892
+keyword	893	ROLLBACK TO SAVEPOINT
+relation	753	893
+relation	753	889
+relation	753	826
+topic	754	ROLLBACK	29	Rolls back the current transaction, undoing uncommitted writes and releasing locks.	ROLLBACK;\nROLLBACK WORK AND CHAIN;	docs/statement/transaction/rollback.md
+relation	754	892
+topic	755	SAVEPOINT	29	Creates or replaces a named savepoint within the current transaction.	START TRANSACTION;\nUPDATE account SET balance = balance - 10 WHERE id = 1;\nSAVEPOINT after_debit;	docs/statement/transaction/savepoint.md
+relation	755	889
+topic	756	SET AUTOCOMMIT	29	Enables or disables autocommit for the session.	SET autocommit = 0;\nUPDATE counter SET value = value + 1 WHERE id = 1;\nCOMMIT;\nSET autocommit = 1;	docs/statement/transaction/set-autocommit.md
+keyword	894	AUTOCOMMIT
+relation	756	894
+relation	756	576
+keyword	895	SET AUTOCOMMIT
 relation	756	895
-topic	757	SET NAMES	29	Sets the client, connection, and result character sets in one statement, optionally with a connection collation.	SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;\nSET NAMES DEFAULT;	docs/statement/transaction/set-names.md
-keyword	896	NAMES
+topic	757	SET CHARACTER SET / SET CHARSET	29	Sets the client and result character sets. The current implementation preserves character_set_connection and collation_connection; it does not rebind them to the selected database defaults.	SET CHARACTER SET latin1;\nSET CHARSET DEFAULT;	docs/statement/transaction/set-character-set.md
+relation	757	713
+relation	757	39
+relation	757	576
+keyword	896	SET CHARACTER SET / SET CHARSET
 relation	757	896
-relation	757	575
-keyword	897	SET NAMES
-relation	757	897
-topic	758	SET RESOURCE GROUP	29	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below is recognized in order to provide a clear error.	SET RESOURCE GROUP batch FOR 101, 102;\nSET RESOURCE GROUP interactive;	docs/statement/transaction/set-resource-group.md
-relation	758	590
-relation	758	591
-relation	758	575
-keyword	898	SET RESOURCE GROUP
+topic	758	SET NAMES	29	Sets the client, connection, and result character sets in one statement, optionally with a connection collation.	SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci;\nSET NAMES DEFAULT;	docs/statement/transaction/set-names.md
+keyword	897	NAMES
+relation	758	897
+relation	758	576
+keyword	898	SET NAMES
 relation	758	898
-topic	759	SET TRANSACTION	29	Sets the isolation level and read/write mode for the next transaction, the current session, or the global default.	SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\nSET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;\nSET GLOBAL TRANSACTION READ WRITE;	docs/statement/transaction/set-transaction.md
-relation	759	575
-keyword	899	SET TRANSACTION
+topic	759	SET RESOURCE GROUP	29	wodenbase does not currently support RESOURCE GROUP; valid statements return error 1235. The syntax below is recognized in order to provide a clear error.	SET RESOURCE GROUP batch FOR 101, 102;\nSET RESOURCE GROUP interactive;	docs/statement/transaction/set-resource-group.md
+relation	759	591
+relation	759	592
+relation	759	576
+keyword	899	SET RESOURCE GROUP
 relation	759	899
-keyword	900	TRANSACTION
-relation	759	900
-topic	760	SET	29	Modifies system variables, user-defined variables, or session assignment targets.	SET @batch_id := 42, sql_mode = 'STRICT_TRANS_TABLES';\nSET GLOBAL max_connections = 200;\nSET PERSIST wb_buffer_pool_pages = 8192;	docs/statement/transaction/set.md
-relation	760	575
-topic	761	START TRANSACTION / BEGIN	29	Starts an explicit transaction.	START TRANSACTION READ WRITE;\nSTART TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY;\nBEGIN WORK;	docs/statement/transaction/start-transaction.md
-relation	761	763
-relation	761	860
-keyword	901	START TRANSACTION / BEGIN
-relation	761	901
-relation	761	900
-topic	762	UNLOCK TABLES	29	Releases the current session's explicit table locks or the global read lock established by FLUSH TABLES WITH READ LOCK.	UNLOCK TABLES;	docs/statement/transaction/unlock-tables.md
-relation	762	625
-keyword	902	UNLOCK
+topic	760	SET TRANSACTION	29	Sets the isolation level and read/write mode for the next transaction, the current session, or the global default.	SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;\nSET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;\nSET GLOBAL TRANSACTION READ WRITE;	docs/statement/transaction/set-transaction.md
+relation	760	576
+keyword	900	SET TRANSACTION
+relation	760	900
+keyword	901	TRANSACTION
+relation	760	901
+topic	761	SET	29	Modifies system variables, user-defined variables, or session assignment targets.	SET @batch_id := 42, sql_mode = 'STRICT_TRANS_TABLES';\nSET GLOBAL max_connections = 200;\nSET PERSIST wb_buffer_pool_pages = 8192;	docs/statement/transaction/set.md
+relation	761	576
+topic	762	START TRANSACTION / BEGIN	29	Starts an explicit transaction.	START TRANSACTION READ WRITE;\nSTART TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY;\nBEGIN WORK;	docs/statement/transaction/start-transaction.md
+relation	762	764
+relation	762	861
+keyword	902	START TRANSACTION / BEGIN
 relation	762	902
-keyword	903	UNLOCK TABLES
-relation	762	903
-topic	763	XA COMMIT	29	Commits a prepared XA branch, or commits an ended branch that was not prepared, using ONE PHASE.	XA COMMIT 'order-42';\nXA COMMIT 'single-branch' ONE PHASE;	docs/statement/transaction/xa-commit.md
-relation	763	883
-keyword	904	XA
+relation	762	901
+topic	763	UNLOCK TABLES	29	Releases the current session's explicit table locks or the global read lock established by FLUSH TABLES WITH READ LOCK.	UNLOCK TABLES;	docs/statement/transaction/unlock-tables.md
+relation	763	626
+keyword	903	UNLOCK
+relation	763	903
+keyword	904	UNLOCK TABLES
 relation	763	904
-keyword	905	XA COMMIT
-relation	763	905
-topic	764	XA END	29	Ends the active phase of an XA branch.	XA END 'order-42';	docs/statement/transaction/xa-end.md
-relation	764	765
-relation	764	904
-keyword	906	XA END
+topic	764	XA COMMIT	29	Commits a prepared XA branch, or commits an ended branch that was not prepared, using ONE PHASE.	XA COMMIT 'order-42';\nXA COMMIT 'single-branch' ONE PHASE;	docs/statement/transaction/xa-commit.md
+relation	764	884
+keyword	905	XA
+relation	764	905
+keyword	906	XA COMMIT
 relation	764	906
-topic	765	XA PREPARE	29	Persists an ended XA branch as prepared.	XA PREPARE 'order-42';	docs/statement/transaction/xa-prepare.md
-relation	765	783
-relation	765	904
-keyword	907	XA PREPARE
+topic	765	XA END	29	Ends the active phase of an XA branch.	XA END 'order-42';	docs/statement/transaction/xa-end.md
+relation	765	766
+relation	765	905
+keyword	907	XA END
 relation	765	907
-topic	766	XA RECOVER	29	Lists prepared XA branches that are currently recoverable.	XA RECOVER;\nXA RECOVER CONVERT XID;	docs/statement/transaction/xa-recover.md
-keyword	908	RECOVER
+topic	766	XA PREPARE	29	Persists an ended XA branch as prepared.	XA PREPARE 'order-42';	docs/statement/transaction/xa-prepare.md
+relation	766	784
+relation	766	905
+keyword	908	XA PREPARE
 relation	766	908
-relation	766	904
-keyword	909	XA RECOVER
-relation	766	909
-topic	767	XA ROLLBACK	29	Rolls back an ended or prepared XA branch.	XA ROLLBACK 'order-42';	docs/statement/transaction/xa-rollback.md
-relation	767	891
-relation	767	904
-keyword	910	XA ROLLBACK
+topic	767	XA RECOVER	29	Lists prepared XA branches that are currently recoverable.	XA RECOVER;\nXA RECOVER CONVERT XID;	docs/statement/transaction/xa-recover.md
+keyword	909	RECOVER
+relation	767	909
+relation	767	905
+keyword	910	XA RECOVER
 relation	767	910
-topic	768	XA START	29	Starts or associates an XA branch.	XA START 'order-42';	docs/statement/transaction/xa-start.md
-relation	768	860
-relation	768	904
-keyword	911	XA START
+topic	768	XA ROLLBACK	29	Rolls back an ended or prepared XA branch.	XA ROLLBACK 'order-42';	docs/statement/transaction/xa-rollback.md
+relation	768	892
+relation	768	905
+keyword	911	XA ROLLBACK
 relation	768	911
+topic	769	XA START	29	Starts or associates an XA branch.	XA START 'order-42';	docs/statement/transaction/xa-start.md
+relation	769	861
+relation	769	905
+keyword	912	XA START
+relation	769	912
