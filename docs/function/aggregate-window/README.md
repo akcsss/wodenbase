@@ -26,7 +26,7 @@
 | [`PERCENT_RANK`](percent_rank.md) | Returns the percentage rank of the current row within its window partition. |
 | [`RANK`](rank.md) | Returns a peer ranking with gaps within the window partition. |
 | [`ROW_NUMBER`](row_number.md) | Returns the sequential number of a row within its window partition. |
-| [`ST_COLLECT`](st_collect.md) | Aggregates geometries in the group into a geometry collection. |
+| [`ST_COLLECT`](st_collect.md) | Collects a pair of geometries or aggregates geometries over a group or window. |
 | [`STD`](std.md) | Returns the population standard deviation, an alias of `STDDEV_POP`; also usable as a window aggregate function. |
 | [`STDDEV`](stddev.md) | Returns the population standard deviation, an alias of `STDDEV_POP`; also usable as a window aggregate function. |
 | [`STDDEV_POP`](stddev_pop.md) | Returns the population standard deviation; also usable as a window aggregate function. |

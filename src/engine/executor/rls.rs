@@ -533,6 +533,8 @@ fn validate_policy(
                             "RELEASE_ALL_LOCKS",
                             "SLEEP",
                             "BENCHMARK",
+                            "ST_FINDEXTENT",
+                            "ST_ESTIMATEDEXTENT",
                             "LOAD_FILE",
                             "LAST_INSERT_ID",
                         ]

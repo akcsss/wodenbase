@@ -13,6 +13,47 @@ are separate operations. See [MySQL compatibility](../../mysql80-compatibility.m
 for the overall GIS support boundary and [spatial indexes](../../spatial-indexes.md)
 for candidate filtering and exact predicate checks.
 
+## Coordinate editing
+
+Coordinate edits use external X/Y order, including longitude and latitude for
+geographic inputs. Distances and offsets use coordinate units. A point used
+as a vertex, scale factor or center supplies its X/Y values even if its SRID
+differs. Use [ST_Transform](st_transform.md) first if the point needs
+reprojection. The output retains the first geometry's SRID. Geographic
+coordinates outside the SRS limits and non-finite results raise errors.
+
+Line editing uses zero-based positions. [ST_PointN](st_pointn.md) uses
+one-based positions. Only ST_SetPoint accepts arbitrary valid negative
+positions. ST_AddPoint accepts -1 to append. A nonempty line must retain
+at least two vertices. Ring orientation is evaluated in coordinate space,
+including inside collections. Check topology separately with
+[ST_IsValid](st_isvalid.md) after editing.
+
+### Reading edited points
+
+[ST_X](st_x.md) and [ST_Y](st_y.md) read the first and second SRS axes.
+For EPSG:4326, use [ST_Longitude](st_longitude.md) and
+[ST_Latitude](st_latitude.md) to name the coordinates explicitly.
+For example, this query returns longitude 121 and latitude 32.
+
+```sql
+SELECT ST_Longitude(ST_Translate(g, 1, 2)),
+       ST_Latitude(ST_Translate(g, 1, 2))
+FROM (SELECT ST_GeomFromEWKT('SRID=4326;POINT(120 30)') AS g) AS points;
+```
+
+The vector executor can reuse constant numeric parameters for a batch
+of points. It supports up to four nested edits using ST_Translate,
+ST_Scale, ST_Affine, ST_Rotate, ST_RotateZ and ST_TransScale.
+Each intermediate point must remain finite and within the SRS limits,
+even when a later edit would put it back in range. Other shapes and
+overloads retain the usual SQL evaluation rules.
+
+For a [spatial index](../../spatial-indexes.md) query, keep the indexed
+column unmodified and edit the search point when that preserves the
+intended distance. A scale or shear can change distances and nearest
+neighbors.
+
 ## Geographic predicates, tiles and analysis
 
 The WGS84 extensions take SRID 4326 geometries. For a geography perimeter
@@ -34,6 +75,14 @@ SELECT ST_AsMVT(ST_AsMVTGeom(g, ST_TileEnvelope(8, 130, 88)),
 FROM roads_3857;
 ```
 
+[ST_AsFlatGeobuf](st_asflatgeobuf.md) exports an XY layer with typed
+attributes and an optional packed R-tree.
+[ST_FromFlatGeobufToTable](st_fromflatgeobuftotable.md) creates an empty
+table and [ST_FromFlatGeobuf](st_fromflatgeobuf.md) reads its features.
+
+[ST_AsGeobuf](st_asgeobuf.md) encodes visible columns of a row source as
+a binary FeatureCollection. It supports per-group ordering and filtering.
+
 [ST_AsMVT](st_asmvt.md) builds a binary layer per group. Geometry commands
 are encoded as features arrive. Partial groups merge their attribute
 dictionaries without converting the features to JSON. The layer name and
@@ -48,7 +97,7 @@ Use [ST_SquareGrid](st_squaregrid.md) or [ST_HexagonGrid](st_hexagongrid.md)
 in FROM for a JSON ordinal path and geometry. The path is local to this
 result. It does not encode global grid coordinates.
 
-Clustering and polygon coverage windows operate on whole partitions.
+Clustering, minimum spanning tree and polygon coverage windows operate on whole partitions.
 Choose a stable order for deterministic clustering. For a streaming input
 plan for partition buffering and the cost of geometry operations.
 Native GEOS operations can only observe cancellation between calls.
@@ -69,7 +118,43 @@ systems because labels, seed selection and ambiguous border assignments
 can vary. Aggregates that group geometries into clusters return a geometry
 collection of collections. See [ST_ClusterWithin](st_clusterwithin.md).
 
+## Topology and precision
+
+With [GEOS](../../configuration.md#optional-spatial-libraries), use
+[ST_IsValidReason](st_isvalidreason.md) to inspect a defect and
+[ST_CleanGeometry](st_cleangeometry.md) to reject repairs that collapse
+the input dimension. [ST_UnaryUnion](st_unaryunion.md) can dissolve parts
+on a specified grid. [ST_OffsetCurve](st_offsetcurve.md) builds a parallel
+line and [ST_SimplifyPolygonHull](st_simplifypolygonhull.md) approximates
+a polygon from inside or outside. [ST_DFullyWithin](st_dfullywithin.md)
+tests full coverage in argument order.
+
+[ST_GeoHash](st_geohash.md) can compute an enclosing cell for a geometry
+or hash its bounding-box center at a requested precision.
+
+## XY measurements
+
+[ST_Area2D](st_area2d.md), [ST_Length2D](st_length2d.md) and
+[ST_Perimeter2D](st_perimeter2d.md) measure the corresponding components
+of a collection. An empty collection gives zero. [ST_Angle](st_angle.md)
+and [ST_LineCrossingDirection](st_linecrossingdirection.md) use external
+X/Y order. All these operations use the coordinate plane, including for
+longitude and latitude. [ST_FrechetDistance](st_frechetdistance.md)
+and [ST_HausdorffDistance](st_hausdorffdistance.md) accept a third argument
+to sample each segment before measuring. The three-argument Hausdorff
+distance compares samples to the other geometry's points and segments.
+
 ## Interchange and expansion
+
+For route data, [ST_AsEncodedPolyline](st_asencodedpolyline.md) and
+[ST_LineFromEncodedPolyline](st_linefromencodedpolyline.md) exchange SRID
+4326 coordinates. Use the same decimal precision in both calls. For example,
+precision 0 encodes a line from (0, 0) to (1, 1) as `??AA`.
+[ST_WKTToSQL](st_wkttosql.md) and [ST_WKBToSQL](st_wkbtosql.md) import
+ordinary two-dimensional WKT and WKB. The [multi-line](st_multilinefromwkb.md)
+and [multi-polygon](st_multipolyfromwkb.md) readers return NULL for a
+different geometry type. [ST_ShiftLongitude](st_shiftlongitude.md) changes
+longitude conventions while preserving the SRID.
 
 For PostGIS interchange, use ST_GeomFromEWKT or ST_GeomFromEWKB. These
 read XY coordinates in longitude-first order for geographic SRIDs. The
@@ -87,6 +172,30 @@ FROM ST_DumpPoints(ST_GeomFromEWKT('SRID=4326;LINESTRING(120 30,121 31)')) AS d;
 ST_Dump, ST_DumpPoints, ST_DumpSegments, ST_DumpRings and ST_SubdivideRows
 are table functions. Use a LEFT JOIN with ON TRUE to retain a source row
 that yields no parts. Scalar ST_Subdivide still returns one collection.
+
+## Shape analysis
+
+[ST_Points](st_points.md) preserves the input vertex sequence, including
+repeated coordinates. [ST_OrderingEquals](st_orderingequals.md) tests
+structural equality. [ST_GeomFromGeoHash](st_geomfromgeohash.md) builds a
+cell polygon. [ST_MinimumBoundingCircle](st_minimumboundingcircle.md)
+constructs a circumscribed polygon. Read the center and radius directly
+with the [ST_MinimumBoundingRadius](st_minimumboundingradius.md) table
+function. These functions run without an external library.
+
+With [GEOS configured](../../configuration.md#optional-spatial-libraries),
+use [ST_DelaunayTriangles](st_delaunaytriangles.md) for sites or
+[ST_TriangulatePolygon](st_triangulatepolygon.md) to respect polygon edges
+and holes. [ST_VoronoiPolygons](st_voronoipolygons.md) and
+[ST_VoronoiLines](st_voronoilines.md) use vertices as sites.
+[ST_MinimumClearance](st_minimumclearance.md) and
+[ST_MinimumClearanceLine](st_minimumclearanceline.md) help identify
+sensitivity to coordinate changes. Results use planar coordinate units.
+For inscribed or obstacle-free circles, use
+[ST_MaximumInscribedCircle](st_maximuminscribedcircle.md) or
+[ST_LargestEmptyCircle](st_largestemptycircle.md) in FROM. Both return
+the center, a nearest point and the radius. During a native operation
+cancellation takes effect between library calls.
 
 ## Function Reference
 
@@ -109,6 +218,54 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`MULTIPOLYGON`](multipolygon.md) | Constructs a multipolygon from a sequence of polygons. |
 | [`POINT`](point.md) | Constructs a point from X and Y coordinates. |
 | [`POLYGON`](polygon.md) | Constructs a polygon from a closed linestring. |
+| [`ST_ASENCODEDPOLYLINE`](st_asencodedpolyline.md) | Encodes an SRID 4326 LineString or MultiPoint as a polyline string. |
+| [`ST_LINEFROMENCODEDPOLYLINE`](st_linefromencodedpolyline.md) | Decodes an encoded polyline into an SRID 4326 LineString. |
+| [`ST_WKTTOSQL`](st_wkttosql.md) | Reads a two-dimensional geometry from well-known text. |
+| [`ST_WKBTOSQL`](st_wkbtosql.md) | Reads a two-dimensional geometry from well-known binary. |
+| [`ST_MULTILINEFROMWKB`](st_multilinefromwkb.md) | Reads a MultiLineString from two-dimensional WKB. |
+| [`ST_MULTIPOLYFROMWKB`](st_multipolyfromwkb.md) | Reads a MultiPolygon from two-dimensional WKB with an optional SRID. |
+| [`ST_SHIFTLONGITUDE`](st_shiftlongitude.md) | Shifts each external X ordinate between longitude conventions. |
+| [`ST_POINT`](st_point.md) | Creates a two-dimensional point with an optional SRID. |
+| [`ST_ANGLE`](st_angle.md) | Measures the clockwise angle between two directed segments. |
+| [`ST_AREA2D`](st_area2d.md) | Sums polygon areas in squared coordinate units. |
+| [`ST_LENGTH2D`](st_length2d.md) | Sums LineString lengths in coordinate units. |
+| [`ST_PERIMETER2D`](st_perimeter2d.md) | Sums polygon ring lengths in coordinate units. |
+| [`ST_LINECROSSINGDIRECTION`](st_linecrossingdirection.md) | Classifies directed crossings of two LineStrings. |
+| [`ST_POINTINSIDECIRCLE`](st_pointinsidecircle.md) | Tests whether a point lies strictly inside a circle. |
+| [`ST_BOUNDINGDIAGONAL`](st_boundingdiagonal.md) | Constructs the diagonal of the XY bounding box. |
+| [`ST_POLYGON`](st_polygon.md) | Builds a polygon with a single exterior ring. |
+| [`ST_SYMMETRICDIFFERENCE`](st_symmetricdifference.md) | Returns the parts of two geometries outside their intersection. |
+| [`ST_AFFINE`](st_affine.md) | Applies a two-dimensional affine matrix to every vertex. |
+| [`ST_TRANSLATE`](st_translate.md) | Adds horizontal and vertical offsets to every vertex. |
+| [`ST_TRANSSCALE`](st_transscale.md) | Translates all vertices and then scales the translated coordinates. |
+| [`ST_ROTATE`](st_rotate.md) | Rotates all vertices counterclockwise about an optional center. |
+| [`ST_ROTATEZ`](st_rotatez.md) | Rotates a two-dimensional geometry counterclockwise about the origin. |
+| [`ST_SCALE`](st_scale.md) | Multiplies each coordinate by its corresponding scale factor. |
+| [`ST_SWAPORDINATES`](st_swapordinates.md) | Exchanges two specified ordinates throughout a geometry. |
+| [`ST_FLIPCOORDINATES`](st_flipcoordinates.md) | Exchanges X and Y throughout a geometry. |
+| [`ST_LINEFROMMULTIPOINT`](st_linefrommultipoint.md) | Connects the points of a multipoint in their stored order. |
+| [`ST_LINEEXTEND`](st_lineextend.md) | Extends a line along its end and start segments. |
+| [`ST_ADDPOINT`](st_addpoint.md) | Inserts a vertex before a zero-based position in a linestring. |
+| [`ST_SETPOINT`](st_setpoint.md) | Replaces a vertex in a linestring. |
+| [`ST_REMOVEPOINT`](st_removepoint.md) | Removes a vertex at a zero-based position. |
+| [`ST_SCROLL`](st_scroll.md) | Moves the start of a closed line to an existing vertex. |
+| [`ST_ISPOLYGONCW`](st_ispolygoncw.md) | Tests polygon orientation with clockwise outer rings. |
+| [`ST_FORCEPOLYGONCW`](st_forcepolygoncw.md) | Orients polygon shells clockwise and holes counterclockwise. |
+| [`ST_ISPOLYGONCCW`](st_ispolygonccw.md) | Tests polygon orientation with counterclockwise outer rings. |
+| [`ST_FORCEPOLYGONCCW`](st_forcepolygonccw.md) | Orients polygon shells counterclockwise and holes clockwise. |
+| [`ST_FORCERHR`](st_forcerhr.md) | Orients outer rings clockwise and holes counterclockwise. |
+| [`ST_MAKEPOINT`](st_makepoint.md) | Constructs a two-dimensional point with SRID 0 from numeric X and Y coordinates. |
+| [`ST_SETSRID`](st_setsrid.md) | Assigns an SRID to a geometry while preserving its external X and Y coordinates. |
+| [`ST_EXPAND`](st_expand.md) | Expands a geometry envelope or an XY box. |
+| [`ST_XSIZE`](st_xsize.md) | Returns the X extent of a geometry or box. |
+| [`ST_YSIZE`](st_ysize.md) | Returns the Y extent of a geometry or box. |
+| [`ST_SUMMARY`](st_summary.md) | Describes the type, SRID flag, components, rings and vertex counts of an XY geometry. |
+| [`ST_MEMSIZE`](st_memsize.md) | Returns the byte length of a validated internal geometry value. |
+| [`ST_FORCESFS`](st_forcesfs.md) | Validates an XY Simple Features geometry and writes it in canonical internal byte order. |
+| [`ST_XMIN`](st_xmin.md) | Returns the minimum X coordinate across all vertices of a geometry. |
+| [`ST_XMAX`](st_xmax.md) | Returns the maximum X coordinate across all vertices of a geometry. |
+| [`ST_YMIN`](st_ymin.md) | Returns the minimum Y coordinate across all vertices of a geometry. |
+| [`ST_YMAX`](st_ymax.md) | Returns the maximum Y coordinate across all vertices of a geometry. |
 | [`ST_AREA`](st_area.md) | Returns the area of a polygon or multipolygon. |
 | [`ST_ASBINARY`](st_asbinary.md) | Serializes a geometry to WKB. |
 | [`ST_ASGEOJSON`](st_asgeojson.md) | Serializes a geometry to GeoJSON. |
@@ -134,12 +291,18 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_CONTAINSPROPERLY`](st_containsproperly.md) | Tests whether b lies entirely in the interior of a. |
 | [`ST_RELATE`](st_relate.md) | Computes the nine-character DE-9IM intersection matrix or tests a pattern. |
 | [`ST_RELATEMATCH`](st_relatematch.md) | Tests a DE-9IM matrix against a nine-character pattern. |
-| [`ST_DISTANCESPHEROID`](st_distancespheroid.md) | Returns WGS84 spheroid distance in metres between two geographies encoded as SRID 4326 geometries. |
+| [`ST_DISTANCESPHERE`](st_distancesphere.md) | Returns the minimum spherical distance for two geometries with angular coordinates. |
+| [`ST_DISTANCESPHEROID`](st_distancespheroid.md) | Measures minimum distance in metres on WGS84 or a specified ellipsoid. |
 | [`ST_DWITHINSPHEROID`](st_dwithinspheroid.md) | Tests an inclusive WGS84 ellipsoid distance bound in metres. |
 | [`ST_AREASPHEROID`](st_areaspheroid.md) | Returns WGS84 ellipsoid area in square metres. |
-| [`ST_LENGTHSPHEROID`](st_lengthspheroid.md) | Returns the length of linear components on the WGS84 ellipsoid in metres. |
+| [`ST_LENGTH2DSPHEROID`](st_length2dspheroid.md) | Measures only linear components in metres on an explicit ellipsoid. |
+| [`ST_LENGTHSPHEROID`](st_lengthspheroid.md) | Measures linear length and optionally polygon perimeters in metres. |
 | [`ST_MAKEVALID`](st_makevalid.md) | Repairs a planar geometry using GEOS. |
-| [`ST_UNARYUNION`](st_unaryunion.md) | Dissolves the components of a planar geometry using GEOS. |
+| [`ST_DFULLYWITHIN`](st_dfullywithin.md) | Tests whether a distance buffer around the first geometry covers the second. |
+| [`ST_OFFSETCURVE`](st_offsetcurve.md) | Builds a parallel curve on the left or right of directed linework. |
+| [`ST_CLEANGEOMETRY`](st_cleangeometry.md) | Repairs geometry while checking the dimension and result family. |
+| [`ST_SIMPLIFYPOLYGONHULL`](st_simplifypolygonhull.md) | Simplifies a polygon or multipolygon to an outer or inner hull. |
+| [`ST_UNARYUNION`](st_unaryunion.md) | Dissolves components with an optional precision grid. |
 | [`ST_SUBDIVIDE`](st_subdivide.md) | Returns a geometry collection of smaller planar pieces. |
 | [`ST_PERIMETERSPHEROID`](st_perimeterspheroid.md) | Sums the WGS84 lengths of exterior and interior polygon rings in metres. |
 | [`ST_INTERSECTSSPHEROID`](st_intersectsspheroid.md) | Tests spherical contact with a 0.00001 metre tolerance using minor arcs and the WGS84 mean radius. |
@@ -147,9 +310,36 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_COVEREDBYSPHEROID`](st_coveredbyspheroid.md) | Tests inclusive geographic coverage with the operands reversed. |
 | [`ST_INTERSECTIONSPHEROID`](st_intersectionspheroid.md) | Intersects both geometries in the UTM zone selected from their combined envelope. |
 | [`ST_BUFFERSPHEROID`](st_bufferspheroid.md) | Buffers a local geometry in UTM and returns SRID 4326. |
+| [`ST_ORIENTEDENVELOPE`](st_orientedenvelope.md) | Finds a minimum-area enclosing rectangle at any angle. |
+| [`ST_CONCAVEHULL`](st_concavehull.md) | Computes a concave hull around the input vertices. |
+| [`ST_DELAUNAYTRIANGLES`](st_delaunaytriangles.md) | Triangulates input vertices using Delaunay triangulation. |
+| [`ST_TRIANGULATEPOLYGON`](st_triangulatepolygon.md) | Triangulates polygon interiors while respecting holes and edges. |
+| [`ST_VORONOIPOLYGONS`](st_voronoipolygons.md) | Builds Voronoi cells from input vertices. |
+| [`ST_VORONOILINES`](st_voronoilines.md) | Builds Voronoi edges from input vertices. |
+| [`ST_SHAREDPATHS`](st_sharedpaths.md) | Separates shared linear paths by direction. |
+| [`ST_NORMALIZE`](st_normalize.md) | Reorders coordinates, rings and components into a canonical representation. |
+| [`ST_MINIMUMCLEARANCE`](st_minimumclearance.md) | Measures the smallest separation that determines geometric robustness. |
+| [`ST_MINIMUMCLEARANCELINE`](st_minimumclearanceline.md) | Returns a line showing the minimum clearance. |
+| [`ST_MINIMUMBOUNDINGCIRCLE`](st_minimumboundingcircle.md) | Constructs a polygon around the smallest enclosing circle. |
+| [`ST_MINIMUMBOUNDINGRADIUS`](st_minimumboundingradius.md) | Returns the center and radius of the smallest disk containing a planar geometry. |
+| [`ST_MAXIMUMINSCRIBEDCIRCLE`](st_maximuminscribedcircle.md) | Finds a largest inscribed circle and a nearest boundary point. |
+| [`ST_LARGESTEMPTYCIRCLE`](st_largestemptycircle.md) | Finds a circle whose interior avoids the input obstacles. |
+| [`ST_ORDERINGEQUALS`](st_orderingequals.md) | Compares geometry structure and coordinate order. |
+| [`ST_GENERATEPOINTS`](st_generatepoints.md) | Samples points in polygons with an optional seed. |
+| [`ST_POINTS`](st_points.md) | Extracts all vertices as an ordered multipoint. |
+| [`ST_GEOMFROMGEOHASH`](st_geomfromgeohash.md) | Returns a geohash cell as a polygon in longitude and latitude. |
 | [`ST_NODE`](st_node.md) | Nodes planar linework at intersections and dissolves duplicate segments. |
 | [`ST_SPLIT`](st_split.md) | Splits a geometry with a matching-SRID blade. |
 | [`ST_POLYGONIZE`](st_polygonize.md) | Aggregates planar noded linework into a collection of faces. |
+| [`BOX2D`](box2d.md) | Returns the XY bounding box of a geometry. |
+| [`ST_COMBINEBBOX`](st_combinebbox.md) | Extends an XY bounding box to cover a geometry. |
+| [`ST_MAKEBOX2D`](st_makebox2d.md) | Builds a bounding box from two points. |
+| [`ST_BOX2DFROMGEOHASH`](st_box2dfromgeohash.md) | Returns the bounding box of a GeoHash cell. |
+| [`ST_CLIPBYBOX2D`](st_clipbybox2d.md) | Clips a geometry to a rectangular view. |
+| [`ST_REMOVEIRRELEVANTPOINTSFORVIEW`](st_removeirrelevantpointsforview.md) | Removes vertices that do not contribute to a rectangular view. |
+| [`ST_BDPOLYFROMTEXT`](st_bdpolyfromtext.md) | Builds a polygon from multiline boundary text. |
+| [`ST_BDMPOLYFROMTEXT`](st_bdmpolyfromtext.md) | Builds a multipolygon from multiline boundary text. |
+| [`ST_WRAPX`](st_wrapx.md) | Splits geometries at a vertical line and shifts pieces horizontally. |
 | [`ST_BUILDAREA`](st_buildarea.md) | Builds polygonal area from closed linework. |
 | [`ST_COVERAGEEDGES`](st_coverageedges.md) | Extracts unique edges from a polygon or collection. |
 | [`ST_COVERAGEUNION`](st_coverageunion.md) | Aggregates polygonal inputs and dissolves shared boundaries after validating the coverage. |
@@ -157,6 +347,7 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_COVERAGECLEAN`](st_coverageclean.md) | Repairs a polygon coverage. |
 | [`ST_COVERAGESIMPLIFY`](st_coveragesimplify.md) | Simplifies shared edges consistently. |
 | [`ST_CLUSTERDBSCAN`](st_clusterdbscan.md) | Density clustering counts the geometry itself. |
+| [`ST_MINIMUMSPANNINGTREE`](st_minimumspanningtree.md) | Labels selected edges in a minimum spanning forest of line endpoints. |
 | [`ST_CLUSTERKMEANS`](st_clusterkmeans.md) | Clusters two-dimensional centroids using deterministic farthest-first seeds. |
 | [`ST_CLUSTERINTERSECTINGWIN`](st_clusterintersectingwin.md) | Labels connected components of intersecting geometries. |
 | [`ST_CLUSTERWITHINWIN`](st_clusterwithinwin.md) | Labels connected components at a nonnegative planar distance. |
@@ -170,13 +361,29 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_HEXAGONGRID`](st_hexagongrid.md) | Generates hexagons whose bounding boxes overlap the planar input envelope. |
 | [`ST_ASMVTGEOM`](st_asmvtgeom.md) | Maps planar input to integer tile coordinates with Y increasing downwards. |
 | [`ST_MVTFEATURE`](st_mvtfeature.md) | Returns the JSON representation of one tile feature. |
+| [`ST_FROMFLATGEOBUF`](st_fromflatgeobuf.md) | Reads a FlatGeobuf layer as a row source. |
+| [`ST_FROMFLATGEOBUFTOTABLE`](st_fromflatgeobuftotable.md) | Creates an empty table from a FlatGeobuf schema. |
+| [`ST_ASFLATGEOBUF`](st_asflatgeobuf.md) | Exports a FlatGeobuf layer with an optional spatial index. |
+| [`ST_ASGEOBUF`](st_asgeobuf.md) | Encodes a set of rows as a Geobuf FeatureCollection. |
 | [`ST_ASMVT`](st_asmvt.md) | Aggregates integer tile geometries into a binary MVT v2 layer. |
+| [`ST_ASTWKB`](st_astwkb.md) | Encodes a geometry or a list of geometry and ID pairs as two-dimensional Tiny Well-Known Binary (TWKB). |
 | [`ST_ASEWKB`](st_asewkb.md) | Writes external EWKB bytes with an SRID flag for a nonzero SRID. |
+| [`ST_ASSVG`](st_assvg.md) | Writes SVG point attributes or path data with inverted Y coordinates. |
+| [`ST_ASLATLONTEXT`](st_aslatlontext.md) | Formats a point as latitude followed by longitude. |
+| [`ST_ASKML`](st_askml.md) | Writes a KML geometry fragment in WGS 84 longitude and latitude. |
+| [`ST_ASMARC21`](st_asmarc21.md) | Writes geographic bounds as a MARC21/XML record. |
+| [`ST_GEOMFROMMARC21`](st_geomfrommarc21.md) | Reads geographic bounds from one MARC21/XML record. |
+| [`ST_ASX3D`](st_asx3d.md) | Writes XY geometry as X3D coordinate text or shape fragments. |
+| [`ST_ASGML`](st_asgml.md) | Writes a GML 2 or GML 3 geometry or bounding box. |
+| [`ST_GEOMFROMKML`](st_geomfromkml.md) | Reads a KML geometry fragment as EPSG:4326. |
+| [`ST_GEOMFROMGML`](st_geomfromgml.md) | Reads linear XY geometry fragments in GML 2 and GML 3. |
+| [`ST_GMLTOSQL`](st_gmltosql.md) | Reads GML geometry fragments as an alias of ST_GeomFromGML. |
 | [`ST_ASEWKT`](st_asewkt.md) | Writes WKT with an SRID prefix for nonzero SRIDs. |
 | [`ST_ASHEXEWKB`](st_ashexewkb.md) | Writes uppercase hexadecimal EWKB. |
 | [`ST_AZIMUTH`](st_azimuth.md) | Returns the clockwise angle from north in radians between two points. |
 | [`ST_BOUNDARY`](st_boundary.md) | Returns polygon rings or line endpoints. |
 | [`ST_CLOSESTPOINT`](st_closestpoint.md) | Returns a point on the first geometry closest to the second. |
+| [`ST_COLLECT`](../aggregate-window/st_collect.md) | Collects a pair of geometries or aggregates rows. |
 | [`ST_COLLECTIONEXTRACT`](st_collectionextract.md) | Extracts matching components into a multi-geometry. |
 | [`ST_COLLECTIONHOMOGENIZE`](st_collectionhomogenize.md) | Flattens nested collections, groups nonempty components by dimension and unwraps singletons. |
 | [`ST_COORDDIM`](st_coorddim.md) | Returns 2 for XY geometries. |
@@ -185,17 +392,19 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_DUMPRINGS`](st_dumprings.md) | Emits one polygon per ring of a Polygon. |
 | [`ST_DUMPSEGMENTS`](st_dumpsegments.md) | Emits consecutive two-point segments for lines and polygon rings. |
 | [`ST_FORCECOLLECTION`](st_forcecollection.md) | Returns a GeometryCollection with the input members. |
+| [`ST_GEOMFROMTWKB`](st_geomfromtwkb.md) | Decodes a two-dimensional Tiny Well-Known Binary (TWKB) value into a geometry with SRID 0. |
 | [`ST_GEOMFROMEWKB`](st_geomfromewkb.md) | Reads external two-dimensional EWKB bytes. |
 | [`ST_GEOMFROMEWKT`](st_geomfromewkt.md) | Reads two-dimensional WKT with an optional SRID=n prefix followed by a semicolon. |
 | [`ST_ISCOLLECTION`](st_iscollection.md) | Returns 1 for multi-geometries and geometry collections, including empty ones. |
 | [`ST_ISRING`](st_isring.md) | Returns 1 for a simple closed LineString and 0 for other LineStrings. |
 | [`ST_ISSIMPLEDETAIL`](st_issimpledetail.md) | Returns JSON with simple, reason, location and srid. |
 | [`ST_ISVALIDDETAIL`](st_isvaliddetail.md) | Returns JSON with valid, reason, location and srid. |
-| [`ST_ISVALIDREASON`](st_isvalidreason.md) | Returns Valid Geometry or a diagnostic with the failure location when available. |
+| [`ST_ISVALIDREASON`](st_isvalidreason.md) | Reports the cause of invalid topology with an optional location. |
 | [`ST_LINELOCATEPOINT`](st_linelocatepoint.md) | Returns the fraction of LineString length at the closest location. |
 | [`ST_LINEMERGE`](st_linemerge.md) | Joins connected lines through degree-two nodes. |
 | [`ST_LINESUBSTRING`](st_linesubstring.md) | Extracts a LineString interval using fractions between 0 and 1 in ascending order. |
-| [`ST_MAKELINE`](st_makeline.md) | Concatenates two point, MultiPoint or LineString inputs. |
+| [`ST_MAKELINE`](st_makeline.md) | Builds a LineString from two geometries or a group of rows. |
+| [`ST_MEMUNION`](st_memunion.md) | Unions geometries incrementally within each group. |
 | [`ST_MAKEPOLYGON`](st_makepolygon.md) | Builds a polygon from a closed LineString with at least four vertices. |
 | [`ST_MULTI`](st_multi.md) | Wraps atomic geometries in their corresponding multi type. |
 | [`ST_NDIMS`](st_ndims.md) | Returns the supported coordinate dimension, 2, including for empty geometries. |
@@ -208,11 +417,15 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_REMOVEREPEATEDPOINTS`](st_removerepeatedpoints.md) | Removes repeated coordinates using a nonnegative tolerance, zero by default. |
 | [`ST_REVERSE`](st_reverse.md) | Reverses vertex order within lines and rings, including nested members. |
 | [`ST_SEGMENTIZE`](st_segmentize.md) | Inserts equally spaced vertices on segments longer than the positive limit. |
+| [`ST_MAXDISTANCE`](st_maxdistance.md) | Returns the largest planar distance between vertices of one or two geometries. |
+| [`ST_LONGESTLINE`](st_longestline.md) | Returns a two-point line connecting a farthest pair of vertices. |
 | [`ST_SHORTESTLINE`](st_shortestline.md) | Returns a two-point line from the first geometry to the second. |
 | [`ST_SIMPLIFYPRESERVETOPOLOGY`](st_simplifypreservetopology.md) | Simplifies using a nonnegative tolerance while preserving the topology of the input geometry. |
 | [`ST_SNAP`](st_snap.md) | Snaps to nearby reference vertices within a nonnegative tolerance. |
-| [`ST_SNAPTOGRID`](st_snaptogrid.md) | Rounds to a square grid at the origin using ties to even. |
+| [`ST_SNAPTOGRID`](st_snaptogrid.md) | Rounds to a rectangular grid and keeps a typed empty result on full collapse. |
 | [`ST_SUBDIVIDEROWS`](st_subdividerows.md) | Emits the immediate pieces of ST_Subdivide. |
+| [`ST_ESTIMATEDEXTENT`](st_estimatedextent.md) | Estimates a named geometry column's XY box using a spatial index or column statistics. |
+| [`ST_FINDEXTENT`](st_findextent.md) | Computes the exact XY bounding box of a named geometry column in a table or view. |
 | [`ST_EXTENT`](st_extent.md) | Aggregates the envelope of a group as a geometry. |
 | [`ST_DWITHIN`](st_dwithin.md) | Tests an inclusive planar distance bound (wodenbase extension). |
 | [`ST_DISTANCE_SPHERE`](st_distance_sphere.md) | Returns the distance between two geometries on a sphere model. |
@@ -221,7 +434,7 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_EQUALS`](st_equals.md) | Determines whether two geometries are topologically equal. |
 | [`ST_EXTERIORRING`](st_exteriorring.md) | Returns the exterior ring of a polygon. |
 | [`ST_FRECHETDISTANCE`](st_frechetdistance.md) | Returns the discrete Fréchet distance between two geometries. |
-| [`ST_GEOHASH`](st_geohash.md) | Generates a geohash from a point or latitude/longitude values. |
+| [`ST_GEOHASH`](st_geohash.md) | Encodes coordinates, a bounding-box center or an enclosing GeoHash cell. |
 | [`ST_GEOMCOLLFROMTEXT`](st_geomcollfromtext.md) | Constructs a geometry collection from WKT. |
 | [`ST_GEOMCOLLFROMTXT`](st_geomcollfromtxt.md) | Constructs a geometry collection from WKT; an alias of `ST_GEOMCOLLFROMTEXT`. |
 | [`ST_GEOMCOLLFROMWKB`](st_geomcollfromwkb.md) | Constructs a geometry collection from WKB. |
@@ -247,7 +460,7 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_LINEFROMTEXT`](st_linefromtext.md) | Constructs a linestring from WKT. |
 | [`ST_LINEFROMWKB`](st_linefromwkb.md) | Constructs a linestring from WKB. |
 | [`ST_LINEINTERPOLATEPOINT`](st_lineinterpolatepoint.md) | Returns the point interpolated along a linestring at a given fraction. |
-| [`ST_LINEINTERPOLATEPOINTS`](st_lineinterpolatepoints.md) | Returns a multipoint of points interpolated along a linestring at a given interval. |
+| [`ST_LINEINTERPOLATEPOINTS`](st_lineinterpolatepoints.md) | Interpolates one or more points at fractional distances along a planar LineString. |
 | [`ST_LINESTRINGFROMTEXT`](st_linestringfromtext.md) | Constructs a linestring from WKT; an alias of `ST_LINEFROMTEXT`. |
 | [`ST_LINESTRINGFROMWKB`](st_linestringfromwkb.md) | Constructs a linestring from WKB; an alias of `ST_LINEFROMWKB`. |
 | [`ST_LONGFROMGEOHASH`](st_longfromgeohash.md) | Decodes the longitude from a geohash. |
@@ -279,11 +492,19 @@ that yields no parts. Scalar ST_Subdivide still returns one collection.
 | [`ST_POLYFROMWKB`](st_polyfromwkb.md) | Constructs a polygon from WKB. |
 | [`ST_POLYGONFROMTEXT`](st_polygonfromtext.md) | Constructs a polygon from WKT; an alias of `ST_POLYFROMTEXT`. |
 | [`ST_POLYGONFROMWKB`](st_polygonfromwkb.md) | Constructs a polygon from WKB; an alias of `ST_POLYFROMWKB`. |
-| [`ST_SIMPLIFY`](st_simplify.md) | Simplifies a geometry using a tolerance. |
+| [`ST_SIMPLIFY`](st_simplify.md) | Simplifies by distance with optional handling of collapsed features. |
+| [`ST_CHAIKINSMOOTHING`](st_chaikinsmoothing.md) | Rounds corners of lines and polygon rings using Chaikin subdivision. |
+| [`ST_CATMULLROMSMOOTHING`](st_catmullromsmoothing.md) | Interpolates lines and polygon rings through their vertices with a Catmull–Rom spline. |
+| [`ST_REMOVESMALLPARTS`](st_removesmallparts.md) | Removes lines and polygon rings whose bounding boxes are too narrow or too short. |
+| [`ST_QUANTIZECOORDINATES`](st_quantizecoordinates.md) | Clears low bits of floating-point coordinates according to decimal precision. |
+| [`ST_GEOMETRICMEDIAN`](st_geometricmedian.md) | Approximates the point minimizing the sum of XY distances to a set of points. |
+| [`ST_SIMPLIFYVW`](st_simplifyvw.md) | Simplifies by effective triangle area. |
 | [`ST_SRID`](st_srid.md) | Returns the SRID of a geometry, or returns the geometry with the SRID set. |
 | [`ST_STARTPOINT`](st_startpoint.md) | Returns the start point of a linestring. |
 | [`ST_SWAPXY`](st_swapxy.md) | Swaps the X and Y coordinates of every point in a geometry. |
 | [`ST_TOUCHES`](st_touches.md) | Determines whether two geometries topologically touch. |
+| [`ST_INVERSETRANSFORMPIPELINE`](st_inversetransformpipeline.md) | Applies a PROJ coordinate operation in reverse. |
+| [`ST_TRANSFORMPIPELINE`](st_transformpipeline.md) | Applies a PROJ coordinate operation in the forward direction. |
 | [`ST_TRANSFORM`](st_transform.md) | Transforms a geometry to the target spatial reference system. |
 | [`ST_VALIDATE`](st_validate.md) | Returns a topologically valid geometry unchanged, or NULL; no repair/normalization. |
 | [`ST_WITHIN`](st_within.md) | Determines whether the first geometry is within the second geometry. |
@@ -333,7 +554,8 @@ than silently degraded results:
 | Cartesian/projected planar measurements | Supported with stated geometry/unit constraints |
 | Geographic ST_AREA/ST_LENGTH/ST_DISTANCE | Explicit unsupported error |
 | ST_DISTANCE_SPHERE | Spherical Point/MultiPoint calculation; default radius 6370986 metres |
-| ST_TRANSFORM | Built-in 4326 to/from 3857 and additional EPSG conversions with PROJ |
+| ST_TRANSFORM | Built-in 4326 to/from 3857 and additional EPSG and text CRS conversions with PROJ |
+| ST_TRANSFORMPIPELINE and ST_INVERSETRANSFORMPIPELINE | Explicit PROJ operations on XY coordinates |
 | ST_BUFFER and geometric UNION/INTERSECTION/DIFFERENCE/SYMDIFFERENCE | Planar inputs within the limits described above |
 | ST_BUFFER_STRATEGY | Binary strategy token for ST_BUFFER |
 | ST_ASGEOJSON precision/options | Coordinate rounding, bounding boxes and short or long CRS names |

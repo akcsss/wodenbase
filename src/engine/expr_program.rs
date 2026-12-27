@@ -1451,7 +1451,7 @@ impl ExprProgram {
                 Expr::Function {
                     name,
                     distinct: false,
-                    ..
+                    args,
                 } => {
                     // Only proven pure builtins may run ahead. These string
                     // constructors depend on stable session packet/charset
@@ -1461,7 +1461,7 @@ impl ExprProgram {
                     FunctionRegistry::global()
                         .resolve(name)
                         .is_some_and(|kernel| {
-                            kernel.is_deterministic()
+                            kernel.is_deterministic_call(args.len())
                                 || matches!(
                                     kernel,
                                     FunctionKernel::Repeat
@@ -7950,7 +7950,7 @@ fn fold_constants(node: ExprNode) -> ExprNode {
         } => {
             let args: Vec<ExprNode> = args.into_iter().map(fold_constants).collect();
             let all_const = args.iter().all(is_const_node);
-            let det = kernel.is_deterministic()
+            let det = kernel.is_deterministic_call(args.len())
                 && !matches!(
                     kernel,
                     FunctionKernel::Sm2Encrypt
@@ -8961,6 +8961,12 @@ impl FunctionRegistry {
 }
 
 impl FunctionKernel {
+    fn is_deterministic_call(self, arity: usize) -> bool {
+        self.is_deterministic()
+            && !matches!(self, Self::Spatial(spec)
+                if crate::engine::geo::sql::is_unseeded_sample(spec.canonical_id, arity))
+    }
+
     fn eval(
         self,
         args: &[ExprNode],
@@ -9142,7 +9148,19 @@ impl FunctionKernel {
                     .iter()
                     .map(|arg| arg.eval(row, scratch))
                     .collect::<Result<smallvec::SmallVec<[Value; 3]>, _>>()?;
-                crate::engine::geo::sql::eval(spec.canonical_id, spec.sql_name, &values)
+                let first_function = match args.first() {
+                    Some(ExprNode::Function {
+                        kernel: FunctionKernel::Spatial(input),
+                        ..
+                    }) => Some(input.canonical_id),
+                    _ => None,
+                };
+                crate::engine::geo::sql::eval_with_input(
+                    spec.canonical_id,
+                    spec.sql_name,
+                    &values,
+                    first_function,
+                )
             }
             FunctionKernel::Char => {
                 if args.is_empty() {
@@ -10437,7 +10455,7 @@ fn infer_capability_node(node: &ExprNode, cap: &mut ExprCapability, column_refer
             } else {
                 kernel.may_error(args.len())
             };
-            if !kernel.is_deterministic() {
+            if !kernel.is_deterministic_call(args.len()) {
                 cap.deterministic = false;
                 cap.depends_on_session = true;
             }

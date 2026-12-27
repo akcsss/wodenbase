@@ -313,6 +313,106 @@ def spatial_extension_cases():
     area = "ST_SRID(ST_MakeEnvelope(0,0,5+id%2,5),4326)"
     ring = "ST_ExteriorRing(poly)"
     scalar = {
+        "ST_ASGML": f"{point}",
+        "ST_ASKML": f"{point}",
+        "ST_ASLATLONTEXT": f"{point}",
+        "ST_ASMARC21": f"{point}",
+        "ST_GEOMFROMMARC21": f"ST_AsMARC21({point})",
+        "ST_GEOMFROMKML": f"ST_AsKML({point})",
+        "ST_GEOMFROMGML": f"ST_AsGML({point})",
+        "ST_GMLTOSQL": f"ST_AsGML({point})",
+        "ST_LENGTH2DSPHEROID": "gl,'SPHEROID[\"WGS84\",6378137,298.257223563]'",
+        "ST_DISTANCESPHERE": f"{point},{adjacent}",
+        "ST_TRANSFORMPIPELINE": f"{point},'+proj=affine +xoff=1'",
+        "ST_INVERSETRANSFORMPIPELINE": f"{point},'+proj=affine +xoff=1'",
+        "ST_BOX2DFROMGEOHASH": f"ST_GeoHash({point},6)",
+        "ST_GEOMFROMGEOHASH": f"ST_GeoHash({point},6)",
+        "ST_ASENCODEDPOLYLINE": "ST_SetSRID(gl,4326)",
+        "ST_LINEFROMENCODEDPOLYLINE": "ST_AsEncodedPolyline(ST_SetSRID(gl,4326))",
+        "BOX2D": "poly",
+        "ST_AREA2D": "poly",
+        "ST_ASSVG": "poly",
+        "ST_ASTWKB": "poly",
+        "ST_ASX3D": "poly",
+        "ST_BOUNDINGDIAGONAL": "poly",
+        "ST_CLEANGEOMETRY": "poly",
+        "ST_FORCEPOLYGONCCW": "poly",
+        "ST_FORCEPOLYGONCW": "poly",
+        "ST_FORCERHR": "poly",
+        "ST_FORCESFS": "poly",
+        "ST_ISPOLYGONCCW": "poly",
+        "ST_ISPOLYGONCW": "poly",
+        "ST_MEMSIZE": "poly",
+        "ST_MINIMUMBOUNDINGCIRCLE": "poly",
+        "ST_MINIMUMCLEARANCE": "poly",
+        "ST_MINIMUMCLEARANCELINE": "poly",
+        "ST_NORMALIZE": "poly",
+        "ST_ORIENTEDENVELOPE": "poly",
+        "ST_PERIMETER2D": "poly",
+        "ST_POINTS": "poly",
+        "ST_SUMMARY": "poly",
+        "ST_TRIANGULATEPOLYGON": "poly",
+        "ST_XMAX": "poly",
+        "ST_XMIN": "poly",
+        "ST_XSIZE": "poly",
+        "ST_YMAX": "poly",
+        "ST_YMIN": "poly",
+        "ST_YSIZE": "poly",
+        "ST_GEOMFROMTWKB": "ST_AsTWKB(gl)",
+        "ST_MULTILINEFROMWKB": "ST_AsBinary(ST_Multi(gl))",
+        "ST_MULTIPOLYFROMWKB": "ST_AsBinary(ST_Multi(poly))",
+        "ST_WKBTOSQL": "ST_AsBinary(poly)",
+        "ST_WKTTOSQL": "ST_AsText(poly)",
+        "ST_BDMPOLYFROMTEXT": f"ST_AsText(ST_Multi({ring})),0",
+        "ST_BDPOLYFROMTEXT": f"ST_AsText(ST_Multi({ring})),0",
+        "ST_ADDPOINT": "gl,gp",
+        "ST_AFFINE": "gl,1,0,0,1,2,3",
+        "ST_ANGLE": "gp,gq,POINT(0,0)",
+        "ST_MAKEBOX2D": "gp,gq",
+        "ST_POLYGON": f"{ring},0",
+        "ST_CATMULLROMSMOOTHING": f"{ring},2",
+        "ST_CHAIKINSMOOTHING": f"{ring},2",
+        "ST_CLIPBYBOX2D": "poly,'BOX(1 1,7 7)'",
+        "ST_REMOVEIRRELEVANTPOINTSFORVIEW": "poly,'BOX(1 1,7 7)'",
+        "ST_COMBINEBBOX": "Box2D(poly),gp",
+        "ST_CONCAVEHULL": "poly,0.75",
+        "ST_SIMPLIFYPOLYGONHULL": "poly,0.75",
+        "ST_SIMPLIFYVW": "poly,0.1",
+        "ST_DELAUNAYTRIANGLES": "ST_Points(poly)",
+        "ST_VORONOILINES": "ST_Points(poly)",
+        "ST_VORONOIPOLYGONS": "ST_Points(poly)",
+        "ST_DFULLYWITHIN": "gl,gp,4",
+        "ST_EXPAND": "poly,2",
+        "ST_FLIPCOORDINATES": "gl",
+        "ST_LENGTH2D": "gl",
+        "ST_SHIFTLONGITUDE": "gl",
+        "ST_GENERATEPOINTS": "poly,3,1",
+        "ST_GEOMETRICMEDIAN": "ST_Multi(ST_CollectionExtract(gc,1))",
+        "ST_LINEFROMMULTIPOINT": "ST_Multi(ST_CollectionExtract(gc,1))",
+        "ST_LINECROSSINGDIRECTION": "gl,gl2",
+        "ST_LONGESTLINE": "gl,gl2",
+        "ST_MAXDISTANCE": "gl,gl2",
+        "ST_ORDERINGEQUALS": "gl,gl2",
+        "ST_SHAREDPATHS": "gl,gl2",
+        "ST_SYMMETRICDIFFERENCE": "gl,gl2",
+        "ST_LINEEXTEND": "gl,1,2",
+        "ST_MAKEPOINT": "id%10,2",
+        "ST_POINT": "id%10,2",
+        "ST_OFFSETCURVE": "gl,1",
+        "ST_POINTINSIDECIRCLE": "gp,2,2,3",
+        "ST_QUANTIZECOORDINATES": "gl,2",
+        "ST_REMOVEPOINT": f"{ring},1",
+        "ST_REMOVESMALLPARTS": "poly,1,1",
+        "ST_ROTATE": "gl,0.3",
+        "ST_ROTATEZ": "gl,0.3",
+        "ST_SCALE": "gl,2,3",
+        "ST_TRANSLATE": "gl,2,3",
+        "ST_SCROLL": f"{ring},ST_StartPoint({ring})",
+        "ST_SETPOINT": "gl,1,gp",
+        "ST_SETSRID": "gl,3857",
+        "ST_SWAPORDINATES": "gp,'yx'",
+        "ST_TRANSSCALE": "gl,1,2,3,4",
+        "ST_WRAPX": "gp,4,10",
         "ST_ASEWKB": "gp", "ST_ASEWKT": "gp", "ST_ASHEXEWKB": "gp",
         "ST_GEOMFROMEWKB": "ST_AsEWKB(gp)", "ST_GEOMFROMEWKT": "ST_AsEWKT(gp)",
         "ST_AZIMUTH": "gp,gq", "ST_BOUNDARY": "poly", "ST_BUILDAREA": ring,
@@ -344,7 +444,8 @@ def spatial_extension_cases():
         "ST_DISTANCESPHEROID": f"{point},{adjacent}",
         "ST_DWITHINSPHEROID": f"{point},{adjacent},200000",
         "ST_INTERSECTSSPHEROID": f"{area},{point}",
-        "ST_INTERSECTIONSPHEROID": f"{area},{point}",
+        # Keep the overlay operands inside a single compact UTM domain.
+        "ST_INTERSECTIONSPHEROID": f"{area},ST_Point(id%6,id%7,4326)",
         "ST_COVERSSPHEROID": f"{area},{point}", "ST_COVEREDBYSPHEROID": f"{point},{area}",
         "ST_BUFFERSPHEROID": f"{point},100",
     }
@@ -352,12 +453,14 @@ def spatial_extension_cases():
     for name, args in scalar.items():
         yield make_case(name, "spatial", f"{name}({args})", **extension)
     for name, args in {
+        "ST_MINIMUMSPANNINGTREE": "gl",
         "ST_CLUSTERDBSCAN": "gp,1,2", "ST_CLUSTERKMEANS": "gp,1",
         "ST_CLUSTERINTERSECTINGWIN": "gp", "ST_CLUSTERWITHINWIN": "gp,2",
         "ST_CLUSTERRELATEWIN": "gp,'T********'",
     }.items():
         yield make_case(name, "spatial", f"{name}({args}) OVER (PARTITION BY id DIV 32 ORDER BY id)", **extension)
     for name, args in {
+        "ST_MEMUNION": "gp",
         "ST_EXTENT": "gp", "ST_UNIONAGG": "gp", "ST_CLUSTERWITHIN": "gp,2",
         "ST_CLUSTERINTERSECTING": "gp", "ST_POLYGONIZE": ring,
         "ST_COVERAGEUNION": "ST_Square(1,id%32,0)", "ST_ASMVT": "gp,'points',4096,id",
@@ -373,6 +476,41 @@ def spatial_extension_cases():
         yield dict(id=name.lower(), name=name, category="spatial", comparison="exact",
                    sql=f"SELECT id,ST_AsText(d.geom) AS result FROM bench JOIN {name}({args}) d ON 1=1",
                    **extension)
+
+    def query(name, sql, **extra):
+        return dict(id=name.lower(), name=name, category="spatial", sql=sql,
+                    comparison="exact", **extension, **extra)
+
+    for name in ("ST_ASGEOBUF", "ST_ASFLATGEOBUF"):
+        yield query(name, f"SELECT {name}(t ORDER BY id) AS result "
+                    "FROM (SELECT id,gp FROM bench WHERE id<=1024) t")
+    for name in ("ST_FINDEXTENT", "ST_ESTIMATEDEXTENT"):
+        yield query(name, f"SELECT {name}('bench','gp') AS result")
+    for name, args in {
+        "ST_MINIMUMBOUNDINGRADIUS": "b.gl", "ST_MAXIMUMINSCRIBEDCIRCLE": "b.poly",
+        "ST_LARGESTEMPTYCIRCLE": "ST_Points(b.poly),0.1",
+    }.items():
+        yield query(name, f"SELECT b.id,d.radius AS result FROM bench b "
+                    f"JOIN LATERAL {name}({args}) d ON TRUE")
+    # DDL and the table reader use a small feature file prepared outside
+    # the measured query. The workload runs inside the dedicated bench DB.
+    cleanup = ["DROP TABLE IF EXISTS feb_flatgeobuf_import"]
+    setup = [
+        "SET @feb_schema = DATABASE()",
+        "SET @feb_data = (SELECT ST_AsFlatGeobuf(t) FROM "
+        "(SELECT id AS k,gp AS g FROM bench WHERE id<=1024) t)",
+        *cleanup,
+    ]
+    create = "SELECT ST_FromFlatGeobufToTable(@feb_schema,'feb_flatgeobuf_import',@feb_data)"
+    yield query(
+        "ST_FROMFLATGEOBUFTOTABLE", create, setup=setup, cleanup=cleanup, kind="dml",
+        validation_sql="SELECT COUNT(*) AS result FROM feb_flatgeobuf_import",
+    )
+    yield query(
+        "ST_FROMFLATGEOBUF",
+        "SELECT k,geom AS result FROM ST_FromFlatGeobuf('feb_flatgeobuf_import',@feb_data) f",
+        setup=[*setup, create], cleanup=cleanup,
+    )
 
 
 def build_cases():

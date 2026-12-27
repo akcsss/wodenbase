@@ -1259,7 +1259,8 @@ fn eval_stored_function(name: &str, arg_values: Vec<Value>) -> Option<Result<Val
 /// rewrites just like direct HTTP calls. User DETERMINISTIC declarations are
 /// not a proof that a body (or a transitively called routine) has no I/O.
 pub(crate) fn function_has_external_effect(name: &str) -> bool {
-    if crate::engine::ai::is_function(name) {
+    if name.eq_ignore_ascii_case("ST_FROMFLATGEOBUFTOTABLE") || crate::engine::ai::is_function(name)
+    {
         return true;
     }
     let routine = RESOLVED_STORED_FUNCTIONS.with(|functions| {
@@ -6520,6 +6521,11 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
             usize::from(spec.max_arity),
         );
     }
+    if upper == crate::parser::SPATIAL_TWKB_ARRAY {
+        // The two array arguments have already been flattened in source
+        // order. Their elements do not count against the scalar arity.
+        return expect_arg_range("ST_AsTWKB", args, 5, usize::MAX);
+    }
     if let Some(spec) = crate::engine::geo::sql::function_spec(upper) {
         return expect_arg_range(
             name,
@@ -10159,7 +10165,11 @@ where
                 .all(|arg| const_expr_type(arg) == ColumnType::Geometry);
             return crate::engine::geo::sql::eval_geometry_constructor(name, &values, typed);
         }
-        return crate::engine::geo::sql::eval(upper, name, &values);
+        let first_function = match args.first() {
+            Some(Expr::Function { name, .. }) => Some(name.as_str()),
+            _ => None,
+        };
+        return crate::engine::geo::sql::eval_with_input(upper, name, &values, first_function);
     }
     // Vector functions (DISTANCE / STRING_TO_VECTOR / VECTOR_DIM / …) dispatch
     // into the vector SQL surface with the same eager-eval model.
@@ -22889,12 +22899,29 @@ fn expr_collation_checked(
             name.to_ascii_uppercase().as_str(),
             "ST_ASTEXT"
                 | "ST_ASWKT"
+                | "ST_ASENCODEDPOLYLINE"
                 | "ST_ASEWKT"
                 | "ST_ASHEXEWKB"
+                | "ST_ASGML"
+                | "BOX2D"
+                | "ST_MAKEBOX2D"
+                | "ST_COMBINEBBOX"
+                | "ST_FINDEXTENT"
+                | "ST_ESTIMATEDEXTENT"
+                | "ST_BOX2DFROMGEOHASH"
+                | "ST_SUMMARY"
+                | "ST_ASMARC21"
+                | "ST_ASX3D"
+                | "ST_ASKML"
+                | "ST_ASSVG"
+                | "ST_ASLATLONTEXT"
                 | "ST_ISVALIDREASON"
                 | "ST_GEOMETRYTYPE"
                 | "ST_GEOHASH"
-        ) {
+        ) || (name.eq_ignore_ascii_case("ST_EXPAND")
+            && crate::engine::expr_type::infer_expr_type_in_table(expr, table).column_type()
+                == ColumnType::Blob)
+        {
             let info = connection_collation_info();
             return Some(ExprCollation {
                 charset: info.charset,
@@ -25034,7 +25061,7 @@ fn expr_is_constant_in_scope(expr: &Expr, bound: bool) -> bool {
                     // charset must survive into protocol/derived-table metadata.
                     return Err(());
                 }
-                if function_is_runtime_dependent(&upper) {
+                if function_is_runtime_dependent(&upper, args.len()) {
                     return Err(());
                 }
             }
@@ -25065,7 +25092,10 @@ fn expr_is_constant_in_scope(expr: &Expr, bound: bool) -> bool {
     .is_ok()
 }
 
-fn function_is_runtime_dependent(upper: &str) -> bool {
+fn function_is_runtime_dependent(upper: &str, arity: usize) -> bool {
+    if crate::engine::geo::sql::is_unseeded_sample(upper, arity) {
+        return true;
+    }
     // Match the sys. alias accepted by scalar dispatch; callers already uppercase names.
     let upper = upper.strip_prefix("SYS.").unwrap_or(upper);
     if prime::is_function(upper) || sm_crypto::is_key_function(upper) {
@@ -25095,6 +25125,7 @@ fn function_is_runtime_dependent(upper: &str) -> bool {
             | "CURRVAL"
             | "LASTVAL"
             | "MYSQL_QUERY_ATTRIBUTE_STRING"
+            | "ST_FINDEXTENT" | "ST_ESTIMATEDEXTENT"
             | "CONNECTION_ID"
             | "PS_CURRENT_THREAD_ID"
             | "PS_THREAD_ID"
@@ -25199,7 +25230,7 @@ fn expr_is_static_value_checked(expr: &Expr, memo: Option<&CollationValidationMe
                 // Within one statement those inputs are fixed, however, and
                 // MySQL validates its deterministic text result while
                 // resolving comparisons even for an empty input relation.
-                && (upper == "FROM_UNIXTIME" || !function_is_runtime_dependent(&upper))
+                && (upper == "FROM_UNIXTIME" || !function_is_runtime_dependent(&upper,args.len()))
                 && args.iter().all(is_static)
         }
         Expr::Case {
@@ -25481,11 +25512,24 @@ fn fold_constant_subexprs_inner_checked(expr: &mut Expr) {
     // Keep the typed AST when folding its value would erase declared result
     // width, decimals, binary collation or control-flow branch metadata.
     if matches!(expr, Expr::Case { .. })
-        || matches!(expr, Expr::Function { name, .. }
+        || matches!(&*expr, Expr::Function { name, .. }
             if retains_ast(name.to_ascii_uppercase().as_str())
                 || name.eq_ignore_ascii_case("ST_ASTEXT")
+                || name.eq_ignore_ascii_case("ST_ASENCODEDPOLYLINE")
                 || name.eq_ignore_ascii_case("ST_ASEWKT")
                 || name.eq_ignore_ascii_case("ST_ASHEXEWKB")
+                || name.eq_ignore_ascii_case("ST_ASGML")
+                || name.eq_ignore_ascii_case("BOX2D")
+                || name.eq_ignore_ascii_case("ST_MAKEBOX2D")
+                || name.eq_ignore_ascii_case("ST_COMBINEBBOX")
+                || (name.eq_ignore_ascii_case("ST_EXPAND") && const_expr_type(expr) == ColumnType::Blob)
+                || name.eq_ignore_ascii_case("ST_BOX2DFROMGEOHASH")
+                || name.eq_ignore_ascii_case("ST_SUMMARY")
+                || name.eq_ignore_ascii_case("ST_ASMARC21")
+                || name.eq_ignore_ascii_case("ST_ASX3D")
+                || name.eq_ignore_ascii_case("ST_ASKML")
+                || name.eq_ignore_ascii_case("ST_ASSVG")
+                || name.eq_ignore_ascii_case("ST_ASLATLONTEXT")
                 || name.eq_ignore_ascii_case("ST_ISVALIDREASON")
                 || name.eq_ignore_ascii_case("ST_ASWKT"))
     {
@@ -26010,6 +26054,7 @@ pub(crate) fn validate_expr_numeric_operands(
                         | "STDDEV_POP"
                         | "STDDEV_SAMP"
                         | "ST_POINT"
+                        | "ST_MAKEPOINT"
                         | "VARIANCE"
                         | "VAR_POP"
                         | "VAR_SAMP"

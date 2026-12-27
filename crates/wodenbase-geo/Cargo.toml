@@ -10,6 +10,8 @@ license = "Apache-2.0"
 geo = { version = "0.31", default-features = false }
 serde_json = { version = "1", features = ["unbounded_depth", "raw_value"] }
 flate2 = "1"
+flatbuffers = "=24.12.23"
+flatgeobuf = { version = "=6.0.1", default-features = false }
 itoa = "1"
 
 [dev-dependencies]

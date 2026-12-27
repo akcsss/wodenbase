@@ -3836,6 +3836,7 @@ fn evaluate_window_per_partition_inner(
                 | "ST_CLUSTERWITHINWIN"
                 | "ST_CLUSTERRELATEWIN"
                 | "ST_CLUSTERINTERSECTINGWIN"
+                | "ST_MINIMUMSPANNINGTREE"
                 | "ST_COVERAGECLEAN"
                 | "ST_COVERAGESIMPLIFY"
                 | "ST_COVERAGEINVALIDEDGES"

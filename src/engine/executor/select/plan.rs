@@ -1573,13 +1573,20 @@ fn execute_physical_select_inner(
             // drain the native graph here under a row cap; a larger result
             // discards the partial work (and its diagnostics) and streams
             // from scratch with the same snapshot.
-            if native_batch_result && small_result_probe_allowed(db, stmt, plan) {
+            if let Some(probe) = native_batch_result
+                .then(|| small_result_probe(db, stmt, plan))
+                .flatten()
+            {
                 let warnings = crate::engine::api::statement_warning_marks();
                 match super::vec_bridge::execute_native_plan_values_capped(
                     db,
                     txn,
                     plan,
                     SMALL_RESULT_PROBE_MAX_ROWS,
+                    match probe {
+                        SmallResultProbe::Regular => None,
+                        SmallResultProbe::Spatial(scan) => Some(scan),
+                    },
                 )? {
                     super::vec_bridge::NativePlanValues::Complete(native, mut rows) => {
                         let width = native.len();
@@ -1770,11 +1777,16 @@ pub(super) fn bounded_result_plan(plan: &PhysicalPlan) -> bool {
 /// Parameterized limits are read from the active binding context, never from
 /// estimates. Wrappers below cannot multiply their input's rows.
 /// Optimizer row estimate up to which a streamable SELECT is first drained
-/// synchronously (see `small_result_probe_allowed`).
+/// synchronously (see `small_result_probe`).
 const SMALL_RESULT_PROBE_MAX_ESTIMATE: f64 = 64.0;
 /// Hard cap on rows a synchronous small-result probe may buffer before it
 /// falls back to the streaming response.
 const SMALL_RESULT_PROBE_MAX_ROWS: usize = 256;
+
+enum SmallResultProbe<'a> {
+    Regular,
+    Spatial(&'a PhysicalPlan),
+}
 
 /// Whether a streamable SELECT may first be drained synchronously and, on an
 /// oversized result, executed again for streaming. That requires a small
@@ -1784,7 +1796,11 @@ const SMALL_RESULT_PROBE_MAX_ROWS: usize = 256;
 /// standard aggregates. Exclude source-order-dependent wildcards,
 /// subqueries, variables, window functions, row locks or FOUND_ROWS
 /// bookkeeping.
-fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan) -> bool {
+fn small_result_probe<'a>(
+    db: &Database,
+    stmt: &Select,
+    plan: &'a PhysicalPlan,
+) -> Option<SmallResultProbe<'a>> {
     if matches!(
         crate::engine::executor::vec::config::effective_mode(),
         crate::engine::executor::vec::config::VecMode::Off
@@ -1812,7 +1828,7 @@ fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan)
                     && db.table(&table.name).is_ok_and(|schema| !schema.row_security.enabled)
             })
     {
-        return false;
+        return None;
     }
     fn pure(expr: &Expr) -> bool {
         !crate::parser::visit::any_expr(expr, |node| match node {
@@ -1852,7 +1868,7 @@ fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan)
             .iter()
             .all(|item| matches!(item, SelectItem::Expr { expr, .. } if pure(expr))),
     };
-    projection_safe
+    if projection_safe
         && stmt.selection.as_ref().is_none_or(pure)
         && stmt.having.as_ref().is_none_or(pure)
         && stmt.group_by.iter().all(pure)
@@ -1861,6 +1877,87 @@ fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan)
             .joins
             .iter()
             .all(|join| join.condition.as_ref().is_none_or(pure))
+    {
+        return Some(SmallResultProbe::Regular);
+    }
+    small_spatial_range(stmt, plan).map(SmallResultProbe::Spatial)
+}
+
+// Only bind replay-safe spatial expressions. An oversized or invalid
+// window may be bound again on the stream worker, but rows are never
+// decoded before admission. Keep general functions and subqueries out.
+fn small_spatial_range<'a>(stmt: &Select, mut plan: &'a PhysicalPlan) -> Option<&'a PhysicalPlan> {
+    use crate::planner::{SpatialMetric, SpatialProbe};
+    if stmt.from.len() != 1
+        || !stmt.joins.is_empty()
+        || !stmt.group_by.is_empty()
+        || stmt.having.is_some()
+        || stmt.limit.is_some()
+        || stmt.offset.is_some()
+        || !stmt
+            .order_by
+            .iter()
+            .all(|o| matches!(o.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+    {
+        return None;
+    }
+    let safe = |expr: &Expr| {
+        !crate::parser::visit::any_expr(expr, |node| match node {
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Literal(_)
+            | Expr::BoundValue(_)
+            | Expr::Placeholder(_)
+            | Expr::Unary { .. }
+            | Expr::Binary { .. } => false,
+            Expr::Function { name, .. } => {
+                let name = name.to_ascii_uppercase();
+                !matches!(
+                    name.as_str(),
+                    "POINT"
+                        | "ST_POINT"
+                        | "ST_MAKEPOINT"
+                        | "ST_MAKEENVELOPE"
+                        | "ST_SETSRID"
+                        | "ST_EXPAND"
+                        | "ST_DWITHIN"
+                        | "ST_DISTANCE"
+                        | "ST_MAXDISTANCE"
+                ) && crate::engine::geo::sql::SpatialPredicate::from_name(&name).is_none()
+            }
+            _ => true,
+        })
+    };
+    let root = plan;
+    while let PhysicalPlan::Projection {
+        input,
+        distinct: false,
+        ..
+    }
+    | PhysicalPlan::Sort { input, .. } = plan
+    {
+        plan = input;
+    }
+    let PhysicalPlan::SpatialScan {
+        table,
+        query_probe:
+            SpatialProbe::Constant { .. }
+            | SpatialProbe::Parameter { .. }
+            | SpatialProbe::Radius {
+                metric: SpatialMetric::Minimum | SpatialMetric::Maximum,
+                ..
+            },
+        filter: Some(filter),
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if table.schema.is_partitioned() || !safe(filter) || !safe(stmt.selection.as_ref()?) {
+        return None;
+    }
+    bounded_native_projection_bytes(stmt, root, SMALL_RESULT_PROBE_MAX_ROWS)?;
+    Some(plan)
 }
 
 fn synchronously_bounded_result_plan(plan: &PhysicalPlan) -> bool {
@@ -2814,7 +2911,7 @@ pub(super) fn execute_plan_rows_inner(
             ..
         } => {
             let metas = synthetic_plan_metas(relation, columns);
-            let mut cursor = super::JsonTableRows::new(source)?;
+            let mut cursor = super::JsonTableRows::new(source, columns)?;
             let mut out = Vec::new();
             while let Some(values) = cursor.next(source)? {
                 let row = PlanRow {

@@ -4,6 +4,17 @@ use super::*;
 use crate::engine::executor::mem_budget;
 use std::mem::size_of;
 
+// Even a small point requires an owned allocation when converted to
+// Value. Keep the column buffers instead when geometry is a payload lane.
+// A geometry used only as a direct key is already stored with the key.
+pub(super) fn has_geometry_payload(batch: &Batch, sources: &[Option<usize>]) -> bool {
+    batch
+        .columns()
+        .iter()
+        .zip(sources)
+        .any(|(lane, key)| key.is_none() && matches!(lane, ColumnVector::Geometry { .. }))
+}
+
 struct Position {
     batch: u32,
     row: u32,
@@ -131,6 +142,26 @@ impl DeferredRun {
                 .saturating_add(schema.len().saturating_mul(size_of::<ColumnVector>())),
         )?;
         let mut columns = mem_budget::try_vec_with_capacity(schema.len(), "deferred sort output")?;
+        // A single source permits a bulk gather. Positions already include
+        // the producer selection and any compaction, and the byte admission
+        // above covers both the index scratch and the exact output payload.
+        let first = self.rows[self.pos].payload.batch;
+        if spill.is_none()
+            && self.rows[self.pos..end]
+                .iter()
+                .all(|r| r.payload.batch == first)
+        {
+            let mut indices = mem_budget::try_vec_with_capacity(n, "deferred gather positions")?;
+            indices.extend(self.rows[self.pos..end].iter().map(|r| r.payload.row));
+            let source = &self.batches[first as usize].as_ref().unwrap().columns;
+            for lane in &source[..width] {
+                columns.push(lane.take_indices_exact(&indices));
+            }
+            drop(indices);
+            self.release(end);
+            let batch = Batch::with_row_count(schema, columns, n);
+            return Ok(Some(batch.with_memory_charge(charge)?));
+        }
         if spill.is_some() {
             for k in 0..schema.len() - width - 1 {
                 let mut values = mem_budget::try_vec_with_capacity(n, "deferred spill keys")?;
@@ -221,9 +252,12 @@ impl RunGeneration<'_> {
         if !self.rows.is_empty() {
             return Ok(false);
         }
+        let geometry = has_geometry_payload(batch, sources);
         let eligible = batch.num_rows() <= u32::MAX as usize
             && n >= batch.num_rows().div_ceil(2)
-            && (self.deferred.is_some() || batch.memory_bytes() >= n.saturating_mul(256))
+            && (self.deferred.is_some()
+                || geometry
+                || batch.memory_bytes() >= n.saturating_mul(256))
             && sources.iter().any(Option::is_none)
             && !batch
                 .columns()
@@ -242,6 +276,9 @@ impl RunGeneration<'_> {
                 .saturating_mul(size_of::<Value>())
         };
         for key in keys {
+            if inline_sort_value(key) {
+                continue;
+            }
             for row in batch.visible_indices() {
                 key_bytes = key_bytes.saturating_add(
                     key.owned_value_bytes(row)
@@ -260,12 +297,18 @@ impl RunGeneration<'_> {
         )?;
         let payload = compact.as_ref().unwrap_or(batch);
         let retained = payload.resident_bytes();
-        if self.deferred.is_none() && retained < n.saturating_mul(256) {
+        if self.deferred.is_none() && !geometry && retained < n.saturating_mul(256) {
             return Ok(false);
         }
         // Retaining a wide ORDER BY column as well as a full copy of its
         // key would cost more than copying the other narrow columns.
-        if self.deferred.is_none() && key_bytes > retained / 2 {
+        // Inline key slots are required by both sort representations.
+        // They do not duplicate a variable-width payload. Keep charging
+        // them to the run budget even when retaining geometry columns.
+        if self.deferred.is_none()
+            && key_bytes > retained / 2
+            && !(geometry && keys.iter().all(|key| inline_sort_value(key)))
+        {
             return Ok(false);
         }
         let need = retained.saturating_add(index_bytes);

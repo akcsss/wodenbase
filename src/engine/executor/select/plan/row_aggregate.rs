@@ -210,6 +210,9 @@ impl RowAggregateProgram {
             } else if slot.args.is_empty() {
                 acc.update(Value::Null)?;
             } else {
+                if !slot.includes_row(|expr| eval_plan_expr(expr, row))? {
+                    continue;
+                }
                 let value = self.input(index, slot, row)?;
                 if slot.has_order_by() {
                     let keys = slot.eval_order_keys(|expr| eval_plan_expr(expr, row))?;

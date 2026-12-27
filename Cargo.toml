@@ -101,6 +101,7 @@ hashbrown = "0.14"
 crossbeam-deque = "0.8"
 itoa = "1"
 ryu = "1"
+quick-xml = "0.42"
 encoding_rs = "0.8"
 unicode-normalization = "0.1"
 mysql = { version = "28.0.4", path = "vendor/mysql", default-features = false, features = ["minimal-rust", "binlog", "rustls-tls-ring"] }

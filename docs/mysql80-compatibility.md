@@ -1043,11 +1043,67 @@ and temporals should be explicitly `CAST(... AS JSON)`.
 
 The GIS inventory includes 111 MySQL function names and aliases plus
 [`ST_DWithin`](function/spatial/st_dwithin.md), a wodenbase extension for
-inclusive planar distance filters and joins. Additional [spatial extensions](function/spatial/README.md) include coverage, DE-9IM, WGS84 spheroid measurements, subdivision, repair, aggregates, two-dimensional EWKT/EWKB interchange, linear referencing and table functions for geometry expansion. wodenbase uses
+inclusive planar distance filters and joins. For two-dimensional coordinate
+input, [ST_MakePoint](function/spatial/st_makepoint.md) and
+[ST_SetSRID](function/spatial/st_setsrid.md) are extensions.
+[ST_Point](function/spatial/st_point.md) accepts external X and Y and an
+optional SRID. POINT and ST_MakePoint still require exactly two arguments.
+[XY measurements](function/spatial/README.md#xy-measurements) include
+component lengths, areas, perimeters, angles and directed crossings.
+[ST_Summary](function/spatial/st_summary.md) and [ST_MemSize](function/spatial/st_memsize.md)
+reflect the native XY representation. [ST_ForceSFS](function/spatial/st_forcesfs.md)
+accepts the seven supported XY Simple Features types.
+[ST_XSize](function/spatial/st_xsize.md), [ST_YSize](function/spatial/st_ysize.md),
+[ST_Expand](function/spatial/st_expand.md) and ST_XMin, ST_XMax, ST_YMin
+and ST_YMax use external X/Y vertex bounds.
+[Coordinate editors](function/spatial/README.md#coordinate-editing) extend
+the two-dimensional surface with affine transforms, vertex editing and
+ring orientation. Their line positions are zero-based.
+[Route interchange](function/spatial/README.md#interchange-and-expansion)
+adds encoded polyline conversion for SRID 4326 and PostGIS-style WKT and WKB
+readers. [ST_ShiftLongitude](function/spatial/st_shiftlongitude.md) retains
+the input SRID and enforces its coordinate range. The optional third argument
+of [ST_LineInterpolatePoints](function/spatial/st_lineinterpolatepoints.md)
+enables PostGIS single-point and repeated interpolation. The two-argument
+form keeps MySQL's MultiPoint result and positive fraction requirement.
+[Shape analysis](function/spatial/README.md#shape-analysis) includes planar
+triangulation, Voronoi diagrams, shared paths and clearance measurements.
+The circle table functions ST_MinimumBoundingRadius, ST_MaximumInscribedCircle
+and ST_LargestEmptyCircle return one row per input in FROM. Empty point
+fields are represented by empty geometry collections.
+[ST_GeoHash](function/spatial/st_geohash.md) also accepts one geometry for
+automatic enclosing-cell precision or a non-point and a center precision.
+The existing point and numeric length forms keep their MySQL bounds.
+[Topology extensions](function/spatial/README.md#topology-and-precision)
+use optional GEOS APIs for validity flags, cleaning, precision union,
+offset curves, polygon hulls and full distance-buffer coverage.
+[ST_SnapToGrid](function/spatial/st_snaptogrid.md) supports separate
+axis sizes and a custom origin. A fully collapsed geometry now returns
+a typed empty geometry. Check it with ST_IsEmpty.
+The single-argument [ST_PointFromGeoHash](function/spatial/st_pointfromgeohash.md)
+extension uses the cell center. The MySQL two-argument form uses an explicit
+SRID and cell-bounded rounding. Additional [spatial extensions](function/spatial/README.md) include coverage, DE-9IM, [ST_DistanceSphere](function/spatial/st_distancesphere.md), WGS84 and [explicit spheroid measurements](function/spatial/st_lengthspheroid.md), subdivision, repair, aggregates, two-dimensional EWKT/EWKB interchange, [TWKB encoding](function/spatial/st_astwkb.md) and [decoding](function/spatial/st_geomfromtwkb.md), linear referencing and table functions for geometry expansion. wodenbase uses
 the `SRID + WKB` storage/protocol format and supports column-level `SRID n`,
 strict Geometry coercion, 5,152 SRS definitions, 47 unit definitions, the
 `ST_Collect` aggregate, and persistent R-trees covered by WAL and physical
 replication. Planar area, length, and distance use Rust geometry kernels.
+[ST_AsMARC21](function/spatial/st_asmarc21.md) and
+[ST_GeomFromMARC21](function/spatial/st_geomfrommarc21.md) exchange
+geographic extents in MARC21/XML. Reading assigns SRID 0.
+[ST_AsX3D](function/spatial/st_asx3d.md) exports XY geometry with zero
+elevation for lines and faces. These are PostGIS extensions.
+[ST_AsFlatGeobuf](function/spatial/st_asflatgeobuf.md) exports a homogeneous
+XY layer as a FlatGeobuf BLOB with an optional packed spatial index.
+[ST_FromFlatGeobuf](function/spatial/st_fromflatgeobuf.md) is a FROM source.
+[ST_FromFlatGeobufToTable](function/spatial/st_fromflatgeobuftotable.md)
+is a standalone SELECT that executes CREATE TABLE with its implicit commit.
+[ST_AsGeobuf](function/spatial/st_asgeobuf.md) aggregates a row source into
+a binary XY FeatureCollection with optional ordering and filtering.
+[ST_GeneratePoints](function/spatial/st_generatepoints.md) is a PostGIS
+extension for planar polygon sampling with an optional positive seed.
+[ST_MinimumSpanningTree](function/spatial/st_minimumspanningtree.md) is a
+window extension for XY line networks. Computing the forest requires GEOS
+3.15 or later.
 
 `ST_Buffer_Strategy` returns MySQL-format 12-byte tokens. `ST_Buffer`,
 `ST_Union`, `ST_Intersection`, `ST_Difference`, and `ST_SymDifference` are
@@ -1065,9 +1121,47 @@ MySQL can read this spelling. Typed empty values require conversion before
 export to MySQL.
 
 SRS DDL and its dynamic privileges are unsupported. For `ST_Transform`,
-the built-in nonidentity pair is EPSG:4326 and EPSG:3857 in either direction. Additional EPSG pairs require PROJ. [ST_Collect](function/aggregate-window/st_collect.md) supports
-grouped and window aggregation with spatial DISTINCT. WKT/WKB constructors
-and serializers support axis-order options.
+the built-in nonidentity pair is EPSG:4326 and EPSG:3857 in either direction. Additional EPSG pairs and
+[text CRS conversions](function/spatial/st_transform.md) require PROJ.
+[ST_MakeLine](function/spatial/st_makeline.md) supports binary and aggregate
+calls. [ST_MemUnion](function/spatial/st_memunion.md) incrementally unions
+each group. Both aggregates accept an internal ORDER BY. A single-vertex
+LineString cannot be stored and raises an error.
+[Box2D](function/spatial/box2d.md) and its constructors exchange BOX text
+through the MySQL protocol with enough digits to preserve double precision.
+ST_Expand accepts this text and returns BOX text for that overload.
+[ST_CombineBBox](function/spatial/st_combinebbox.md) extends a box using
+the outward-rounded envelope of the incoming geometry.
+[ST_FindExtent](function/spatial/st_findextent.md) reads a named geometry
+column using the current statement snapshot and returns its exact XY box.
+[ST_EstimatedExtent](function/spatial/st_estimatedextent.md) estimates
+that box using eligible R-tree roots or ANALYZE statistics. Estimates
+can be stale and may exclude outliers. No BOX2D column type is defined.
+[ST_ClipByBox2D](function/spatial/st_clipbybox2d.md),
+[ST_RemoveIrrelevantPointsForView](function/spatial/st_removeirrelevantpointsforview.md),
+[ST_WrapX](function/spatial/st_wrapx.md) and the
+[boundary constructors](function/spatial/st_bdpolyfromtext.md) operate in XY.
+The XY extensions [ST_TransformPipeline](function/spatial/st_transformpipeline.md)
+and [ST_InverseTransformPipeline](function/spatial/st_inversetransformpipeline.md)
+apply explicit PROJ operations with an optional output SRID. [ST_Collect](function/aggregate-window/st_collect.md) supports
+grouped and window aggregation with spatial DISTINCT and a two-argument
+scalar form. Other extensions include [ST_AsEWKT](function/spatial/st_asewkt.md)
+with decimal precision, [ST_Simplify](function/spatial/st_simplify.md) with
+a collapse flag and [ST_SimplifyVW](function/spatial/st_simplifyvw.md)
+with an effective area threshold. XY editing also supports
+[Chaikin subdivision](function/spatial/st_chaikinsmoothing.md),
+[Catmull–Rom interpolation](function/spatial/st_catmullromsmoothing.md),
+[small-part filtering](function/spatial/st_removesmallparts.md) and
+[coordinate quantization](function/spatial/st_quantizecoordinates.md).
+[ST_GeometricMedian](function/spatial/st_geometricmedian.md) accepts points
+and multipoints. An empty multipoint produces SQL NULL because the storage
+format does not support empty points. WKT/WKB constructors
+and serializers support axis-order options. Additional XY exchange functions
+include [GML](function/spatial/st_asgml.md) and [KML](function/spatial/st_askml.md)
+geometry fragments, [SVG path data](function/spatial/st_assvg.md) and
+[latitude/longitude text](function/spatial/st_aslatlontext.md). The
+[XML importers](function/spatial/st_geomfromgml.md) read individual geometry
+fragments and reject unsupported dimensions and linked resources.
 
 For a single geometry, `ST_GeometryN(g,1)` returns the geometry and
 `ST_NumGeometries(g)` returns 1 where MySQL returns NULL. The default

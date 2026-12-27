@@ -76,6 +76,12 @@ fn current_subquery_frame() -> Option<Rc<SubqueryFrame>> {
     SUBQUERY_CTX.with(|c| c.borrow().clone())
 }
 
+pub(in crate::engine::executor) fn current_read_view() -> Option<(Arc<Database>, TxnView)> {
+    current_subquery_frame()
+        .map(|frame| (frame.db.clone(), frame.txn))
+        .or_else(crate::engine::rls::current_statement_view)
+}
+
 pub(crate) fn current_scalar_subquery_type(
     select: &Select,
     outer: &crate::engine::expr_type::TypeContext<'_>,
@@ -3885,6 +3891,9 @@ pub(super) fn eval_aggregate_function(expr: &Expr, group: &[PlanRow]) -> Result<
     } else {
         for row in group {
             crate::engine::cancel::check_cancelled()?;
+            if !slot.includes_row(|arg| eval_plan_expr(arg, row))? {
+                continue;
+            }
             let value = slot
                 .args
                 .first()

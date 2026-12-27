@@ -116,7 +116,16 @@ pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr>
             return None;
         }
         let json = source(join.derived.as_ref()?)?;
-        planner::json_table_column_names(&json.columns, &mut right_names);
+        if json.flatgeobuf_args().is_some() {
+            right_names.extend(
+                json_table_columns(db, json)
+                    .ok()?
+                    .into_iter()
+                    .map(|c| c.name),
+            );
+        } else {
+            planner::json_table_column_names(&json.columns, &mut right_names);
+        }
     }
     let mut terms = Vec::new();
     collect_top_level_and(filter, &mut terms);
@@ -330,9 +339,33 @@ fn emit_output(
     Ok(())
 }
 
+enum TableInput {
+    Document(CompiledPlanExpr),
+    Circle(&'static str, Vec<CompiledPlanExpr>),
+}
+impl TableInput {
+    fn rows(
+        &self,
+        source: &JsonTableSource,
+        left: &PlanRow,
+        columns: &[Column],
+    ) -> Result<JsonTableRows, QueryError> {
+        match self {
+            Self::Document(expr) => JsonTableRows::from_value(source, expr.eval(left)?, columns),
+            Self::Circle(op, programs) => {
+                let values = programs
+                    .iter()
+                    .map(|p| p.eval(left))
+                    .collect::<Result<Vec<_>, _>>()?;
+                JsonTableRows::circle(op, &values)
+            }
+        }
+    }
+}
+
 pub(super) struct JsonLateral<'a> {
     source: &'a JsonTableSource,
-    document: CompiledPlanExpr,
+    document: TableInput,
     projection: Option<(PlanProjectionProgram, PlanRow)>,
     metadata: MaterializedSource,
 }
@@ -385,10 +418,19 @@ impl<'a> JsonLateral<'a> {
         };
         Ok(Some(Self {
             source,
-            document: CompiledPlanExpr::compile_once(
-                &source.expr,
-                &input_schema_for_plan_row(sample),
-            ),
+            document: {
+                let schema = input_schema_for_plan_row(sample);
+                let compile = |expr: &Expr| CompiledPlanExpr::compile_once(expr, &schema);
+                if let Some((op, args)) = source.circle_args() {
+                    TableInput::Circle(op, args.iter().map(compile).collect())
+                } else {
+                    TableInput::Document(compile(
+                        source
+                            .flatgeobuf_args()
+                            .map_or(&source.expr, |(_, data)| data),
+                    ))
+                }
+            },
             projection,
             metadata,
         }))
@@ -423,7 +465,9 @@ impl<'a> JsonLateral<'a> {
         let mut out = Vec::new();
         for mut left in rows {
             crate::engine::cancel::check_cancelled()?;
-            let mut cursor = JsonTableRows::from_value(self.source, self.document.eval(&left)?)?;
+            let mut cursor = self
+                .document
+                .rows(self.source, &left, &self.metadata.columns)?;
             let mut matched = false;
             let mut consumed = 0;
             while let Some(mut values) = cursor.next(self.source)? {
@@ -592,12 +636,18 @@ pub(super) fn open(
     };
     let (_, input) = super::super::dispatch::response_into_cursor(response)?;
     let right = null_right_fields(&json.metadata);
+    let flat_columns = if json.source.flatgeobuf_args().is_some() {
+        json.metadata.columns.clone()
+    } else {
+        Vec::new()
+    };
     let columns = join_output_columns(stmt, &[primary, json.metadata], None)?;
     let context = execution_context::ExecutionContext::capture(txn)
         .fork_worker_cancellation()
         .fork_cursor_warnings();
     let memory = ScopedCharge::for_budget(Some(context.budget().clone()));
     let state = Expansion {
+        flat_columns,
         input,
         document: json.document,
         source: json.source.clone(),
@@ -629,8 +679,9 @@ pub(super) fn open(
 }
 
 struct Expansion {
+    flat_columns: Vec<Column>,
     input: Box<dyn ResultCursor>,
-    document: CompiledPlanExpr,
+    document: TableInput,
     source: JsonTableSource,
     condition: Option<Expr>,
     outer: bool,
@@ -657,9 +708,10 @@ impl Expansion {
                 for (field, value) in self.left.fields.iter_mut().zip(row) {
                     field.value = value;
                 }
-                self.active = Some(JsonTableRows::from_value(
+                self.active = Some(self.document.rows(
                     &self.source,
-                    self.document.eval(&self.left)?,
+                    &self.left,
+                    &self.flat_columns,
                 )?);
                 self.consumed = 0;
                 self.matched = false;

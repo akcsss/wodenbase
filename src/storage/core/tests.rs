@@ -3461,7 +3461,7 @@ fn spatial_index_search_over_persistent_pages() {
     let old_window = crate::engine::geo::Mbr::new(8.0, 8.0, 8.0, 8.0);
     let reader = db.begin_txn().unwrap();
     let mut cursor = db
-        .spatial_scan_cursor(&table, spatial, old_window, reader)
+        .spatial_scan_cursor(&table, table.id, spatial, old_window, reader)
         .unwrap();
     let writer = db.begin_txn().unwrap();
     let row_id = db
@@ -3484,13 +3484,13 @@ fn spatial_index_search_over_persistent_pages() {
             with_query_budget, with_test_ordinary_storage_pressure, MemBudget,
         };
         let budget = std::sync::Arc::new(MemBudget::new(8));
-        let repairs = || db.spatial_visibility_repairs(&table, spatial, old_window, reader);
+        let repairs = || db.spatial_visibility_repairs(table.id, spatial, old_window, reader);
         assert!(with_query_budget(budget.clone(), repairs).is_err());
         assert_eq!(budget.used(), 0);
         assert!(with_test_ordinary_storage_pressure(repairs).is_err());
     }
     cursor_rows.extend(
-        db.spatial_visibility_repairs(&table, spatial, old_window, reader)
+        db.spatial_visibility_repairs(table.id, spatial, old_window, reader)
             .unwrap()
             .iter()
             .copied(),
@@ -3500,7 +3500,7 @@ fn spatial_index_search_over_persistent_pages() {
         "cursor repairs preserve an unvisited deleted key"
     );
     let candidates = db
-        .spatial_search_visible(&table, spatial, old_window, reader)
+        .spatial_search_visible(&table, table.id, spatial, old_window, reader)
         .unwrap();
     assert!(candidates.contains(&row_id));
     assert_eq!(
@@ -3518,12 +3518,12 @@ fn spatial_index_search_over_persistent_pages() {
     })
     .unwrap();
     assert!(db
-        .spatial_search_visible(&table, spatial, old_window, reader)
+        .spatial_search_visible(&table, table.id, spatial, old_window, reader)
         .unwrap()
         .contains(&row_id));
     let new_window = crate::engine::geo::Mbr::new(80.0, 80.0, 80.0, 80.0);
     let new_candidates = db
-        .spatial_search_visible(&table, spatial, new_window, reader)
+        .spatial_search_visible(&table, table.id, spatial, new_window, reader)
         .unwrap();
     assert!(new_candidates.contains(&row_id));
     assert_eq!(
@@ -3537,7 +3537,7 @@ fn spatial_index_search_over_persistent_pages() {
     db.delete_row_by_id(writer, &table, row_id).unwrap();
     db.commit_txn(writer.txn_id).unwrap();
     assert!(db
-        .spatial_search_visible(&table, spatial, old_window, reader)
+        .spatial_search_visible(&table, table.id, spatial, old_window, reader)
         .unwrap()
         .contains(&row_id));
     assert!(db.read_row(&table, row_id, reader).unwrap().is_some());

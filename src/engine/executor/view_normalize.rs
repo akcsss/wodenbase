@@ -1062,7 +1062,42 @@ fn render_expr(
                 ));
             }
             if name.eq_ignore_ascii_case("group_concat") {
-                return render_group_concat(db, default_database, select, args, *distinct);
+                return render_ordered_aggregate(
+                    db,
+                    default_database,
+                    select,
+                    "group_concat",
+                    args,
+                    *distinct,
+                );
+            }
+            if crate::parser::spatial_row_aggregate(name) {
+                // The record alias is local to the FROM list, not a column.
+                return Ok(crate::parser::expr_to_sql(expr));
+            }
+            if matches!(
+                name.as_str(),
+                crate::parser::SPATIAL_MAKELINE_AGG | "ST_MEMUNION"
+            ) {
+                let public_name = if name == crate::parser::SPATIAL_MAKELINE_AGG {
+                    "st_makeline"
+                } else {
+                    "st_memunion"
+                };
+                let (ordered, filter) = args.split_first().ok_or(())?;
+                let mut sql = render_ordered_aggregate(
+                    db,
+                    default_database,
+                    select,
+                    public_name,
+                    std::slice::from_ref(ordered),
+                    *distinct,
+                )?;
+                if let [predicate] = filter {
+                    let condition = render_expr(db, default_database, select, predicate)?;
+                    sql.push_str(&format!(" filter (where {condition})"));
+                }
+                return Ok(sql);
             }
             if name.eq_ignore_ascii_case("count")
                 && !distinct
@@ -1074,9 +1109,14 @@ fn render_expr(
                 .iter()
                 .map(|expr| render_expr(db, default_database, select, expr))
                 .collect();
+            if name == crate::parser::SPATIAL_TWKB_ARRAY {
+                return crate::parser::twkb_array_sql(&rendered?).ok_or(());
+            }
             format!(
                 "{}({}{})",
-                if crate::parser::is_aggregate_function(name)
+                if name == crate::parser::SPATIAL_COLLECT_PAIR {
+                    "st_collect".to_owned()
+                } else if crate::parser::is_aggregate_function(name)
                     || crate::engine::cbo::function_cost::is_known_builtin_function(name)
                 {
                     name.to_ascii_lowercase()
@@ -1227,10 +1267,11 @@ fn render_window(
     Ok(sql)
 }
 
-fn render_group_concat(
+fn render_ordered_aggregate(
     db: &Database,
     database: &str,
     select: &Select,
+    name: &str,
     args: &[Expr],
     distinct: bool,
 ) -> Result<String, ()> {
@@ -1241,7 +1282,7 @@ fn render_group_concat(
         [_, s @ Expr::Literal(Literal::String(_) | Literal::HexBytes(_))] => render(s)?,
         _ => return Err(()),
     };
-    let mut sql = String::from("group_concat(");
+    let mut sql = format!("{name}(");
     if distinct {
         sql.push_str("distinct ");
     }
@@ -1261,18 +1302,30 @@ fn render_group_concat(
                 let Expr::Literal(Literal::String(dir)) = &pair[1] else {
                     return Err(());
                 };
-                if !matches!(dir.as_str(), "ASC" | "DESC") {
+                if !matches!(
+                    dir.as_str(),
+                    "ASC"
+                        | "DESC"
+                        | "ASC_NULLS_FIRST"
+                        | "ASC_NULLS_LAST"
+                        | "DESC_NULLS_FIRST"
+                        | "DESC_NULLS_LAST"
+                ) {
                     return Err(());
                 }
                 if i > 0 {
                     sql.push(',');
                 }
-                sql.push_str(&format!("{} {dir}", render(&pair[0])?));
+                sql.push_str(&format!("{} {}", render(&pair[0])?, dir.replace('_', " ")));
             }
         }
         e => sql.push_str(&render(e)?),
     }
-    Ok(format!("{sql} separator {sep})"))
+    if name == "group_concat" {
+        sql.push_str(&format!(" separator {sep}"));
+    }
+    sql.push(')');
+    Ok(sql)
 }
 
 #[cfg(test)]

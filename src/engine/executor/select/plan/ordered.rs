@@ -1471,6 +1471,9 @@ pub(in crate::engine::executor::select) fn execute_streaming_aggregate(
                 } else if slot.args.is_empty() {
                     acc.update(Value::Null)?;
                 } else {
+                    if !slot.includes_row(|expr| eval_plan_expr(expr, row))? {
+                        continue;
+                    }
                     let v = compiled_inputs
                         .get(slot_idx)
                         .and_then(Option::as_ref)

@@ -1748,7 +1748,8 @@ impl<'a> ExternalSortBatchOperator<'a> {
                 && self.input_ordinal_column.is_none()
                 && !self.payload_key_sources.is_empty()
                 && (generation.deferred.is_some()
-                    || batch.memory_bytes() >= batch.num_rows().saturating_mul(256))
+                    || batch.memory_bytes() >= batch.num_rows().saturating_mul(256)
+                    || deferred::has_geometry_payload(&batch, &self.payload_key_sources))
             {
                 let columns = self
                     .sources

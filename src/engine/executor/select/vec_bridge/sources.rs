@@ -159,6 +159,7 @@ pub(super) fn try_build_graph_table_batch<'a>(
 }
 
 struct JsonTableBatchStream<'a> {
+    columns: &'a [crate::types::Column],
     source: &'a crate::parser::JsonTableSource,
     schema: Arc<BatchSchema>,
     cursor: Option<super::super::JsonTableRows>,
@@ -176,7 +177,7 @@ impl BatchOperator for JsonTableBatchStream<'_> {
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
         crate::engine::cancel::check_cancelled()?;
         if self.cursor.is_none() {
-            self.cursor = Some(super::super::JsonTableRows::new(self.source)?);
+            self.cursor = Some(super::super::JsonTableRows::new(self.source, self.columns)?);
         }
         let cursor = self.cursor.as_mut().expect("initialized JSON_TABLE");
         let target = DEFAULT_BATCH_ROWS.min(1024);
@@ -277,6 +278,7 @@ pub(super) fn try_build_json_table_batch<'a>(
     let template = synthetic_source_template(relation, columns);
     let schema = template_to_batch_schema(&template);
     let mut stream: Box<dyn BatchOperator + 'a> = Box::new(JsonTableBatchStream {
+        columns,
         source,
         schema: schema.clone(),
         cursor: None,

@@ -190,6 +190,14 @@ macro_rules! spatial_functions {
                     protocol_flags: 0,
                     protocol_collation: 63,
                 }),)*
+                crate::parser::SPATIAL_COLLECT_PAIR => function_spec("ST_COLLECT"),
+                crate::parser::SPATIAL_TWKB_ARRAY => Some(SpatialFunctionSpec {
+                    // Compiled expressions dispatch by canonical_id.
+                    canonical_id: crate::parser::SPATIAL_TWKB_ARRAY,
+                    min_args: 5,
+                    max_args: u8::MAX,
+                    ..function_spec("ST_ASTWKB")?
+                }),
                 _ => None,
             }
         }
@@ -200,15 +208,66 @@ macro_rules! spatial_functions {
 }
 
 spatial_functions! {
+    "ST_ANGLE" => (2, 4, AnyNull, Double);
+    "ST_AREA2D" => (1, 1, AnyNull, Double);
+    "ST_LENGTH2D" => (1, 1, AnyNull, Double);
+    "ST_PERIMETER2D" => (1, 1, AnyNull, Double);
+    "ST_BOUNDINGDIAGONAL" => (1, 2, AnyNull, Geometry);
+    "ST_LINECROSSINGDIRECTION" => (2, 2, AnyNull, Integer);
+    "ST_POINTINSIDECIRCLE" => (4, 4, AnyNull, Integer);
+    "ST_POLYGON" => (2, 2, AnyNull, Geometry);
+    "ST_SYMMETRICDIFFERENCE" => (2, 2, AnyNull, Geometry);
     "ST_PERIMETERSPHEROID" => (1, 1, AnyNull, Double);
     "ST_INTERSECTSSPHEROID" => (2, 2, AnyNull, Integer);
     "ST_COVERSSPHEROID" => (2, 2, AnyNull, Integer);
     "ST_COVEREDBYSPHEROID" => (2, 2, AnyNull, Integer);
     "ST_INTERSECTIONSPHEROID" => (2, 2, AnyNull, Geometry);
     "ST_BUFFERSPHEROID" => (2, 3, AnyNull, Geometry);
+    "ST_ORIENTEDENVELOPE" => (1, 1, AnyNull, Geometry);
+    "ST_CONCAVEHULL" => (2, 3, AnyNull, Geometry);
+    "ST_DELAUNAYTRIANGLES" => (1, 3, AnyNull, Geometry);
+    "ST_TRIANGULATEPOLYGON" => (1, 1, AnyNull, Geometry);
+    "ST_VORONOIPOLYGONS" => (1, 3, Evaluate, Geometry);
+    "ST_VORONOILINES" => (1, 3, Evaluate, Geometry);
+    "ST_SHAREDPATHS" => (2, 2, AnyNull, Geometry);
+    "ST_NORMALIZE" => (1, 1, AnyNull, Geometry);
+    "ST_MINIMUMCLEARANCE" => (1, 1, AnyNull, Double);
+    "ST_MINIMUMCLEARANCELINE" => (1, 1, AnyNull, Geometry);
+    "ST_MINIMUMBOUNDINGCIRCLE" => (1, 2, AnyNull, Geometry);
+    "ST_ORDERINGEQUALS" => (2, 2, AnyNull, Integer);
+    "ST_GENERATEPOINTS" => (2, 3, AnyNull, Geometry);
+    "ST_POINTS" => (1, 1, AnyNull, Geometry);
+    "ST_ASLATLONTEXT" => (1, 2, AnyNull, Text);
+    "ST_ASSVG" => (1, 3, AnyNull, Text);
+    "ST_ASMARC21" => (1, 2, AnyNull, Text);
+    "ST_GEOMFROMMARC21" => (1, 1, AnyNull, Geometry);
+    "ST_ASX3D" => (1, 3, Evaluate, Text);
+    "ST_ASKML" => (1, 3, AnyNull, Text);
+    "ST_ASGML" => (1, 6, Evaluate, Text);
+    "ST_GEOMFROMKML" => (1, 1, AnyNull, Geometry);
+    "ST_GEOMFROMGML" | "ST_GMLTOSQL" => (1, 2, AnyNull, Geometry);
+    "ST_ASENCODEDPOLYLINE" => (1, 2, AnyNull, Text);
+    "ST_LINEFROMENCODEDPOLYLINE" => (1, 2, AnyNull, Geometry);
+    "ST_WKTTOSQL" => (1, 1, AnyNull, Geometry);
+    "ST_WKBTOSQL" => (1, 1, AnyNull, Geometry);
+    "ST_MULTILINEFROMWKB" => (1, 1, AnyNull, Geometry);
+    "ST_MULTIPOLYFROMWKB" => (1, 2, AnyNull, Geometry);
+    "ST_SHIFTLONGITUDE" => (1, 1, AnyNull, Geometry);
+    "ST_GEOMFROMGEOHASH" => (1, 2, Evaluate, Geometry);
     "ST_NODE" => (1, 1, AnyNull, Geometry);
     "ST_POLYGONIZE" => (1, 1, AnyNull, Geometry);
     "ST_BUILDAREA" => (1, 1, AnyNull, Geometry);
+    "ST_BDPOLYFROMTEXT" => (2, 2, AnyNull, Geometry);
+    "ST_BDMPOLYFROMTEXT" => (2, 2, AnyNull, Geometry);
+    "ST_WRAPX" => (3, 3, AnyNull, Geometry);
+    "BOX2D" => (1, 1, AnyNull, Text);
+    "ST_ESTIMATEDEXTENT" => (2, 4, AnyNull, Text);
+    "ST_FINDEXTENT" => (2, 3, AnyNull, Text);
+    "ST_COMBINEBBOX" => (2, 2, Evaluate, Text);
+    "ST_MAKEBOX2D" => (2, 2, AnyNull, Text);
+    "ST_BOX2DFROMGEOHASH" => (1, 2, Evaluate, Text);
+    "ST_CLIPBYBOX2D" => (2, 2, AnyNull, Geometry);
+    "ST_REMOVEIRRELEVANTPOINTSFORVIEW" => (2, 3, AnyNull, Geometry);
     "ST_COVERAGEUNION" => (1, 1, AnyNull, Geometry);
     "ST_CLUSTERINTERSECTING" => (1, 1, AnyNull, Geometry);
     "ST_SPLIT" => (2, 2, AnyNull, Geometry);
@@ -231,6 +290,8 @@ spatial_functions! {
     "ST_MVTFEATURE" => (1, 5, Evaluate, Json);
     "ST_ASMVT" => (1, 5, Evaluate, Blob);
     "ST_GEOMFROMEWKT" => (1, 1, AnyNull, Geometry);
+    "ST_GEOMFROMTWKB" => (1, 1, AnyNull, Geometry);
+    "ST_ASTWKB" => (1, 6, Evaluate, Blob);
     "ST_GEOMFROMEWKB" => (1, 1, AnyNull, Geometry);
     "ST_BOUNDARY" => (1, 1, AnyNull, Geometry);
     "ST_POINTONSURFACE" => (1, 1, AnyNull, Geometry);
@@ -243,11 +304,13 @@ spatial_functions! {
     "ST_REMOVEREPEATEDPOINTS" => (1, 2, AnyNull, Geometry);
     "ST_CLOSESTPOINT" => (2, 2, AnyNull, Geometry);
     "ST_SHORTESTLINE" => (2, 2, AnyNull, Geometry);
+    "ST_LONGESTLINE" => (1, 2, AnyNull, Geometry);
+    "ST_MAXDISTANCE" => (1, 2, AnyNull, Double);
     "ST_SEGMENTIZE" => (2, 2, AnyNull, Geometry);
     "ST_MAKELINE" => (2, 2, AnyNull, Geometry);
     "ST_REDUCEPRECISION" => (2, 2, AnyNull, Geometry);
     "ST_SIMPLIFYPRESERVETOPOLOGY" => (2, 2, AnyNull, Geometry);
-    "ST_SNAPTOGRID" => (2, 2, AnyNull, Geometry);
+    "ST_SNAPTOGRID" => (2, 6, AnyNull, Geometry);
     "ST_LINESUBSTRING" => (3, 3, AnyNull, Geometry);
     "ST_PROJECT" => (3, 3, AnyNull, Geometry);
     "ST_SNAP" => (3, 3, AnyNull, Geometry);
@@ -261,8 +324,8 @@ spatial_functions! {
     "ST_COORDDIM" => (1, 1, AnyNull, Integer);
     "ST_ISCOLLECTION" => (1, 1, AnyNull, Integer);
     "ST_ISRING" => (1, 1, AnyNull, Integer);
-    "ST_ASEWKT" => (1, 1, AnyNull, Text);
-    "ST_ISVALIDREASON" => (1, 1, AnyNull, Text);
+    "ST_ASEWKT" => (1, 2, AnyNull, Text);
+    "ST_ISVALIDREASON" => (1, 2, AnyNull, Text);
     "ST_ASHEXEWKB" => (1, 2, AnyNull, Text);
     "ST_ASEWKB" => (1, 2, AnyNull, Blob);
     "ST_ISVALIDDETAIL" => (1, 2, AnyNull, Json);
@@ -284,7 +347,19 @@ spatial_functions! {
     "ST_MPOLYFROMWKB" | "ST_MULTIPOLYGONFROMWKB" => (1, 3, AnyNull, Geometry);
     "ST_GEOMCOLLFROMWKB" | "ST_GEOMETRYCOLLECTIONFROMWKB" => (1, 3, AnyNull, Geometry);
     "ST_GEOMFROMGEOJSON" => (1, 3, AnyNull, Geometry);
-    "POINT" => (2, 2, AnyNull, Geometry);
+    "ST_POINT" => (2, 3, AnyNull, Geometry);
+    "POINT" | "ST_MAKEPOINT" => (2, 2, AnyNull, Geometry);
+    "ST_SETSRID" => (2, 2, AnyNull, Geometry);
+    "ST_EXPAND" => (2, 3, AnyNull, Geometry);
+    "ST_XSIZE" => (1, 1, AnyNull, Double);
+    "ST_YSIZE" => (1, 1, AnyNull, Double);
+    "ST_SUMMARY" => (1, 1, AnyNull, Text);
+    "ST_MEMSIZE" => (1, 1, AnyNull, Integer);
+    "ST_FORCESFS" => (1, 2, AnyNull, Geometry);
+    "ST_XMIN" => (1, 1, AnyNull, Double);
+    "ST_XMAX" => (1, 1, AnyNull, Double);
+    "ST_YMIN" => (1, 1, AnyNull, Double);
+    "ST_YMAX" => (1, 1, AnyNull, Double);
     "LINESTRING" => (1, u8::MAX, Evaluate, Geometry);
     "POLYGON" => (1, u8::MAX, Evaluate, Geometry);
     "MULTIPOINT" => (1, u8::MAX, Evaluate, Geometry);
@@ -299,7 +374,7 @@ spatial_functions! {
     "ST_SRID" => (1, 2, AnyNull, SridAccessor);
     "ST_ISEMPTY" => (1, 1, AnyNull, Integer);
     "ST_ISSIMPLE" => (1, 1, AnyNull, Integer);
-    "ST_ISVALID" => (1, 1, AnyNull, Integer);
+    "ST_ISVALID" => (1, 2, AnyNull, Integer);
     "ST_ISCLOSED" => (1, 1, AnyNull, Integer);
     "ST_X" => (1, 2, AnyNull, XAccessor);
     "ST_Y" => (1, 2, AnyNull, XAccessor);
@@ -322,28 +397,59 @@ spatial_functions! {
     "ST_CONTAINSPROPERLY" => (2, 2, AnyNull, Integer);
     "ST_RELATE" => (2, 3, AnyNull, Relation);
     "ST_RELATEMATCH" => (2, 2, AnyNull, Integer);
-    "ST_DISTANCESPHEROID" => (2, 2, AnyNull, Double);
+    "ST_DISTANCESPHERE" => (2, 3, AnyNull, Double);
+    "ST_DISTANCESPHEROID" => (2, 3, AnyNull, Double);
     "ST_DWITHINSPHEROID" => (3, 3, AnyNull, Integer);
     "ST_AREASPHEROID" => (1, 1, AnyNull, Double);
-    "ST_LENGTHSPHEROID" => (1, 1, AnyNull, Double);
+    "ST_LENGTH2DSPHEROID" => (2, 2, AnyNull, Double);
+    "ST_LENGTHSPHEROID" => (1, 2, AnyNull, Double);
     "ST_MAKEVALID" => (1, 2, AnyNull, Geometry);
-    "ST_UNARYUNION" => (1, 1, AnyNull, Geometry);
+    "ST_DFULLYWITHIN" => (3, 3, AnyNull, Integer);
+    "ST_CLEANGEOMETRY" => (1, 1, AnyNull, Geometry);
+    "ST_OFFSETCURVE" => (2, 3, AnyNull, Geometry);
+    "ST_SIMPLIFYPOLYGONHULL" => (2, 3, AnyNull, Geometry);
+    "ST_UNARYUNION" => (1, 2, AnyNull, Geometry);
     "ST_SUBDIVIDE" => (1, 2, AnyNull, Geometry);
     "ST_DWITHIN" => (3, 3, AnyNull, Integer);
     "ST_DISTANCE_SPHERE" => (2, 3, AnyNull, Double);
-    "ST_FRECHETDISTANCE" => (2, 2, AnyNull, Double);
-    "ST_HAUSDORFFDISTANCE" => (2, 2, AnyNull, Double);
+    "ST_FRECHETDISTANCE" => (2, 3, AnyNull, Double);
+    "ST_HAUSDORFFDISTANCE" => (2, 3, AnyNull, Double);
     "ST_CENTROID" => (1, 1, AnyNull, Geometry);
     "ST_ENVELOPE" => (1, 1, AnyNull, Geometry);
     "ST_CONVEXHULL" => (1, 1, AnyNull, Geometry);
     "ST_MAKEENVELOPE" => (2, 5, AnyNull, Geometry);
-    "ST_SWAPXY" => (1, 1, AnyNull, Geometry);
+    "ST_AFFINE" => (7, 7, AnyNull, Geometry);
+    "ST_TRANSLATE" => (3, 3, AnyNull, Geometry);
+    "ST_ROTATE" => (2, 4, AnyNull, Geometry);
+    "ST_ROTATEZ" => (2, 2, AnyNull, Geometry);
+    "ST_SCALE" => (2, 3, AnyNull, Geometry);
+    "ST_TRANSSCALE" => (5, 5, AnyNull, Geometry);
+    "ST_SWAPORDINATES" => (2, 2, AnyNull, Geometry);
+    "ST_ADDPOINT" => (2, 3, AnyNull, Geometry);
+    "ST_REMOVEPOINT" => (2, 2, AnyNull, Geometry);
+    "ST_SETPOINT" => (3, 3, AnyNull, Geometry);
+    "ST_SCROLL" => (2, 2, AnyNull, Geometry);
+    "ST_LINEFROMMULTIPOINT" => (1, 1, AnyNull, Geometry);
+    "ST_LINEEXTEND" => (2, 3, AnyNull, Geometry);
+    "ST_ISPOLYGONCW" => (1, 1, AnyNull, Integer);
+    "ST_ISPOLYGONCCW" => (1, 1, AnyNull, Integer);
+    "ST_FORCEPOLYGONCW" | "ST_FORCERHR" => (1, 1, AnyNull, Geometry);
+    "ST_FORCEPOLYGONCCW" => (1, 1, AnyNull, Geometry);
+    "ST_SWAPXY" | "ST_FLIPCOORDINATES" => (1, 1, AnyNull, Geometry);
     "ST_VALIDATE" => (1, 1, AnyNull, Geometry);
     "ST_LINEINTERPOLATEPOINT" => (2, 2, AnyNull, Geometry);
-    "ST_LINEINTERPOLATEPOINTS" => (2, 2, AnyNull, Geometry);
+    "ST_LINEINTERPOLATEPOINTS" => (2, 3, AnyNull, Geometry);
     "ST_POINTATDISTANCE" => (2, 2, AnyNull, Geometry);
-    "ST_SIMPLIFY" => (2, 2, AnyNull, Geometry);
+    "ST_SIMPLIFY" => (2, 3, AnyNull, Geometry);
+    "ST_CHAIKINSMOOTHING" => (1, 3, AnyNull, Geometry);
+    "ST_CATMULLROMSMOOTHING" => (1, 2, AnyNull, Geometry);
+    "ST_REMOVESMALLPARTS" => (3, 3, AnyNull, Geometry);
+    "ST_QUANTIZECOORDINATES" => (2, 5, Evaluate, Geometry);
+    "ST_GEOMETRICMEDIAN" => (1, 4, Evaluate, Geometry);
+    "ST_SIMPLIFYVW" => (2, 2, AnyNull, Geometry);
     "ST_TRANSFORM" => (2, 3, AnyNull, Geometry);
+    "ST_TRANSFORMPIPELINE" => (2, 3, AnyNull, Geometry);
+    "ST_INVERSETRANSFORMPIPELINE" => (2, 3, AnyNull, Geometry);
     "MBRCONTAINS" => (2, 2, AnyNull, Integer);
     "MBRWITHIN" => (2, 2, AnyNull, Integer);
     "MBRINTERSECTS" => (2, 2, AnyNull, Integer);
@@ -361,12 +467,12 @@ spatial_functions! {
     "ST_TOUCHES" => (2, 2, AnyNull, Integer);
     "ST_CROSSES" => (2, 2, AnyNull, Integer);
     "ST_OVERLAPS" => (2, 2, AnyNull, Integer);
-    "ST_GEOHASH" => (2, 3, AnyNull, String);
+    "ST_GEOHASH" => (1, 3, AnyNull, String);
     "ST_LATFROMGEOHASH" => (1, 1, AnyNull, Double);
     "ST_LONGFROMGEOHASH" => (1, 1, AnyNull, Double);
     "ST_POINTFROMGEOHASH" => (1, 2, AnyNull, Geometry);
     "ST_BUFFER_STRATEGY" => (1, 3, AnyNull, Blob);
-    "ST_COLLECT" => (1, 1, AnyNull, Geometry);
+    "ST_COLLECT" => (1, 2, Evaluate, Geometry);
     "ST_UNION" => (2, 3, AnyNull, Geometry);
     "ST_INTERSECTION" => (2, 3, AnyNull, Geometry);
     "ST_DIFFERENCE" => (2, 3, AnyNull, Geometry);
@@ -450,24 +556,51 @@ where
 }
 
 /// Evaluate a spatial function. `values` are the already-evaluated argument
-/// values. NULL in any argument yields SQL NULL for every spatial function.
+/// values. The registry determines whether NULL is passed to the function.
 pub(crate) fn eval(upper: &str, name: &str, values: &[Value]) -> Result<Value, QueryError> {
-    std::panic::catch_unwind(|| eval_checked(upper, name, values))
+    eval_with_input(upper, name, values, None)
+}
+
+// MySQL exposes boxes as text. Keep the distinction between a BOX literal
+// and a directed intermediate result when composing box operations.
+pub(crate) fn eval_with_input(
+    upper: &str,
+    name: &str,
+    values: &[Value],
+    first_function: Option<&str>,
+) -> Result<Value, QueryError> {
+    std::panic::catch_unwind(|| eval_checked(upper, name, values, first_function))
         .map_err(|_| super::invalid_gis_data(name))?
 }
 
-fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, QueryError> {
+fn eval_checked(
+    upper: &str,
+    name: &str,
+    values: &[Value],
+    first_function: Option<&str>,
+) -> Result<Value, QueryError> {
     let Some(spec) = function_spec(upper) else {
         return Err(geo_err(
             crate::error::catalog::ER_SP_DOES_NOT_EXIST,
             format!("spatial function '{name}' is not supported"),
         ));
     };
+    if upper == crate::parser::SPATIAL_TWKB_ARRAY {
+        return twkb::encode(values, true);
+    }
+    let (upper, name) = if upper == crate::parser::SPATIAL_COLLECT_PAIR {
+        (spec.sql_name, spec.sql_name)
+    } else {
+        (upper, name)
+    };
     debug_assert_eq!(spec.sql_name, upper);
     if values.len() < usize::from(spec.min_args) || values.len() > usize::from(spec.max_args) {
         return Err(wrong_count(name));
     }
-    if spec.canonical_id == "ST_MAKEENVELOPE" && values.len() == 3 {
+    if matches!(
+        (spec.canonical_id, values.len()),
+        ("ST_MAKEENVELOPE", 3) | ("ST_SNAPTOGRID", 4)
+    ) {
         return Err(wrong_count(name));
     }
     match spec.null_policy {
@@ -477,7 +610,80 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         SpatialNullPolicy::AnyNull => {}
         SpatialNullPolicy::Evaluate => {}
     }
+    let directed = || {
+        first_function.is_some_and(|f| {
+            f.eq_ignore_ascii_case("ST_EXPAND") || f.eq_ignore_ascii_case("ST_COMBINEBBOX")
+        })
+    };
     let result = match spec.canonical_id {
+        "ST_GENERATEPOINTS" => generate::evaluate(values),
+        "ST_ASTWKB" => twkb::encode(values, false),
+        "ST_GEOMFROMTWKB" => twkb::decode(&values[0]),
+        "ST_FINDEXTENT" | "ST_ESTIMATEDEXTENT" => {
+            let args = if values.len() == 4 {
+                // There is no table inheritance. Both flags cover all partitions.
+                if !matches!(integer_option(&values[3], spec.canonical_id)?, 0 | 1) {
+                    return Err(geo_err(
+                        crate::error::catalog::ER_WRONG_ARGUMENTS,
+                        "ST_EstimatedExtent parent_only must be 0 or 1",
+                    ));
+                }
+                &values[..3]
+            } else {
+                values
+            };
+            crate::engine::executor::find_extent(args, spec.canonical_id == "ST_ESTIMATEDEXTENT")
+        }
+        "ST_COMBINEBBOX" => bounds::combine(values, directed()),
+        "ST_EXPAND" => match bounds::expand_box(values, directed())? {
+            Some(v) => Ok(v),
+            None => coordinate_bounds(spec.canonical_id, values),
+        },
+        op @ ("ST_ISVALID" | "ST_ISVALIDREASON") if values.len() == 2 => {
+            native::analysis::evaluate(op, values)
+        }
+        op @ ("ST_UNARYUNION"
+        | "ST_CLEANGEOMETRY"
+        | "ST_DFULLYWITHIN"
+        | "ST_OFFSETCURVE"
+        | "ST_SIMPLIFYPOLYGONHULL") => native::analysis::evaluate(op, values),
+        "ST_ANGLE"
+        | "ST_AREA2D"
+        | "ST_LENGTH2D"
+        | "ST_PERIMETER2D"
+        | "ST_BOUNDINGDIAGONAL"
+        | "ST_LINECROSSINGDIRECTION"
+        | "ST_POINTINSIDECIRCLE"
+        | "ST_POLYGON" => measures::eval(spec.canonical_id, values),
+        "ST_SYMMETRICDIFFERENCE" => constructive::evaluate("ST_SYMDIFFERENCE", values),
+        "ST_ORIENTEDENVELOPE"
+        | "ST_CONCAVEHULL"
+        | "ST_DELAUNAYTRIANGLES"
+        | "ST_TRIANGULATEPOLYGON"
+        | "ST_VORONOIPOLYGONS"
+        | "ST_VORONOILINES"
+        | "ST_SHAREDPATHS"
+        | "ST_NORMALIZE"
+        | "ST_MINIMUMCLEARANCE"
+        | "ST_MINIMUMCLEARANCELINE"
+        | "ST_MINIMUMBOUNDINGCIRCLE"
+        | "ST_ORDERINGEQUALS"
+        | "ST_POINTS" => shape::evaluate(spec.canonical_id, values),
+        op @ ("ST_SUMMARY" | "ST_ASLATLONTEXT" | "ST_ASSVG" | "ST_ASKML" | "ST_ASGML"
+        | "ST_GEOMFROMKML" | "ST_GEOMFROMGML" | "ST_ASMARC21" | "ST_GEOMFROMMARC21"
+        | "ST_ASX3D") => markup::eval(op, values),
+        "ST_ASENCODEDPOLYLINE" | "ST_LINEFROMENCODEDPOLYLINE" => {
+            polyline::eval(spec.canonical_id, values)
+        }
+        "ST_GEOMFROMGEOHASH" => geohash_geometry(name, values),
+        op @ ("ST_BUILDAREA" | "ST_BDPOLYFROMTEXT" | "ST_BDMPOLYFROMTEXT" | "ST_WRAPX") => {
+            linework::evaluate(op, values)
+        }
+        op @ ("BOX2D"
+        | "ST_MAKEBOX2D"
+        | "ST_BOX2DFROMGEOHASH"
+        | "ST_CLIPBYBOX2D"
+        | "ST_REMOVEIRRELEVANTPOINTSFORVIEW") => bounds::evaluate(op, values),
         "ST_PERIMETERSPHEROID"
         | "ST_INTERSECTSSPHEROID"
         | "ST_COVERSSPHEROID"
@@ -486,7 +692,6 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         | "ST_BUFFERSPHEROID" => extensions::geography::geographic(spec.canonical_id, values),
         "ST_NODE"
         | "ST_POLYGONIZE"
-        | "ST_BUILDAREA"
         | "ST_COVERAGEUNION"
         | "ST_CLUSTERINTERSECTING"
         | "ST_SPLIT"
@@ -504,7 +709,11 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         | "ST_ASMVTGEOM" | "ST_MVTFEATURE" | "ST_ASMVT" => {
             tile::evaluate(spec.canonical_id, values)
         }
-        "ST_GEOMFROMEWKT"
+        "ST_WKTTOSQL"
+        | "ST_WKBTOSQL"
+        | "ST_MULTILINEFROMWKB"
+        | "ST_MULTIPOLYFROMWKB"
+        | "ST_GEOMFROMEWKT"
         | "ST_GEOMFROMEWKB"
         | "ST_BOUNDARY"
         | "ST_POINTONSURFACE"
@@ -559,7 +768,7 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         "ST_MPOLYFROMWKB" => from_wkb(name, values, Some(WKB_MULTIPOLYGON)),
         "ST_GEOMCOLLFROMWKB" => from_wkb(name, values, Some(WKB_GEOMETRYCOLLECTION)),
         "ST_GEOMFROMGEOJSON" => geom_from_geojson(name, values),
-        "POINT" => point_ctor(name, values),
+        "POINT" | "ST_POINT" => point_ctor(name, values),
         "LINESTRING" => typed_collection_ctor(name, values, WKB_LINESTRING),
         "POLYGON" => typed_collection_ctor(name, values, WKB_POLYGON),
         "MULTIPOINT" => typed_collection_ctor(name, values, WKB_MULTIPOINT),
@@ -592,7 +801,36 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
                 .map(|d| Value::Int(d as i64))
                 .unwrap_or(Value::Null))
         }
-        "ST_SRID" => st_srid(name, values),
+        "ST_SRID" | "ST_SETSRID" => st_srid(name, values),
+        "ST_MEMSIZE" => {
+            let _input = geometry_workspace(values, 5)?;
+            let data = super::geometry_input_bytes(&values[0], name)?;
+            let g = read_geometry(&data)?;
+            validate_geometry_srs(&g, name)?;
+            Ok(Value::Int(data.len() as i64))
+        }
+        "ST_FORCESFS" => {
+            // Both SFS 1.1 and 1.2 cover all seven accepted XY types.
+            // Validate the full tree and emit canonical internal NDR, including
+            // mixed-endian collections. The codec rejects curves and surfaces.
+            let _input = geometry_workspace(values, 5)?;
+            if let Some(version) = values.get(1) {
+                match version {
+                    Value::Bytes(b) if std::str::from_utf8(b).is_ok() => (),
+                    v if crate::types::value_str(v).is_some() => (),
+                    _ => {
+                        return Err(geo_err(
+                            crate::error::catalog::ER_WRONG_ARGUMENTS,
+                            "ST_ForceSFS expects a text version",
+                        ))
+                    }
+                }
+            }
+            geom_to_value(geom_value(&values[0], name)?)
+        }
+        "ST_XSIZE" | "ST_YSIZE" | "ST_XMIN" | "ST_XMAX" | "ST_YMIN" | "ST_YMAX" => {
+            coordinate_bounds(spec.canonical_id, values)
+        }
         "ST_ISEMPTY" => {
             let g = one_geom(name, values)?;
             Ok(Value::Int(g.geom.is_empty() as i64))
@@ -636,16 +874,19 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
         "ST_AREA" => st_area(name, values),
         "ST_LENGTH" => st_length(name, values),
         "ST_DISTANCE" => st_distance(name, values),
+        "ST_LONGESTLINE" | "ST_MAXDISTANCE" => farthest::eval(spec.canonical_id, values),
         op @ ("ST_COVERS"
         | "ST_COVEREDBY"
         | "ST_CONTAINSPROPERLY"
         | "ST_RELATE"
         | "ST_RELATEMATCH") => extensions::relate(op, values),
+        "ST_DISTANCESPHERE" => extensions::geography::distance_sphere(name, values),
         op @ ("ST_DISTANCESPHEROID"
         | "ST_DWITHINSPHEROID"
         | "ST_AREASPHEROID"
+        | "ST_LENGTH2DSPHEROID"
         | "ST_LENGTHSPHEROID") => extensions::spheroid(op, values),
-        op @ ("ST_MAKEVALID" | "ST_UNARYUNION" | "ST_SUBDIVIDE") => native::edit(op, values),
+        op @ ("ST_MAKEVALID" | "ST_SUBDIVIDE") => native::edit(op, values),
         "ST_DWITHIN" => dwithin_impl(name, &values[0], &values[1], &values[2]),
         "ST_DISTANCE_SPHERE" => st_distance_sphere(name, values),
         "ST_FRECHETDISTANCE" => discrete_curve_distance(name, values, true),
@@ -677,13 +918,42 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
             }
         }
         "ST_MAKEENVELOPE" => make_envelope(name, values),
+        "ST_SHIFTLONGITUDE"
+        | "ST_AFFINE"
+        | "ST_TRANSLATE"
+        | "ST_ROTATE"
+        | "ST_ROTATEZ"
+        | "ST_SCALE"
+        | "ST_TRANSSCALE"
+        | "ST_SWAPORDINATES"
+        | "ST_ADDPOINT"
+        | "ST_REMOVEPOINT"
+        | "ST_SETPOINT"
+        | "ST_SCROLL"
+        | "ST_LINEFROMMULTIPOINT"
+        | "ST_LINEEXTEND"
+        | "ST_ISPOLYGONCW"
+        | "ST_ISPOLYGONCCW"
+        | "ST_FORCEPOLYGONCW"
+        | "ST_FORCEPOLYGONCCW" => edit::eval(spec.canonical_id, values),
         "ST_SWAPXY" => swap_xy(name, values),
         "ST_VALIDATE" => validate_geometry(name, values),
         "ST_LINEINTERPOLATEPOINT" => line_interpolate(name, values, false, false),
         "ST_LINEINTERPOLATEPOINTS" => line_interpolate(name, values, true, false),
         "ST_POINTATDISTANCE" => line_interpolate(name, values, false, true),
-        "ST_SIMPLIFY" => simplify_geometry(name, values),
-        "ST_TRANSFORM" => transform_geometry(name, values),
+        "ST_CHAIKINSMOOTHING"
+        | "ST_CATMULLROMSMOOTHING"
+        | "ST_REMOVESMALLPARTS"
+        | "ST_QUANTIZECOORDINATES"
+        | "ST_GEOMETRICMEDIAN" => editing::evaluate(spec.canonical_id, values),
+        "ST_SIMPLIFY" if values.len() == 2 => simplify_geometry(name, values),
+        "ST_SIMPLIFY" | "ST_SIMPLIFYVW" => simplify::evaluate(spec.canonical_id, values),
+        "ST_TRANSFORM" if native::pipeline::numeric_target(values) => {
+            transform_geometry(name, values)
+        }
+        op @ ("ST_TRANSFORM" | "ST_TRANSFORMPIPELINE" | "ST_INVERSETRANSFORMPIPELINE") => {
+            native::pipeline::evaluate(op, values)
+        }
 
         // ---- MBR predicates ----
         "MBRCONTAINS" => mbr_pred(name, values, MbrOp::Contains),
@@ -717,6 +987,7 @@ fn eval_checked(upper: &str, name: &str, values: &[Value]) -> Result<Value, Quer
             constructive::evaluate(upper, values)
         }
         "ST_BUFFER_STRATEGY" => st_buffer_strategy(name, values),
+        "ST_COLLECT" if values.len() == 2 => planar::collect_pair(values),
         "ST_COLLECT" => Err(geo_err(
             crate::error::catalog::ER_SP_DOES_NOT_EXIST,
             format!("spatial function {name} (constructive set operation) is not yet supported"),
@@ -754,8 +1025,9 @@ fn wrong_count(name: &str) -> QueryError {
 const GEOHASH_BASE32: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 
 /// Standard geohash encoding: interleave longitude/latitude bits (longitude
-/// first) into 5-bit base32 symbols, producing exactly `len` characters.
-fn geohash_encode(lon: f64, lat: f64, len: usize) -> String {
+/// first) into 5-bit base32 symbols. With automatic precision stop before
+/// a split cuts the box interior, keeping only complete symbols.
+fn geohash_encode(lon: f64, lat: f64, len: usize, cover: Option<&Mbr>) -> String {
     let mut lon_range = (-180.0f64, 180.0f64);
     let mut lat_range = (-90.0f64, 90.0f64);
     let mut hash = String::with_capacity(len);
@@ -765,6 +1037,9 @@ fn geohash_encode(lon: f64, lat: f64, len: usize) -> String {
     while hash.len() < len {
         if even {
             let mid = (lon_range.0 + lon_range.1) / 2.0;
+            if cover.is_some_and(|b| b.minx < mid && mid < b.maxx) {
+                break;
+            }
             if lon >= mid {
                 ch |= 1 << (4 - bit);
                 lon_range.0 = mid;
@@ -773,6 +1048,9 @@ fn geohash_encode(lon: f64, lat: f64, len: usize) -> String {
             }
         } else {
             let mid = (lat_range.0 + lat_range.1) / 2.0;
+            if cover.is_some_and(|b| b.miny < mid && mid < b.maxy) {
+                break;
+            }
             if lat >= mid {
                 ch |= 1 << (4 - bit);
                 lat_range.0 = mid;
@@ -792,16 +1070,12 @@ fn geohash_encode(lon: f64, lat: f64, len: usize) -> String {
     hash
 }
 
-/// Decode a geohash to the centre (longitude, latitude) of its cell.
-fn geohash_decode(hash: &str) -> Option<(f64, f64)> {
-    if hash.is_empty() || !hash.is_ascii() {
-        return None;
-    }
+fn geohash_bounds(hash: &str, precision: usize) -> Option<Mbr> {
     let mut lon_range = (-180.0f64, 180.0f64);
     let mut lat_range = (-90.0f64, 90.0f64);
     let mut even = true;
-    for c in hash.chars() {
-        let lc = c.to_ascii_lowercase() as u8;
+    for c in hash.bytes().take(precision) {
+        let lc = c.to_ascii_lowercase();
         let cd = GEOHASH_BASE32.iter().position(|&b| b == lc)?;
         for i in 0..5 {
             let bit = (cd >> (4 - i)) & 1;
@@ -823,6 +1097,67 @@ fn geohash_decode(hash: &str) -> Option<(f64, f64)> {
             even = !even;
         }
     }
+    Some(Mbr::new(lon_range.0, lat_range.0, lon_range.1, lat_range.1))
+}
+
+// The PostGIS cell and center use raw XY and SRID 0. A zero precision
+// selects the world. The two-argument MySQL point overload instead uses
+// an SRID and the shortest decimal falling within the cell.
+fn geohash_geometry(name: &str, values: &[Value]) -> Result<Value, QueryError> {
+    if matches!(values[0], Value::Null) {
+        return Ok(Value::Null);
+    }
+    let hash = text_of(&values[0]);
+    let precision = match values.get(1) {
+        Some(v) if !matches!(v, Value::Null) => usize::try_from(as_i64(v)?).unwrap_or(usize::MAX),
+        _ => usize::MAX,
+    };
+    let b = geohash_bounds(&hash, precision).ok_or_else(|| {
+        geo_err(
+            crate::error::catalog::ER_WRONG_VALUE_FOR_TYPE,
+            format!("Incorrect arguments to {name} (not a valid geohash string)"),
+        )
+    })?;
+    if name.eq_ignore_ascii_case("ST_BOX2DFROMGEOHASH") {
+        return Ok(bounds::format_box(b));
+    }
+    let shape = if name.eq_ignore_ascii_case("ST_POINTFROMGEOHASH") {
+        Geom::Point(Coord {
+            x: (b.minx + b.maxx) * 0.5,
+            y: (b.miny + b.maxy) * 0.5,
+        })
+    } else {
+        let start = Coord {
+            x: b.minx,
+            y: b.miny,
+        };
+        Geom::Polygon(vec![vec![
+            start,
+            Coord {
+                x: b.minx,
+                y: b.maxy,
+            },
+            Coord {
+                x: b.maxx,
+                y: b.maxy,
+            },
+            Coord {
+                x: b.maxx,
+                y: b.miny,
+            },
+            start,
+        ]])
+    };
+    geom_to_value(Geometry::new(0, shape))
+}
+
+fn geohash_decode(hash: &str) -> Option<(f64, f64)> {
+    if hash.is_empty() {
+        return None;
+    }
+    let b = geohash_bounds(hash, usize::MAX)?;
+    let lon_range = (b.minx, b.maxx);
+    let lat_range = (b.miny, b.maxy);
     fn shortest_cell_decimal((low, high): (f64, f64)) -> f64 {
         let center = (low + high) * 0.5;
         let mut factor = 1.0;
@@ -841,14 +1176,42 @@ fn geohash_decode(hash: &str) -> Option<(f64, f64)> {
     ))
 }
 
-/// `ST_GeoHash(longitude, latitude, max_length)` or
-/// `ST_GeoHash(point, max_length)`.
+/// The point/length and numeric forms keep the MySQL length and SRS
+/// contract. Other geometries can request the enclosing cell or hash
+/// their bounding-box center at an explicit PostGIS precision.
 fn st_geohash(name: &str, values: &[Value]) -> Result<Value, QueryError> {
-    check_range(name, values, 2, 3)?;
     let (lon, lat, len_idx) = if values.len() == 3 {
         (as_f64(&values[0])?, as_f64(&values[1])?, 2)
     } else {
-        let g = geom_value(&values[0], name)?;
+        let mut g = geom_value(&values[0], name)?;
+        planar::external_axes(&mut g)?;
+        if values.len() == 1 || !matches!(g.geom, Geom::Point(_)) {
+            let Some(b) = measures::shell_bounds(&g.geom) else {
+                return Ok(Value::Null);
+            };
+            if b.minx < -180. || b.maxx > 180. || b.miny < -90. || b.maxy > 90. {
+                return Err(geo_err(
+                    crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+                    format!("{name} requires coordinates in decimal degrees"),
+                ));
+            }
+            let precision = values
+                .get(1)
+                .map(|v| integer_option(v, name))
+                .transpose()?
+                .unwrap_or(0);
+            let len = if precision <= 0 {
+                20
+            } else {
+                precision.min(20) as usize
+            };
+            return Ok(Value::String(geohash_encode(
+                (b.minx + b.maxx) * 0.5,
+                (b.miny + b.maxy) * 0.5,
+                len,
+                (precision <= 0).then_some(&b),
+            )));
+        }
         if !matches!(g.srid, 0 | 4326) {
             return Err(geo_err(
                 crate::error::catalog::ER_ONLY_IMPLEMENTED_FOR_SRID_0_AND_4326,
@@ -856,19 +1219,9 @@ fn st_geohash(name: &str, values: &[Value]) -> Result<Value, QueryError> {
             ));
         }
         let Geom::Point(c) = g.geom else {
-            return Err(geo_err(
-                crate::error::catalog::ER_INCORRECT_TYPE,
-                format!("function {name} is only defined for POINT values."),
-            ));
+            unreachable!()
         };
-        if matches!(
-            super::srs::require(g.srid, name)?.axis_order,
-            super::srs::AxisOrder::LatLong
-        ) {
-            (c.y, c.x, 1)
-        } else {
-            (c.x, c.y, 1)
-        }
+        (c.x, c.y, 1)
     };
     let max_len = as_i64(&values[len_idx])?;
     if !(1..=100).contains(&max_len) {
@@ -891,7 +1244,12 @@ fn st_geohash(name: &str, values: &[Value]) -> Result<Value, QueryError> {
             ),
         ));
     }
-    Ok(Value::String(geohash_encode(lon, lat, max_len as usize)))
+    Ok(Value::String(geohash_encode(
+        lon,
+        lat,
+        max_len as usize,
+        None,
+    )))
 }
 
 /// `ST_LatFromGeoHash(geohash)` (want_lon=false) /
@@ -909,6 +1267,9 @@ fn st_from_geohash(name: &str, values: &[Value], want_lon: bool) -> Result<Value
 }
 
 fn st_point_from_geohash(name: &str, values: &[Value]) -> Result<Value, QueryError> {
+    if values.len() == 1 {
+        return geohash_geometry(name, values);
+    }
     check_count(name, values, 2)?;
     let hash = text_of(&values[0]);
     let (lon, lat) = geohash_decode(&hash).ok_or_else(|| {
@@ -945,6 +1306,26 @@ fn check_range(name: &str, values: &[Value], lo: usize, hi: usize) -> Result<(),
     }
 }
 
+// Account for decoded geometry and result buffers before materializing
+// them. WKB length includes nested headers even for empty members.
+fn geometry_workspace(
+    inputs: &[Value],
+    factor: usize,
+) -> Result<crate::engine::executor::mem_budget::ScopedCharge, QueryError> {
+    crate::engine::cancel::check_cancelled()?;
+    let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+    for v in inputs {
+        let len = match v {
+            Value::Geometry(b) | Value::Bytes(b) => b.len(),
+            Value::String(s) => s.len(),
+            Value::SmallString(s) => s.len(),
+            _ => continue,
+        };
+        charge.add(len.saturating_mul(factor).saturating_add(128))?;
+    }
+    Ok(charge)
+}
+
 /// Decode an argument that must be a geometry (column value, constructor
 /// output, or internal/WKB bytes).
 pub(crate) fn geom_value(v: &Value, func: &str) -> Result<Geometry, QueryError> {
@@ -965,21 +1346,7 @@ pub(super) fn validate_geometry_srs(geometry: &Geometry, function: &str) -> Resu
             .unwrap_or(1.0);
         return Ok(());
     }
-    let radians_per_unit = srs
-        .angular_unit
-        .map(|unit| unit.radians_per_unit)
-        .unwrap_or(std::f64::consts::PI / 180.0);
-    let unit_limit = |radians: f64| {
-        let value = radians / radians_per_unit;
-        let rounded = value.round();
-        if (value - rounded).abs() <= value.abs() * f64::EPSILON * 8.0 {
-            rounded
-        } else {
-            value
-        }
-    };
-    let half_turn = unit_limit(std::f64::consts::PI);
-    let quarter_turn = unit_limit(std::f64::consts::FRAC_PI_2);
+    let (half_turn, quarter_turn) = geographic_limits(srs);
     let mut violation = None;
     geometry.geom.for_each_coord(&mut |coord| {
         if violation.is_some() {
@@ -1008,6 +1375,26 @@ pub(super) fn validate_geometry_srs(geometry: &Geometry, function: &str) -> Resu
     violation.map_or(Ok(()), Err)
 }
 
+pub(crate) fn geographic_limits(srs: &super::srs::SrsDefinition) -> (f64, f64) {
+    let radians_per_unit = srs
+        .angular_unit
+        .map(|unit| unit.radians_per_unit)
+        .unwrap_or(std::f64::consts::PI / 180.0);
+    let unit_limit = |radians: f64| {
+        let value = radians / radians_per_unit;
+        let rounded = value.round();
+        if (value - rounded).abs() <= value.abs() * f64::EPSILON * 8.0 {
+            rounded
+        } else {
+            value
+        }
+    };
+    (
+        unit_limit(std::f64::consts::PI),
+        unit_limit(std::f64::consts::FRAC_PI_2),
+    )
+}
+
 /// One-geometry-argument convenience.
 fn one_geom(name: &str, values: &[Value]) -> Result<Geometry, QueryError> {
     check_count(name, values, 1)?;
@@ -1033,6 +1420,58 @@ fn as_i64(v: &Value) -> Result<i64, QueryError> {
 
 fn as_f64(v: &Value) -> Result<f64, QueryError> {
     crate::engine::expr::numeric(v)
+}
+
+fn finite_option(op: &str, value: &Value) -> Result<f64, QueryError> {
+    let x = match value {
+        Value::String(_) | Value::SmallString(_) | Value::Bytes(_) => {
+            text_of(value).trim().parse::<f64>().unwrap_or(f64::NAN)
+        }
+        _ => as_f64(value)?,
+    };
+    if !x.is_finite() {
+        return Err(geo_err(
+            crate::error::catalog::ER_WRONG_ARGUMENTS,
+            format!("{op} expects a finite number"),
+        ));
+    }
+    Ok(x)
+}
+
+// PostGIS integer options are int4. Avoid MySQL's permissive conversion
+// of invalid text to zero or an unsigned overflow to a negative default.
+fn integer_option(value: &Value, op: &str) -> Result<i32, QueryError> {
+    let invalid = || {
+        geo_err(
+            crate::error::catalog::ER_WRONG_ARGUMENTS,
+            format!("{op} expects a 32-bit integer option"),
+        )
+    };
+    let rendered;
+    let text = match value {
+        Value::Int(n) => return i32::try_from(*n).map_err(|_| invalid()),
+        Value::UInt(n) => return i32::try_from(*n).map_err(|_| invalid()),
+        Value::Bytes(b) => std::str::from_utf8(b).map_err(|_| invalid())?,
+        Value::String(_) | Value::SmallString(_) => {
+            crate::types::value_str(value).ok_or_else(invalid)?
+        }
+        Value::Float(_)
+        | Value::Double(_)
+        | Value::Decimal(_)
+        | Value::DecimalCompact(..)
+        | Value::Decimal128(..)
+        | Value::DecimalWide(_) => {
+            rendered = value.to_display_string();
+            rendered.as_str()
+        }
+        _ => return Err(invalid()),
+    };
+    let text = text.trim();
+    let integer = match text.split_once('.') {
+        Some((n, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => n,
+        _ => text,
+    };
+    integer.parse().map_err(|_| invalid())
 }
 
 fn as_srid(v: &Value, function: &str) -> Result<u32, QueryError> {
@@ -1307,10 +1746,14 @@ fn geom_from_geojson(name: &str, values: &[Value]) -> Result<Value, QueryError> 
 }
 
 fn point_ctor(name: &str, values: &[Value]) -> Result<Value, QueryError> {
-    check_count(name, values, 2)?;
     let x = as_f64(&values[0])?;
     let y = as_f64(&values[1])?;
-    geom_to_value(Geometry::new(0, Geom::Point(Coord { x, y })))
+    let mut point = Geometry::new(0, Geom::Point(Coord { x, y }));
+    if let Some(srid) = values.get(2) {
+        point.srid = as_srid(srid, name)?;
+        planar::external_axes(&mut point)?;
+    }
+    geom_to_value(point)
 }
 
 fn typed_collection_ctor(
@@ -1406,6 +1849,75 @@ where
     geom_to_value(Geometry::new(srid.unwrap_or(0), geom))
 }
 
+// Use external X/Y for coordinate-based constructors and bounds. Only
+// the five output vertices need conversion to the internal SRS axis order.
+fn coordinate_rectangle(srid: u32, a: Coord, b: Coord) -> Result<Value, QueryError> {
+    let mut g = Geometry::new(
+        srid,
+        Geom::Polygon(vec![vec![
+            a,
+            Coord { x: a.x, y: b.y },
+            b,
+            Coord { x: b.x, y: a.y },
+            a,
+        ]]),
+    );
+    planar::external_axes(&mut g)?;
+    geom_to_value(g)
+}
+
+fn coordinate_bounds(op: &str, values: &[Value]) -> Result<Value, QueryError> {
+    if op != "ST_EXPAND" {
+        if let Some(b) = bounds::coordinate_box(&values[0], matches!(op, "ST_XSIZE" | "ST_YSIZE"))?
+        {
+            return bound_value(op, b);
+        }
+    }
+    let g = geom_value(&values[0], op)?;
+    let expansion = if op == "ST_EXPAND" {
+        let dx = as_f64(&values[1])?;
+        let dy = values.get(2).map(as_f64).transpose()?.unwrap_or(dx);
+        Some((dx, dy))
+    } else {
+        None
+    };
+    let Some(mut m) = g.geom.mbr() else {
+        return if expansion.is_some() {
+            geom_to_value(g)
+        } else {
+            Ok(Value::Null)
+        };
+    };
+    if super::internal_axis_swap(g.srid)? {
+        std::mem::swap(&mut m.minx, &mut m.miny);
+        std::mem::swap(&mut m.maxx, &mut m.maxy);
+    }
+    if let Some((dx, dy)) = expansion {
+        let (a, b) = bounds::expanded_corners(m, dx, dy)?;
+        return coordinate_rectangle(g.srid, a, b);
+    }
+    bound_value(op, m)
+}
+
+fn bound_value(op: &str, m: Mbr) -> Result<Value, QueryError> {
+    let value = match op {
+        "ST_XSIZE" => m.maxx - m.minx,
+        "ST_YSIZE" => m.maxy - m.miny,
+        "ST_XMIN" => m.minx,
+        "ST_XMAX" => m.maxx,
+        "ST_YMIN" => m.miny,
+        "ST_YMAX" => m.maxy,
+        _ => unreachable!(),
+    };
+    if !value.is_finite() {
+        return Err(geo_err(
+            crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+            format!("{op} is out of range"),
+        ));
+    }
+    Ok(Value::Double(value))
+}
+
 fn make_envelope(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     if values.len() >= 4 {
         let srid = values
@@ -1421,18 +1933,7 @@ fn make_envelope(name: &str, values: &[Value]) -> Result<Value, QueryError> {
             x: as_f64(&values[2])?,
             y: as_f64(&values[3])?,
         };
-        let mut g = Geometry::new(
-            srid,
-            Geom::Polygon(vec![vec![
-                a,
-                Coord { x: a.x, y: b.y },
-                b,
-                Coord { x: b.x, y: a.y },
-                a,
-            ]]),
-        );
-        planar::external_axes(&mut g)?;
-        return geom_to_value(g);
+        return coordinate_rectangle(srid, a, b);
     }
     let (left, right) = two_geoms(name, values)?;
     require_planar(name, &left)?;
@@ -1820,10 +2321,22 @@ fn reject_geographic_srs(name: &str, srs: &super::srs::SrsDefinition) -> Result<
     ))
 }
 
+mod circle;
+mod farthest;
+pub(crate) use farthest::maximum_distance;
 mod constructive;
+mod edit;
+pub(crate) use circle::circle_record;
+mod shape;
+pub(crate) use edit::CoordinateEdit;
+mod editing;
 mod extensions;
+mod markup;
+mod measures;
 mod planar;
-pub(crate) use extensions::geography::GeographyProbe;
+mod polyline;
+mod simplify;
+pub(crate) use extensions::geography::{GeographicMetric, GeographyProbe};
 mod native;
 
 fn st_buffer_strategy(name: &str, values: &[Value]) -> Result<Value, QueryError> {
@@ -1969,11 +2482,15 @@ fn discrete_curve_distance(
     values: &[Value],
     frechet: bool,
 ) -> Result<Value, QueryError> {
-    check_count(name, values, 2)?;
+    check_range(name, values, 2, 3)?;
     let left = geom_value(&values[0], name)?;
     let right = geom_value(&values[1], name)?;
     if left.srid != right.srid {
         return Err(srid_mismatch(name, left.srid, right.srid));
+    }
+    if let Some(fraction) = values.get(2) {
+        // Euclidean distance is invariant under the shared SRS axis swap.
+        return measures::sampled_distance(name, &left.geom, &right.geom, fraction, frechet);
     }
     require_planar(name, &left)?;
     let left = curve_coords(&left, name)?;
@@ -2005,6 +2522,11 @@ fn discrete_curve_distance(
             directed(left, right)?.max(directed(right, left)?),
         ));
     }
+    discrete_frechet(left, right)
+}
+
+fn discrete_frechet(left: &[Coord], right: &[Coord]) -> Result<Value, QueryError> {
+    const BLOCK: usize = 4096;
     // The recurrence is symmetric. Keep the shorter axis in memory.
     let (left, right) = if right.len() > left.len() {
         (right, left)
@@ -2045,7 +2567,23 @@ fn line_interpolate(
     repeated: bool,
     absolute_distance: bool,
 ) -> Result<Value, QueryError> {
-    check_count(name, values, 2)?;
+    // The explicit repeat overload follows PostGIS result cardinality.
+    // Keep the two-argument MySQL MultiPoint and zero-step contract.
+    let repeat = if repeated && values.len() == 3 {
+        Some(match integer_option(&values[2], name)? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(geo_err(
+                    crate::error::catalog::ER_WRONG_ARGUMENTS,
+                    format!("{name} repeat must be TRUE or FALSE"),
+                ))
+            }
+        })
+    } else {
+        check_count(name, values, 2)?;
+        None
+    };
     let geometry = geom_value(&values[0], name)?;
     require_planar(name, &geometry)?;
     let coords = curve_coords(&geometry, name)?;
@@ -2097,18 +2635,21 @@ fn line_interpolate(
         }
         Ok(*coords.last().unwrap())
     };
-    if !repeated {
+    if !repeated
+        || repeat == Some(false)
+        || (repeat.is_some() && (argument == 0.0 || argument > 0.5))
+    {
         return geom_to_value(Geometry::new(geometry.srid, Geom::Point(point_at(step)?)));
     }
     // A valid positive fraction on a nonempty zero-length line has
     // exactly one position. Preserve the repeated form's MultiPoint type.
-    if total == 0.0 && argument > 0.0 {
+    if repeat.is_none() && total == 0.0 && argument > 0.0 {
         return geom_to_value(Geometry::new(
             geometry.srid,
             Geom::MultiPoint(vec![coords[0]]),
         ));
     }
-    if step == 0.0 {
+    if step == 0.0 && !(total == 0.0 && repeat == Some(true)) {
         return Err(geo_err(
             crate::error::catalog::ER_DATA_OUT_OF_RANGE,
             format!("The interpolation fraction must be greater than zero in {name}."),
@@ -2119,7 +2660,21 @@ fn line_interpolate(
     } else {
         1.0 / argument
     };
-    let count = (quotient + 4.0 * f64::EPSILON * quotient.abs()).floor() as usize;
+    let count = if repeat.is_some() {
+        quotient.floor() as usize
+    } else {
+        (quotient + 4.0 * f64::EPSILON * quotient.abs()).floor() as usize
+    };
+    if repeat.is_some()
+        && (count > u32::MAX as usize
+            || (count as u64).saturating_mul(21).saturating_add(13)
+                > crate::engine::sysvar::builtin::connection::max_allowed_packet_bytes())
+    {
+        return Err(geo_err(
+            crate::error::catalog::ER_DATA_OUT_OF_RANGE,
+            format!("{name} result exceeds the geometry output limit"),
+        ));
+    }
     let _arena = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
         crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
         count.saturating_mul(std::mem::size_of::<Coord>()),
@@ -2598,6 +3153,81 @@ mod registry_tests {
         names.sort_unstable();
         names.dedup();
         let extensions = [
+            "ST_TRANSFORMPIPELINE",
+            "ST_INVERSETRANSFORMPIPELINE",
+            "ST_ORIENTEDENVELOPE",
+            "ST_CONCAVEHULL",
+            "ST_DELAUNAYTRIANGLES",
+            "ST_TRIANGULATEPOLYGON",
+            "ST_VORONOIPOLYGONS",
+            "ST_VORONOILINES",
+            "ST_SHAREDPATHS",
+            "ST_NORMALIZE",
+            "ST_MINIMUMCLEARANCE",
+            "ST_MINIMUMCLEARANCELINE",
+            "ST_MINIMUMBOUNDINGCIRCLE",
+            "ST_ORDERINGEQUALS",
+            "ST_GENERATEPOINTS",
+            "ST_POINTS",
+            "ST_ASLATLONTEXT",
+            "ST_ASSVG",
+            "ST_ASMARC21",
+            "ST_GEOMFROMMARC21",
+            "ST_ASX3D",
+            "ST_ASKML",
+            "ST_ASGML",
+            "ST_GEOMFROMKML",
+            "ST_GEOMFROMGML",
+            "ST_GMLTOSQL",
+            "ST_ASENCODEDPOLYLINE",
+            "ST_LINEFROMENCODEDPOLYLINE",
+            "ST_WKTTOSQL",
+            "ST_WKBTOSQL",
+            "ST_MULTILINEFROMWKB",
+            "ST_MULTIPOLYFROMWKB",
+            "ST_SHIFTLONGITUDE",
+            "ST_GEOMFROMGEOHASH",
+            "ST_AFFINE",
+            "ST_TRANSLATE",
+            "ST_ROTATE",
+            "ST_ROTATEZ",
+            "ST_SCALE",
+            "ST_TRANSSCALE",
+            "ST_SWAPORDINATES",
+            "ST_ADDPOINT",
+            "ST_REMOVEPOINT",
+            "ST_SETPOINT",
+            "ST_SCROLL",
+            "ST_LINEFROMMULTIPOINT",
+            "ST_LINEEXTEND",
+            "ST_ISPOLYGONCW",
+            "ST_ISPOLYGONCCW",
+            "ST_FORCEPOLYGONCW",
+            "ST_FORCEPOLYGONCCW",
+            "ST_FLIPCOORDINATES",
+            "ST_FORCERHR",
+            "ST_MAKEPOINT",
+            "ST_POINT",
+            "ST_SETSRID",
+            "ST_EXPAND",
+            "ST_XSIZE",
+            "ST_YSIZE",
+            "ST_SUMMARY",
+            "ST_MEMSIZE",
+            "ST_FORCESFS",
+            "ST_XMIN",
+            "ST_XMAX",
+            "ST_YMIN",
+            "ST_YMAX",
+            "ST_ANGLE",
+            "ST_AREA2D",
+            "ST_LENGTH2D",
+            "ST_PERIMETER2D",
+            "ST_BOUNDINGDIAGONAL",
+            "ST_LINECROSSINGDIRECTION",
+            "ST_POINTINSIDECIRCLE",
+            "ST_POLYGON",
+            "ST_SYMMETRICDIFFERENCE",
             "ST_PERIMETERSPHEROID",
             "ST_INTERSECTSSPHEROID",
             "ST_COVERSSPHEROID",
@@ -2607,6 +3237,17 @@ mod registry_tests {
             "ST_NODE",
             "ST_POLYGONIZE",
             "ST_BUILDAREA",
+            "ST_BDPOLYFROMTEXT",
+            "ST_BDMPOLYFROMTEXT",
+            "ST_WRAPX",
+            "BOX2D",
+            "ST_MAKEBOX2D",
+            "ST_COMBINEBBOX",
+            "ST_ESTIMATEDEXTENT",
+            "ST_FINDEXTENT",
+            "ST_BOX2DFROMGEOHASH",
+            "ST_CLIPBYBOX2D",
+            "ST_REMOVEIRRELEVANTPOINTSFORVIEW",
             "ST_COVERAGEUNION",
             "ST_CLUSTERINTERSECTING",
             "ST_SPLIT",
@@ -2629,6 +3270,8 @@ mod registry_tests {
             "ST_MVTFEATURE",
             "ST_ASMVT",
             "ST_GEOMFROMEWKT",
+            "ST_GEOMFROMTWKB",
+            "ST_ASTWKB",
             "ST_GEOMFROMEWKB",
             "ST_BOUNDARY",
             "ST_POINTONSURFACE",
@@ -2641,6 +3284,8 @@ mod registry_tests {
             "ST_REMOVEREPEATEDPOINTS",
             "ST_CLOSESTPOINT",
             "ST_SHORTESTLINE",
+            "ST_LONGESTLINE",
+            "ST_MAXDISTANCE",
             "ST_SEGMENTIZE",
             "ST_MAKELINE",
             "ST_REDUCEPRECISION",
@@ -2671,18 +3316,30 @@ mod registry_tests {
             "ST_CONTAINSPROPERLY",
             "ST_RELATE",
             "ST_RELATEMATCH",
+            "ST_DISTANCESPHERE",
             "ST_DISTANCESPHEROID",
             "ST_DWITHINSPHEROID",
             "ST_AREASPHEROID",
+            "ST_LENGTH2DSPHEROID",
             "ST_LENGTHSPHEROID",
             "ST_MAKEVALID",
+            "ST_DFULLYWITHIN",
+            "ST_CLEANGEOMETRY",
+            "ST_OFFSETCURVE",
+            "ST_CHAIKINSMOOTHING",
+            "ST_CATMULLROMSMOOTHING",
+            "ST_REMOVESMALLPARTS",
+            "ST_QUANTIZECOORDINATES",
+            "ST_GEOMETRICMEDIAN",
+            "ST_SIMPLIFYVW",
+            "ST_SIMPLIFYPOLYGONHULL",
             "ST_UNARYUNION",
             "ST_SUBDIVIDE",
         ];
         assert!(extensions.iter().all(|name| names.contains(name)));
         assert_eq!(names.len(), 111 + extensions.len());
         assert_eq!(names.len(), GEO_FUNCTIONS.len(), "duplicate GIS function");
-        assert!(!names.contains(&"ST_POINT"));
+        assert!(!names.contains(&"ST_POINTZ"));
     }
 }
 
@@ -2709,7 +3366,7 @@ mod registry_contract_tests {
                 assert_eq!(actual, expected, "{name}/{arity}");
             }
         }
-        for name in ["ST_POINT", "st_x", "ABS", ""] {
+        for name in ["ST_POINTZ", "st_x", "ABS", ""] {
             assert!(function_spec(name).is_none(), "{name}");
         }
         let error = eval("ST_GEOMETRYFROMTEXT", "St_GeometryFromText", &[]).unwrap_err();
@@ -2738,7 +3395,50 @@ mod registry_contract_tests {
 }
 
 mod analytics;
+mod bounds;
+pub(crate) fn is_extent_lookup(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ST_FINDEXTENT") || name.eq_ignore_ascii_case("ST_ESTIMATEDEXTENT")
+}
+
+pub(crate) fn sample_bounds(value: &Value) -> Result<Option<Mbr>, QueryError> {
+    let _memory = geometry_workspace(std::slice::from_ref(value), 5)?;
+    let mut g = geom_value(value, "ST_EstimatedExtent")?;
+    planar::external_axes(&mut g)?;
+    Ok(measures::shell_bounds(&g.geom).map(outward_bounds))
+}
+
+pub(crate) fn outward_bounds(m: Mbr) -> Mbr {
+    Mbr {
+        minx: measures::outward(m.minx, false),
+        miny: measures::outward(m.miny, false),
+        maxx: measures::outward(m.maxx, true),
+        maxy: measures::outward(m.maxy, true),
+    }
+}
+
+pub(crate) fn box_text(m: Mbr) -> Value {
+    bounds::format_box(m)
+}
+
+mod flatgeobuf;
+mod flatgeobuf_import;
+pub(crate) use flatgeobuf_import::Rows as FlatGeobufRows;
+pub(crate) mod fold;
+mod generate;
+mod geobuf;
+pub(crate) use flatgeobuf::FlatGeobuf;
+pub(crate) use geobuf::Geobuf;
+mod linework;
 mod tile;
+mod twkb;
+
+/// Only the two-argument form draws a new stream on every evaluation.
+pub(crate) fn is_unseeded_sample(name: &str, arity: usize) -> bool {
+    arity == 2
+        && (name.eq_ignore_ascii_case("ST_GENERATEPOINTS")
+            || name.eq_ignore_ascii_case("SYS.ST_GENERATEPOINTS"))
+}
+
 pub(crate) use analytics::{coverage_union, window_values};
 pub(crate) use tile::TileLayer;
 mod dump;

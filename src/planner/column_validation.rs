@@ -71,6 +71,19 @@ fn validate_expr_columns_checked(
     let validate =
         move |expr: &Expr| validate_expr_columns(db, expr, scope, aliases, output_only, clause);
     match expr {
+        Expr::Function { name, args, .. }
+            if crate::parser::spatial_row_aggregate(name)
+                && matches!(args.first(), Some(Expr::Identifier(_))) =>
+        {
+            let Some(Expr::Identifier(alias)) = args.first() else {
+                return Err(spatial_rows::invalid_source());
+            };
+            scope.resolve_qualifier(alias)?;
+            for operand in &args[1..] {
+                validate(operand)?;
+            }
+            Ok(())
+        }
         Expr::Identifier(name) => {
             if aliases.is_some_and(|aliases| aliases.contains(&name.to_ascii_lowercase())) {
                 Ok(())

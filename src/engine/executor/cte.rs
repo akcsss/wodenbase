@@ -7970,7 +7970,7 @@ fn translate_single_source(
         } => {
             // Pure scalar functions are fine; aggregates/subqueries are not
             // (and translate_single_source on a subquery arg returns None).
-            if function_is_nondeterministic(name) {
+            if function_is_nondeterministic(name, args.len()) {
                 return None;
             }
             let mut ta = Vec::with_capacity(args.len());
@@ -8579,7 +8579,10 @@ fn placeholder_table_ref(alias: String) -> TableRef {
 /// Functions whose value is not a pure function of their arguments. Inlining a
 /// body containing one of these must not let flatten duplicate it across outer
 /// references, so we force `no_merge` (materialise once).
-fn function_is_nondeterministic(name: &str) -> bool {
+fn function_is_nondeterministic(name: &str, arity: usize) -> bool {
+    if crate::engine::geo::sql::is_unseeded_sample(name, arity) {
+        return true;
+    }
     if crate::engine::http::is_function(name)
         || crate::engine::expr::function_has_external_effect(name)
     {
@@ -8621,6 +8624,8 @@ fn function_is_nondeterministic(name: &str) -> bool {
             | "RELEASE_LOCK"
             | "BENCHMARK"
             | "LOAD_FILE"
+            | "ST_FINDEXTENT"
+            | "ST_ESTIMATEDEXTENT"
     )
 }
 
@@ -8647,8 +8652,8 @@ pub(in crate::engine::executor) fn expr_is_nondeterministic(expr: &Expr) -> bool
     crate::parser::visit::any_expr_matching(
         expr,
         |node| match node {
-            Expr::Function { name, .. } | Expr::WindowFunction { name, .. } => {
-                function_is_nondeterministic(name)
+            Expr::Function { name, args, .. } | Expr::WindowFunction { name, args, .. } => {
+                function_is_nondeterministic(name, args.len())
             }
             _ => false,
         },

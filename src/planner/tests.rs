@@ -7550,3 +7550,94 @@ fn spatial_knn_prunes_unreferenced_payload_but_keeps_order_inputs() {
         assert_eq!(projected_columns.as_deref(), expected.as_ref(), "{sql}");
     }
 }
+
+#[test]
+fn spatial_knn_costs_measured_residual_and_offset() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE sites(id INT PRIMARY KEY, tag INT, g POINT NOT NULL SRID 0, SPATIAL KEY sp(g))").unwrap();
+    engine
+        .execute(
+            "INSERT INTO sites SELECT n,MOD(n,20),POINT(n,0) FROM generate_series(1,2000) s(n)",
+        )
+        .unwrap();
+    engine.execute("ANALYZE TABLE sites").unwrap();
+    let db = engine.db_for_tests();
+    for (hint, condition, offset, knn) in [
+        ("", "tag=4", 0, true),
+        ("", "4=tag", 25, false),
+        ("FORCE INDEX(sp)", "tag=4", 25, true),
+        ("IGNORE INDEX(sp)", "tag=4", 0, false),
+    ] {
+        let sql = format!("SELECT id FROM sites {hint} WHERE {condition} ORDER BY ST_Distance(g,POINT(125,0)),id LIMIT 3 OFFSET {offset}");
+        let select = normalized_select(db, &sql);
+        let planned = plan_select(db, &select).unwrap();
+        let mut node = &planned.physical;
+        while let Some(child) = visit::plan_children(node).first().copied() {
+            node = child;
+        }
+        assert_eq!(
+            matches!(
+                node,
+                PhysicalPlan::SpatialScan {
+                    query_probe: SpatialProbe::Nearest { .. },
+                    ..
+                }
+            ),
+            knn,
+            "{sql}: {node:?}"
+        );
+    }
+}
+
+#[test]
+fn spatial_range_prunes_unused_payload_and_keeps_filters_and_sort_keys() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE bounds(id INT PRIMARY KEY, note TEXT, g POINT NOT NULL SRID 0, tag INT, SPATIAL KEY sp(g))").unwrap();
+    engine
+        .execute(
+            "INSERT INTO bounds SELECT n,'x',POINT(n,1),MOD(n,5) FROM generate_series(1,1000) s(n)",
+        )
+        .unwrap();
+    engine.execute("ANALYZE TABLE bounds").unwrap();
+    let db = engine.db_for_tests();
+    for (projection, tail, expected) in [
+        (
+            "id",
+            "MBRIntersects(g,ST_MakeEnvelope(0,0,20,3)) ORDER BY id",
+            Some(vec![0, 2]),
+        ),
+        (
+            "id",
+            "ST_DWithin(g,POINT(10,1),7) ORDER BY tag DESC,id",
+            Some(vec![0, 2, 3]),
+        ),
+        (
+            "note",
+            "ST_DWithin(g,POINT(10,1),7) AND tag<3",
+            Some(vec![1, 2, 3]),
+        ),
+        (
+            "b.id,ST_X(b.g)",
+            "MBRContains(ST_MakeEnvelope(0,0,20,3),b.g)",
+            Some(vec![0, 2]),
+        ),
+        ("b.*", "ST_DWithin(b.g,POINT(10,1),5)", None),
+    ] {
+        let sql = format!("SELECT {projection} FROM bounds b FORCE INDEX(sp) WHERE {tail}");
+        let select = normalized_select(db, &sql);
+        let plan = plan_select(db, &select).unwrap();
+        let mut node = &plan.physical;
+        while let Some(child) = visit::plan_children(node).first().copied() {
+            node = child;
+        }
+        let PhysicalPlan::SpatialScan {
+            projected_columns, ..
+        } = node
+        else {
+            panic!("missing spatial scan: {sql} {node:?}")
+        };
+        assert_eq!(projected_columns.as_deref(), expected.as_ref(), "{sql}");
+    }
+}

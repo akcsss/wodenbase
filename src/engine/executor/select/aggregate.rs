@@ -161,11 +161,12 @@ pub(super) struct AggregateSlot {
     /// True for `COUNT(*)`: argument evaluation is skipped and every
     /// input row counts as 1.
     pub is_count_star: bool,
-    /// MySQL 8.0 `GROUP_CONCAT(... ORDER BY ord1 [ASC|DESC], ...)` and
-    /// `JSON_ARRAYAGG(... ORDER BY ...)` sort their per-row contributions
-    /// at finalize time. Empty for every other aggregate, and empty for
-    /// `GROUP_CONCAT` calls that didn't include an `ORDER BY`.
+    /// Ordered spatial aggregates filter the row before evaluating any key.
+    pub(super) ordered_filter: Option<Box<Expr>>,
+    /// Per-row sort expressions or extra fields for a multi-input aggregate.
     pub order_by: Vec<AggregateOrderKey>,
+    /// Number of extra row values appended after the ORDER BY keys.
+    payload_count: usize,
     pub binary_width_hint: Option<usize>,
 }
 
@@ -336,8 +337,34 @@ impl AggregateSlot {
                 // builds it. Pull the value back out so the per-row feed
                 // path evaluates it directly; stash the order keys on the
                 // slot for finalize-time sorting.
+                // The bound payload has pairs of keys and columns plus
+                // one index flag for FlatGeobuf. A predicate, if present,
+                // immediately follows the geometry selector.
+                let flag_count = usize::from(upper == "ST_ASFLATGEOBUF");
+                let ordered_filter = if crate::parser::spatial_row_aggregate(&upper)
+                    && slot_args.len() >= 4 + flag_count
+                    && (slot_args.len() - flag_count).is_multiple_of(2)
+                {
+                    Some(Box::new(slot_args.remove(1)))
+                } else if matches!(
+                    upper.as_str(),
+                    crate::parser::SPATIAL_MAKELINE_AGG | "ST_MEMUNION"
+                ) && slot_args.len() == 2
+                {
+                    slot_args.pop().map(Box::new)
+                } else {
+                    None
+                };
                 let mut order_by: Vec<AggregateOrderKey> = Vec::new();
-                if upper == "GROUP_CONCAT" || upper == "JSON_ARRAYAGG" {
+                if matches!(
+                    upper.as_str(),
+                    "GROUP_CONCAT"
+                        | "JSON_ARRAYAGG"
+                        | crate::parser::SPATIAL_MAKELINE_AGG
+                        | "ST_MEMUNION"
+                        | "ST_ASGEOBUF"
+                        | "ST_ASFLATGEOBUF"
+                ) {
                     if let Some(first) = slot_args.first().cloned() {
                         if let Some((value, keys)) = unwrap_group_concat_ordered(&first) {
                             // Resolve character comparison weights while the input
@@ -360,10 +387,16 @@ impl AggregateSlot {
                         }
                     }
                 }
+                let mut payload_count = 0;
                 // The ordered feed evaluates extra row expressions in source
                 // order on every path, including grouped and rollup inputs.
-                // TileLayer consumes their raw values without sorting.
-                if upper == "ST_ASMVT" && slot_args.len() > 1 {
+                // Spatial encoders consume raw values without sorting.
+                if matches!(
+                    upper.as_str(),
+                    "ST_ASMVT" | "ST_ASGEOBUF" | "ST_ASFLATGEOBUF"
+                ) && slot_args.len() > 1
+                {
+                    payload_count = slot_args.len() - 1;
                     order_by.extend(slot_args.drain(1..).map(|expr| AggregateOrderKey {
                         expr,
                         asc: true,
@@ -478,11 +511,24 @@ impl AggregateSlot {
                     distinct: *distinct,
                     separator,
                     is_count_star,
+                    ordered_filter,
+                    payload_count,
                     order_by,
                     binary_width_hint: None,
                 })
             }
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn includes_row(
+        &self,
+        eval: impl FnOnce(&Expr) -> Result<Value, QueryError>,
+    ) -> Result<bool, QueryError> {
+        match self.ordered_filter.as_deref() {
+            None => Ok(true),
+            Some(predicate) => Ok(crate::engine::expr::predicate_truthy(&eval(predicate)?)),
         }
     }
 
@@ -520,12 +566,25 @@ impl AggregateSlot {
         let order_fields: Vec<SortField> = self
             .order_by
             .iter()
+            .take(self.order_by.len().saturating_sub(self.payload_count))
             .map(|k| SortField {
                 ascending: k.asc,
                 nulls_first: crate::parser::effective_nulls_first(k.asc, k.nulls_first),
                 collation_id: None,
             })
             .collect();
+        if crate::parser::spatial_row_aggregate(&self.name) {
+            let rows = if self.name.eq_ignore_ascii_case("ST_ASFLATGEOBUF") {
+                ExportRows::Flat(Default::default())
+            } else {
+                ExportRows::Geobuf(Default::default())
+            };
+            return Box::new(SpatialExportAcc {
+                ordering: order_fields,
+                rows,
+                merge_error: None,
+            });
+        }
         if let Some(config) = &self.concat_spill {
             let mut acc = GroupConcatAcc::new(
                 true,
@@ -885,6 +944,12 @@ fn accumulator_for(
             )),
             "JSON_ARRAYAGG" => Box::new(JsonArrayAggAcc::new(order_fields)),
             "JSON_OBJECTAGG" => Box::new(JsonObjectAggAcc::default()),
+            crate::parser::SPATIAL_MAKELINE_AGG | "ST_MEMUNION" => {
+                Box::new(spatial_fold::SpatialFold::new(
+                    name.eq_ignore_ascii_case("ST_MEMUNION"),
+                    order_fields,
+                ))
+            }
             "ST_ASMVT" => Box::new(TileAcc::default()),
             "ST_COVERAGEUNION" => Box::new(SpatialCollectAcc {
                 coverage: true,
@@ -904,6 +969,70 @@ fn accumulator_for(
                 name: name.to_string(),
             }),
         },
+    }
+}
+
+#[derive(Clone)]
+enum ExportRows {
+    Geobuf(crate::engine::geo::sql::Geobuf),
+    Flat(crate::engine::geo::sql::FlatGeobuf),
+}
+#[derive(Clone)]
+struct SpatialExportAcc {
+    ordering: Vec<SortField>,
+    rows: ExportRows,
+    merge_error: Option<QueryError>,
+}
+impl Accumulator for SpatialExportAcc {
+    fn update(&mut self, _: Value) -> Result<(), QueryError> {
+        Err(crate::error::catalog::ER_WRONG_ARGUMENTS.error("Spatial export requires a bound row"))
+    }
+    fn update_ordered(&mut self, selector: Value, fields: Vec<Value>) -> Result<(), QueryError> {
+        match &mut self.rows {
+            ExportRows::Geobuf(rows) => rows.push(selector, fields, self.ordering.len()),
+            ExportRows::Flat(rows) => rows.push(selector, fields, self.ordering.len()),
+        }
+    }
+    fn finalize(self: Box<Self>) -> Result<Value, QueryError> {
+        if let Some(e) = self.merge_error {
+            return Err(e);
+        }
+        match self.rows {
+            ExportRows::Geobuf(rows) => rows.finish(&self.ordering),
+            ExportRows::Flat(rows) => rows.finish(&self.ordering),
+        }
+    }
+    fn heap_bytes(&self) -> usize {
+        let bytes = match &self.rows {
+            ExportRows::Geobuf(rows) => rows.heap_bytes(),
+            ExportRows::Flat(rows) => rows.heap_bytes(),
+        };
+        bytes + self.ordering.capacity() * std::mem::size_of::<SortField>()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
+    fn merge_from(&mut self, other: Box<dyn std::any::Any + Send>) {
+        let other = *other
+            .downcast::<Self>()
+            .expect("spatial export state type mismatch");
+        if self.merge_error.is_none() {
+            self.merge_error = other
+                .merge_error
+                .or_else(|| match (&mut self.rows, other.rows) {
+                    (ExportRows::Geobuf(rows), ExportRows::Geobuf(other)) => {
+                        rows.merge(other).err()
+                    }
+                    (ExportRows::Flat(rows), ExportRows::Flat(other)) => rows.merge(other).err(),
+                    _ => Some(
+                        crate::error::catalog::ER_WRONG_ARGUMENTS
+                            .error("Spatial export state mismatch"),
+                    ),
+                });
+        }
+    }
+    fn clone_box(&self) -> Box<dyn Accumulator> {
+        Box::new(self.clone())
     }
 }
 
@@ -2725,6 +2854,7 @@ struct GroupConcatPart {
 }
 
 mod concat_spill;
+mod spatial_fold;
 struct GroupConcatAcc {
     spool: Option<Box<concat_spill::Spool>>,
     // Increasing byte endpoints retain only the bounded output prefix. Empty

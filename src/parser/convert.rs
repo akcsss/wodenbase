@@ -5464,6 +5464,56 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 return Err(err);
             }
             validate_function_syntax(function, &name)?;
+            if name.eq_ignore_ascii_case(super::SPATIAL_TWKB_ARRAY) {
+                return Err(parse_error_at_zero("Use ST_AsTWKB with two ARRAY literals"));
+            }
+            if name.eq_ignore_ascii_case("ST_ASTWKB") {
+                if function.over.is_some()
+                    || function.filter.is_some()
+                    || function_args_distinct(&function.args)
+                {
+                    return Err(parse_error_at_zero("ST_AsTWKB is a scalar function"));
+                }
+                if let FunctionArguments::List(list) = &function.args {
+                    if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr::Array(
+                        geoms,
+                    )))) = list.args.first()
+                    {
+                        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr::Array(ids)))) =
+                            list.args.get(1)
+                        else {
+                            return Err(parse_error_at_zero(
+                                "ST_AsTWKB requires a matching ARRAY of IDs",
+                            ));
+                        };
+                        if !geoms.named
+                            || !ids.named
+                            || geoms.elem.len() != ids.elem.len()
+                            || list.args.len() > 7
+                        {
+                            return Err(parse_error_at_zero("ST_AsTWKB requires equal-length ARRAY literals and up to five options"));
+                        }
+                        let mut args = geoms
+                            .elem
+                            .iter()
+                            .chain(&ids.elem)
+                            .map(convert_expr)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        for arg in &list.args[2..] {
+                            let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg else {
+                                return Err(parse_error_at_zero("Invalid ST_AsTWKB option"));
+                            };
+                            args.push(convert_expr(expr)?);
+                        }
+                        args.resize_with(geoms.elem.len() * 2 + 5, || Expr::Literal(Literal::Null));
+                        return Ok(Expr::Function {
+                            name: super::SPATIAL_TWKB_ARRAY.into(),
+                            args,
+                            distinct: false,
+                        });
+                    }
+                }
+            }
             if name.eq_ignore_ascii_case("DATE_ADD") || name.eq_ignore_ascii_case("DATE_SUB") {
                 let valid = matches!(&function.args, FunctionArguments::List(list)
                     if list.args.len() == 2 && matches!(&list.args[1],
@@ -5492,6 +5542,160 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 return Ok(Expr::Default(Some(column)));
             }
             let upper_name = name.to_ascii_uppercase();
+            if upper_name == super::SPATIAL_MAKELINE_AGG {
+                return Err(parse_error_at_zero("Use ST_MakeLine with one geometry"));
+            }
+            if matches!(upper_name.as_str(), "ST_MAKELINE" | "ST_MEMUNION") {
+                if function.over.is_some() {
+                    return Err(parse_error_at_zero(
+                        "Windowed spatial folds are unsupported",
+                    ));
+                }
+                if args.len() == 1 {
+                    // Keep the sort expressions inside the aggregate for binding,
+                    // projection pruning and the common ordered accumulator feed.
+                    if let FunctionArguments::List(list) = &function.args {
+                        if let [FunctionArgumentClause::OrderBy(keys)] = list.clauses.as_slice() {
+                            let mut ordered = args;
+                            for key in keys {
+                                ordered.push(convert_expr(&key.expr)?);
+                                ordered.push(Expr::Literal(Literal::String(
+                                    analytics::direction(key).into(),
+                                )));
+                            }
+                            args = vec![Expr::Function {
+                                name: GROUP_CONCAT_ORDERED_FN.into(),
+                                args: ordered,
+                                distinct: false,
+                            }];
+                        }
+                    }
+                    if let Some(filter) = function.filter.as_deref() {
+                        if matches!(args.first(),Some(Expr::Function{name,..}) if name==GROUP_CONCAT_ORDERED_FN)
+                        {
+                            // The slot must evaluate the filter once before both
+                            // the value and its keys. A CASE on the value alone
+                            // cannot distinguish skipped rows from SQL NULL.
+                            args.push(convert_expr(filter)?);
+                        } else {
+                            analytics::filter(&upper_name, &mut args, filter)?;
+                        }
+                    }
+                    return Ok(Expr::Function {
+                        name: if upper_name == "ST_MAKELINE" {
+                            super::SPATIAL_MAKELINE_AGG.into()
+                        } else {
+                            upper_name
+                        },
+                        args,
+                        distinct: false,
+                    });
+                }
+                if upper_name == "ST_MEMUNION" || function.filter.is_some() {
+                    return Err(parse_error_at_zero(
+                        "Spatial aggregate requires one geometry",
+                    ));
+                }
+            }
+            if upper_name == super::SPATIAL_COLLECT_PAIR {
+                return Err(parse_error_at_zero("Use ST_Collect with two geometries"));
+            }
+            if upper_name == "ST_COLLECT" && args.len() == 2 {
+                // Only extend MySQL's unary grammar for possible geometry
+                // operands. Numeric constants cannot supply geometry bytes.
+                if args.iter().any(is_numeric_constant_literal) {
+                    return Err(parse_error_at_zero(
+                        "Two-argument ST_Collect requires geometry operands",
+                    ));
+                }
+                if function.over.is_some()
+                    || function.filter.is_some()
+                    || matches!(&function.args,FunctionArguments::List(list) if list.duplicate_treatment.is_some())
+                {
+                    return Err(parse_error_at_zero(
+                        "Two-argument ST_Collect does not accept aggregate modifiers",
+                    ));
+                }
+                return Ok(Expr::Function {
+                    name: super::SPATIAL_COLLECT_PAIR.into(),
+                    args,
+                    distinct: false,
+                });
+            }
+            if super::spatial_row_aggregate(&upper_name) {
+                let flat = upper_name == "ST_ASFLATGEOBUF";
+                let selector = if flat { 2 } else { 1 };
+                if flat
+                    && !matches!(
+                        args.get(1),
+                        None | Some(
+                            Expr::Literal(Literal::Bool(_) | Literal::Int(0 | 1) | Literal::Null)
+                                | Expr::Placeholder(_)
+                        )
+                    )
+                {
+                    return Err(parse_error_at_zero(
+                        "ST_AsFlatGeobuf index must be a boolean, 0, 1, NULL or parameter",
+                    ));
+                }
+                if !(1..=selector + 1).contains(&args.len())
+                    || function.over.is_some()
+                    || function_args_distinct(&function.args)
+                    || ignore_nulls
+                    || !function.within_group.is_empty()
+                {
+                    return Err(parse_error_at_zero(
+                        "Spatial row aggregate requires a row source and an optional geometry column name",
+                    ));
+                }
+                if let Expr::CompoundIdentifier(parts) = &args[0] {
+                    if parts.len() == 2 && parts[1] == "*" {
+                        args[0] = Expr::Identifier(parts[0].clone());
+                    }
+                }
+                if !matches!(&args[0], Expr::Identifier(_))
+                    || !matches!(
+                        args.get(selector),
+                        None | Some(
+                            Expr::Literal(Literal::Null | Literal::String(_))
+                                | Expr::Placeholder(_)
+                        )
+                    )
+                {
+                    return Err(parse_error_at_zero(
+                        "Spatial row aggregate expects a table alias and a constant geometry column name",
+                    ));
+                }
+                if let FunctionArguments::List(list) = &function.args {
+                    if let [FunctionArgumentClause::OrderBy(keys)] = list.clauses.as_slice() {
+                        let mut ordered = vec![args
+                            .get(selector)
+                            .cloned()
+                            .unwrap_or(Expr::Literal(Literal::Null))];
+                        for key in keys {
+                            ordered.push(convert_expr(&key.expr)?);
+                            ordered.push(Expr::Literal(Literal::String(
+                                analytics::direction(key).into(),
+                            )));
+                        }
+                        args.resize(selector, Expr::Literal(Literal::Null));
+                        args.push(Expr::Function {
+                            name: GROUP_CONCAT_ORDERED_FN.into(),
+                            args: ordered,
+                            distinct: false,
+                        });
+                    }
+                }
+                if let Some(filter) = function.filter.as_deref() {
+                    args.resize(selector + 1, Expr::Literal(Literal::Null));
+                    args.push(convert_expr(filter)?);
+                }
+                return Ok(Expr::Function {
+                    name: upper_name,
+                    args,
+                    distinct: false,
+                });
+            }
             // Compose spatial aggregates from existing typed accumulators.
             // Keep one feature per input row, including multi-geometries.
             if matches!(
@@ -5527,6 +5731,15 @@ fn convert_expr_inner(expr: &SqlExpr) -> Result<Expr, ParseError> {
                 let geom = args.remove(0);
                 args.insert(0, call("ST_COLLECT", vec![geom]));
                 return Ok(call(&upper_name, args));
+            }
+            if upper_name == "ST_MINIMUMSPANNINGTREE"
+                && (args.len() != 1
+                    || function.over.is_none()
+                    || function.filter.is_some()
+                    || function_args_distinct(&function.args)
+                    || ignore_nulls)
+            {
+                return Err(parse_error_at_zero("ST_MinimumSpanningTree requires one geometry and OVER without DISTINCT, FILTER or IGNORE NULLS"));
             }
             // Keep the unary aggregates separate from binary overlay calls.
             if upper_name == "ST_EXTENT" && args.len() != 1 {
@@ -6525,7 +6738,9 @@ fn validate_function_syntax(
         within_group: _,
     } = function;
     if !matches!(parameters, FunctionArguments::None)
-        || filter.is_some() && (over.is_some() || !is_aggregate_function(name))
+        || filter.is_some()
+            && (over.is_some()
+                || (!is_aggregate_function(name) && !name.eq_ignore_ascii_case("ST_MAKELINE")))
     {
         return Err(parse_error_at_zero(
             "function parameters / FILTER are not supported",
@@ -6605,7 +6820,13 @@ fn validate_function_syntax(
                 )
             )
         });
+        let row_wildcard = super::spatial_row_aggregate(name)
+            && matches!(
+                list.args.first(),
+                Some(FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(_)))
+            );
         if wildcard
+            && !row_wildcard
             && !(name.eq_ignore_ascii_case("COUNT")
                 && matches!(
                     list.args.as_slice(),
@@ -6651,7 +6872,12 @@ fn validate_function_syntax(
         for clause in &list.clauses {
             match clause {
                 FunctionArgumentClause::OrderBy(_)
-                    if name.eq_ignore_ascii_case("GROUP_CONCAT") && !order && !separator =>
+                    if !order
+                        && !separator
+                        && (name.eq_ignore_ascii_case("GROUP_CONCAT")
+                            || super::spatial_row_aggregate(name)
+                            || (named(&["ST_MAKELINE", "ST_MEMUNION"])
+                                && list.args.len() == 1)) =>
                 {
                     order = true
                 }
@@ -7474,13 +7700,29 @@ fn convert_table_factor(
                         .into(),
                 );
             }
-            let exprs = generate_series_args(table_args)?;
+            let exprs = table_function_args(
+                table_args,
+                spatial_rows_name(name) == Some("ST_FROMFLATGEOBUF"),
+            )?;
             if let Some(op) = spatial_rows_name(name) {
+                let flat = op == "ST_FROMFLATGEOBUF";
                 let subdivide = op == "ST_SUBDIVIDEROWS";
                 let grid = matches!(op, "ST_HEXAGONGRID" | "ST_SQUAREGRID");
+                let circles = matches!(
+                    op,
+                    "ST_MINIMUMBOUNDINGRADIUS"
+                        | "ST_MAXIMUMINSCRIBEDCIRCLE"
+                        | "ST_LARGESTEMPTYCIRCLE"
+                );
+                let arity = match op {
+                    "ST_LARGESTEMPTYCIRCLE" => 1..=3,
+                    _ if grid => 2..=2,
+                    _ if subdivide || flat => 1..=2,
+                    _ => 1..=1,
+                };
                 if *with_ordinality
                     || !table_alias_columns(alias.as_ref()).is_empty()
-                    || !(!grid && exprs.len() == 1 || (grid || subdivide) && exprs.len() == 2)
+                    || !arity.contains(&exprs.len())
                 {
                     return Err("Invalid spatial table function arguments or modifiers"
                         .to_owned()
@@ -7510,7 +7752,21 @@ fn convert_table_factor(
                     on_empty: JsonTableOnResponse::Null,
                     on_error: JsonTableOnResponse::Error,
                 };
-                let expr = if subdivide || grid {
+                let expr = if flat {
+                    let mut args = exprs;
+                    if args.len() == 1 {
+                        args.insert(0, Expr::Literal(Literal::Null));
+                    }
+                    match args.as_slice(){
+                        [Expr::Literal(Literal::String(target)),_] if target.split('.').count()<=2 &&
+                        target.split('.').all(|part|!part.is_empty() && part.trim()==part && part.chars().count()<=64 && !part.chars().any(char::is_control))=>{},
+                        [Expr::Literal(Literal::Null), Expr::Literal(Literal::HexBytes(_))]=>{},
+                        _=>return Err("ST_FromFlatGeobuf requires a literal table name and binary data, or a binary literal for schema inference".to_owned().into()),
+                    }
+                    Expr::Tuple(args)
+                } else if circles {
+                    Expr::Tuple(exprs)
+                } else if subdivide || grid {
                     Expr::Function {
                         name: if grid {
                             op.into()
@@ -7528,16 +7784,31 @@ fn convert_table_factor(
                 let source = JsonTableSource {
                     expr,
                     path: op.into(),
-                    columns: vec![
-                        field("path", DataType::Json),
-                        field(
-                            "geom",
-                            DataType::Geometry(
-                                crate::storage::schema::GeometrySubtype::Geometry,
-                                None,
+                    columns: if flat {
+                        vec![]
+                    } else if circles {
+                        let point = DataType::Geometry(
+                            crate::storage::schema::GeometrySubtype::Point,
+                            None,
+                        );
+                        let mut fields = vec![field("center", point.clone())];
+                        if op != "ST_MINIMUMBOUNDINGRADIUS" {
+                            fields.push(field("nearest", point));
+                        }
+                        fields.push(field("radius", DataType::Double(None)));
+                        fields
+                    } else {
+                        vec![
+                            field("path", DataType::Json),
+                            field(
+                                "geom",
+                                DataType::Geometry(
+                                    crate::storage::schema::GeometrySubtype::Geometry,
+                                    None,
+                                ),
                             ),
-                        ),
-                    ],
+                        ]
+                    },
                 };
                 let scan = Select {
                     projection: vec![SelectItem::Wildcard],
@@ -10028,7 +10299,11 @@ pub fn is_aggregate_function(name: &str) -> bool {
             | "ST_COLLECT"
             | "ST_EXTENT"
             | "ST_UNIONAGG"
+            | super::SPATIAL_MAKELINE_AGG
+            | "ST_MEMUNION"
             | "ST_ASMVT"
+            | "ST_ASGEOBUF"
+            | "ST_ASFLATGEOBUF"
             | "ST_COVERAGEUNION"
             | "__HIDDEN_FIRST_VALUE"
     )
@@ -10226,7 +10501,11 @@ fn delete_target_name(table: &TableWithJoins) -> Result<String, String> {
 /// True for an unqualified, case-insensitive `generate_series` table-function
 /// name. Qualified names (`schema.generate_series`) are not treated as the
 /// builtin.
-const SPATIAL_SELECTORS: [&str; 7] = [
+const SPATIAL_SELECTORS: [&str; 11] = [
+    "ST_FROMFLATGEOBUF",
+    "ST_MINIMUMBOUNDINGRADIUS",
+    "ST_MAXIMUMINSCRIBEDCIRCLE",
+    "ST_LARGESTEMPTYCIRCLE",
     "ST_DUMP",
     "ST_DUMPPOINTS",
     "ST_DUMPRINGS",
@@ -10244,6 +10523,32 @@ fn spatial_rows_name(name: &ObjectName) -> Option<&'static str> {
         .find(|n| n.eq_ignore_ascii_case(&id.value))
 }
 impl JsonTableSource {
+    // A table-valued operation owns its argument list. Never evaluate
+    // the enclosing tuple as a scalar or reinterpret a JSON path.
+    pub(crate) fn flatgeobuf_args(&self) -> Option<(&Expr, &Expr)> {
+        if self.path != "ST_FROMFLATGEOBUF" {
+            return None;
+        }
+        let Expr::Tuple(args) = &self.expr else {
+            return None;
+        };
+        let [target, data] = args.as_slice() else {
+            return None;
+        };
+        Some((target, data))
+    }
+
+    pub(crate) fn circle_args(&self) -> Option<(&'static str, &[Expr])> {
+        let op = self.spatial_selector()?;
+        match (&self.expr, op) {
+            (
+                Expr::Tuple(args),
+                "ST_MINIMUMBOUNDINGRADIUS" | "ST_MAXIMUMINSCRIBEDCIRCLE" | "ST_LARGESTEMPTYCIRCLE",
+            ) => Some((op, args)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn spatial_selector(&self) -> Option<&'static str> {
         SPATIAL_SELECTORS.into_iter().find(|n| *n == self.path)
     }
@@ -10297,7 +10602,10 @@ fn table_alias_columns(alias: Option<&sqlparser::ast::TableAlias>) -> Vec<String
 
 /// Extract positional argument expressions from a table-function call,
 /// rejecting named arguments and wildcards (not valid for `generate_series`).
-fn generate_series_args(table_args: &TableFunctionArgs) -> Result<Vec<Expr>, TableConversionError> {
+fn table_function_args(
+    table_args: &TableFunctionArgs,
+    flat: bool,
+) -> Result<Vec<Expr>, TableConversionError> {
     let TableFunctionArgs { args, settings } = table_args;
     if settings.is_some() {
         return Err("generate_series SETTINGS are not supported"
@@ -10308,6 +10616,27 @@ fn generate_series_args(table_args: &TableFunctionArgs) -> Result<Vec<Expr>, Tab
     for arg in args {
         match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                // In this slot alone, PostGIS NULL::schema.table identifies a
+                // row type. It is not a scalar cast and reads no table rows.
+                if flat && exprs.is_empty() {
+                    if let SqlExpr::Cast {
+                        kind: sqlparser::ast::CastKind::DoubleColon,
+                        expr: inner,
+                        data_type: SqlDataType::Custom(target, params),
+                        array: false,
+                        format: None,
+                    } = expr
+                    {
+                        if params.is_empty()
+                            && matches!(inner.as_ref(),SqlExpr::Value(v) if v.value==SqlValue::Null)
+                        {
+                            exprs.push(Expr::Literal(Literal::String(object_name_to_string(
+                                target,
+                            )?)));
+                            continue;
+                        }
+                    }
+                }
                 exprs.push(convert_expr(expr)?);
             }
             _ => {

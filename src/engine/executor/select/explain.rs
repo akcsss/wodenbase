@@ -3351,7 +3351,10 @@ fn expr_is_nondeterministic(expr: &Expr) -> bool {
     crate::parser::visit::any_expr_or_subquery(
         expr,
         |node| match node {
-            Expr::Function { name, .. } => {
+            Expr::Function { name, args, .. } => {
+                if crate::engine::geo::sql::is_unseeded_sample(name, args.len()) {
+                    return true;
+                }
                 let n = name.to_ascii_uppercase();
                 let volatile = matches!(
                     n.as_str(),
@@ -3362,6 +3365,8 @@ fn expr_is_nondeterministic(expr: &Expr) -> bool {
                         | "RANDOM"
                         | "RANDOM_BYTES"
                         | "LOAD_FILE"
+                        | "ST_FINDEXTENT"
+                        | "ST_ESTIMATEDEXTENT"
                         | "__SET_USER_VAR"
                 );
                 volatile
@@ -4775,24 +4780,36 @@ fn format_plan_tree_nodes(
                 planner::SpatialProbe::Radius {
                     center,
                     radius,
-                    geographic,
+                    metric,
                     ..
                 } => format!(
                     "{}distance radius {} around {}",
-                    if *geographic { "WGS84 metre " } else { "" },
+                    match metric {
+                        planner::SpatialMetric::Maximum => "maximum ",
+                        planner::SpatialMetric::Geographic(_) => "WGS84 metre ",
+                        planner::SpatialMetric::Minimum => "",
+                    },
                     explain_expr(radius),
                     explain_expr(center)
                 ),
                 planner::SpatialProbe::Nearest {
+                    metric,
                     tie_key: _,
                     center,
                     k,
                     offset,
                     binding,
                 } => format!(
-                    "R-tree KNN around {} (k={})",
+                    "R-tree KNN around {} (k={}){}",
                     explain_expr(center),
-                    binding.resolve_k_offset(*k, *offset).0
+                    binding.resolve_k_offset(*k, *offset).0,
+                    match metric {
+                        planner::SpatialMetric::Geographic(
+                            crate::engine::geo::sql::GeographicMetric::Sphere,
+                        ) => " [sphere]",
+                        planner::SpatialMetric::Maximum => " [maximum]",
+                        _ => "",
+                    }
                 ),
                 planner::SpatialProbe::Constant { mbr: query_mbr, .. } => format!(
                     "({:.6} {:.6}, {:.6} {:.6})",

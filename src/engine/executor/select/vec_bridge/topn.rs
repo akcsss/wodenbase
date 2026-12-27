@@ -4536,7 +4536,7 @@ impl TopNBatchOperator<'_> {
                         .collect();
                     for values in rows.by_ref().take(n) {
                         for (a, v) in acc.iter_mut().zip(values) {
-                            a.push(v);
+                            v.append_to(a);
                         }
                     }
                     let columns = acc

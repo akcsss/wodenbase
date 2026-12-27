@@ -25,6 +25,9 @@ pub(crate) use setop::{
 mod alter_plan;
 pub(super) use alter_plan::alter_explain_columns;
 use alter_plan::{alter_table_statement_mdl, plan_persistent_alter};
+mod find_extent;
+mod flatgeobuf;
+pub(crate) use find_extent::find_extent;
 mod mdl;
 pub(super) use mdl::{
     acquire_prepared_select_mdl, acquire_prepared_statement_mdl,
@@ -670,7 +673,9 @@ pub(crate) fn statement_is_pure_read<'q>(
 ) -> bool {
     let statement = statement.into();
     match statement {
-        crate::parser::QueryRef::Select(stmt) => !stmt.for_update,
+        crate::parser::QueryRef::Select(stmt) => {
+            !stmt.for_update && !crate::parser::flatgeobuf_ddl(stmt)
+        }
         crate::parser::QueryRef::Other(Statement::Explain {
             target, analyze, ..
         }) => !*analyze || statement_is_pure_read(target),
@@ -825,6 +830,9 @@ fn execute_statement_inner(
                 .error("API key or owning account is unavailable"));
         }
     }
+    if flatgeobuf::matches(&statement) {
+        return flatgeobuf::execute(db, session, statement, registry);
+    }
     let has_ai = ai::validate_execution(&statement)?;
     super::rls::enforce_statement(db, session, &statement)?;
     publish_optimizer_hint_diagnostics(&statement);
@@ -963,6 +971,9 @@ fn execute_statement_inner(
         // A row-by-row stored function re-enters the executor against the
         // owning session, which is only safe on the serial connection thread.
         let function_names = crate::parser::collect_statement_function_names(&statement);
+        let extent_lookup = function_names
+            .iter()
+            .any(|name| crate::engine::geo::sql::is_extent_lookup(name));
         let sequence_dependent = function_names
             .iter()
             .any(|name| crate::storage::sequence::is_sequence_function(name));
@@ -1003,7 +1014,8 @@ fn execute_statement_inner(
             .iter()
             .any(|name| select::fulltext_functions::is_function(name));
         let _ft_scope = indexed_functions.then(select::fulltext_functions::enable);
-        let _serial_guard = (function_resolution.needs_serial
+        let _serial_guard = (extent_lookup
+            || function_resolution.needs_serial
             || indexed_functions
             || sequence_dependent
             || user_var_dependent
@@ -1039,7 +1051,7 @@ fn execute_statement_inner(
                 &function_resolution.tables,
             )
         };
-        if sequence_dependent || user_var_dependent {
+        if extent_lookup || sequence_dependent || user_var_dependent {
             response.and_then(QueryResponse::materialize)
         } else if http_dependent {
             response.map(crate::engine::http::wrap_response)
@@ -4054,6 +4066,7 @@ pub(super) fn execute_statement_with_qualification(
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
     if already_qualified
+        && !flatgeobuf::matches(&statement)
         && !crate::engine::http::statement_has_http(&statement)
         && !crate::engine::ai::sql::statement_has_ai(&statement)
         && !matches!(statement, Statement::Call(_))

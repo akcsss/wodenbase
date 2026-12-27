@@ -246,7 +246,7 @@ fn pixel(p: Coord) -> Result<Pixel, QueryError> {
     }
     Ok((p.x as i32, p.y as i32))
 }
-fn zigzag(x: i64) -> u64 {
+pub(super) fn zigzag(x: i64) -> u64 {
     ((x << 1) ^ (x >> 63)) as u64
 }
 #[derive(Default)]
@@ -413,19 +413,19 @@ fn feature(v: &[Value]) -> Result<Value, QueryError> {
     Ok(Value::Json(crate::engine::json::from_serde(&j)))
 }
 
-fn varint(mut n: u64, out: &mut Vec<u8>) {
+pub(super) fn varint(mut n: u64, out: &mut Vec<u8>) {
     while n >= 128 {
         out.push(n as u8 | 128);
         n >>= 7;
     }
     out.push(n as u8);
 }
-fn bytes(tag: u8, data: &[u8], out: &mut Vec<u8>) {
+pub(super) fn bytes(tag: u8, data: &[u8], out: &mut Vec<u8>) {
     out.push(tag << 3 | 2);
     varint(data.len() as u64, out);
     out.extend_from_slice(data);
 }
-fn integer(tag: u8, n: u64, out: &mut Vec<u8>) {
+pub(super) fn integer(tag: u8, n: u64, out: &mut Vec<u8>) {
     out.push(tag << 3);
     varint(n, out);
 }

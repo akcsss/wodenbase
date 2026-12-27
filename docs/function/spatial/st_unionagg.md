@@ -12,7 +12,7 @@ ST_UnionAgg(geometry)
 
 ## Return Value
 
-Returns a geometry with the common input SRID. An empty group or a group containing only NULL values returns NULL. DISTINCT and window modifiers are unsupported.
+Returns a geometry with the common input SRID. An empty group or a group containing only NULL values returns NULL. DISTINCT, FILTER and window modifiers are unsupported.
 
 ## Examples
 

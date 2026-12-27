@@ -3,6 +3,7 @@
 
 pub mod algo;
 mod error;
+pub mod fgb;
 pub mod geojson;
 pub mod relate;
 pub mod srs;

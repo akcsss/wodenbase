@@ -4,12 +4,18 @@ use super::{current_parser_sql_mode_bits, BinaryOp, Expr, Literal, SystemVariabl
 #[path = "print_query.rs"]
 mod query;
 
-pub(super) fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
 /// Render routine-only calls with quotes so reparsing cannot bind a native function.
 fn function_name_sql(name: &str) -> std::borrow::Cow<'_, str> {
+    if name == super::SPATIAL_MAKELINE_AGG {
+        return std::borrow::Cow::Borrowed("ST_MAKELINE");
+    }
+    if name == super::SPATIAL_COLLECT_PAIR {
+        return std::borrow::Cow::Borrowed("ST_COLLECT");
+    }
     if let Some(routine) = super::stored_only_function(name) {
         return std::borrow::Cow::Owned(quote_ident(routine));
     }
@@ -509,6 +515,13 @@ fn render_expr_options(expr: &Expr, canonical: bool, queries: bool) -> String {
             args,
             distinct,
         } => {
+            if name == super::SPATIAL_TWKB_ARRAY {
+                if let Some(sql) =
+                    super::twkb_array_sql(&args.iter().map(expr_to_sql).collect::<Vec<_>>())
+                {
+                    return sql;
+                }
+            }
             if name.eq_ignore_ascii_case("PERCENTILE_CONT") {
                 if let [value, p, Expr::Literal(Literal::String(dir))] = args.as_slice() {
                     return format!(
@@ -519,8 +532,48 @@ fn render_expr_options(expr: &Expr, canonical: bool, queries: bool) -> String {
                     );
                 }
             }
-            if name.eq_ignore_ascii_case("JSON_ARRAYAGG") {
-                if let [Expr::Function { name, args, .. }] = args.as_slice() {
+            if super::spatial_row_aggregate(name)
+                && matches!(args.first(), Some(Expr::Identifier(_)))
+            {
+                let mut sql = format!("{name}({}", expr_to_sql(&args[0]));
+                let flat = name.eq_ignore_ascii_case("ST_ASFLATGEOBUF");
+                if flat {
+                    if let Some(index) = args.get(1) {
+                        sql.push_str(&format!(", {}", expr_to_sql(index)));
+                    }
+                }
+                let selector_index = if flat { 2 } else { 1 };
+                if let Some(selector) = args.get(selector_index) {
+                    if let Expr::Function { name, args, .. } = selector {
+                        if name == super::GROUP_CONCAT_ORDERED_FN && !args.is_empty() {
+                            sql.push_str(&format!(", {} ORDER BY ", expr_to_sql(&args[0])));
+                            let keys = args[1..]
+                                .chunks_exact(2)
+                                .map(|pair| {
+                                    let dir = match &pair[1] {
+                                        Expr::Literal(Literal::String(s)) => s.replace('_', " "),
+                                        _ => String::new(),
+                                    };
+                                    format!("{} {dir}", expr_to_sql(&pair[0]))
+                                })
+                                .collect::<Vec<_>>();
+                            sql.push_str(&keys.join(", "));
+                        }
+                    } else {
+                        sql.push_str(&format!(", {}", expr_to_sql(selector)));
+                    }
+                }
+                sql.push(')');
+                if let Some(filter) = args.get(selector_index + 1) {
+                    sql.push_str(&format!(" FILTER (WHERE {})", expr_to_sql(filter)));
+                }
+                return sql;
+            }
+            if name.eq_ignore_ascii_case("JSON_ARRAYAGG")
+                || matches!(name.as_str(), super::SPATIAL_MAKELINE_AGG | "ST_MEMUNION")
+            {
+                let outer = function_name_sql(name);
+                if let [Expr::Function { name, args, .. }, tail @ ..] = args.as_slice() {
                     if name == super::GROUP_CONCAT_ORDERED_FN && args.len() >= 3 {
                         let keys = args[1..]
                             .chunks_exact(2)
@@ -532,6 +585,17 @@ fn render_expr_options(expr: &Expr, canonical: bool, queries: bool) -> String {
                                 format!("{} {}", expr_to_sql(&pair[0]), dir)
                             })
                             .collect::<Vec<_>>();
+                        if !outer.eq_ignore_ascii_case("JSON_ARRAYAGG") {
+                            let filter = tail
+                                .first()
+                                .map(|expr| format!(" FILTER (WHERE {})", expr_to_sql(expr)))
+                                .unwrap_or_default();
+                            return format!(
+                                "{outer}({} ORDER BY {}){filter}",
+                                expr_to_sql(&args[0]),
+                                keys.join(", ")
+                            );
+                        }
                         return format!(
                             "JSON_ARRAYAGG({}) WITHIN GROUP (ORDER BY {})",
                             expr_to_sql(&args[0]),

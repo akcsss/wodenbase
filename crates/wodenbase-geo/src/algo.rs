@@ -8,6 +8,8 @@
 
 use super::types::*;
 use geo::kernels::{Kernel, Orientation, RobustKernel};
+mod line_probe;
+pub use line_probe::LineProbe;
 
 // ---------------------------------------------------------------------------
 // Low-level primitives
@@ -21,8 +23,9 @@ pub enum Containment {
     Outside,
 }
 
+/// Planar distance between two points in the same coordinate system.
 #[inline]
-fn coord_dist(a: Coord, b: Coord) -> f64 {
+pub fn coord_dist(a: Coord, b: Coord) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
@@ -60,6 +63,85 @@ pub fn segments_intersect(a: Coord, b: Coord, c: Coord, d: Coord) -> bool {
         || on_segment(b, c, d)
         || on_segment(c, a, b)
         || on_segment(d, a, b)
+}
+
+/// Directed crossings on half-open segments. At a vertex only the outgoing
+/// segment contributes. For balanced counts use the first crossing along B,
+/// including the order of multiple intersections on a single segment.
+pub fn line_crossing_direction_checked<E>(
+    a: &[Coord],
+    b: &[Coord],
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<i64, E> {
+    use Orientation::*;
+    let mut first = 0;
+    let mut balance = 0_i64;
+    let mut count = 0_u64;
+    for pair in b.windows(2) {
+        check()?;
+        let (c, d) = (pair[0], pair[1]);
+        if c == d {
+            continue;
+        }
+        let bounds = Mbr::of_coord(c).union(&Mbr::of_coord(d));
+        let mut earliest = f64::INFINITY;
+        let mut direction = 0;
+        for (i, edge) in a.windows(2).enumerate() {
+            if i % 4096 == 0 && i != 0 {
+                check()?;
+            }
+            let (p, q) = (edge[0], edge[1]);
+            if p == q || !bounds.intersects(&Mbr::of_coord(p).union(&Mbr::of_coord(q))) {
+                continue;
+            }
+            let end = orientation(p, q, d);
+            let start = orientation(p, q, c);
+            if end == Collinear || start == end {
+                continue;
+            }
+            let other_end = orientation(c, d, q);
+            if other_end == Collinear || orientation(c, d, p) == other_end {
+                continue;
+            }
+            let side = if end == Clockwise { 1 } else { -1 };
+            balance += side;
+            count += 1;
+            if first == 0 && earliest != 0.0 {
+                let t = if start == Collinear {
+                    0.0
+                } else {
+                    // A shared power-of-two scale avoids overflow without
+                    // perturbing ties between coincident crossings.
+                    let extent = [p, q, c, d]
+                        .iter()
+                        .fold(f64::MIN_POSITIVE, |m, r| m.max(r.x.abs()).max(r.y.abs()));
+                    let scale = f64::from_bits(extent.to_bits() & (0x7ff_u64 << 52));
+                    let dx = q.x / scale - p.x / scale;
+                    let dy = q.y / scale - p.y / scale;
+                    let distance = |r: Coord| {
+                        (dx * (r.y / scale - p.y / scale) - dy * (r.x / scale - p.x / scale)).abs()
+                    };
+                    let x = distance(c);
+                    let y = distance(d);
+                    x / (x + y)
+                };
+                if direction == 0 || t < earliest {
+                    earliest = t;
+                    direction = side;
+                }
+            }
+        }
+        if first == 0 {
+            first = direction;
+        }
+    }
+    Ok(match (count, balance) {
+        (0, _) => 0,
+        (1, _) => first,
+        (_, 0) => 3 * first,
+        (_, 1 | -1) => 2 * balance,
+        _ => 0,
+    })
 }
 
 pub fn point_in_polygon(point: Coord, rings: &[Vec<Coord>]) -> Containment {
@@ -140,7 +222,35 @@ fn ring_signed_area(ring: &[Coord]) -> f64 {
     sum / 2.0
 }
 
-fn polygon_area(rings: &[Vec<Coord>]) -> f64 {
+/// Exterior orientation in external XY. Match the nonnegative signed-area
+/// convention for degenerate rings. Independent power-of-two axis scales
+/// avoid overflow and underflow for very large or very small coordinates.
+pub fn ring_is_ccw(ring: &[Coord]) -> bool {
+    let Some(&origin) = ring.first() else {
+        return true;
+    };
+    let (mut sx, mut sy) = (f64::MIN_POSITIVE, f64::MIN_POSITIVE);
+    for p in ring {
+        sx = sx.max(p.x.abs());
+        sy = sy.max(p.y.abs());
+    }
+    let power = |n: f64| f64::from_bits(n.to_bits() & (0x7ff_u64 << 52));
+    let (sx, sy) = (power(sx), power(sy));
+    let (ox, oy) = (origin.x / sx, origin.y / sy);
+    let (mut x, mut y) = (0.0, 0.0);
+    let (mut sum, mut error) = (0.0, 0.0);
+    for p in &ring[1..] {
+        let (u, v) = (p.x / sx - ox, p.y / sy - oy);
+        let term = (x * v - y * u) - error;
+        let next = sum + term;
+        error = (next - sum) - term;
+        sum = next;
+        (x, y) = (u, v);
+    }
+    sum >= 0.
+}
+
+fn polygon_area(rings: &[Vec<Coord>], clamp: bool) -> f64 {
     if rings.is_empty() {
         return 0.0;
     }
@@ -148,7 +258,7 @@ fn polygon_area(rings: &[Vec<Coord>]) -> f64 {
     for hole in &rings[1..] {
         a -= ring_signed_area(hole).abs();
     }
-    if a.is_finite() {
+    if clamp && a.is_finite() {
         a.max(0.0)
     } else {
         a
@@ -157,10 +267,26 @@ fn polygon_area(rings: &[Vec<Coord>]) -> f64 {
 
 /// MySQL `ST_Area`: total surface area (0 for non-areal geometry).
 pub fn area(geom: &Geom) -> f64 {
+    area_components(geom, true)
+}
+
+/// Sum the unsigned shell areas less the unsigned interior ring areas.
+/// Preserve a negative difference for invalid polygons with oversized holes.
+pub fn area_2d(geom: &Geom) -> f64 {
+    area_components(geom, false)
+}
+
+fn area_components(geom: &Geom, clamp: bool) -> f64 {
     match geom {
-        Geom::Polygon(rings) => polygon_area(rings),
-        Geom::MultiPolygon(ps) => ps.iter().map(|p| polygon_area(p)).fold(0.0, |a, b| a + b),
-        Geom::GeometryCollection(gs) => gs.iter().map(area).fold(0.0, |a, b| a + b),
+        Geom::Polygon(rings) => polygon_area(rings, clamp),
+        Geom::MultiPolygon(ps) => ps
+            .iter()
+            .map(|p| polygon_area(p, clamp))
+            .fold(0.0, |a, b| a + b),
+        Geom::GeometryCollection(gs) => gs
+            .iter()
+            .map(|g| area_components(g, clamp))
+            .fold(0.0, |a, b| a + b),
         _ => 0.0,
     }
 }
@@ -225,10 +351,8 @@ fn visit_line<B>(
     ControlFlow::Continue(())
 }
 
-fn point_seg_dist(p: Coord, a: Coord, b: Coord) -> f64 {
-    if on_segment(p, a, b) {
-        return 0.0;
-    }
+/// Euclidean distance to a closed segment, including a zero-length edge.
+pub fn point_seg_dist(p: Coord, a: Coord, b: Coord) -> f64 {
     let length = coord_dist(a, b);
     if length == 0.0 {
         return coord_dist(p, a);
@@ -247,6 +371,22 @@ fn point_seg_dist(p: Coord, a: Coord, b: Coord) -> f64 {
         };
         return point_seg_dist(normalized(p), normalized(a), normalized(b)) * scale;
     }
+    // Keep orientation products in range before testing incidence.
+    // Scale differences by a power of two to preserve collinearity.
+    if !(1e-140..=1e140).contains(&length) {
+        let span = length.max((p.x - a.x).abs()).max((p.y - a.y).abs());
+        if span.is_finite() && !(1e-140..=1e140).contains(&span) {
+            let scale = 2.0_f64.powi(span.log2().floor().clamp(-1022., 1023.) as i32);
+            let local = |c: Coord| Coord {
+                x: (c.x - a.x) / scale,
+                y: (c.y - a.y) / scale,
+            };
+            return point_seg_dist(local(p), local(a), local(b)) * scale;
+        }
+    }
+    if on_segment(p, a, b) {
+        return 0.0;
+    }
     let ux = (b.x - a.x) / length;
     let uy = (b.y - a.y) / length;
     let along = ((p.x - a.x) / length) * ux + ((p.y - a.y) / length) * uy;
@@ -256,6 +396,31 @@ fn point_seg_dist(p: Coord, a: Coord, b: Coord) -> f64 {
     if along >= 1.0 {
         return coord_dist(p, b);
     }
+    // Interior projection. Form the perpendicular distance in local
+    // coordinates: rounding an absolute projected point can split exact
+    // ties after a translation. Compensate the rounded second product
+    // when the two terms of the determinant nearly cancel.
+    let origin = if along <= 0.5 { a } else { b };
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let px = p.x - origin.x;
+    let py = p.y - origin.y;
+    if dx == 0.0 {
+        return px.abs();
+    }
+    if dy == 0.0 {
+        return py.abs();
+    }
+    let product = dy * px;
+    let determinant = dx.mul_add(py, -product) + (-dy).mul_add(px, product);
+    if determinant.is_normal() {
+        let distance = determinant.abs() / length;
+        if distance.is_normal() {
+            return distance;
+        }
+    }
+    // Extreme scales can overflow or underflow the area even when
+    // the distance itself is representable.
     coord_dist(
         p,
         Coord {
@@ -322,6 +487,10 @@ pub fn distance_checked<E>(
     b: &Geom,
     mut check: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<f64>, E> {
+    if let (Geom::Point(p), Geom::Point(q)) = (a, b) {
+        check()?;
+        return Ok(Some(coord_dist(*p, *q)));
+    }
     // Stream the left operand and revisit only the right. A point on
     // either side needs no primitive buffer, including for nested collections.
     let (left, right) = if matches!(a, Geom::Point(_)) {
@@ -389,6 +558,10 @@ pub fn dwithin_checked<E>(
     radius: f64,
     mut check: impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
+    if let (Geom::Point(p), Geom::Point(q)) = (a, b) {
+        check()?;
+        return Ok(coord_dist(*p, *q) <= radius);
+    }
     // Avoid revisiting a collection made entirely of empty children
     // for every primitive on the other side.
     if b.is_empty() {
