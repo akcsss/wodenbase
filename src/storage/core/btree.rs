@@ -3425,7 +3425,7 @@ impl IndexFile {
             INDEX_META_PAGE,
             remote.as_ref(),
         )?)?;
-        validate_index_pages(&mut file, &meta, remote.as_ref())
+        validate_index_pages(&mut file, &meta, remote.as_ref(), None)
     }
 
     /// Read through the buffer pool so dirty and memory-only pages are checked.
@@ -3566,7 +3566,7 @@ impl IndexFile {
             // split/merge whose parent and leaf-chain views disagree. Validate
             // before publishing any replay mutation; the caller fences failures
             // and rebuilds the derived index from its authoritative heap.
-            validate_index_pages(&mut file, &meta, None)?;
+            validate_index_pages(&mut file, &meta, None, Some(rec_lsn))?;
         }
         // Data pages can reach disk before the allocation watermark in the
         // meta page. Reusing such a page ID during logical REDO overwrites a
@@ -23456,8 +23456,9 @@ fn validate_index_pages(
     file: &mut File,
     meta: &IndexMeta,
     remote: Option<&crate::storage::image_io::RemoteImageFile>,
+    replay_from: Option<u64>,
 ) -> Result<(), QueryError> {
-    validate_index_page_tree(file, meta.root_page, remote)?;
+    validate_index_page_tree(file, meta.root_page, remote, replay_from)?;
     validate_index_freelist(file, meta.free_page_head, remote)
 }
 
@@ -23496,13 +23497,17 @@ fn validate_index_page_tree(
     file: &mut File,
     root_page: u64,
     remote: Option<&crate::storage::image_io::RemoteImageFile>,
+    replay_from: Option<u64>,
 ) -> Result<(), QueryError> {
     let page_count = match remote {
         Some(file) => file.len(),
         None => file.metadata().map_err(index_read_error)?.len(),
     } / PAGE_SIZE as u64;
-    validate_index_tree(root_page, page_count, &mut |page_id| {
-        decode_index_tree_page(&read_image_index_page(file, page_id, remote)?)
+    validate_index_tree_bounds(root_page, page_count, |page_id| {
+        let image = read_image_index_page(file, page_id, remote)?;
+        let page = decode_index_tree_page(&image)?;
+        let in_replay = replay_from.is_some_and(|start| page_lsn(&image) >= start);
+        Ok((page, in_replay))
     })
 }
 
@@ -23510,6 +23515,14 @@ fn validate_index_tree(
     root_page: u64,
     page_count: u64,
     read_page: &mut impl FnMut(u64) -> Result<IndexPage, QueryError>,
+) -> Result<(), QueryError> {
+    validate_index_tree_bounds(root_page, page_count, |id| Ok((read_page(id)?, false)))
+}
+
+fn validate_index_tree_bounds(
+    root_page: u64,
+    page_count: u64,
+    mut read_page: impl FnMut(u64) -> Result<(IndexPage, bool), QueryError>,
 ) -> Result<(), QueryError> {
     let mut charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
         crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
@@ -23520,9 +23533,8 @@ fn validate_index_tree(
     // leaves right-to-left, so the exact expected successor is already known.
     let mut successor = None;
     let mut leaf_depth = None;
-    let mut stack: Vec<(u64, usize, Option<IndexEntry>, Option<IndexEntry>)> =
-        vec![(root_page, 0, None, None)];
-    while let Some((page_id, depth, low, high)) = stack.pop() {
+    let mut stack = vec![(root_page, 0usize, None::<IndexEntry>, None::<IndexEntry>, false)];
+    while let Some((page_id, depth, low, high, exact_low)) = stack.pop() {
         crate::engine::cancel::check_cancelled()?;
         charge.try_grow(256)?;
         if page_id == INDEX_META_PAGE || page_id >= page_count {
@@ -23537,8 +23549,19 @@ fn validate_index_tree(
                 "corrupt index: page cycle detected",
             ));
         }
-        match read_page(page_id)? {
+        let (page, in_replay) = read_page(page_id)?;
+        match page {
             IndexPage::Leaf(leaf) => {
+                // Ordinary deletes can leave a conservative lower bound. But
+                // if a separator was rewritten in the replay window, the donor
+                // and parent may have reached disk without the receiving leaf.
+                // Replaying the delete alone cannot restore the moved entries.
+                if exact_low && leaf.entries.first() != low.as_ref() {
+                    return Err(error(
+                        crate::error::catalog::ER_GET_ERRNO,
+                        "index redistribution cannot be verified before logical replay",
+                    ));
+                }
                 if leaf.entries.windows(2).any(|pair| pair[0] >= pair[1])
                     || leaf
                         .entries
@@ -23601,7 +23624,9 @@ fn validate_index_tree(
                         .cloned()
                         .or_else(|| low.clone());
                     let child_high = page.keys.get(ordinal).cloned().or_else(|| high.clone());
-                    stack.push((child, depth + 1, child_low, child_high));
+                    // The leftmost child inherits its ancestor's separator.
+                    let child_exact = if ordinal == 0 { exact_low } else { in_replay };
+                    stack.push((child, depth + 1, child_low, child_high, child_exact));
                 }
             }
             IndexPage::Free(_) => {
@@ -26063,7 +26088,7 @@ mod round2_tree_tests {
             file.write_all(&encode_index_tree_page(&page).unwrap())
                 .unwrap();
         }
-        assert!(validate_index_page_tree(&mut file, 1, None).is_err());
+        assert!(validate_index_page_tree(&mut file, 1, None, None).is_err());
         file.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
         file.write_all(
             &encode_index_tree_page(&IndexPage::Internal(IndexInternalPage::new_generic(
@@ -26073,7 +26098,7 @@ mod round2_tree_tests {
             .unwrap(),
         )
         .unwrap();
-        validate_index_page_tree(&mut file, 1, None).unwrap();
+        validate_index_page_tree(&mut file, 1, None, None).unwrap();
     }
 }
 

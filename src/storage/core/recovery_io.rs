@@ -1034,6 +1034,80 @@ mod recovery_index_lsn_tests {
     }
 
     #[test]
+    fn btree_release_torn_redistribution_is_fenced_before_logical_replay() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let relative = "redistribution.idx";
+        let path = dir.path().join(relative);
+        let entry = |n: u32| IndexEntry {
+            key: IndexKey::from(vec![KeyPart::Int(n as i64)]),
+            row_id: RowId { page_id: n, slot_id: 0 },
+        };
+        let mut file = File::create(&path).unwrap();
+        write_index_page(
+            &mut file,
+            0,
+            &encode_index_meta(&IndexMeta {
+                root_page: 1,
+                next_page_id: 4,
+                free_page_head: None,
+            }),
+        )
+        .unwrap();
+        // A delete moved entries 3 and 4 to the right. The donor and
+        // separator reached disk, but the receiver still starts at 5.
+        for (id, lsn, page) in [
+            (1, 20, IndexPage::Internal(IndexInternalPage::new_generic(
+                vec![entry(3)], vec![2, 3],
+            ))),
+            (2, 20, IndexPage::Leaf(IndexLeafPage::new(vec![entry(1), entry(2)], Some(3)))),
+            (3, 10, IndexPage::Leaf(IndexLeafPage::new(vec![entry(5), entry(6)], None))),
+        ] {
+            let mut image = encode_index_tree_page(&page).unwrap();
+            set_page_lsn_if_formatted(&mut image, lsn);
+            write_index_page(&mut file, id, &image).unwrap();
+        }
+        drop(file);
+        bind_test_file_pages(&path);
+        // Ordinary deletes can leave a conservative lower bound. Only
+        // crash recovery needs to question an unproven redistribution.
+        IndexFile::validate(path.clone()).unwrap();
+        let log = Arc::new(parking_lot::Mutex::new(
+            LogManager::open(dir.path()).unwrap(),
+        ));
+        // A stale bound from before the replay window remains legal.
+        drop(IndexFile::open_for_recovery(path.clone(), log.clone(), 21).unwrap());
+        let mut state = RedoState::new(Some(log));
+        let mut bytes = Vec::new();
+        encode_index_key_into(&entry(7).key, &mut bytes).unwrap();
+        let record = WalRecord {
+            source_time_us: 0,
+            lsn: 20,
+            prev_txn_lsn: 0,
+            txn_id: 0,
+            payload: WalPayload::IndexBatch {
+                path: relative.into(),
+                ops: vec![WalIndexOp {
+                    kind: WalIndexOpKind::Delete,
+                    key: bytes,
+                    row_id: WalRowId { page_id: 7, slot_id: 0 },
+                }],
+            },
+        };
+        apply_redo_record(
+            dir.path(),
+            &record,
+            &RecoveryTxnSet::from_iter([]),
+            0,
+            false,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.skipped_index_redo_records, 1);
+        assert!(path.with_extension("idx.failed").exists());
+        assert!(state.recovery_indexes.is_empty());
+    }
+
+    #[test]
     fn btree_release_torn_split_is_fenced_before_logical_replay() {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
         let relative = "split.idx";

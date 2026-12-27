@@ -1790,7 +1790,7 @@ fn existing_file_generation_covers_lsn_for_create(
         if file_len < expected_len as u64 {
             return Ok(false);
         }
-        return match validate_index_pages(&mut file, &meta, None) {
+        return match validate_index_pages(&mut file, &meta, None, None) {
             Ok(()) => Ok(true),
             Err(err) if is_rebuildable_index_redo_error(&err) => Ok(false),
             Err(err) => Err(err),
