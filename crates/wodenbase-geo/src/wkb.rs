@@ -22,22 +22,12 @@ pub fn read_geometry<E>(
         return Err(invalid_gis("internal geometry shorter than SRID prefix").into());
     }
     let srid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    // Convert axes while decoding, including nested WKB of either endian.
-    // Defer a context error until the input has passed structural validation.
-    let swap = axis_swap(srid);
-    let mut r = Reader {
-        buf,
-        swap: matches!(swap, Ok(true)),
-        pos: 4,
-        depth: 0,
-        ewkb: None,
-    };
-    let geom = r.read_geom()?;
-    if r.pos != buf.len() {
-        return Err(invalid_gis("trailing bytes").into());
+    // A context lookup may fail or have side effects. Only consult the
+    // caller after validating the complete WKB, including nested shapes.
+    let mut geom = read_wkb(&buf[4..])?;
+    if axis_swap(srid).map_err(CodecError::Context)? {
+        geom.for_each_coord_mut(&mut |coord| std::mem::swap(&mut coord.x, &mut coord.y));
     }
-    super::validate_shape(&geom)?;
-    swap.map_err(CodecError::Context)?;
     Ok(Geometry { srid, geom })
 }
 
@@ -62,7 +52,6 @@ pub fn read_wkb(buf: &[u8]) -> Result<Geom, Error> {
     let mut r = Reader {
         buf,
         pos: 0,
-        swap: false,
         depth: 0,
         ewkb: None,
     };
@@ -93,7 +82,6 @@ pub(crate) const MAX_DEPTH: u32 = 32;
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
-    swap: bool,
     depth: u32,
     ewkb: Option<u32>,
 }
@@ -146,11 +134,7 @@ impl<'a> Reader<'a> {
     fn coord(&mut self, le: bool) -> Result<Coord, Error> {
         let x = self.f64(le)?;
         let y = self.f64(le)?;
-        Ok(if self.swap {
-            Coord { x: y, y: x }
-        } else {
-            Coord { x, y }
-        })
+        Ok(Coord { x, y })
     }
 
     /// Read a `count`-prefixed ring/point list.
@@ -278,7 +262,6 @@ pub fn read_ewkb(buf: &[u8]) -> Result<Geometry, Error> {
     let mut r = Reader {
         buf,
         pos: 0,
-        swap: false,
         depth: 0,
         ewkb: Some(0),
     };
