@@ -1970,3 +1970,79 @@ fn temporary_deny_delete_preserves_rows_until_retry() {
     sql("TRUNCATE TABLE tt").unwrap();
     assert_eq!(first_int(sql("SELECT COUNT(*) FROM tt").unwrap()), 0);
 }
+
+#[test]
+fn undo_review_mixed_temporary_savepoint_rollback_survives_eviction() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE undo_permanent(id INT PRIMARY KEY,v INT)",
+        "CREATE TEMPORARY TABLE undo_temporary(id INT PRIMARY KEY,v INT)",
+        "INSERT INTO undo_permanent VALUES(1,10)",
+        "INSERT INTO undo_temporary VALUES(1,20)",
+        "BEGIN",
+        "UPDATE undo_permanent SET v=11 WHERE id=1",
+        "SAVEPOINT before_temp",
+        "UPDATE undo_temporary SET v=21 WHERE id=1",
+        "SET GLOBAL wb_undo_mem_cache_limit=1",
+        "ROLLBACK TO before_temp",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    assert_eq!(
+        first_int(
+            engine
+                .execute_with_session(&mut session, "SELECT v FROM undo_temporary")
+                .unwrap()
+        ),
+        20
+    );
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+    assert_eq!(
+        first_int(engine.execute("SELECT v FROM undo_permanent").unwrap()),
+        10
+    );
+    engine.close_session(&mut session).unwrap();
+    drop(engine);
+    let reopened = open_strict_test_engine(dir.path());
+    assert_eq!(
+        first_int(reopened.execute("SELECT v FROM undo_permanent").unwrap()),
+        10
+    );
+}
+
+#[test]
+fn undo_review_soft_capacity_warnings_cover_all_dml_once() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE undo_warning(id INT PRIMARY KEY,v INT)")
+        .unwrap();
+    let db = engine.database();
+    db.set_undo_tablespace_max_bytes(1).unwrap();
+    db.set_undo_disk_cap_softfail_warn(true).unwrap();
+    for sql in [
+        "INSERT INTO undo_warning VALUES(1,1),(2,2)",
+        "UPDATE undo_warning SET v=v+1",
+        "DELETE FROM undo_warning",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+        let warnings = result_rows(
+            engine
+                .execute_with_session(&mut session, "SHOW WARNINGS")
+                .unwrap(),
+        );
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|row| row[1].to_display_string() == "50022")
+                .count(),
+            1,
+            "{sql}: {warnings:?}"
+        );
+    }
+}

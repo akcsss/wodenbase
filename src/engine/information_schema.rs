@@ -8893,7 +8893,14 @@ fn wb_undo_history_rows(db: &Database) -> Vec<Vec<Value>> {
     use std::collections::HashMap;
     let snapshot = match db.collect_undo_history() {
         Some(v) => v,
-        None => return Vec::new(),
+        None => {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
+                "undo history snapshot is busy; retry the query",
+            );
+            return Vec::new();
+        }
     };
     #[derive(Default)]
     struct GroupAgg {

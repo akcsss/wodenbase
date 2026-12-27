@@ -1419,6 +1419,10 @@ fn checked_var_value_len(len: usize) -> Result<usize, QueryError> {
 }
 
 pub(crate) fn decode_row(input: &[u8]) -> Result<Vec<Value>, QueryError> {
+    decode_row_with_len(input).map(|(values, _)| values)
+}
+
+pub(crate) fn decode_row_with_len(input: &[u8]) -> Result<(Vec<Value>, usize), QueryError> {
     let mut pos = 0usize;
     let count = read_varint(input, &mut pos)? as usize;
     let bitmap_start = pos;
@@ -1445,7 +1449,7 @@ pub(crate) fn decode_row(input: &[u8]) -> Result<Vec<Value>, QueryError> {
         pos += 1;
         values.push(read_value_by_tag(input, &mut pos, tag)?);
     }
-    Ok(values)
+    Ok((values, pos))
 }
 
 /// Variant of `decode_row_columns` that fills a caller-provided
@@ -1565,6 +1569,41 @@ pub(crate) fn encoded_row_skip_len(input: &[u8]) -> Result<usize, QueryError> {
         skip_value_by_tag(input, &mut pos, tag)?;
     }
     Ok(pos)
+}
+
+/// Logical UNDO accounting without materializing strings or binary values.
+pub(crate) fn encoded_row_undo_size(input: &[u8]) -> Result<(usize, u64), QueryError> {
+    let mut pos = 0;
+    let count = read_varint(input, &mut pos)? as usize;
+    let bitmap = pos;
+    read_exact(input, &mut pos, count.div_ceil(8))?;
+    let mut size = 0u64;
+    for index in 0..count {
+        if column_is_null(input, bitmap, index) { size += 1; continue; }
+        let tag = read_exact(input, &mut pos, 1)?[0];
+        size += match tag {
+            TAG_STRING | TAG_DECIMAL | TAG_BYTES | TAG_JSON | TAG_GEOMETRY => {
+                let len = read_varint(input, &mut pos)? as usize;
+                read_exact(input, &mut pos, len)?;
+                5 + len as u64
+            }
+            TAG_VECTOR => {
+                let value = read_value_by_tag(input, &mut pos, tag)?;
+                let Value::Vector(vector) = value else { unreachable!() };
+                5 + vector.len() as u64
+            }
+            TAG_DECIMAL_WIDE => {
+                let value = read_value_by_tag(input, &mut pos, tag)?;
+                7 + value.decimal_heap_bytes() as u64
+            }
+            _ => {
+                let start = pos;
+                skip_value_by_tag(input, &mut pos, tag)?;
+                if tag == TAG_FLOAT { 9 } else { 1 + (pos - start) as u64 }
+            }
+        };
+    }
+    Ok((pos, size))
 }
 
 fn read_value_by_tag(input: &[u8], pos: &mut usize, tag: u8) -> Result<Value, QueryError> {

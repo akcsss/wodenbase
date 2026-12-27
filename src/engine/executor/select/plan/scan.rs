@@ -1423,6 +1423,47 @@ pub(in crate::engine::executor::select) fn runtime_filters_admit(
     Ok(true)
 }
 
+/// Consume each historical candidate through one complete MVCC reconstruction.
+pub(super) fn read_historical_lookup(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    index: &crate::storage::IndexSchema,
+    key: crate::storage::IndexKey,
+    filter: &Option<Expr>,
+    projection: Option<&[usize]>,
+) -> Result<Vec<PlanRow>, QueryError> {
+    let ids = db.lookup_index_candidates(&table.schema, index, key.clone(), txn)?;
+    let (key, _) = crate::storage::resolve_index_key(index, key)?;
+    let mut rows = Vec::new();
+    let mut eval_ctx = EvalQueryContext::default();
+    let mut compiled_filter = None;
+    for id in ids {
+        crate::engine::cancel::check_cancelled()?;
+        let Some(row) = db.read_row(&table.schema, id, txn)? else {
+            continue;
+        };
+        if !table.schema.index_contains_row(index, &row.values)?
+            || !table.schema.stored_key_matches(index, &row.values, &key)?
+        {
+            continue;
+        }
+        let row = if let Some(cols) = projection {
+            projected_values_to_plan_row(
+                table,
+                cols,
+                cols.iter().map(|&i| row.values[i].clone()).collect(),
+            )?
+        } else {
+            stored_row_to_plan_row(table, row.values)?
+        };
+        if eval_covering_filter(db, txn, filter, &row, &mut eval_ctx, &mut compiled_filter)? {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
 pub(in crate::engine::executor::select) fn read_plan_table_ids(
     db: &Arc<Database>,
     txn: TxnView,

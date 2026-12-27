@@ -321,3 +321,329 @@ fn release1106_source_recovery_never_reuses_published_undo_identity() {
         assert_eq!(target.load_owned(new).unwrap().txn_id, 8);
     }
 }
+
+#[test]
+fn undo_review_volatile_ids_remain_resident_after_persistent_appends() {
+    let dir = tempdir();
+    let mut undo = UndoManager::open_with_segments(&[], dir.path(), 1024).unwrap();
+    undo.append_record(make_record(0, 1, 1, None), true)
+        .unwrap();
+    let mut record = make_record(0, 2, 2, None);
+    record.kind = UndoKind::Update;
+    record.before_values = Some(vec![Value::String("before".repeat(100))]);
+    let (id, _, _) = undo.append_record(record, false).unwrap();
+    assert_eq!(undo_ptr_segment(id), 0);
+    undo.set_mem_cache_limit_bytes(1);
+    let loaded = undo
+        .prepare_load_owned(id)
+        .unwrap()
+        .unwrap()
+        .finish()
+        .unwrap()
+        .unwrap();
+    assert!(loaded.resident);
+    assert!(loaded.before_values.is_some());
+}
+
+#[test]
+fn undo_review_batch_cleanup_survives_metadata_decode_and_eviction() {
+    let dir = tempdir();
+    let mut undo = UndoManager::open_with_segments(&[], dir.path(), 1024).unwrap();
+    let mut record = make_record(0, 8, 1, None);
+    let row_ids: Vec<_> = (0..10).map(|i| RowId::new(0, i)).collect();
+    record.kind = UndoKind::InsertBatch {
+        row_ids: row_ids.clone(),
+    };
+    let bytes = encode_undo_record(&record).unwrap();
+    let meta = decode_undo_record_metadata(&bytes).unwrap();
+    assert_eq!(record_size(&meta), estimate_undo_record_bytes(&record));
+    assert!(matches!(meta.kind, UndoKind::InsertBatch { row_ids: ids } if ids.is_empty()));
+    let (id, _, _) = undo.append_record(record, true).unwrap();
+    undo.set_mem_cache_limit_bytes(1);
+    undo.mark_compensated(&[id]);
+    let outcome = undo.apply_purge(&[id], &BTreeMap::new());
+    assert_eq!(outcome.reclaim_targets.len(), 10);
+}
+
+#[test]
+fn undo_review_transaction_cap_uses_logical_bytes_at_boundary() {
+    for cap in [250, 251] {
+        let mut undo = UndoManager::default();
+        undo.set_txn_max_bytes(cap);
+        let mut record = make_record(0, 8, 1, None);
+        record.kind = UndoKind::InsertBatch {
+            row_ids: (0..10).map(|i| RowId::new(0, i)).collect(),
+        };
+        let result = undo.append_record(record, false);
+        assert_eq!(result.is_ok(), cap == 251);
+        assert_eq!(undo.txn_undo_bytes(8), if cap == 251 { 251 } else { 0 });
+    }
+}
+
+#[test]
+fn undo_review_reopen_preserves_deep_chain_and_logical_size() {
+    let dir = tempdir();
+    let (head, bytes);
+    {
+        let mut undo = UndoManager::open_with_segments(&[], dir.path(), 1024).unwrap();
+        let mut previous = None;
+        for _ in 0..150 {
+            let mut record = make_record(0, 8, 1, previous);
+            record.kind = UndoKind::UpdateDelta {
+                before_cols: vec![0, 1],
+            };
+            record.before_values = Some(vec![Value::Null, Value::String("abc".into())]);
+            let (id, _, _) = undo.append_record(record, true).unwrap();
+            previous = Some(id);
+        }
+        head = previous.unwrap();
+        bytes = undo.txn_undo_bytes(8);
+        undo.flush().unwrap();
+    }
+    let undo = UndoManager::open_with_segments_for_recovery(
+        &[],
+        dir.path(),
+        1024,
+        &HashSet::from([8]),
+        true,
+    )
+    .unwrap();
+    assert_eq!(undo.records[&head].chain_depth, 150);
+    assert_eq!(undo.txn_undo_bytes(8), bytes);
+}
+
+#[test]
+fn undo_review_guarantee_accounts_for_rotation_header() {
+    let dir = tempdir();
+    let mut undo = UndoManager::open_with_segments(&[], dir.path(), 128).unwrap();
+    undo.set_retention_guarantee(true);
+    undo.next_shard.store(0, Ordering::Relaxed);
+    undo.append_record(make_record(0, 1, 1, None), true)
+        .unwrap();
+    let before = undo.disk_bytes;
+    undo.set_tablespace_max_bytes(before + 85);
+    undo.next_shard.store(0, Ordering::Relaxed);
+    assert!(undo
+        .append_record(make_record(0, 2, 1, None), true)
+        .is_err());
+    assert_eq!(undo.disk_bytes, before);
+    assert_eq!(undo.record_count(), 1);
+}
+
+#[test]
+fn undo_review_empty_active_segment_reclaims_under_guarantee() {
+    let dir = tempdir();
+    let mut undo = UndoManager::open_with_segments(&[], dir.path(), 1024).unwrap();
+    undo.set_retention_guarantee(true);
+    let (id, _, _) = undo
+        .append_record(make_record(0, 1, 1, None), true)
+        .unwrap();
+    undo.apply_purge(&[id], &BTreeMap::new());
+    undo.set_tablespace_max_bytes(undo.disk_bytes);
+    let (next, _, _) = undo
+        .append_record(make_record(0, 2, 1, None), true)
+        .unwrap();
+    assert_ne!(id, next);
+    assert!(undo.disk_bytes <= undo.tablespace_max_bytes);
+}
+
+#[test]
+fn undo_review_metadata_size_matches_all_value_lanes() {
+    let values = vec![
+        Value::Null,
+        Value::Int(-3),
+        Value::UInt(8),
+        Value::Float(1.25),
+        Value::Double(1.5),
+        Value::String("汉字".into()),
+        Value::Bytes(vec![0; 140]),
+        Value::Decimal("1.20".into()),
+        Value::DecimalCompact(120, 2),
+        Value::Decimal128(120, 2),
+        Value::Date(1),
+        Value::Time(2),
+        Value::DateTime(3),
+        Value::Timestamp(4),
+        Value::Year(126),
+    ];
+    for value in values {
+        let mut record = make_record(9, 8, 1, Some(2));
+        record.kind = UndoKind::UpdateDelta {
+            before_cols: vec![0],
+        };
+        record.before_header = Some(RowHeader {
+            flags: 0,
+            last_txn_id: 7,
+            undo_ptr: Some(1),
+        });
+        record.before_values = Some(vec![value]);
+        let metadata = decode_undo_record_metadata(&encode_undo_record(&record).unwrap()).unwrap();
+        assert_eq!(
+            record_size(&metadata),
+            estimate_undo_record_bytes(&record),
+            "{:?}",
+            record.before_values
+        );
+    }
+}
+
+#[test]
+fn undo_review_compensated_batch_cleanup_survives_restart() {
+    let dir = tempdir();
+    let id;
+    {
+        let mut undo = UndoManager::open_with_segments(&[], dir.path(), 1024).unwrap();
+        let mut record = make_record(0, 8, 1, None);
+        record.kind = UndoKind::InsertBatch {
+            row_ids: (0..10).map(|i| RowId::new(0, i)).collect(),
+        };
+        id = undo.append_record(record, true).unwrap().0;
+        undo.mark_compensated(&[id]);
+        undo.flush().unwrap();
+    }
+    let mut reopened =
+        UndoManager::open_with_segments_for_recovery(&[], dir.path(), 1024, &HashSet::new(), true)
+            .unwrap();
+    let outcome = reopened.apply_purge(&[id], &BTreeMap::new());
+    assert_eq!(outcome.reclaim_targets.len(), 10);
+}
+
+#[test]
+fn undo_review_failed_retirement_keeps_disk_accounting_and_retries() {
+    let dir = tempdir();
+    let mut undo = UndoManager::open_with_segments(&[], dir.path(), 128).unwrap();
+    undo.next_shard.store(0, Ordering::Relaxed);
+    let id = undo
+        .append_record(make_record(0, 8, 1, None), true)
+        .unwrap()
+        .0;
+    undo.next_shard.store(0, Ordering::Relaxed);
+    undo.append_record(make_record(0, 9, 1, None), true)
+        .unwrap();
+    let before = undo.disk_bytes;
+    let outcome = undo.apply_purge(&[id], &BTreeMap::new());
+    assert!(!outcome.removable_segments.is_empty());
+    assert_eq!(
+        undo.disk_bytes, before,
+        "pending unlinks still occupy disk space"
+    );
+    UNDO_FAIL_UNLINK.with(|flag| flag.set(true));
+    undo.unlink_detached(&outcome.removable_segments);
+    assert_eq!(undo.disk_bytes, before);
+    assert_eq!(undo.purge_errors, 1);
+    let retry = undo.apply_purge(&[], &BTreeMap::new());
+    undo.unlink_detached(&retry.removable_segments);
+    assert!(undo.disk_bytes < before);
+}
+
+#[test]
+fn undo_review_cleanup_memory_rejection_retains_retryable_frame() {
+    let dir = tempdir();
+    let mut undo = UndoManager::open_with_segments(&[], dir.path(), 1024).unwrap();
+    let mut record = make_record(0, 8, 1, None);
+    record.kind = UndoKind::InsertBatch {
+        row_ids: (0..100).map(|i| RowId::new(0, i)).collect(),
+    };
+    let id = undo.append_record(record, true).unwrap().0;
+    undo.set_mem_cache_limit_bytes(1);
+    undo.mark_compensated(&[id]);
+    let reads = undo.prepare_purge_cleanup(&[id], &BTreeMap::new());
+    assert_eq!(reads.len(), 1);
+    let cleanup = crate::engine::executor::mem_budget::with_test_effective_memory_limit(1, || {
+        UndoManager::finish_purge_cleanup(reads)
+    });
+    let failed = undo.apply_purge_victims_with_cleanup(&[id], &BTreeMap::new(), cleanup);
+    assert!(failed.reclaim_targets.is_empty());
+    assert_eq!(undo.record_count(), 1);
+    assert_eq!(undo.purge_errors, 1);
+    let success = undo.apply_purge(&[id], &BTreeMap::new());
+    assert_eq!(success.reclaim_targets.len(), 100);
+    assert_eq!(undo.record_count(), 0);
+}
+
+#[test]
+fn undo_review_failed_retirement_preserves_compensation_after_restart() {
+    let dir = tempdir();
+    let id;
+    {
+        let mut undo = UndoManager::open_with_segments(&[], dir.path(), 128).unwrap();
+        undo.next_shard.store(0, Ordering::Relaxed);
+        let mut record = make_record(0, 8, 1, None);
+        record.kind = UndoKind::Update;
+        record.before_values = Some(vec![Value::Null]);
+        record.before_external = vec![(
+            0,
+            LobRef {
+                first_page_id: 3,
+                last_page_id: 4,
+                total_len: 8192,
+                generation: 7,
+            },
+        )];
+        id = undo.append_record(record, true).unwrap().0;
+        undo.next_shard.store(0, Ordering::Relaxed);
+        undo.append_record(make_record(0, 9, 1, None), true)
+            .unwrap();
+        undo.mark_compensated(&[id]);
+        undo.flush().unwrap();
+        let outcome = undo.apply_purge(&[id], &BTreeMap::new());
+        assert!(outcome.freed_chains.is_empty());
+        assert!(!outcome.removable_segments.is_empty());
+        UNDO_FAIL_UNLINK.with(|flag| flag.set(true));
+        undo.unlink_detached(&outcome.removable_segments);
+        assert!(
+            undo.compensated.contains(&id),
+            "a surviving frame must retain its rollback ownership marker"
+        );
+        undo.checkpoint_sync_manifest().unwrap();
+    }
+    let mut reopened =
+        UndoManager::open_with_segments_for_recovery(&[], dir.path(), 128, &HashSet::new(), true)
+            .unwrap();
+    assert!(reopened.compensated.contains(&id));
+    let outcome = reopened.apply_purge(&[id], &BTreeMap::new());
+    assert!(
+        outcome.freed_chains.is_empty(),
+        "reopening a failed retirement must not free a restored LOB"
+    );
+}
+
+#[test]
+fn undo_review_retirement_sync_failure_retains_original_disk_charge() {
+    let dir = tempdir();
+    let mut undo = UndoManager::open_with_segments(&[], dir.path(), 128).unwrap();
+    undo.next_shard.store(0, Ordering::Relaxed);
+    let id = undo
+        .append_record(make_record(0, 8, 1, None), true)
+        .unwrap()
+        .0;
+    undo.next_shard.store(0, Ordering::Relaxed);
+    undo.append_record(make_record(0, 9, 1, None), true)
+        .unwrap();
+    undo.mark_compensated(&[id]);
+    undo.flush().unwrap();
+    let before = undo.disk_bytes;
+    let reclaimed = undo.reclaimed_bytes;
+    let outcome = undo.apply_purge(&[id], &BTreeMap::new());
+    UNDO_FAIL_RETIRE_SYNC.with(|flag| flag.set(true));
+    undo.unlink_detached(&outcome.removable_segments);
+    assert!(
+        !outcome.removable_segments[0].exists(),
+        "unlink completed before the injected sync failure"
+    );
+    assert_eq!(
+        undo.disk_bytes, before,
+        "missing stat information must not undercharge a failed retirement"
+    );
+    assert_eq!(undo.reclaimed_bytes, reclaimed);
+    assert!(undo.compensated.contains(&id));
+    let retry = undo.apply_purge(&[], &BTreeMap::new());
+    undo.unlink_detached(&retry.removable_segments);
+    assert!(undo.disk_bytes < before);
+    assert!(undo.reclaimed_bytes > reclaimed);
+    assert!(undo
+        .apply_purge(&[], &BTreeMap::new())
+        .removable_segments
+        .is_empty());
+    assert!(!undo.compensated.contains(&id));
+}

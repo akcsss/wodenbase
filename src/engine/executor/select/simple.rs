@@ -2605,6 +2605,9 @@ fn simple_scan_source_with_coverage(
     plan: &PhysicalPlan,
     coverage: Option<&AtomicU64>,
 ) -> Result<Option<(PlanTable, Option<Vec<RowId>>, Option<Expr>)>, QueryError> {
+    if txn.historical {
+        return Ok(None);
+    }
     match plan {
         PhysicalPlan::Limit { input, .. }
         | PhysicalPlan::Projection { input, .. }
@@ -2646,6 +2649,9 @@ fn simple_scan_source_with_coverage(
             covering,
             ..
         } => {
+            if crate::engine::executor::temporal::txn_for_table(txn, table).historical {
+                return Ok(None);
+            }
             // The simple fast path always reads rows back from the heap,
             // so covering / INCLUDE-bearing indexes must fall through to
             // the full plan executor — that's the only path that can

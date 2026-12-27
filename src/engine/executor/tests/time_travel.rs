@@ -792,3 +792,115 @@ fn historical_reader_after_slot_gc_survives_retention_disable_and_purge() {
         .iter()
         .any(|r| r.table_id == table.id));
 }
+
+#[test]
+fn undo_review_historical_point_reads_reconstruct_each_version_once() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let db = engine.database();
+    db.set_undo_retention_ms(3_600_000).unwrap();
+    engine
+        .execute("CREATE TABLE undo_point(id INT PRIMARY KEY,v INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO undo_point VALUES(1,0)")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    let time = utc_timestamp_literal_now();
+    std::thread::sleep(Duration::from_millis(2));
+    let mut session = SessionContext::default();
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    for i in 1..=100 {
+        engine
+            .execute_with_session(
+                &mut session,
+                &format!("UPDATE undo_point SET v={i} WHERE id=1"),
+            )
+            .unwrap();
+    }
+    engine.execute_with_session(&mut session, "COMMIT").unwrap();
+    db.set_undo_mem_cache_limit_bytes(1).unwrap();
+    for suffix in ["", " WHERE id=1", " WHERE id=1"] {
+        let before = db.storage_status().undo_cache_misses;
+        let result = rows(
+            engine
+                .execute(&format!(
+                    "SELECT v FROM undo_point FOR SYSTEM_TIME AS OF '{time}'{suffix}"
+                ))
+                .unwrap(),
+        );
+        assert_eq!(result, vec![vec![Value::Int(0)]]);
+        let reads = db.storage_status().undo_cache_misses - before;
+        assert_eq!(reads, 100, "{suffix}: duplicate version reconstruction");
+    }
+}
+
+#[test]
+fn undo_review_pending_publications_are_visible_in_history() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE undo_pending(id INT PRIMARY KEY)")
+        .unwrap();
+    let id = engine.database().table("test.undo_pending").unwrap().id;
+    let mut session = SessionContext::default();
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut session, "INSERT INTO undo_pending VALUES(1)")
+        .unwrap();
+    let history = engine.database().collect_undo_history().unwrap();
+    assert!(history.iter().any(|entry| entry.table_id == id));
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+}
+
+#[test]
+fn undo_review_concurrent_compaction_preserves_historical_rows() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    let db = engine.database();
+    db.set_undo_retention_ms(3_600_000).unwrap();
+    db.set_undo_segment_bytes(512).unwrap();
+    engine
+        .execute("CREATE TABLE undo_compact(id INT PRIMARY KEY,v INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO undo_compact VALUES(1,0)")
+        .unwrap();
+    let snapshot = crate::storage::TxnView::historical(db.visible_scn());
+    let _reader = db.register_statement_snapshot(snapshot.snapshot_scn);
+    let mut session = SessionContext::default();
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    for i in 1..=100 {
+        engine
+            .execute_with_session(
+                &mut session,
+                &format!("UPDATE undo_compact SET v={i} WHERE id=1"),
+            )
+            .unwrap();
+    }
+    engine.execute_with_session(&mut session, "COMMIT").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    db.compact_undo_segments(101, 64).unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap() > 0);
+        }
+    });
+    assert_eq!(
+        db.scan_rows("test.undo_compact", snapshot).unwrap()[0].values[1],
+        Value::Int(0)
+    );
+    assert_eq!(
+        rows(engine.execute("SELECT v FROM undo_compact").unwrap()),
+        vec![vec![Value::Int(100)]]
+    );
+}

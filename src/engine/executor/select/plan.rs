@@ -3098,6 +3098,17 @@ pub(super) fn execute_plan_rows_inner(
                     )
                 });
             }
+            if txn.historical && *exact && !table.schema.is_partitioned() {
+                return read_historical_lookup(
+                    db,
+                    txn,
+                    table,
+                    index,
+                    key.clone(),
+                    filter,
+                    projection,
+                );
+            }
             let residual_filter = match filter.as_ref() {
                 None => None,
                 Some(expr)

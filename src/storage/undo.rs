@@ -16,14 +16,14 @@ use crate::wal::WalPayload;
 #[cfg(test)]
 use crate::wal::WalRecord;
 
-use super::core::{
-    decode_row, encode_row_into, encoded_row_skip_len, error, json_err, LobRef, RowHeader, RowId,
-};
+use super::core::{encode_row_into, error, json_err, LobRef, RowHeader, RowId};
 
 type FastHashMap<K, V> = HashMap<K, V, ahash::RandomState>;
 
 #[cfg(test)]
 thread_local! {
+    static UNDO_FAIL_RETIRE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNDO_FAIL_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static UNDO_METADATA_PRUNE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -397,6 +397,8 @@ pub(crate) struct PurgeOutcome {
     /// Fully-dead segment files already detached from the bookkeeping;
     /// the caller unlinks them AFTER releasing the undo lock.
     pub(crate) removable_segments: Vec<PathBuf>,
+    // Keep cold cleanup allocations charged until the caller reclaims slots.
+    cleanup_charges: Vec<ControlledMemoryCharge>,
 }
 
 impl PurgeOutcome {
@@ -405,6 +407,7 @@ impl PurgeOutcome {
         self.freed_chains.extend(other.freed_chains);
         self.reclaim_targets.extend(other.reclaim_targets);
         self.removable_segments.extend(other.removable_segments);
+        self.cleanup_charges.extend(other.cleanup_charges);
     }
 }
 
@@ -416,9 +419,8 @@ pub(crate) struct PlannedMove {
     old_ptr: u64,
     /// Logical chain depth survives relocation and payload eviction.
     chain_depth: u32,
-    /// Full before-image if the payload was resident at plan time;
-    /// `None` means it was evicted and phase 2 pages it in off-lock.
-    resident_record: Option<UndoRecord>,
+    /// Preserve cache residency while reading immutable source frames off-lock.
+    was_resident: bool,
     /// Coordinates for the off-lock page-in of an evicted record from
     /// the immutable candidate file.
     src_offset: u64,
@@ -433,6 +435,7 @@ pub(crate) struct PlannedMove {
 pub(crate) struct CompactionPlan {
     /// Source segments being drained (all non-active).
     candidates: Vec<u32>,
+    _scratch: Option<ControlledMemoryCharge>,
     /// Total on-disk bytes of the candidate segments (reported as freed).
     size_before: u64,
     /// Live records to relocate, in ascending source ptr order.
@@ -473,6 +476,7 @@ pub(crate) struct BuiltOutSegment {
 pub(crate) struct BuiltCompaction {
     out_segments: Vec<BuiltOutSegment>,
     moves: Vec<(u64, u64, UndoRecord)>,
+    _scratch: Option<ControlledMemoryCharge>,
 }
 
 impl BuiltCompaction {
@@ -711,8 +715,8 @@ pub(crate) fn decode_undo_record(input: &[u8]) -> Result<UndoRecord, QueryError>
             // The row codec walks the same layout it emits (varint count
             // + NULL bitmap + tagged non-null values); use it to advance
             // `pos` past the row so the trailing fields decode correctly.
-            let values = decode_row(&input[pos..])?;
-            pos += encoded_row_skip_len(&input[pos..])?;
+            let (values, consumed) = super::core::decode_row_with_len(&input[pos..])?;
+            pos += consumed;
             Some(values)
         }
     };
@@ -765,52 +769,50 @@ pub(crate) fn decode_undo_record_metadata(input: &[u8]) -> Result<UndoRecord, Qu
 
     let mut pos = 0usize;
     let (id, txn_id, created_unix_ms, prev_undo_ptr) = decode_undo_prefix(input, &mut pos)?;
-    let (kind, logical_size_adjustment) = match undo_read_u8(input, &mut pos)? {
-        0 => (UndoKind::Insert, 0usize),
+    let mut extra_kind_bytes = 0u64;
+    let kind = match undo_read_u8(input, &mut pos)? {
+        0 => UndoKind::Insert,
         1 => {
             let count = undo_read_u32(input, &mut pos)? as usize;
-            skip(
-                input,
-                &mut pos,
-                count.saturating_mul(INSERT_UNDO_PER_ROW_BYTES as usize),
-            )?;
-            (
-                UndoKind::InsertBatch {
-                    row_ids: Vec::new(),
-                },
-                count.saturating_mul(18usize.saturating_sub(INSERT_UNDO_PER_ROW_BYTES as usize)),
-            )
+            if count > input.len().saturating_sub(pos) / 6 {
+                return Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "corrupt undo row-id count",
+                ));
+            }
+            skip(input, &mut pos, count * 6)?;
+            extra_kind_bytes = count as u64 * 18;
+            UndoKind::InsertBatch {
+                row_ids: Vec::new(),
+            }
         }
-        2 => (UndoKind::Update, 0),
-        3 => (UndoKind::Delete, 0),
-        5 => (UndoKind::DeleteHeader, 0),
-        6 => (UndoKind::DeleteHeaderRetained, 0),
+
+        2 => UndoKind::Update,
+        3 => UndoKind::Delete,
+        5 => UndoKind::DeleteHeader,
+        6 => UndoKind::DeleteHeaderRetained,
         4 => {
             let count = undo_read_u32(input, &mut pos)? as usize;
-            skip(
-                input,
-                &mut pos,
-                count.saturating_mul(std::mem::size_of::<u16>()),
-            )?;
-            (
-                UndoKind::UpdateDelta {
-                    before_cols: Vec::new(),
-                },
-                0,
-            )
+            skip(input, &mut pos, count.saturating_mul(2))?;
+            extra_kind_bytes = count as u64 * 2;
+            UndoKind::UpdateDelta {
+                before_cols: Vec::new(),
+            }
         }
         tag => {
             return Err(error(
                 crate::error::catalog::ER_GET_ERRNO,
-                format!("bad undo kind tag {}", tag),
+                format!("bad undo kind tag {tag}"),
             ))
         }
     };
     let table_id = undo_read_u64(input, &mut pos)?;
     let row_id = decode_row_id(input, &mut pos)?;
     let before_header = decode_undo_before_header(input, &mut pos)?;
+    let mut value_bytes = 0u64;
     if undo_read_u8(input, &mut pos)? != 0 {
-        let row_len = encoded_row_skip_len(&input[pos..])?;
+        let (row_len, logical) = crate::storage::core::encoded_row_undo_size(&input[pos..])?;
+        value_bytes = logical;
         skip(input, &mut pos, row_len)?;
     }
     let before_external = decode_undo_lob_refs(input, &mut pos, "corrupt undo record")?;
@@ -823,7 +825,7 @@ pub(crate) fn decode_undo_record_metadata(input: &[u8]) -> Result<UndoRecord, Qu
             "unexpected trailing undo record bytes",
         ));
     }
-    Ok(UndoRecord {
+    let mut record = UndoRecord {
         id,
         txn_id,
         created_unix_ms,
@@ -836,13 +838,19 @@ pub(crate) fn decode_undo_record_metadata(input: &[u8]) -> Result<UndoRecord, Qu
         before_external,
         borrowed_external,
         chain_depth,
-        cached_size: u32::try_from(input.len().saturating_add(logical_size_adjustment))
-            .unwrap_or(u32::MAX),
+        cached_size: 0,
         resident_size: 0,
         temp_reservation: None,
         resident: false,
         encoded_len: u32::try_from(input.len()).unwrap_or(u32::MAX),
-    })
+    };
+    record.cached_size = u32::try_from(
+        estimate_undo_record_bytes(&record)
+            .saturating_add(extra_kind_bytes)
+            .saturating_add(value_bytes),
+    )
+    .unwrap_or(u32::MAX);
+    Ok(record)
 }
 
 /// Undo RowId encoding: 6 bytes. `[u32 page_id][u16 slot]`. Was
@@ -1417,6 +1425,8 @@ pub(crate) struct UndoManager {
     #[cfg(target_os = "macos")]
     manifest_sync_snapshot: parking_lot::Mutex<Option<ManifestSyncSnapshot>>,
     segment_file_bytes: BTreeMap<u32, u64>,
+    // Detached files still consume disk and protect compensation until unlink completes.
+    retiring_segment_bytes: BTreeMap<u32, u64>,
     segment_live_records: BTreeMap<u32, u64>,
     /// Online physical replication can observe WAL records in source commit
     /// order while concurrent undo shard writes publish physical offsets in a
@@ -1738,6 +1748,7 @@ impl Default for UndoManager {
             #[cfg(target_os = "macos")]
             manifest_sync_snapshot: parking_lot::Mutex::new(None),
             segment_file_bytes: BTreeMap::new(),
+            retiring_segment_bytes: BTreeMap::new(),
             segment_live_records: BTreeMap::new(),
             replicated_pending_frames: BTreeMap::new(),
             replicated_pending_bytes: 0,
@@ -2049,7 +2060,7 @@ fn decode_segment_file(
     segment_id: u32,
     force_recover: bool,
 ) -> Result<DecodedSegment, QueryError> {
-    decode_segment_file_filtered(path, segment_id, force_recover, None)
+    decode_segment_file_filtered(path, segment_id, force_recover, None, &HashSet::new())
 }
 
 /// Decode one segment while optionally retaining undo only for the supplied
@@ -2063,6 +2074,7 @@ fn decode_segment_file_filtered(
     segment_id: u32,
     force_recover: bool,
     retained_txn_ids: Option<&HashSet<u64>>,
+    compensated: &HashSet<u64>,
 ) -> Result<DecodedSegment, QueryError> {
     // Read the whole segment once instead of frame-by-frame. A 64 MiB
     // segment holds ~500 K small undo frames; the old per-frame
@@ -2073,6 +2085,16 @@ fn decode_segment_file_filtered(
     // path is not memory-constrained), so a single transient buffer is
     // cheap and the payload can be decoded straight from the slice with
     // zero per-frame copy.
+    let file_bytes = fs::metadata(path).map_err(io_err)?.len();
+    let _scratch = ControlledMemoryCharge::try_new(
+        ControlledMemoryCategory::StorageScratch,
+        usize::try_from(file_bytes).map_err(|_| {
+            error(
+                crate::error::catalog::ER_OUT_OF_RESOURCES,
+                "undo segment exceeds address space",
+            )
+        })?,
+    )?;
     let buf = fs::read(path).map_err(io_err)?;
     let len = buf.len() as u64;
     if len < UNDO_SEGMENT_HEADER_LEN {
@@ -2203,7 +2225,9 @@ fn decode_segment_file_filtered(
                     return Err(err);
                 }
             };
-            if retained_txn_ids.is_some_and(|ids| ids.contains(&record.txn_id)) {
+            if retained_txn_ids.is_some_and(|ids| ids.contains(&record.txn_id))
+                || compensated.contains(&ptr)
+            {
                 record.id = ptr;
                 records.push(record);
             } else if matches!(record.kind, UndoKind::Insert | UndoKind::InsertBatch { .. }) {
@@ -2409,6 +2433,12 @@ fn undo_read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Resu
     let mut file = file.try_clone()?;
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)
+}
+
+pub(crate) struct UndoPurgeCleanup {
+    rows: HashMap<u64, Vec<RowId>>,
+    failed: HashSet<u64>,
+    _charges: Vec<ControlledMemoryCharge>,
 }
 
 impl UndoManager {
@@ -2732,6 +2762,15 @@ impl UndoManager {
             shard.segment_bytes = segment_bytes;
         }
         undo.load_manifest()?;
+        for entry in wal_records
+            .records()
+            .only(&[crate::wal::WalRecordType::RollbackTo])
+        {
+            let entry = entry?;
+            if let WalPayload::RollbackTo { compensated, .. } = &entry.payload {
+                undo.mark_compensated(compensated);
+            }
+        }
         undo.scan_segments(retained_txn_ids, true)?;
         // Frames present in the WAL but missing from the segment files —
         // the crash window the segment tail buffer (and, before it, the
@@ -2767,7 +2806,7 @@ impl UndoManager {
                 let mut undo_record = if let Some(retained) = retained_txn_ids {
                     let mut metadata = decode_undo_record_metadata(bytes)?;
                     let retained_payload = retained.contains(&metadata.txn_id);
-                    if !retained_payload {
+                    if !retained_payload && !undo.compensated.contains(undo_id) {
                         if matches!(
                             metadata.kind,
                             UndoKind::Insert | UndoKind::InsertBatch { .. }
@@ -2903,11 +2942,7 @@ impl UndoManager {
                 .entry(shard.active_segment_id)
                 .or_insert(shard.active_offset);
         }
-        undo.disk_bytes = undo
-            .segment_file_bytes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        undo.disk_bytes = undo.tracked_disk_bytes();
         undo.refresh_metrics();
         // Phase 3 — WAL repair may have re-inserted a few resident
         // records; trim back to the cap so the post-recovery resident
@@ -3029,11 +3064,7 @@ impl UndoManager {
         }
         crate::platform::fs::sync_path(self.undo_dir.as_ref().expect("persistent undo repair"))
             .map_err(io_err)?;
-        self.disk_bytes = self
-            .segment_file_bytes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        self.disk_bytes = self.tracked_disk_bytes();
         Ok(())
     }
 
@@ -3069,9 +3100,9 @@ impl UndoManager {
         // on its own growth so it cannot exhaust the shared tablespace and
         // fail every other session. Checked before any IO so the reject is
         // clean (no half-written frame). The new record's size is the
-        // encoded frame payload (a close proxy for `cached_size`).
+        // same logical byte estimate that publication and recovery account.
         if self.txn_max_bytes != 0 {
-            let new_bytes = bytes.len() as u64;
+            let new_bytes = record_size(&record);
             let projected = self.txn_undo_bytes(record.txn_id).saturating_add(new_bytes);
             if projected > self.txn_max_bytes {
                 return Err(error(
@@ -3091,8 +3122,23 @@ impl UndoManager {
         let resident_reservation = self.reserve_record_resident(&record)?;
         if persistent && self.undo_dir.is_some() {
             let frame_len = UNDO_FRAME_HEADER_LEN as u64 + bytes.len() as u64;
-            let pressure = self.check_admission_for_bytes(frame_len)?;
             let shard_idx = self.pick_shard();
+            let shard_handle = Arc::clone(&self.write_shards[shard_idx]);
+            let extra_header = {
+                let shard = shard_handle.lock();
+                if !self
+                    .segment_file_bytes
+                    .contains_key(&shard.active_segment_id)
+                    || (shard.active_offset > UNDO_SEGMENT_HEADER_LEN
+                        && shard.active_offset.saturating_add(frame_len) > shard.segment_bytes)
+                {
+                    UNDO_SEGMENT_HEADER_LEN
+                } else {
+                    0
+                }
+            };
+            let pressure =
+                self.check_admission_for_bytes(frame_len.saturating_add(extra_header))?;
             let (ptr, old_end, new_end) = {
                 let shard_mu = self.write_shards.get(shard_idx).ok_or_else(|| {
                     error(
@@ -3133,7 +3179,13 @@ impl UndoManager {
             Ok((ptr, bytes, pressure))
         } else {
             let id = self.next_undo_id.max(1);
-            self.next_undo_id = self.next_undo_id.saturating_add(1).max(id + 1);
+            if id > u32::MAX as u64 {
+                return Err(error(
+                    crate::error::catalog::ER_OUT_OF_RESOURCES,
+                    "volatile undo identifiers exhausted",
+                ));
+            }
+            self.next_undo_id = id + 1;
             record.id = id;
             Self::patch_encoded_id(&mut bytes, id)?;
             let pressure = self.check_admission_for_bytes(bytes.len() as u64)?;
@@ -3278,8 +3330,24 @@ impl UndoManager {
         segment_end: u64,
         resident_reservation: UndoResidentReservation,
     ) -> Result<(u64, Vec<u8>, bool), QueryError> {
-        let frame_len = UNDO_FRAME_HEADER_LEN as u64 + bytes.len() as u64;
-        let pressure = self.check_admission_for_bytes(frame_len)?;
+        if self.txn_max_bytes != 0
+            && self
+                .txn_undo_bytes(record.txn_id)
+                .saturating_add(record_size(&record))
+                > self.txn_max_bytes
+        {
+            return Err(error(
+                crate::error::catalog::WB_ER_UNDO_TXN_LIMIT,
+                "transaction undo exceeds the current per-transaction cap",
+            ));
+        }
+        let extra_bytes = segment_end.saturating_sub(
+            self.segment_file_bytes
+                .get(&segment_id)
+                .copied()
+                .unwrap_or(0),
+        );
+        let pressure = self.check_admission_for_bytes(extra_bytes)?;
         record.id = ptr;
         record.encoded_len = bytes.len() as u32;
         // Phase-1 writes to one shard are ordered by its mutex, but the
@@ -3658,8 +3726,13 @@ impl UndoManager {
         if ids.len() <= 1 || bounded || retained_txn_ids.is_some() {
             for id in &ids {
                 let path = dir.join(segment_file_name(*id));
-                let decoded =
-                    decode_segment_file_filtered(&path, *id, force_recover, retained_txn_ids)?;
+                let decoded = decode_segment_file_filtered(
+                    &path,
+                    *id,
+                    force_recover,
+                    retained_txn_ids,
+                    &self.compensated,
+                )?;
                 validate_scanned_undo_tail(&decoded, &writable_tails, force_recover)?;
                 self.apply_decoded_segment(decoded)?;
                 if bounded {
@@ -3793,15 +3866,13 @@ impl UndoManager {
             }
             self.insert_loaded_record(record)?;
         }
-        self.next_undo_id = self.next_undo_id.max(max_undo_id.saturating_add(1)).max(1);
+        if undo_ptr_segment(max_undo_id) == 0 {
+            self.next_undo_id = self.next_undo_id.max(max_undo_id.saturating_add(1)).max(1);
+        }
         self.purged_records = self.purged_records.saturating_add(discarded_records);
         self.segment_file_bytes
             .insert(segment_id, valid_end.max(UNDO_SEGMENT_HEADER_LEN));
-        self.disk_bytes = self
-            .segment_file_bytes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        self.disk_bytes = self.tracked_disk_bytes();
         Ok(())
     }
 
@@ -3863,7 +3934,9 @@ impl UndoManager {
                 Ok(())
             };
         };
-        self.next_undo_id = self.next_undo_id.max(id.saturating_add(1));
+        if undo_ptr_segment(id) == 0 {
+            self.next_undo_id = self.next_undo_id.max(id.saturating_add(1));
+        }
         let segment_id = undo_ptr_segment(id);
         if segment_id != 0 {
             *self.segment_live_records.entry(segment_id).or_default() += 1;
@@ -3965,20 +4038,29 @@ impl UndoManager {
         for id in &ids {
             let needs_depth = self.records.get(id).is_some_and(|r| r.chain_depth == 0);
             if needs_depth {
-                let mut depth = 1u32;
-                let mut prev = self.records.get(id).and_then(|r| r.prev_undo_ptr);
-                while let Some(ptr) = prev {
-                    depth = depth.saturating_add(1);
-                    if depth > 64 {
+                let mut path = Vec::new();
+                let mut visiting = HashSet::new();
+                let mut current = Some(*id);
+                let mut depth = 0u32;
+                while let Some(ptr) = current {
+                    let ptr = self.canonical_ptr(ptr);
+                    let Some(record) = self.records.get(&ptr) else {
+                        break;
+                    };
+                    if record.chain_depth != 0 {
+                        depth = record.chain_depth;
                         break;
                     }
-                    prev = self
-                        .records
-                        .get(&self.canonical_ptr(ptr))
-                        .and_then(|r| r.prev_undo_ptr);
+                    // Corrupt cycles remain detectable by the normal chain walker.
+                    if !visiting.insert(ptr) {
+                        break;
+                    }
+                    path.push(ptr);
+                    current = record.prev_undo_ptr;
                 }
-                if let Some(record) = self.records.get_mut(id) {
-                    record.chain_depth = depth;
+                for ptr in path.into_iter().rev() {
+                    depth = depth.saturating_add(1);
+                    self.records.get_mut(&ptr).unwrap().chain_depth = depth;
                 }
             }
             if let Some(record) = self.records.get_mut(id) {
@@ -4015,11 +4097,7 @@ impl UndoManager {
         let count = self.records.len() as u64;
         self.peak_records = self.peak_records.max(count);
         self.peak_bytes = self.peak_bytes.max(self.current_bytes);
-        self.disk_bytes = self
-            .segment_file_bytes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        self.disk_bytes = self.tracked_disk_bytes();
     }
 
     pub(crate) fn set_retention_guarantee(&mut self, enabled: bool) {
@@ -4163,8 +4241,16 @@ impl UndoManager {
         self.peak_records
     }
 
+    fn tracked_disk_bytes(&self) -> u64 {
+        self.segment_file_bytes
+            .values()
+            .chain(self.retiring_segment_bytes.values())
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
     pub(crate) fn segment_count(&self) -> u64 {
-        self.segment_file_bytes.len() as u64
+        (self.segment_file_bytes.len() + self.retiring_segment_bytes.len()) as u64
     }
 
     pub(crate) fn reclaimable_bytes(&self) -> u64 {
@@ -4203,7 +4289,51 @@ impl UndoManager {
             .collect()
     }
 
+    fn reclaim_empty_active_under_pressure(&mut self, extra: u64) -> Result<(), QueryError> {
+        if !self.retention_guarantee
+            || self.tablespace_max_bytes == 0
+            || self.disk_bytes.saturating_add(extra) <= self.tablespace_max_bytes
+            || self.capture_active.load(Ordering::Acquire)
+            || self.archive_floor.load(Ordering::Acquire) != 0
+            || crate::repl::physical_replication_active()
+        {
+            return Ok(());
+        }
+        let mut changed = false;
+        for handle in self.write_shards.iter() {
+            let mut shard = handle.lock();
+            let id = shard.active_segment_id;
+            if self.segment_live_records.get(&id).copied().unwrap_or(0) != 0
+                || shard.active_offset <= UNDO_SEGMENT_HEADER_LEN
+                || shard
+                    .active_pin
+                    .as_ref()
+                    .is_some_and(|pin| Arc::strong_count(&pin._pin) > 1)
+            {
+                continue;
+            }
+            shard.rotate()?;
+            shard.flush_all()?;
+            let path = shard.segment_path(shard.active_segment_id)?;
+            crate::platform::fs::sync_file_at(shard.active_file.as_ref().unwrap(), &path)
+                .map_err(io_err)?;
+            self.segment_file_bytes
+                .insert(shard.active_segment_id, shard.active_offset);
+            changed = true;
+        }
+        if changed {
+            self.compensation_manifest_dirty
+                .store(true, Ordering::Release);
+            self.persist_manifest()?;
+            let paths = self.detach_empty_segments();
+            self.unlink_detached(&paths);
+            self.disk_bytes = self.tracked_disk_bytes();
+        }
+        Ok(())
+    }
+
     fn check_admission_for_bytes(&mut self, extra_bytes: u64) -> Result<bool, QueryError> {
+        self.reclaim_empty_active_under_pressure(extra_bytes)?;
         let mut pressure = false;
         // P0/B2: soft cap on the in-memory `records` mirror. Crossing it
         // flags pressure so the caller fires an immediate
@@ -4232,6 +4362,19 @@ impl UndoManager {
                         self.tablespace_max_bytes
                     ),
                 ));
+            }
+            if self.disk_cap_softfail_warn
+                && !crate::engine::api::statement_warnings_snapshot()
+                    .iter()
+                    .any(|w| w.code() == crate::error::catalog::WB_WARN_UNDO_CAPACITY.code().get())
+            {
+                self.disk_cap_softfail_warns_emitted =
+                    self.disk_cap_softfail_warns_emitted.saturating_add(1);
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::WB_WARN_UNDO_CAPACITY,
+                    "undo tablespace exceeds the configured soft capacity",
+                );
             }
             pressure = true;
         }
@@ -4642,8 +4785,16 @@ impl UndoManager {
         // evicted payload can always be paged back in. If the flush fails
         // we keep payloads resident rather than risk an unrecoverable
         // eviction. Only the shard tail buffers need draining here.
-        for shard_mu in self.write_shards.iter() {
-            if shard_mu.lock().flush_all().is_err() {
+        let mut affected = [false; MAX_UNDO_WRITE_SHARDS];
+        for (_, id) in &self.eviction_candidates {
+            let lane = shard_of_segment(undo_ptr_segment(*id)) as usize;
+            if lane < affected.len() {
+                affected[lane] = true;
+            }
+        }
+        for (lane, shard_mu) in self.write_shards.iter().enumerate() {
+            if affected[lane] && shard_mu.lock().flush_all().is_err() {
+                self.purge_errors = self.purge_errors.saturating_add(1);
                 return;
             }
         }
@@ -4804,7 +4955,7 @@ impl UndoManager {
         self.mark_compensated(&[ptr]);
         let outcome = self.apply_purge(&[ptr], &BTreeMap::new());
         debug_assert!(outcome.freed_chains.is_empty());
-        Self::unlink_segments(&outcome.removable_segments);
+        self.unlink_detached(&outcome.removable_segments);
         Ok(())
     }
 
@@ -5212,6 +5363,13 @@ impl UndoManager {
     /// cached entry's record was purged the chain naturally truncates.
     fn refresh_keep_cache(&self, active_txn_heads: &[(u64, u64)]) {
         let mut cache = self.keep_cache.lock();
+        if cache.head_per_txn.len() == active_txn_heads.len()
+            && active_txn_heads
+                .iter()
+                .all(|(txn, head)| cache.head_per_txn.get(txn) == Some(head))
+        {
+            return;
+        }
         let active_set: HashSet<u64> = active_txn_heads.iter().map(|(t, _)| *t).collect();
         // Drop finalized txns. Take ownership of their chain sets so
         // we can subtract them from flat_keep without re-iterating
@@ -5318,6 +5476,95 @@ impl UndoManager {
         victims: &[u64],
         creator_states: &BTreeMap<u64, UndoCreatorState>,
     ) -> PurgeOutcome {
+        let reads = self.prepare_purge_cleanup(victims, creator_states);
+        let cleanup = Self::finish_purge_cleanup(reads);
+        self.apply_purge_victims_with_cleanup(victims, creator_states, cleanup)
+    }
+
+    pub(crate) fn prepare_purge_cleanup(
+        &self,
+        victims: &[u64],
+        states: &BTreeMap<u64, UndoCreatorState>,
+    ) -> Vec<(u64, u64, Result<Option<PreparedUndoRead>, QueryError>)> {
+        victims
+            .iter()
+            .filter_map(|id| {
+                let record = self.records.get(id)?;
+                (!record.resident
+                    && matches!(record.kind, UndoKind::InsertBatch { .. })
+                    && (self.compensated.contains(id)
+                        || matches!(
+                            states.get(&record.txn_id),
+                            Some(UndoCreatorState::RolledBack)
+                        )))
+                .then(|| {
+                    (
+                        *id,
+                        u64::from(record.encoded_len),
+                        self.prepare_load_owned(*id),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn finish_purge_cleanup(
+        reads: Vec<(u64, u64, Result<Option<PreparedUndoRead>, QueryError>)>,
+    ) -> UndoPurgeCleanup {
+        let mut cleanup = UndoPurgeCleanup {
+            rows: HashMap::new(),
+            failed: HashSet::new(),
+            _charges: Vec::new(),
+        };
+        for (id, bytes, read) in reads {
+            let result = (|| {
+                let charge = ControlledMemoryCharge::try_new(
+                    ControlledMemoryCategory::StorageScratch,
+                    usize::try_from(bytes)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(4),
+                )?;
+                let record = read?
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "missing undo cleanup frame",
+                        )
+                    })?
+                    .finish()?
+                    .ok_or_else(|| {
+                        error(
+                            crate::error::catalog::ER_GET_ERRNO,
+                            "missing undo cleanup frame",
+                        )
+                    })?;
+                let UndoKind::InsertBatch { row_ids } = record.kind else {
+                    return Err(error(
+                        crate::error::catalog::ER_GET_ERRNO,
+                        "invalid undo cleanup frame",
+                    ));
+                };
+                Ok((row_ids, charge))
+            })();
+            match result {
+                Ok((rows, charge)) => {
+                    cleanup.rows.insert(id, rows);
+                    cleanup._charges.push(charge);
+                }
+                Err(_err) => {
+                    cleanup.failed.insert(id);
+                }
+            }
+        }
+        cleanup
+    }
+
+    pub(crate) fn apply_purge_victims_with_cleanup(
+        &mut self,
+        victims: &[u64],
+        creator_states: &BTreeMap<u64, UndoCreatorState>,
+        mut cleanup: UndoPurgeCleanup,
+    ) -> PurgeOutcome {
         let mut freed_chains: Vec<(u64, Vec<(usize, LobRef)>)> = Vec::new();
         // rowid-6bytes M2: every Delete undo record purged in this run
         // describes a heap tombstone whose `oldest_active_snapshot_scn`
@@ -5331,7 +5578,11 @@ impl UndoManager {
         let mut purged: u64 = 0;
         let mut released_resident = 0u64;
         for id in victims {
-            let Some(removed) = self.records.remove(id) else {
+            if cleanup.failed.contains(id) {
+                self.purge_errors = self.purge_errors.saturating_add(1);
+                continue;
+            }
+            let Some(mut removed) = self.records.remove(id) else {
                 continue;
             };
             self.forget_retained_index_delete(&removed);
@@ -5385,6 +5636,9 @@ impl UndoManager {
             {
                 reclaim_targets.push((removed.table_id, removed.row_id));
             }
+            if let Some(rows) = cleanup.rows.remove(id) {
+                removed.kind = UndoKind::InsertBatch { row_ids: rows };
+            }
             if creator_rolled_back {
                 match &removed.kind {
                     UndoKind::Insert => reclaim_targets.push((removed.table_id, removed.row_id)),
@@ -5408,6 +5662,7 @@ impl UndoManager {
             freed_chains,
             reclaim_targets,
             removable_segments,
+            cleanup_charges: cleanup._charges,
         }
     }
 
@@ -5481,7 +5736,7 @@ impl UndoManager {
             batch_limit,
         );
         let mut outcome = self.apply_purge(&victims, creator_states);
-        Self::unlink_segments(&outcome.removable_segments);
+        self.unlink_detached(&outcome.removable_segments);
         outcome.removable_segments.clear();
         outcome
     }
@@ -5529,9 +5784,9 @@ impl UndoManager {
         for (ptr, record) in &self.records {
             let segment_id = undo_ptr_segment(*ptr);
             if let Ok(pos) = segments.binary_search_by_key(&segment_id, |entry| entry.0) {
-                segments[pos].3 = segments[pos]
-                    .3
-                    .saturating_add(u64::from(record.cached_size));
+                segments[pos].3 = segments[pos].3.saturating_add(
+                    u64::from(record.encoded_len).saturating_add(UNDO_FRAME_HEADER_LEN as u64),
+                );
             }
         }
         let mut candidates: Vec<(u32, u64, u64)> = segments
@@ -5609,6 +5864,14 @@ impl UndoManager {
             return None;
         }
         let mut size_before = 0u64;
+        let count = candidates
+            .iter()
+            .map(|id| self.segment_live_records.get(id).copied().unwrap_or(0) as usize)
+            .sum::<usize>();
+        let scratch = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::StorageScratch,
+            count.saturating_mul(std::mem::size_of::<PlannedMove>() + dir.as_os_str().len() + 64),
+        )?;
         let mut moves: Vec<PlannedMove> = Vec::new();
         for &seg in &candidates {
             size_before =
@@ -5623,11 +5886,7 @@ impl UndoManager {
                 moves.push(PlannedMove {
                     old_ptr: *ptr,
                     chain_depth: rec.chain_depth,
-                    resident_record: if rec.resident {
-                        Some(rec.clone())
-                    } else {
-                        None
-                    },
+                    was_resident: rec.resident,
                     src_offset: undo_ptr_offset(*ptr),
                     src_path,
                 });
@@ -5653,6 +5912,7 @@ impl UndoManager {
         let base_seq =
             recovery::next_recovery_sequence(disk_max.max(self.compaction_seq_high)).ok()?;
         Some(CompactionPlan {
+            _scratch: Some(scratch),
             candidates,
             size_before,
             moves,
@@ -5688,6 +5948,20 @@ impl UndoManager {
         plan: &CompactionPlan,
         built: &mut BuiltCompaction,
     ) -> Result<(), QueryError> {
+        let transient = plan
+            .moves
+            .iter()
+            .map(|mv| fs::metadata(&mv.src_path).map(|m| m.len()).map_err(io_err))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(0);
+        built._scratch = Some(ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::StorageScratch,
+            usize::try_from(transient)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(3),
+        )?);
         let seg_bytes = plan.segment_bytes.max(UNDO_SEGMENT_HEADER_LEN * 2);
         let mut out_seq = plan.out_base_seq;
         let mut seg_id = make_segment_id(COMPACTION_SHARD_LANE, out_seq);
@@ -5696,21 +5970,12 @@ impl UndoManager {
         for mv in &plan.moves {
             // Resolve the before-image: resident clone or an off-lock
             // page-in from the immutable candidate file.
-            let rec = match &mv.resident_record {
-                Some(r) => r.clone(),
-                None => match read_undo_frame_at(&mv.src_path, mv.src_offset)? {
-                    Some(r) => r,
-                    // Absent frame under an immutable candidate file means
-                    // the plan raced a rewrite that cannot happen (candidate
-                    // segments are frozen); treat as unrecoverable.
-                    None => {
-                        return Err(error(
-                            crate::error::catalog::ER_GET_ERRNO,
-                            "undo compaction could not page in a candidate before-image",
-                        ))
-                    }
-                },
-            };
+            let rec = read_undo_frame_at(&mv.src_path, mv.src_offset)?.ok_or_else(|| {
+                error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "undo compaction could not read a candidate frame",
+                )
+            })?;
             // Relocation preserves logical chain depth. Evicted payloads
             // recover it from the metadata captured by the shared-lock plan.
             let mut rewritten = UndoRecord {
@@ -5736,7 +6001,15 @@ impl UndoManager {
             buf.extend_from_slice(&header);
             buf.extend_from_slice(&payload);
             rewritten.id = new_ptr;
-            rewritten.resident = true;
+            rewritten.encoded_len = payload.len() as u32;
+            if !mv.was_resident {
+                rewritten = decode_undo_record_metadata(&payload)?;
+            }
+            built._scratch.as_mut().unwrap().try_grow(
+                usize::try_from(estimate_undo_resident_bytes(&rewritten))
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(std::mem::size_of::<(u64, u64, UndoRecord)>()),
+            )?;
             built.moves.push((mv.old_ptr, new_ptr, rewritten));
         }
         if buf.len() as u64 > UNDO_SEGMENT_HEADER_LEN {
@@ -5957,13 +6230,9 @@ impl UndoManager {
         );
         // Drop now-empty candidate segments and their read handles.
         let removable = self.detach_empty_segments();
-        Self::unlink_segments(&removable);
+        self.unlink_detached(&removable);
         self.invalidate_keep_cache();
-        self.disk_bytes = self
-            .segment_file_bytes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        self.disk_bytes = self.tracked_disk_bytes();
         Ok((plan.size_before, remap))
     }
 
@@ -5985,6 +6254,7 @@ impl UndoManager {
         for id in removable {
             self.segment_pins.lock().pins.remove(&id);
             let bytes = self.segment_file_bytes.remove(&id).unwrap_or(0);
+            self.retiring_segment_bytes.insert(id, bytes);
             self.segment_live_records.remove(&id);
             if let Some(shard) = self.write_shards.get(shard_of_segment(id) as usize) {
                 let mut shard = shard.lock();
@@ -5993,18 +6263,13 @@ impl UndoManager {
                     syncing.remove(&id);
                 }
             }
-            self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(bytes);
             // Phase 2 — drop any cached read handle for the file we are
             // about to unlink so no stale fd lingers.
             self.invalidate_segment_reader(id);
             paths.push(dir.join(segment_file_name(id)));
         }
         if !paths.is_empty() {
-            self.disk_bytes = self
-                .segment_file_bytes
-                .values()
-                .copied()
-                .fold(0u64, u64::saturating_add);
+            self.disk_bytes = self.tracked_disk_bytes();
         }
         // Ordinary victim removal already erases its origin and in-memory
         // compensation entries. Do not rescan unchanged survivor directories
@@ -6027,6 +6292,7 @@ impl UndoManager {
                 } else {
                     self.segment_file_bytes
                         .get(&segment)
+                        .or_else(|| self.retiring_segment_bytes.get(&segment))
                         .is_some_and(|len| undo_ptr_offset(*ptr) < *len)
                 }
             });
@@ -6094,20 +6360,103 @@ impl UndoManager {
         #[cfg(target_os = "macos")]
         sync_batch.finish().map_err(io_err)?;
         let removable = self.detach_empty_segments();
-        Self::unlink_segments(&removable);
-        self.disk_bytes = self
-            .segment_file_bytes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add);
+        self.unlink_detached(&removable);
+        self.disk_bytes = self.tracked_disk_bytes();
         Ok(())
     }
 
     /// Unlink detached segment files; safe to call without the undo lock.
-    pub(crate) fn unlink_segments(paths: &[PathBuf]) {
+    pub(crate) fn unlink_segments(paths: &[PathBuf]) -> Vec<(PathBuf, u64)> {
+        let mut failed = BTreeMap::new();
+        let mut directories = BTreeSet::new();
         for path in paths {
-            let _ = fs::remove_file(path);
+            if let Some(parent) = path.parent() {
+                directories.insert(parent);
+            }
+            #[cfg(test)]
+            let result = if UNDO_FAIL_UNLINK.with(|flag| flag.replace(false)) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected unlink failure",
+                ))
+            } else {
+                fs::remove_file(path)
+            };
+            #[cfg(not(test))]
+            let result = fs::remove_file(path);
+            if let Err(err) = result {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    failed.insert(path.clone(), fs::metadata(path).map_or(0, |m| m.len()));
+                    eprintln!(
+                        "undo segment retirement deferred for {}: {err}",
+                        path.display()
+                    );
+                }
+            }
         }
+        // Persist removals before a subsequent manifest can forget rollback ownership.
+        for directory in directories {
+            #[cfg(test)]
+            let result = if UNDO_FAIL_RETIRE_SYNC.with(|flag| flag.replace(false)) {
+                Err(std::io::Error::other(
+                    "injected undo retirement directory sync failure",
+                ))
+            } else {
+                crate::platform::fs::sync_path(directory)
+            };
+            #[cfg(not(test))]
+            let result = crate::platform::fs::sync_path(directory);
+            if let Err(err) = result {
+                eprintln!(
+                    "undo segment retirement directory sync deferred for {}: {err}",
+                    directory.display()
+                );
+                for path in paths.iter().filter(|path| path.parent() == Some(directory)) {
+                    failed.entry(path.clone()).or_insert(0);
+                }
+            }
+        }
+        failed.into_iter().collect()
+    }
+
+    pub(crate) fn complete_segment_unlinks(
+        &mut self,
+        paths: &[PathBuf],
+        failed: Vec<(PathBuf, u64)>,
+    ) {
+        for (path, observed_bytes) in failed {
+            let Some(id) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(parse_segment_name)
+            else {
+                continue;
+            };
+            let bytes = self
+                .retiring_segment_bytes
+                .remove(&id)
+                .unwrap_or(observed_bytes);
+            self.segment_file_bytes.entry(id).or_insert(bytes);
+            self.purge_errors = self.purge_errors.saturating_add(1);
+        }
+        for path in paths {
+            let Some(id) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(parse_segment_name)
+            else {
+                continue;
+            };
+            if let Some(bytes) = self.retiring_segment_bytes.remove(&id) {
+                self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(bytes);
+                self.compensations_need_prune = true;
+            }
+        }
+        self.disk_bytes = self.tracked_disk_bytes();
+    }
+
+    fn unlink_detached(&mut self, paths: &[PathBuf]) {
+        self.complete_segment_unlinks(paths, Self::unlink_segments(paths));
     }
 
     pub(crate) fn checkpoint_write_shards(&self) -> Arc<[UndoWriteShardHandle]> {

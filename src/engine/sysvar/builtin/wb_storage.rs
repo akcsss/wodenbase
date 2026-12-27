@@ -331,7 +331,7 @@ pub(crate) fn register(reg: &mut Registry) {
         (
             "wb_undo_disk_cap_softfail_warn",
             |db| u8::from(db.undo_disk_cap_softfail_warn()) as u64,
-            "1 = emit MySQL warning 1287 when admission soft-fails (disk cap, retention_guarantee OFF).",
+            "1 = emit MySQL warning 50022 when admission soft-fails (disk cap, retention_guarantee OFF).",
         ),
         (
             "wb_checkpoint_wal_bytes",

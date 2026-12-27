@@ -22712,9 +22712,6 @@ fn undo_eviction_bounds_memory_yet_reads_and_rollback_stay_correct() {
 fn undo_per_txn_cap_rejects_runaway_without_harming_others() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_relaxed_test_db(dir.path());
-    // Small per-txn cap so a modest batch trips it.
-    db.undo.write().set_txn_max_bytes(2048);
-
     db.create_table(
         "t",
         vec![
@@ -22736,6 +22733,9 @@ fn undo_per_txn_cap_rejects_runaway_without_harming_others() {
     )
     .unwrap();
     db.commit_txn(seed.txn_id).unwrap();
+
+    // Apply the cap after seeding, whose batch has its own logical undo cost.
+    db.undo.write().set_txn_max_bytes(2048);
 
     // Runaway txn: update many rows in one txn → undo grows past the cap.
     let runaway = db.begin_txn().unwrap();

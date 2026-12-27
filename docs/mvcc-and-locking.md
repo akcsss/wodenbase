@@ -399,3 +399,30 @@ When "no rows found" must itself exclude concurrent inserts, use `SERIALIZABLE` 
 - MDL, transaction data locks, `LOCK TABLES`, and `GET_LOCK` are distinct subsystems; their diagnostics and release boundaries must not be mixed.
 - Undo retention is a time-window target, not an unlimited-history promise for arbitrarily slow queries; resource caps, purge that has already run, and the baseline created when retention is enabled from 0 can all make older targets fail explicitly.
 - The lock tables and wait structures are in-process concurrency state; only the lock set needed by XA PREPARE is written to WAL and rebuilt during recovery. Ordinary crash recovery first processes incomplete transactions with WAL/undo and only then accepts connections.
+
+### Undo admission and diagnostics
+
+The per-transaction limit uses the same logical byte accounting before append,
+after publication, and after restart. It is distinct from encoded frame bytes
+and resident allocation capacity. Guaranteed disk admission also includes a new
+segment header when an append needs rotation. Empty active segments can retire
+under capacity pressure after a new durable allocation anchor is published.
+
+Volatile temporary-table undo remains resident and uses identifiers separate
+from persistent segment addresses. For cold batch-insert records,
+purge captures stable frame reads and loads cleanup row identities outside the
+undo directory lock. Cleanup memory is admitted before loading. A failed read
+or admission leaves the record available for a later retry. Temporary undo
+remains subject to memory admission.
+
+When soft-cap warnings are enabled, INSERT, UPDATE and DELETE report warning
+50022 when undo admission crosses the configured disk threshold. The warning
+is emitted once per statement. WB_UNDO_HISTORY includes live shard publications.
+If its canonical snapshot is busy, the query reports warning 1205 so an empty
+sample can be distinguished from an empty undo history. Segment retirement and
+background compaction failures increment undo_purge_errors and retirement can
+retry on a subsequent purge pass.
+
+Detached undo segments remain included in disk accounting until their removal
+and directory sync complete. Rollback ownership markers stay protected during
+that interval and after a failed retirement, including across restart.

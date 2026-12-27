@@ -1435,6 +1435,7 @@ pub struct Database {
     // view selection through snapshot registration. Never held by a cursor.
     temporal_admission: parking_lot::RwLock<()>,
     undo_purge_serial: parking_lot::Mutex<()>,
+    undo_compaction_serial: parking_lot::Mutex<()>,
     deferred_index_purge_rows: AtomicU64,
     deferred_index_purge_us: AtomicU64,
     // M3.4 - Largest contiguous transaction-id prefix whose slots have been

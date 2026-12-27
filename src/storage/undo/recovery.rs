@@ -63,6 +63,7 @@ impl UndoManager {
             .unwrap_or(0);
         let base = next_recovery_sequence(disk_max.max(self.compaction_seq_high))?;
         let plan = CompactionPlan {
+            _scratch: None,
             candidates: Vec::new(),
             size_before: 0,
             moves: Vec::new(),

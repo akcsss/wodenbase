@@ -986,6 +986,7 @@ impl Database {
             retained_index_purge_frontier: AtomicU64::new(0),
             temporal_admission: parking_lot::RwLock::new(()),
             undo_purge_serial: parking_lot::Mutex::new(()),
+            undo_compaction_serial: parking_lot::Mutex::new(()),
             deferred_index_purge_rows: AtomicU64::new(0),
             deferred_index_purge_us: AtomicU64::new(0),
             min_retained_txn_id: AtomicU64::new(min_retained_txn_id_seed),

@@ -971,20 +971,8 @@ impl Database {
     ) -> Result<Vec<RowId>, QueryError> {
         self.check_index_read_view(table, index, txn)?;
         let (key, unsatisfiable) = resolve_index_key(index, key)?;
-        if unsatisfiable {
-            return Ok(Vec::new());
-        }
-        let ids = self.retry_if_rollback_overlapped(table, index, || {
-            let mut ids = self.lookup_index_resolved(table, index, &key)?;
-            #[cfg(test)]
-            after_index_probe();
-            let before = ids.len();
-            self.add_exact_index_visibility_repair_ids(table, index, txn, &key, &mut ids)?;
-            if ids.len() != before {
-                dedup_row_ids(&mut ids);
-            }
-            Ok(ids)
-        })?;
+        if unsatisfiable { return Ok(Vec::new()); }
+        let ids = self.lookup_index_candidates_resolved(table, index, &key, txn)?;
         if txn.historical {
             let mut visible = Vec::with_capacity(ids.len());
             for id in ids {
@@ -999,6 +987,34 @@ impl Database {
             return Ok(visible);
         }
         Ok(ids)
+    }
+
+    /// Candidates require the caller to validate the visible row and old key.
+    pub(crate) fn lookup_index_candidates(
+        &self, table: &TableSchema, index: &IndexSchema, key: IndexKey, txn: TxnView,
+    ) -> Result<Vec<RowId>, QueryError> {
+        self.check_index_read_view(table, index, txn)?;
+        let (key, unsatisfiable) = resolve_index_key(index, key)?;
+        if unsatisfiable {
+            return Ok(Vec::new());
+        }
+        self.lookup_index_candidates_resolved(table, index, &key, txn)
+    }
+
+    fn lookup_index_candidates_resolved(
+        &self, table: &TableSchema, index: &IndexSchema, key: &IndexKey, txn: TxnView,
+    ) -> Result<Vec<RowId>, QueryError> {
+        self.retry_if_rollback_overlapped(table, index, || {
+            let mut ids = self.lookup_index_resolved(table, index, &key)?;
+            #[cfg(test)]
+            after_index_probe();
+            let before = ids.len();
+            self.add_exact_index_visibility_repair_ids(table, index, txn, &key, &mut ids)?;
+            if ids.len() != before {
+                dedup_row_ids(&mut ids);
+            }
+            Ok(ids)
+        })
     }
 
     /// Candidate RowIds for a batch of homogeneous equality/prefix probes.

@@ -297,6 +297,21 @@ impl UndoLatch {
         // locks. Mandatory callers use read()/write() to consolidate.
         (self.pending_count() == 0).then_some(guard)
     }
+    fn history_snapshot(&self) -> Option<Vec<UndoHistoryEntry>> {
+        let canonical = self.inner.try_read()?;
+        let lanes: Vec<_> = self.publications.iter().map(|lane| lane.state.lock()).collect();
+        let mut out = Vec::with_capacity(canonical.records.len() + lanes.iter().map(|lane| lane.live.records.len()).sum::<usize>());
+        let mut add = |record: &UndoRecord| out.push(UndoHistoryEntry {
+            txn_id: record.txn_id, table_id: record.table_id,
+            bytes: u64::from(record.cached_size), chain_depth: record.chain_depth,
+            created_unix_ms: record.created_unix_ms,
+        });
+        for record in canonical.records.values() { add(record); }
+        for lane in &lanes {
+            for entry in lane.live.records.iter().flatten() { add(&entry.record); }
+        }
+        Some(out)
+    }
     fn insert_admission_unpressured(&self, row_count: usize) -> bool {
         if self.unrestricted_admission.load(Ordering::Acquire) {
             return true;

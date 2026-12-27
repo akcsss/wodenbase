@@ -1310,33 +1310,7 @@ impl Database {
         if self.undo.insert_admission_unpressured(row_count) {
             return Ok(());
         }
-        // P2/12 — capture retention_pressure_count before/after admission
-        // so we can tell whether THIS call crossed the disk cap (the soft
-        // path). The warning is only useful if it lands in the
-        // currently-executing statement's warning list, so we emit it
-        // here rather than from inside the undo manager.
-        let (pressure, disk_cap_crossed, warn_enabled) = {
-            let mut undo = self.undo_lock()?;
-            let pressure_before = undo.retention_pressure_count();
-            let pressure = undo.check_insert_admission(row_count, true)?;
-            let crossed = undo.retention_pressure_count() > pressure_before;
-            let warn = undo.disk_cap_softfail_warn();
-            if crossed && warn {
-                undo.disk_cap_softfail_warns_emitted =
-                    undo.disk_cap_softfail_warns_emitted.saturating_add(1);
-            }
-            (pressure, crossed, warn)
-        };
-        if disk_cap_crossed && warn_enabled {
-            crate::engine::api::push_statement_warning(
-                crate::error::ConditionLevel::Warning,
-                crate::error::catalog::WB_WARN_UNDO_CAPACITY,
-                format!(
-                    "undo tablespace approaching cap; \
-                     admission triggered soft-fail purge (table_id={table_id}, rows={row_count})"
-                ),
-            );
-        }
+        let pressure = self.undo_lock()?.check_insert_admission(row_count, true)?;
         if pressure {
             self.purge_obsolete_undo();
         }

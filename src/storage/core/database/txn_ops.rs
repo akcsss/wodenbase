@@ -2798,18 +2798,7 @@ impl Database {
     /// `None` if the undo lock is unavailable (avoid blocking the
     /// catalog query when a writer is mid-append).
     pub fn collect_undo_history(&self) -> Option<Vec<UndoHistoryEntry>> {
-        let undo = self.undo.try_read()?;
-        let mut out = Vec::with_capacity(undo.records.len());
-        for record in undo.records.values() {
-            out.push(UndoHistoryEntry {
-                txn_id: record.txn_id,
-                table_id: record.table_id,
-                bytes: u64::from(record.cached_size),
-                chain_depth: record.chain_depth,
-                created_unix_ms: record.created_unix_ms,
-            });
-        }
-        Some(out)
+        self.undo.history_snapshot()
     }
 
     /// P2/14 — snapshot of the undo I/O latency counters surfaced via
@@ -6252,7 +6241,10 @@ impl Database {
             // lock). A purged version is the last reference to its chains,
             // so this reclaims the space. Dead segment files are likewise
             // unlinked after the lock drops.
-            crate::storage::undo::UndoTablespace::unlink_segments(&outcome.removable_segments);
+            let failed = crate::storage::undo::UndoTablespace::unlink_segments(&outcome.removable_segments);
+            if !outcome.removable_segments.is_empty() {
+                self.undo.write().complete_segment_unlinks(&outcome.removable_segments, failed);
+            }
             for (table_id, refs) in &outcome.freed_chains {
                 self.free_external_refs(*table_id, refs);
             }
@@ -6279,16 +6271,21 @@ impl Database {
         if retained && !victims.is_empty() {
             self.exclude_blocked_index_purge_victims(victims, creator_states, physical_replica);
         }
+        let mut applied = 0;
         for round in victims.chunks(UNDO_PURGE_ROUND_RECORDS) {
+            let reads = self.undo.read().prepare_purge_cleanup(round, creator_states);
+            let cleanup = crate::storage::undo::UndoTablespace::finish_purge_cleanup(reads);
             let mut undo = self.undo.write();
+            let before = undo.record_count();
             if physical_replica {
                 // Physical source pointers must not be remapped here.
                 undo.evict_replica_records(round);
             } else {
-                outcome.absorb(undo.apply_purge_victims(round, creator_states));
+                outcome.absorb(undo.apply_purge_victims_with_cleanup(round, creator_states, cleanup));
             }
+            applied += before.saturating_sub(undo.record_count());
         }
-        victims.len()
+        applied
     }
 
     fn exclude_blocked_index_purge_victims(
@@ -6507,7 +6504,11 @@ impl Database {
                     .map(|undo| undo.reclaimable_bytes())
                     .unwrap_or(0);
                 if reclaimable > 0 {
-                    let _ = self.compact_undo_segments(30, 4);
+                    if let Err(err) = self.compact_undo_segments(30, 4) {
+                        let mut undo = self.undo.write();
+                        undo.purge_errors = undo.purge_errors.saturating_add(1);
+                        eprintln!("undo compaction failed: {err}");
+                    }
                 }
             }
             UndoCompactionMode::Auto => {
@@ -6524,13 +6525,10 @@ impl Database {
                 if !stranded {
                     return;
                 }
-                let has_candidates = self
-                    .undo
-                    .try_read()
-                    .map(|undo| !undo.compaction_candidates(30, 1).is_empty())
-                    .unwrap_or(false);
-                if has_candidates {
-                    let _ = self.compact_undo_segments(30, 1);
+                if let Err(err) = self.compact_undo_segments(30, 1) {
+                    let mut undo = self.undo.write();
+                    undo.purge_errors = undo.purge_errors.saturating_add(1);
+                    eprintln!("undo compaction failed: {err}");
                 }
             }
         }
@@ -6551,6 +6549,7 @@ impl Database {
         min_live_ratio_pct: u32,
         batch_limit: usize,
     ) -> Result<u64, QueryError> {
+        let _compaction = self.undo_compaction_serial.lock();
         let _maintenance = self.backup_maintenance_gate.read();
         if self.capture.active.load(Ordering::Acquire) {
             return Ok(0);
