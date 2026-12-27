@@ -2162,7 +2162,7 @@ relation	686	708
 keyword	709	FLUSH
 relation	686	709
 relation	686	706
-topic	687	ALTER SYSTEM FLUSH SQL_CACHE	19	Clears the statement, plan, view resolution, prepared DML (single and batch), and expression compilation caches.	ALTER SYSTEM FLUSH SQL_CACHE;	docs/statement/admin/alter-system-flush-sql-cache.md
+topic	687	ALTER SYSTEM FLUSH SQL_CACHE	19	Clears parsed statements, shared execution plans, prepared DML plans and batches, preparation shortcuts, and compiled expression programs.	ALTER SYSTEM FLUSH SQL_CACHE;	docs/statement/admin/alter-system-flush-sql-cache.md
 relation	687	665
 keyword	710	ALTER SYSTEM FLUSH SQL_CACHE
 relation	687	710

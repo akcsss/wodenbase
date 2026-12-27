@@ -3436,6 +3436,8 @@ struct BufferPageFileKey {
     kind: BufferPageFileKind,
     path: PathBuf,
     hash: u64,
+    // Path-only routing permits discard before a table ID is available.
+    projection_hash: u64,
     owner: [u8; 16],
     owner_error: Option<String>,
 }
@@ -3500,6 +3502,11 @@ impl BufferPageFileKey {
         kind.hash(&mut hasher);
         path.hash(&mut hasher);
         let hash = hasher.finish();
+        let projection_hash = if matches!(kind, BufferPageFileKind::Heap { .. }) {
+            scan_cache::path_hash(&path)
+        } else {
+            0
+        };
         let result = page_owner_result(&path);
         let owner_error = result.as_ref().err().map(ToString::to_string);
         let owner = result.unwrap_or([0; 16]);
@@ -3507,6 +3514,7 @@ impl BufferPageFileKey {
             kind,
             path,
             hash,
+            projection_hash,
             owner,
             owner_error,
         }

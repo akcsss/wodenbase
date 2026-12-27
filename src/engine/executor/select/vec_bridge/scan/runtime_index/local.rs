@@ -158,12 +158,11 @@ pub(super) fn domains(table: &PlanTable, predicate: &Expr) -> Option<Vec<Runtime
 mod tests {
     use super::*;
     use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
-    use crate::engine::StorageQueryEngine;
 
     #[test]
     fn local_integer_access_rechecks_private_lanes_and_hides_them() {
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
-        let engine = StorageQueryEngine::open(dir.path()).unwrap();
+        let engine = open_for_manual_index_gc(dir.path());
         for sql in [
             "CREATE TABLE local_access(k BIGINT, guard_col INT, payload DECIMAL(20,4),INDEX by_k(k))",
             "INSERT INTO local_access VALUES(1,NULL,1.2500),(1,2,2.5000),(2,NULL,3.7500),(NULL,NULL,4.0000)",
@@ -172,6 +171,7 @@ mod tests {
         let db = engine.db_for_tests();
         db.set_undo_retention_ms(0).unwrap();
         db.gc_committed_txn_slots();
+        assert!(!db.has_pending_index_repairs());
         let mut schema = (*db.table("local_access").unwrap()).clone();
         schema.stats.row_count = 100000;
         schema.stats.heap_page_count = (mem_budget::effective_memory_limit_bytes() as u64

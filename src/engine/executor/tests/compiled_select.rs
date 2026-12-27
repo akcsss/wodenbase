@@ -3063,7 +3063,7 @@ fn merged_join_exact_text_revalidates_shortcut_on_new_connections() {
     assert_eq!(rows, vec![vec![Value::Int(1)]]);
     let mut other = SessionContext::default();
     let lookup = || {
-        engine.prepare_shortcuts.lookup(
+        engine.plan_cache.prepare_shortcuts.lookup(
             &engine.db,
             engine.plan_cache.current_epoch(),
             &SessionContext::default(),

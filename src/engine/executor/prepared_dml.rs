@@ -430,6 +430,7 @@ fn compile_prepared_dml_in_context(
     let mdl_requests = prepared_statement_mdl_requests(db, session, parsed);
     db.record_prepared_dml_compile();
     Some(PreparedDmlPlan {
+        cache_payload: Default::default(),
         original_statement,
         rls_bound,
         semantics: PreparedPlanSemantics::capture(db, session),

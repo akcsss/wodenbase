@@ -41,6 +41,8 @@ impl CacheMemoryAccounting {
 /// One cache's uniform statistics row.
 #[derive(Debug, Clone)]
 pub struct CacheStatsRow {
+    pub budget: Option<crate::engine::cache::CacheBudgetStats>,
+    pub fallbacks: Option<u64>,
     pub name: &'static str,
     /// Coarse family: `sql` (statement/plan), `metadata` (view,
     /// interning), `executor` (compiled expressions), `function`
@@ -82,216 +84,290 @@ impl CacheStatsRow {
 /// Snapshot every registered cache. Order is stable (grouped by layer)
 /// so `information_schema.WB_CACHES` reads consistently.
 pub fn collect() -> Vec<CacheStatsRow> {
-    let mut rows = Vec::with_capacity(8);
+    Snapshot::capture().rows
+}
 
-    if let Some(stats) = crate::engine::cache::global_stats() {
-        rows.push(CacheStatsRow {
-            name: "statement_ast",
-            kind: "sql",
-            scope: "process",
-            hits: stats.hits,
-            misses: stats.misses,
-            size_entries: stats.size,
-            capacity_entries: stats.capacity,
-            evictions: stats.lru_evictions,
-            invalidations: stats.stale_evictions,
-            bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::GovernedSubset,
-            memory_evictions: Some(stats.lru_evictions),
-        });
-    }
-    if let Some(stats) = crate::engine::cache::global_plan_stats() {
-        rows.push(CacheStatsRow {
-            name: "physical_plan",
-            kind: "sql",
-            scope: "process",
-            hits: stats.hits,
-            misses: stats.misses,
-            size_entries: stats.size,
-            capacity_entries: stats.capacity,
-            evictions: stats.lru_evictions,
-            invalidations: stats.stale_evictions + stats.deps_invalidations,
-            bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::GovernedSubset,
-            memory_evictions: Some(stats.lru_evictions),
-        });
-    }
-    if let Some(stats) = crate::engine::cache::global_prepared_dml_stats() {
-        rows.push(CacheStatsRow {
-            name: "prepared_dml_plan",
-            kind: "sql",
-            scope: "process",
-            hits: stats.hits,
-            misses: stats.misses,
-            size_entries: stats.size,
-            capacity_entries: stats.capacity,
-            evictions: stats.lru_evictions,
-            invalidations: stats.stale_evictions + stats.deps_invalidations,
-            bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::GovernedSubset,
-            memory_evictions: Some(stats.lru_evictions),
-        });
-    }
-    if let Some(stats) = crate::engine::cache::global_prepared_dml_batch_stats() {
-        rows.push(CacheStatsRow {
-            name: "prepared_dml_batch",
-            kind: "sql",
-            scope: "process",
-            hits: stats.hits,
-            misses: stats.misses,
-            size_entries: stats.size,
-            capacity_entries: stats.capacity,
-            evictions: stats.lru_evictions,
-            invalidations: stats.stale_evictions + stats.deps_invalidations,
-            bytes: Some(stats.approx_bytes),
-            memory_accounting: CacheMemoryAccounting::GovernedSubset,
-            memory_evictions: Some(stats.lru_evictions),
-        });
+/// One native sample per cache per report, including the legacy metric aliases.
+pub(crate) struct Snapshot {
+    pub rows: Vec<CacheStatsRow>,
+    pub statement: Option<crate::engine::cache::CacheStats>,
+    pub plan: Option<crate::engine::cache::PlanCacheStats>,
+    pub dml: Option<crate::engine::cache::PlanCacheStats>,
+    pub batch: Option<crate::engine::cache::PlanCacheStats>,
+    pub expr: crate::engine::expr_program::ExprProgramStats,
+    pub func: crate::engine::func_cache::FuncCacheStats,
+    pub intern: (u64, u64),
+}
+impl Snapshot {
+    pub fn capture() -> Self {
+        use crate::engine::cache::*;
+        let mut snapshot = Self {
+            rows: Vec::new(),
+            statement: global_stats(),
+            plan: global_plan_stats(),
+            dml: global_prepared_dml_stats(),
+            batch: global_prepared_dml_batch_stats(),
+            expr: crate::engine::expr_program::expr_program_stats(),
+            func: crate::engine::func_cache::stats(),
+            intern: crate::engine::executor::col_meta_intern_stats(),
+        };
+        snapshot.rows = snapshot.collect_rows();
+        snapshot
     }
 
-    let expr = crate::engine::expr_program::expr_program_stats();
-    rows.push(CacheStatsRow {
-        name: "expr_program_l1",
-        kind: "executor",
-        scope: "thread",
-        hits: expr.compile_cache_hits,
-        misses: expr.compile_cache_l2_hits + expr.compile_cache_misses,
-        size_entries: expr.l1_entries,
-        capacity_entries: crate::engine::expr_program::ExprCompiler::MAX_PROGRAM_CACHE_ENTRIES
-            as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(expr.l1_bytes),
-        memory_accounting: CacheMemoryAccounting::SharedEstimate,
-        memory_evictions: None,
-    });
-    rows.push(CacheStatsRow {
-        name: "expr_program_l2",
-        kind: "executor",
-        scope: "process",
-        hits: expr.compile_cache_l2_hits,
-        misses: expr.compile_cache_misses,
-        size_entries: expr.l2_entries,
-        capacity_entries: (crate::engine::expr_program::PROGRAM_CACHE_L2_SHARDS
-            * crate::engine::expr_program::MAX_PROGRAM_CACHE_L2_SHARD_ENTRIES)
-            as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(expr.l2_bytes),
-        memory_accounting: CacheMemoryAccounting::SharedEstimate,
-        memory_evictions: None,
-    });
+    fn collect_rows(&self) -> Vec<CacheStatsRow> {
+        let mut rows = Vec::with_capacity(13);
 
-    let func = crate::engine::func_cache::stats();
-    rows.push(CacheStatsRow {
-        name: "gtid_set_parse",
-        kind: "function",
-        scope: "thread",
-        hits: func.gtid_set_hits,
-        misses: func.gtid_set_misses,
-        size_entries: func.gtid_set_entries,
-        capacity_entries: crate::engine::func_cache::GTID_SET_CACHE_CAPACITY as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(func.gtid_set_bytes),
-        memory_accounting: CacheMemoryAccounting::GovernedSubset,
-        memory_evictions: None,
-    });
-    rows.push(CacheStatsRow {
-        name: "regex_compile",
-        kind: "function",
-        scope: "thread",
-        hits: func.regex_hits,
-        misses: func.regex_misses,
-        size_entries: func.regex_entries,
-        capacity_entries: crate::engine::func_cache::REGEX_CACHE_CAPACITY as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(func.regex_bytes),
-        memory_accounting: CacheMemoryAccounting::GovernedSubset,
-        memory_evictions: None,
-    });
-    rows.push(CacheStatsRow {
-        name: "json_path_compile",
-        kind: "function",
-        scope: "thread",
-        hits: func.json_path_hits,
-        misses: func.json_path_misses,
-        size_entries: func.json_path_entries,
-        capacity_entries: crate::engine::func_cache::JSON_PATH_CACHE_CAPACITY as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(func.json_path_bytes),
-        memory_accounting: CacheMemoryAccounting::GovernedSubset,
-        memory_evictions: None,
-    });
-    rows.push(CacheStatsRow {
-        name: "json_schema_compile",
-        kind: "function",
-        scope: "thread",
-        hits: func.json_schema_hits,
-        misses: func.json_schema_misses,
-        size_entries: func.json_schema_entries,
-        capacity_entries: crate::engine::func_cache::JSON_SCHEMA_CACHE_CAPACITY as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(func.json_schema_bytes),
-        memory_accounting: CacheMemoryAccounting::GovernedSubset,
-        memory_evictions: None,
-    });
-    let (tz_entries, tz_bytes) = crate::engine::expr::tz_spec_cache_stats();
-    rows.push(CacheStatsRow {
-        name: "tz_spec_resolve",
-        kind: "function",
-        scope: "thread",
-        hits: func.tz_hits,
-        misses: func.tz_misses,
-        size_entries: tz_entries,
-        capacity_entries: crate::engine::expr::TZ_SPEC_CACHE_CAPACITY as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(tz_bytes),
-        memory_accounting: CacheMemoryAccounting::IndependentEstimate,
-        memory_evictions: None,
-    });
-    rows.push(CacheStatsRow {
-        // B9: LIKE plan classify cache — surfaced next to the other
-        // per-thread compile caches so operators can watch its hit
-        // rate on prepared / auto-param LIKE workloads.
-        name: "like_plan",
-        kind: "function",
-        scope: "thread",
-        hits: func.like_plan_hits,
-        misses: func.like_plan_misses,
-        size_entries: func.like_plan_entries,
-        capacity_entries: crate::engine::func_cache::LIKE_PLAN_CACHE_CAPACITY as u64,
-        evictions: 0,
-        invalidations: 0,
-        bytes: Some(func.like_plan_bytes),
-        memory_accounting: CacheMemoryAccounting::GovernedSubset,
-        memory_evictions: None,
-    });
+        if let Some(stats) = self.statement.as_ref() {
+            rows.push(CacheStatsRow {
+                name: "statement_ast",
+                kind: "sql",
+                budget: Some(stats.budget),
+                fallbacks: None,
+                scope: "process",
+                hits: stats.hits,
+                misses: stats.misses,
+                size_entries: stats.size,
+                capacity_entries: stats.capacity,
+                evictions: stats.lru_evictions,
+                invalidations: stats.stale_evictions,
+                bytes: Some(stats.approx_bytes),
+                memory_accounting: CacheMemoryAccounting::GovernedSubset,
+                memory_evictions: Some(stats.lru_evictions),
+            });
+        }
+        if let Some(stats) = self.plan.as_ref() {
+            rows.push(CacheStatsRow {
+                name: "physical_plan",
+                kind: "sql",
+                budget: Some(stats.budget),
+                fallbacks: None,
+                scope: "process",
+                hits: stats.hits,
+                misses: stats.misses,
+                size_entries: stats.size,
+                capacity_entries: stats.capacity,
+                evictions: stats.lru_evictions,
+                invalidations: stats.stale_evictions + stats.deps_invalidations,
+                bytes: Some(stats.approx_bytes),
+                memory_accounting: CacheMemoryAccounting::GovernedSubset,
+                memory_evictions: Some(stats.lru_evictions),
+            });
+        }
+        if let Some(stats) = self.dml.as_ref() {
+            rows.push(CacheStatsRow {
+                name: "prepared_dml_plan",
+                kind: "sql",
+                budget: Some(stats.budget),
+                fallbacks: None,
+                scope: "process",
+                hits: stats.hits,
+                misses: stats.misses,
+                size_entries: stats.size,
+                capacity_entries: stats.capacity,
+                evictions: stats.lru_evictions,
+                invalidations: stats.stale_evictions + stats.deps_invalidations,
+                bytes: Some(stats.approx_bytes),
+                memory_accounting: CacheMemoryAccounting::GovernedSubset,
+                memory_evictions: Some(stats.lru_evictions),
+            });
+        }
+        if let Some(stats) = self.batch.as_ref() {
+            rows.push(CacheStatsRow {
+                name: "prepared_dml_batch",
+                kind: "sql",
+                budget: Some(stats.budget),
+                fallbacks: None,
+                scope: "process",
+                hits: stats.hits,
+                misses: stats.misses,
+                size_entries: stats.size,
+                capacity_entries: stats.capacity,
+                evictions: stats.lru_evictions,
+                invalidations: stats.stale_evictions + stats.deps_invalidations,
+                bytes: Some(stats.approx_bytes),
+                memory_accounting: CacheMemoryAccounting::GovernedSubset,
+                memory_evictions: Some(stats.lru_evictions),
+            });
+        }
 
-    let (intern_hits, intern_misses) = crate::engine::executor::col_meta_intern_pool_counters();
-    let (intern_entries, intern_bytes) = crate::engine::executor::col_meta_intern_stats();
-    rows.push(CacheStatsRow {
-        name: "col_meta_intern",
-        kind: "metadata",
-        scope: "process",
-        // Process-pool probes only, excluding its per-row TLS front cache.
-        hits: intern_hits,
-        misses: intern_misses,
-        size_entries: intern_entries,
-        capacity_entries: crate::engine::executor::col_meta_intern_capacity() as u64,
-        // New shapes beyond the governed pool use reclaimable Arc storage.
-        evictions: crate::engine::executor::col_meta_intern_fallbacks(),
-        invalidations: 0,
-        bytes: Some(intern_bytes),
-        memory_accounting: CacheMemoryAccounting::GovernedSubset,
-        memory_evictions: None,
-    });
+        let expr = self.expr;
+        rows.push(CacheStatsRow {
+            name: "expr_program_l1",
+            kind: "executor",
+            budget: None,
+            fallbacks: None,
+            scope: "thread",
+            hits: expr.compile_cache_hits,
+            misses: expr.compile_cache_l2_hits + expr.compile_cache_misses,
+            size_entries: expr.l1_entries,
+            capacity_entries: crate::engine::expr_program::ExprCompiler::MAX_PROGRAM_CACHE_ENTRIES
+                as u64,
+            evictions: crate::engine::expr_program::L1_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: crate::engine::expr_program::L1_INVALIDATIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            bytes: Some(expr.l1_bytes),
+            memory_accounting: CacheMemoryAccounting::SharedEstimate,
+            memory_evictions: None,
+        });
+        rows.push(CacheStatsRow {
+            name: "expr_program_l2",
+            kind: "executor",
+            budget: None,
+            fallbacks: None,
+            scope: "process",
+            hits: expr.compile_cache_l2_hits,
+            misses: expr.compile_cache_misses,
+            size_entries: expr.l2_entries,
+            capacity_entries: (crate::engine::expr_program::PROGRAM_CACHE_L2_SHARDS
+                * crate::engine::expr_program::MAX_PROGRAM_CACHE_L2_SHARD_ENTRIES)
+                as u64,
+            evictions: crate::engine::expr_program::L2_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: crate::engine::expr_program::L2_INVALIDATIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            bytes: Some(expr.l2_bytes),
+            memory_accounting: CacheMemoryAccounting::SharedEstimate,
+            memory_evictions: None,
+        });
 
-    rows
+        let func = self.func;
+        rows.push(CacheStatsRow {
+            name: "gtid_set_parse",
+            kind: "function",
+            budget: None,
+            fallbacks: None,
+            scope: "thread",
+            hits: func.gtid_set_hits,
+            misses: func.gtid_set_misses,
+            size_entries: func.gtid_set_entries,
+            capacity_entries: crate::engine::func_cache::GTID_SET_CACHE_CAPACITY as u64,
+            evictions: crate::engine::func_cache::GTID_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: 0,
+            bytes: Some(func.gtid_set_bytes),
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
+            memory_evictions: None,
+        });
+        rows.push(CacheStatsRow {
+            name: "regex_compile",
+            kind: "function",
+            budget: None,
+            fallbacks: None,
+            scope: "thread",
+            hits: func.regex_hits,
+            misses: func.regex_misses,
+            size_entries: func.regex_entries,
+            capacity_entries: crate::engine::func_cache::REGEX_CACHE_CAPACITY as u64,
+            evictions: crate::engine::func_cache::REGEX_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: 0,
+            bytes: Some(func.regex_bytes),
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
+            memory_evictions: None,
+        });
+        rows.push(CacheStatsRow {
+            name: "json_path_compile",
+            kind: "function",
+            budget: None,
+            fallbacks: None,
+            scope: "thread",
+            hits: func.json_path_hits,
+            misses: func.json_path_misses,
+            size_entries: func.json_path_entries,
+            capacity_entries: crate::engine::func_cache::JSON_PATH_CACHE_CAPACITY as u64,
+            evictions: crate::engine::func_cache::PATH_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: 0,
+            bytes: Some(func.json_path_bytes),
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
+            memory_evictions: None,
+        });
+        rows.push(CacheStatsRow {
+            name: "json_schema_compile",
+            kind: "function",
+            budget: None,
+            fallbacks: None,
+            scope: "thread",
+            hits: func.json_schema_hits,
+            misses: func.json_schema_misses,
+            size_entries: func.json_schema_entries,
+            capacity_entries: crate::engine::func_cache::JSON_SCHEMA_CACHE_CAPACITY as u64,
+            evictions: crate::engine::func_cache::SCHEMA_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: 0,
+            bytes: Some(func.json_schema_bytes),
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
+            memory_evictions: None,
+        });
+        let (tz_entries, tz_bytes) = crate::engine::expr::tz_spec_cache_stats();
+        rows.push(CacheStatsRow {
+            name: "tz_spec_resolve",
+            kind: "function",
+            budget: None,
+            fallbacks: None,
+            scope: "thread",
+            hits: func.tz_hits,
+            misses: func.tz_misses,
+            size_entries: tz_entries,
+            capacity_entries: crate::engine::expr::TZ_SPEC_CACHE_CAPACITY as u64,
+            evictions: crate::engine::func_cache::TZ_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: 0,
+            bytes: Some(tz_bytes),
+            memory_accounting: CacheMemoryAccounting::IndependentEstimate,
+            memory_evictions: None,
+        });
+        rows.push(CacheStatsRow {
+            // B9: LIKE plan classify cache — surfaced next to the other
+            // per-thread compile caches so operators can watch its hit
+            // rate on prepared / auto-param LIKE workloads.
+            name: "like_plan",
+            kind: "function",
+            budget: None,
+            fallbacks: None,
+            scope: "thread",
+            hits: func.like_plan_hits,
+            misses: func.like_plan_misses,
+            size_entries: func.like_plan_entries,
+            capacity_entries: crate::engine::func_cache::LIKE_PLAN_CACHE_CAPACITY as u64,
+            evictions: crate::engine::func_cache::LIKE_EVICTIONS
+                .load(std::sync::atomic::Ordering::Relaxed),
+            invalidations: 0,
+            bytes: Some(func.like_plan_bytes),
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
+            memory_evictions: None,
+        });
+
+        let (intern_hits, intern_misses) = crate::engine::executor::col_meta_intern_pool_counters();
+        let (intern_entries, intern_bytes) = self.intern;
+        rows.push(CacheStatsRow {
+            name: "col_meta_intern",
+            kind: "metadata",
+            budget: None,
+            fallbacks: Some(crate::engine::executor::col_meta_intern_fallbacks()),
+            scope: "process",
+            // Process-pool probes only, excluding its per-row TLS front cache.
+            hits: intern_hits,
+            misses: intern_misses,
+            size_entries: intern_entries,
+            capacity_entries: crate::engine::executor::col_meta_intern_capacity() as u64,
+            // New shapes beyond the governed pool use reclaimable Arc storage.
+            evictions: 0,
+            invalidations: 0,
+            bytes: Some(intern_bytes),
+            memory_accounting: CacheMemoryAccounting::GovernedSubset,
+            memory_evictions: None,
+        });
+
+        for row in &mut rows {
+            if row.kind == "function" || row.kind == "executor" {
+                row.memory_evictions = Some(row.evictions);
+            }
+        }
+        rows
+    }
 }
 
 #[cfg(test)]

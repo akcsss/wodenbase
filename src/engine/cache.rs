@@ -4,6 +4,7 @@
 //! artifacts use a typed structural fingerprint plus database/session
 //! semantics and validate catalog dependencies on every shared-cache hit.
 
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,39 +66,35 @@ pub fn register_global_prepared_dml_batch(cache: &Arc<PreparedDmlBatchCache>) {
 }
 
 pub fn global_stats() -> Option<CacheStats> {
-    global_slots()
+    let cache = global_slots()
         .lock()
         .statement
         .as_ref()
-        .and_then(Weak::upgrade)
-        .map(|c| c.stats())
+        .and_then(Weak::upgrade);
+    cache.map(|c| c.stats())
 }
 
 pub fn global_plan_stats() -> Option<PlanCacheStats> {
-    global_slots()
-        .lock()
-        .plan
-        .as_ref()
-        .and_then(Weak::upgrade)
-        .map(|c| c.stats())
+    let cache = global_slots().lock().plan.as_ref().and_then(Weak::upgrade);
+    cache.map(|c| c.stats())
 }
 
 pub fn global_prepared_dml_stats() -> Option<PlanCacheStats> {
-    global_slots()
+    let cache = global_slots()
         .lock()
         .prepared_dml
         .as_ref()
-        .and_then(Weak::upgrade)
-        .map(|c| c.stats())
+        .and_then(Weak::upgrade);
+    cache.map(|c| c.stats())
 }
 
 pub fn global_prepared_dml_batch_stats() -> Option<PlanCacheStats> {
-    global_slots()
+    let cache = global_slots()
         .lock()
         .prepared_dml_batch
         .as_ref()
-        .and_then(Weak::upgrade)
-        .map(|c| c.stats())
+        .and_then(Weak::upgrade);
+    cache.map(|c| c.stats())
 }
 
 pub fn global_plan_cache() -> Option<Arc<PlanCache>> {
@@ -213,7 +210,7 @@ pub(crate) fn reclaim_global_caches(target: usize) {
                 {
                     return;
                 }
-                let old = shard.lock().pop_lru();
+                let old = shard.try_lock().and_then(|mut guard| guard.pop_lru());
                 if old.is_some() {
                     count.fetch_add(1, Ordering::Relaxed);
                     budget -= 1;
@@ -235,6 +232,15 @@ pub(crate) fn reclaim_global_caches(target: usize) {
             slots.prepared_dml_batch.as_ref().and_then(Weak::upgrade),
         )
     };
+    if crate::engine::executor::mem_budget::controlled_bytes() > target {
+        crate::engine::expr_program::reclaim_program_l2(target);
+    }
+    if crate::engine::executor::mem_budget::controlled_bytes() > target {
+        crate::engine::func_cache::request_reclaim();
+    }
+    if let Some(cache) = &plan {
+        cache.prepare_shortcuts.reclaim(Some(target));
+    }
     if let Some(cache) = statement {
         trim(
             &cache.entries.shards,
@@ -557,16 +563,15 @@ pub struct CachedStatement {
 
 #[derive(Debug, Default)]
 pub struct CacheStats {
+    pub budget: CacheBudgetStats,
     pub hits: u64,
     pub misses: u64,
     pub stale_evictions: u64,
     pub lru_evictions: u64,
     pub size: u64,
     pub capacity: u64,
-    /// Approximate resident bytes: per-entry key text plus a fixed
-    /// per-entry overhead standing in for the cached value (the parsed
-    /// AST / plan is `Arc`-shared, so exact accounting is fuzzy). A
-    /// growth gauge, not a precise number.
+    /// Sum of resident admission estimates. Shared payloads may remain
+    /// charged after eviction while an active statement still uses them.
     pub approx_bytes: u64,
 }
 
@@ -576,7 +581,6 @@ pub struct CacheStats {
 /// monotone growth signal without walking the AST/plan on every stats read.
 const STMT_ENTRY_OVERHEAD: u64 = 256;
 const PLAN_ENTRY_OVERHEAD: u64 = 512;
-const DML_ENTRY_OVERHEAD: u64 = 192;
 
 #[derive(Debug, Default)]
 struct Counters {
@@ -591,7 +595,22 @@ struct Counters {
 #[derive(Debug)]
 struct CacheByteQuota {
     used: AtomicU64,
+    // Distinct child plans resident in the single-statement DML cache.
+    resident_payload: AtomicU64,
     limit: u64,
+    hand: AtomicU64,
+    too_large: AtomicU64,
+    no_space: AtomicU64,
+    denied: AtomicU64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CacheBudgetStats {
+    pub limit: u64,
+    pub nonresident: u64,
+    pub too_large: u64,
+    pub no_space: u64,
+    pub denied: u64,
 }
 #[derive(Debug)]
 struct CacheByteLease {
@@ -605,26 +624,51 @@ struct CacheByteLease {
 // eviction retain their charges, but never the objects themselves. Reap on
 // pressure, observation and subsequent cache admissions. The common path
 // where the cache holds the last reference never enters this list.
-type RetiredCharges = Vec<(Weak<dyn Send + Sync>, ControlledMemoryCharge)>;
-static RETIRED: Mutex<RetiredCharges> = Mutex::new(Vec::new());
+type RetiredCharges = VecDeque<(Weak<dyn Send + Sync>, ControlledMemoryCharge)>;
+static RETIRED: Mutex<RetiredCharges> = Mutex::new(VecDeque::new());
 static RETIRED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn reap_retired_charges() {
+/// Pressure and memory snapshots need a full sweep. Return whether a failed
+/// reservation could now fit without evicting another cache entry.
+pub(crate) fn reap_retired_charges() -> bool {
     if RETIRED_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+        return false;
     }
     let mut charges = RETIRED.lock();
+    let before = charges.len();
     charges.retain(|(weak, _)| weak.strong_count() != 0);
     RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
+    charges.len() != before
+}
+
+/// Readers can keep thousands of retired ASTs alive across a flush. Ordinary
+/// inserts must not serialize on a full walk. Rotate survivors so a long-lived
+/// owner at the head cannot hide expired owners behind it.
+#[cold]
+fn reap_retired_batch() {
+    const BATCH: usize = 8;
+    let Some(mut charges) = RETIRED.try_lock() else {
+        return;
+    };
+    let mut expired = SmallVec::<[_; BATCH]>::new();
+    for _ in 0..charges.len().min(BATCH) {
+        let entry = charges.pop_front().unwrap();
+        if entry.0.strong_count() == 0 {
+            expired.push(entry);
+        } else {
+            charges.push_back(entry);
+        }
+    }
+    if !expired.is_empty() {
+        RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
+    }
+    drop(charges);
+    drop(expired);
 }
 
 impl CacheByteLease {
     fn govern(mut self) -> Option<Self> {
-        reap_retired_charges();
-        self.charge = Some(ControlledMemoryCharge::try_new_optional(
-            ControlledMemoryCategory::DerivedCache,
-            usize::try_from(self.bytes).ok()?,
-        )?);
+        self.charge = Some(self.quota.charge(self.bytes)?);
         Some(self)
     }
 
@@ -637,9 +681,38 @@ impl CacheByteQuota {
     fn new(limit: u64) -> Arc<Self> {
         Arc::new(Self {
             used: AtomicU64::new(0),
+            resident_payload: AtomicU64::new(0),
             limit,
+            hand: AtomicU64::new(0),
+            too_large: AtomicU64::new(0),
+            no_space: AtomicU64::new(0),
+            denied: AtomicU64::new(0),
         })
     }
+
+    fn stats(&self, resident: u64) -> CacheBudgetStats {
+        CacheBudgetStats {
+            limit: self.limit,
+            nonresident: self.used.load(Ordering::Relaxed).saturating_sub(resident),
+            too_large: self.too_large.load(Ordering::Relaxed),
+            no_space: self.no_space.load(Ordering::Relaxed),
+            denied: self.denied.load(Ordering::Relaxed),
+        }
+    }
+
+    fn charge(&self, bytes: u64) -> Option<ControlledMemoryCharge> {
+        if RETIRED_COUNT.load(Ordering::Acquire) != 0 {
+            reap_retired_batch();
+        }
+        let charge = usize::try_from(bytes).ok().and_then(|n| {
+            ControlledMemoryCharge::try_new_optional(ControlledMemoryCategory::DerivedCache, n)
+        });
+        if charge.is_none() {
+            self.denied.fetch_add(1, Ordering::Relaxed);
+        }
+        charge
+    }
+
     fn reserve(self: &Arc<Self>, bytes: u64) -> Option<CacheByteLease> {
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -660,7 +733,7 @@ impl Drop for CacheByteLease {
         if let (Some(owner), Some(charge)) = (self.shared.take(), self.charge.take()) {
             if owner.strong_count() != 0 {
                 let mut charges = RETIRED.lock();
-                charges.push((owner, charge));
+                charges.push_back((owner, charge));
                 RETIRED_COUNT.store(charges.len() as u64, Ordering::Release);
             }
         }
@@ -787,43 +860,14 @@ impl<K: std::hash::Hash + Eq, V> ShardedLru<K, V> {
         (size, bytes)
     }
 
-    fn admit(
-        &self,
-        quota: &Arc<CacheByteQuota>,
-        bytes: u64,
-        evictions: &AtomicU64,
-    ) -> Option<CacheByteLease> {
-        if bytes > quota.limit {
-            return None;
-        }
-        loop {
-            if let Some(lease) = quota.reserve(bytes) {
-                return Some(lease);
-            }
-            let mut removed = false;
-            for shard in &self.shards {
-                let old = shard.lock().pop_lru();
-                if old.is_some() {
-                    removed = true;
-                    evictions.fetch_add(1, Ordering::Relaxed);
-                }
-                drop(old);
-                if let Some(lease) = quota.reserve(bytes) {
-                    return Some(lease);
-                }
-            }
-            if !removed {
-                return None;
-            }
-        }
-    }
-
     fn put(&self, key: K, value: V, evictions: &AtomicU64) {
         let mut guard = self.shard_for(&key).lock();
         if guard.len() == guard.cap().get() && guard.peek(&key).is_none() {
             evictions.fetch_add(1, Ordering::Relaxed);
         }
-        guard.put(key, value);
+        let displaced = guard.push(key, value);
+        drop(guard);
+        drop(displaced);
     }
 
     fn clear(&self) {
@@ -831,6 +875,96 @@ impl<K: std::hash::Hash + Eq, V> ShardedLru<K, V> {
             shard.lock().clear();
         }
     }
+}
+
+/// Reserve without evicting an entire working set for a request that
+/// cannot fit alongside active owners. Only the byte-pressure slow path
+/// takes a bounded sample. Weak identities protect concurrent replacements.
+fn admit<K: Eq + Hash + Clone, V, T>(
+    shards: &[Mutex<LruCache<K, V, AhashState>>],
+    quota: &Arc<CacheByteQuota>,
+    bytes: u64,
+    evictions: &AtomicU64,
+    owner: impl Fn(&V) -> (&Arc<T>, u64),
+) -> Option<CacheByteLease> {
+    if bytes > quota.limit {
+        quota.too_large.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if let Some(lease) = quota.reserve(bytes) {
+        return lease.govern();
+    }
+    const MAX_SCAN: usize = 128;
+    let start = quota.hand.fetch_add(1, Ordering::Relaxed) as usize;
+    let gap = quota
+        .used
+        .load(Ordering::Acquire)
+        .saturating_add(bytes)
+        .saturating_sub(quota.limit);
+    let mut candidates = SmallVec::<[(usize, K, Weak<T>); 1]>::new();
+    let mut available = 0u64;
+    'scan: for offset in 0..shards.len() {
+        let i = start.wrapping_add(offset) % shards.len();
+        let guard = shards[i].lock();
+        for (key, value) in guard.iter().rev().take(MAX_SCAN / shards.len()) {
+            let (arc, n) = owner(value);
+            if Arc::strong_count(arc) != 1 {
+                continue;
+            }
+            candidates.push((i, key.clone(), Arc::downgrade(arc)));
+            available = available.saturating_add(n);
+            if available >= gap {
+                break 'scan;
+            }
+        }
+    }
+    if let Some(lease) = quota.reserve(bytes) {
+        return lease.govern();
+    }
+    if available >= gap {
+        // A local eviction cannot guarantee global admission. Obtain the
+        // optional process charge before disturbing the current working set.
+        let charge = quota.charge(bytes)?;
+        for (i, key, id) in candidates {
+            let old = {
+                let mut guard = shards[i].lock();
+                if !guard.peek(&key).is_some_and(|v| {
+                    let (arc, _) = owner(v);
+                    Arc::as_ptr(arc) == id.as_ptr() && Arc::strong_count(arc) == 1
+                }) {
+                    continue;
+                }
+                guard.pop(&key)
+            };
+            if old.is_some() {
+                evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(old);
+            if let Some(mut lease) = quota.reserve(bytes) {
+                lease.charge = Some(charge);
+                return Some(lease);
+            }
+        }
+    }
+    quota.no_space.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+/// Dependency validation may block and runs without the LRU mutex.
+/// Remove only the object that was actually validated.
+fn remove_if_same<K: Eq + Hash, V, T>(
+    shard: &Mutex<LruCache<K, V, AhashState>>,
+    key: &K,
+    seen: &Arc<T>,
+    owner: impl Fn(&V) -> &Arc<T>,
+) -> bool {
+    let mut guard = shard.lock();
+    if !guard.peek(key).is_some_and(|v| Arc::ptr_eq(owner(v), seen)) {
+        return false;
+    }
+    let old = guard.pop(key);
+    drop(guard);
+    old.is_some()
 }
 
 /// Cross-session statement AST cache, sharded by key hash (see
@@ -887,8 +1021,8 @@ impl ParsedStatementCache {
     /// epoch matches the cache's current epoch; stale entries are evicted on
     /// the spot.
     pub fn get(&self, key: &ParsedStatementKey) -> Option<Arc<Statement>> {
-        let now = self.epoch.current();
         let mut guard = self.entries.shard_for(key).lock();
+        let now = self.epoch.current();
         match guard.get(key) {
             Some(entry) if entry.epoch == now => {
                 let ast = Arc::clone(&entry.ast);
@@ -897,8 +1031,9 @@ impl ParsedStatementCache {
                 Some(ast)
             }
             Some(_) => {
-                guard.pop(key);
+                let stale = guard.pop(key);
                 drop(guard);
+                drop(stale);
                 self.counters
                     .stale_evictions
                     .fetch_add(1, Ordering::Relaxed);
@@ -921,11 +1056,13 @@ impl ParsedStatementCache {
         let bytes = parsed_key_bytes(&key)
             .saturating_add(estimate.0)
             .saturating_add(STMT_ENTRY_OVERHEAD);
-        let Some(mut lease) = self
-            .entries
-            .admit(&self.byte_quota, bytes, &self.counters.lru_evictions)
-            .and_then(CacheByteLease::govern)
-        else {
+        let Some(mut lease) = admit(
+            &self.entries.shards,
+            &self.byte_quota,
+            bytes,
+            &self.counters.lru_evictions,
+            |v| (&v.ast, v._bytes.bytes),
+        ) else {
             return ast;
         };
         lease.track(&ast);
@@ -965,6 +1102,7 @@ impl ParsedStatementCache {
             size,
             capacity: self.entries.capacity as u64,
             approx_bytes,
+            budget: self.byte_quota.stats(approx_bytes),
         }
     }
 }
@@ -1653,6 +1791,7 @@ pub struct PlanCacheEntryInfo {
 
 #[derive(Debug, Default)]
 pub struct PlanCacheStats {
+    pub budget: CacheBudgetStats,
     pub hits: u64,
     pub misses: u64,
     pub stale_evictions: u64,
@@ -1682,6 +1821,7 @@ struct PlanCounters {
 /// capacity is production-sized); uses `ahash::RandomState` for both the
 /// router and the per-shard maps.
 pub struct PlanCache {
+    pub(crate) prepare_shortcuts: crate::engine::executor::PrepareShortcuts,
     entries: ShardedLru<StatementKey, Arc<CompiledSelectPlan>>,
     epoch: Arc<CacheEpoch>,
     counters: PlanCounters,
@@ -1698,6 +1838,7 @@ impl PlanCache {
             entries: ShardedLru::new(capacity),
             epoch,
             counters: PlanCounters::default(),
+            prepare_shortcuts: Default::default(),
             byte_quota: CacheByteQuota::new(cache_byte_limit()),
         }
     }
@@ -1734,26 +1875,31 @@ impl PlanCache {
         F: FnOnce(&[PlanDep], &[ObjectDep]) -> bool,
         S: FnOnce(&CompiledSelectPlan) -> bool,
     {
-        let now = self.epoch.current();
         let shard = self.entries.shard_for(key);
         let entry = {
             let mut guard = shard.lock();
             guard.get(key).cloned()
         };
+        let now = self.epoch.current();
         let cbo_now = crate::engine::cbo::cbo_epoch();
         match entry {
             Some(cached) if cached.epoch != now || cached.cbo_epoch != cbo_now => {
-                shard.lock().pop(key);
-                self.counters
-                    .stale_evictions
-                    .fetch_add(1, Ordering::Relaxed);
+                if remove_if_same(shard, key, &cached, |v| v) {
+                    self.counters
+                        .stale_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.counters.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
             Some(cached) => {
                 if validate_deps(&cached.deps, &cached.object_deps) {
                     if !validate_select(&cached) {
-                        shard.lock().pop(key);
+                        if remove_if_same(shard, key, &cached, |v| v) {
+                            self.counters
+                                .deps_invalidations
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         self.counters.misses.fetch_add(1, Ordering::Relaxed);
                         return None;
                     }
@@ -1761,10 +1907,11 @@ impl PlanCache {
                     cached.hits.fetch_add(1, Ordering::Relaxed);
                     Some(cached)
                 } else {
-                    shard.lock().pop(key);
-                    self.counters
-                        .deps_invalidations
-                        .fetch_add(1, Ordering::Relaxed);
+                    if remove_if_same(shard, key, &cached, |v| v) {
+                        self.counters
+                            .deps_invalidations
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     self.counters.misses.fetch_add(1, Ordering::Relaxed);
                     None
                 }
@@ -1862,10 +2009,13 @@ impl PlanCache {
                     })
                     .sum::<u64>(),
             );
-        let lease = self
-            .entries
-            .admit(&self.byte_quota, bytes, &self.counters.lru_evictions)
-            .and_then(CacheByteLease::govern);
+        let lease = admit(
+            &self.entries.shards,
+            &self.byte_quota,
+            bytes,
+            &self.counters.lru_evictions,
+            |v| (v, v._cache_bytes.as_ref().unwrap().bytes),
+        );
         if lease.is_none() {
             return Arc::new(entry);
         }
@@ -1877,6 +2027,7 @@ impl PlanCache {
     }
 
     pub fn clear(&self) {
+        self.prepare_shortcuts.reclaim(None);
         self.entries.clear();
     }
 
@@ -1912,11 +2063,8 @@ impl PlanCache {
     }
 
     fn size_and_bytes(&self) -> (u64, u64) {
-        self.entries.size_and_bytes(|key, entry| {
-            key_bytes(key)
-                + PLAN_ENTRY_OVERHEAD
-                + (entry.deps.len() as u64) * std::mem::size_of::<PlanDep>() as u64
-        })
+        self.entries
+            .size_and_bytes(|_, entry| entry._cache_bytes.as_ref().unwrap().bytes)
     }
 
     pub fn stats(&self) -> PlanCacheStats {
@@ -1930,6 +2078,7 @@ impl PlanCache {
             size,
             capacity: self.entries.capacity as u64,
             approx_bytes,
+            budget: self.byte_quota.stats(approx_bytes),
         }
     }
 
@@ -1941,9 +2090,7 @@ impl PlanCache {
         for shard in self.entries.shards.iter() {
             let guard = shard.lock();
             for (key, entry) in guard.iter() {
-                let approx_bytes = key_bytes(key)
-                    + PLAN_ENTRY_OVERHEAD
-                    + (entry.deps.len() as u64) * std::mem::size_of::<PlanDep>() as u64;
+                let approx_bytes = entry._cache_bytes.as_ref().unwrap().bytes;
                 out.push(PlanCacheEntryInfo {
                     sql: Arc::clone(&key.sql),
                     database: Arc::clone(&key.database),
@@ -1979,19 +2126,122 @@ pub struct PreparedDmlBatch {
 // Prepared-DML plan cache
 // ---------------------------------------------------------------------------
 
-/// Common lifecycle for epoch-validated prepared DML memos. Validation runs
-/// outside the shard lock, preserving the existing dependency-check contract.
+/// One allocation can have several resident keys and any number of batch
+/// or execution owners. Only the first and last key change resident bytes.
+#[derive(Debug)]
+pub(crate) struct DmlPayload {
+    lease: CacheByteLease,
+    resident_keys: AtomicU64,
+}
+
 trait PreparedDmlCacheEntry {
     fn epoch(&self) -> u64;
-    fn approx_bytes(&self) -> u64;
+    fn payload_bytes(&self) -> Option<u64>;
+    fn payload_slot(&self) -> Option<&OnceLock<DmlPayload>> {
+        None
+    }
 }
 
 impl PreparedDmlCacheEntry for PreparedDmlPlan {
     fn epoch(&self) -> u64 {
         self.epoch
     }
-    fn approx_bytes(&self) -> u64 {
-        DML_ENTRY_OVERHEAD
+    fn payload_slot(&self) -> Option<&OnceLock<DmlPayload>> {
+        Some(&self.cache_payload)
+    }
+    fn payload_bytes(&self) -> Option<u64> {
+        use crate::engine::api::{PreparedPointUpdate, PreparedPointWriteKind};
+        use crate::engine::auth::PrivilegeScope;
+        use std::mem::{size_of, size_of_val};
+        if let Some(payload) = self.cache_payload.get() {
+            return Some(payload.lease.bytes);
+        }
+        fn ast(s: &Statement) -> usize {
+            let mut bytes = AstBytes(0);
+            crate::parser::visit::visit_statement(&mut bytes, s);
+            size_of::<Statement>().saturating_add(bytes.0 as usize)
+        }
+        fn update(u: &PreparedPointUpdate) -> usize {
+            size_of_val(&*u.assignments)
+                + u.assignments
+                    .iter()
+                    .map(|a| a.expression.unaccounted_bytes())
+                    .sum::<usize>()
+                + [
+                    &u.changed_columns,
+                    &u.user_changed_columns,
+                    &u.on_update_columns,
+                    &u.required_columns,
+                    &u.affected_indexes,
+                ]
+                .into_iter()
+                .map(|cols| size_of_val(&**cols))
+                .sum::<usize>()
+        }
+        fn index(i: &IndexSchema, key: &IndexKey) -> usize {
+            key.heap_capacity_bytes()
+                + i.name.capacity()
+                + size_of_val(i.column_prefix_lengths.as_slice())
+                + size_of_val(i.column_directions.as_slice())
+                + size_of_val(i.key_expressions.as_slice())
+                + i.columns
+                    .iter()
+                    .chain(&i.included_columns)
+                    .map(|c| size_of::<String>() + c.capacity())
+                    .sum::<usize>()
+        }
+        // Catalog tables, charged decode recipes and shared expression programs
+        // have independent owners. Count only the memo's own retained payload.
+        let mut bytes = size_of::<Self>()
+            + ast(&self.statement)
+            + self.table_key.len()
+            + self.authorization_account.user.capacity()
+            + self.authorization_account.host.capacity()
+            + self.semantics.optimizer_switch.len()
+            + size_of_val(&*self.required_privileges)
+            + size_of_val(&*self.mdl_requests);
+        if !Arc::ptr_eq(&self.original_statement, &self.statement) {
+            bytes += ast(&self.original_statement);
+        }
+        for req in &*self.required_privileges {
+            bytes += match &req.scope {
+                PrivilegeScope::Global => 0,
+                PrivilegeScope::Database { database } => database.capacity(),
+                PrivilegeScope::Table { database, table } => database.capacity() + table.capacity(),
+                PrivilegeScope::Column {
+                    database,
+                    table,
+                    column,
+                } => database.capacity() + table.capacity() + column.capacity(),
+                PrivilegeScope::Routine {
+                    database,
+                    routine,
+                    kind,
+                } => database.capacity() + routine.capacity() + kind.capacity(),
+                PrivilegeScope::Proxy { user, host } => user.capacity() + host.capacity(),
+            };
+        }
+        for req in &*self.mdl_requests {
+            bytes += req.key.name.as_ref().map_or(0, String::capacity)
+                + req.key.schema.as_ref().map_or(0, String::capacity);
+        }
+        if let Some(p) = &self.locking_point_read {
+            bytes += index(&p.index, &p.key)
+                + size_of_val(&*p.result_columns)
+                + size_of_val(&*p.projection.columns)
+                + p.key_positions.as_deref().map_or(0, size_of_val)
+                + p.projection.output_map.as_deref().map_or(0, size_of_val);
+        }
+        if let Some(p) = &self.point_write {
+            bytes += index(&p.index, &p.key);
+            if let PreparedPointWriteKind::Update(u) = &p.kind {
+                bytes += update(u);
+            }
+        }
+        if let Some(r) = &self.range_update {
+            bytes += update(&r.update) + r.predicate.unaccounted_bytes();
+        }
+        Some(bytes as u64)
     }
 }
 
@@ -1999,17 +2249,41 @@ impl PreparedDmlCacheEntry for PreparedDmlBatch {
     fn epoch(&self) -> u64 {
         self.epoch
     }
-    fn approx_bytes(&self) -> u64 {
-        self.plans.len().max(1) as u64 * DML_ENTRY_OVERHEAD
+    fn payload_bytes(&self) -> Option<u64> {
+        // Never retain a child whose own admission failed. Repeated children
+        // share a single payload lease, including after single-plan eviction.
+        self.plans
+            .iter()
+            .all(|p| p.cache_payload.get().is_some())
+            .then_some(
+                (std::mem::size_of::<Self>()
+                    + std::mem::size_of_val(&*self.plans)
+                    + std::mem::size_of_val(&*self.param_counts)) as u64,
+            )
     }
 }
 
-struct CachedDml<T> {
+struct CachedDml<T: PreparedDmlCacheEntry> {
     plan: Arc<T>,
     _lease: CacheByteLease,
+    bytes: u64,
 }
 
-struct EpochDmlCache<T> {
+impl<T: PreparedDmlCacheEntry> Drop for CachedDml<T> {
+    fn drop(&mut self) {
+        if let Some(payload) = self.plan.payload_slot().and_then(OnceLock::get) {
+            if payload.resident_keys.fetch_sub(1, Ordering::AcqRel) == 1 {
+                payload
+                    .lease
+                    .quota
+                    .resident_payload
+                    .fetch_sub(payload.lease.bytes, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct EpochDmlCache<T: PreparedDmlCacheEntry> {
     quota: Arc<CacheByteQuota>,
     shards: Box<[Mutex<LruCache<StatementKey, CachedDml<T>, AhashState>>]>,
     router: AhashState,
@@ -2055,18 +2329,19 @@ impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
     where
         F: FnOnce(&T) -> bool,
     {
-        let now = self.epoch.current();
         let shard = self.shard_for(key);
         let entry = {
             let mut guard = shard.lock();
             guard.get(key).map(|entry| Arc::clone(&entry.plan))
         };
+        let now = self.epoch.current();
         match entry {
             Some(plan) if plan.epoch() != now => {
-                shard.lock().pop(key);
-                self.counters
-                    .stale_evictions
-                    .fetch_add(1, Ordering::Relaxed);
+                if remove_if_same(shard, key, &plan, |v| &v.plan) {
+                    self.counters
+                        .stale_evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.counters.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -2075,10 +2350,11 @@ impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
                     self.counters.hits.fetch_add(1, Ordering::Relaxed);
                     Some(plan)
                 } else {
-                    shard.lock().pop(key);
-                    self.counters
-                        .deps_invalidations
-                        .fetch_add(1, Ordering::Relaxed);
+                    if remove_if_same(shard, key, &plan, |v| &v.plan) {
+                        self.counters
+                            .deps_invalidations
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     self.counters.misses.fetch_add(1, Ordering::Relaxed);
                     None
                 }
@@ -2091,22 +2367,75 @@ impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
     }
 
     fn insert_entry(&self, key: StatementKey, plan: Arc<T>) -> Arc<T> {
-        let bytes = key_bytes(&key).saturating_add(plan.approx_bytes());
-        let Some(mut lease) = self.quota.reserve(bytes).and_then(CacheByteLease::govern) else {
+        let Some(payload) = plan.payload_bytes() else {
+            self.quota.denied.fetch_add(1, Ordering::Relaxed);
             return plan;
         };
-        lease.track(&plan);
+        let metadata = key_bytes(&key)
+            + (std::mem::size_of::<StatementKey>() + std::mem::size_of::<CachedDml<T>>()) as u64;
+        let bytes = metadata.saturating_add(payload);
+        let slot = plan.payload_slot();
+        let reserve = if let Some(existing) = slot.and_then(OnceLock::get) {
+            if !Arc::ptr_eq(&existing.lease.quota, &self.quota) {
+                // A memo from another cache cannot spend this cache's quota.
+                self.quota.denied.fetch_add(1, Ordering::Relaxed);
+                return plan;
+            }
+            metadata
+        } else {
+            bytes
+        };
+        let Some(mut lease) = admit(
+            &self.shards,
+            &self.quota,
+            reserve,
+            &self.counters.lru_evictions,
+            |v| (&v.plan, v.bytes),
+        ) else {
+            return plan;
+        };
+        if let Some(slot) = slot {
+            if reserve > metadata {
+                lease.bytes -= payload;
+                let charge = lease.charge.as_mut().unwrap().split(payload as usize);
+                let _ = slot.set(DmlPayload {
+                    lease: CacheByteLease {
+                        quota: lease.quota.clone(),
+                        bytes: payload,
+                        charge: Some(charge),
+                        shared: None,
+                    },
+                    resident_keys: AtomicU64::new(0),
+                });
+            }
+            // Another inserter may have published the shared lease first.
+            let shared = slot.get().expect("admitted DML payload");
+            if !Arc::ptr_eq(&shared.lease.quota, &self.quota) {
+                self.quota.denied.fetch_add(1, Ordering::Relaxed);
+                return plan;
+            }
+            if shared.resident_keys.fetch_add(1, Ordering::AcqRel) == 0 {
+                self.quota
+                    .resident_payload
+                    .fetch_add(shared.lease.bytes, Ordering::Relaxed);
+            }
+        } else {
+            lease.track(&plan);
+        }
         let mut guard = self.shard_for(&key).lock();
         if guard.len() == guard.cap().get() && guard.peek(&key).is_none() {
             self.counters.lru_evictions.fetch_add(1, Ordering::Relaxed);
         }
-        guard.put(
+        let displaced = guard.push(
             key,
             CachedDml {
-                plan: Arc::clone(&plan),
+                plan: plan.clone(),
                 _lease: lease,
+                bytes,
             },
         );
+        drop(guard);
+        drop(displaced);
         plan
     }
 
@@ -2118,13 +2447,14 @@ impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
 
     fn size_and_bytes(&self) -> (u64, u64) {
         let mut size = 0u64;
-        let mut bytes = 0u64;
+        let mut bytes = self.quota.resident_payload.load(Ordering::Relaxed);
         for shard in self.shards.iter() {
             let guard = shard.lock();
             size += guard.len() as u64;
-            for (key, entry) in guard.iter() {
-                bytes += key_bytes(key) + entry.plan.approx_bytes();
-            }
+            bytes += guard
+                .iter()
+                .map(|(_, entry)| entry._lease.bytes)
+                .sum::<u64>();
         }
         (size, bytes)
     }
@@ -2140,6 +2470,7 @@ impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
             size,
             capacity: self.capacity as u64,
             approx_bytes,
+            budget: self.quota.stats(approx_bytes),
         }
     }
 }
@@ -2546,6 +2877,225 @@ mod tests {
         let before_dml = dml.current_epoch();
         plan.bump_epoch();
         assert_eq!(dml.current_epoch(), before_dml + 1);
+    }
+
+    fn add_sample(cache: &PlanCache, key: StatementKey, bytes: usize) -> Arc<CompiledSelectPlan> {
+        let Statement::Select(select) =
+            parse_statement(&format!("SELECT '{}'", "x".repeat(bytes))).unwrap()
+        else {
+            unreachable!()
+        };
+        cache.insert(
+            key,
+            Arc::new(select),
+            Arc::new(PhysicalPlan::ValuesScan {
+                rows: vec![],
+                columns: vec![],
+                filter: None,
+                estimated_rows: 1.0,
+                cost: crate::engine::cbo::Cost::ZERO,
+            }),
+            Default::default(),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn cache_review_plan_charge_and_pinned_admission() {
+        let mut c = PlanCache::new(4096);
+        c.byte_quota = CacheByteQuota::new(1024 * 1024);
+        let pinned = add_sample(&c, key("held", "test"), 200000);
+        let held = c.byte_quota.used.load(Ordering::Acquire);
+        for i in 0..40 {
+            add_sample(&c, key(&i.to_string(), "test"), 1);
+        }
+        add_sample(&c, key("large", "test"), 170000);
+        assert_eq!(c.stats().size, 41);
+        assert_eq!(c.stats().budget.no_space, 1);
+        assert_eq!(c.stats().lru_evictions, 0);
+        for i in 0..40 {
+            assert!(c.get(&key(&i.to_string(), "test"), |_, _| true).is_some());
+        }
+        assert_eq!(
+            c.stats().approx_bytes,
+            c.byte_quota.used.load(Ordering::Acquire)
+        );
+        assert_eq!(
+            c.snapshot().iter().map(|e| e.approx_bytes).sum::<u64>(),
+            c.stats().approx_bytes
+        );
+        c.clear();
+        assert_eq!(c.byte_quota.used.load(Ordering::Acquire), held);
+        drop(pinned);
+        assert_eq!(c.byte_quota.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cache_review_failed_validation_preserves_replacement() {
+        let c = PlanCache::new(8);
+        let k = key("replace", "test");
+        for dep_ok in [true, false] {
+            add_sample(&c, k.clone(), 1);
+            let replace = || {
+                std::thread::scope(|s| s.spawn(|| add_sample(&c, k.clone(), 2)).join().unwrap());
+                false
+            };
+            assert!(c
+                .get_validated(&k, |_, _| dep_ok || replace(), |_| replace())
+                .is_none());
+            assert!(c.get(&k, |_, _| true).is_some());
+        }
+        let b = PreparedDmlBatchCache::with_epoch(8, c.epoch_handle());
+        b.insert(k.clone(), vec![], vec![]);
+        assert!(b
+            .get(&k, |_| {
+                b.insert(k.clone(), vec![], vec![]);
+                false
+            })
+            .is_none());
+        assert!(b.get(&k, |_| true).is_some());
+    }
+
+    #[test]
+    fn cache_admission_does_not_wait_for_retired_ast_sweep() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = ParsedStatementCache::new(8);
+        let first = ParsedStatementKey::new("SELECT 1", 0);
+        let owner = cache.insert(first, Arc::new(parse_statement("SELECT 1").unwrap()));
+        cache.clear();
+        let next = ParsedStatementKey::new("SELECT 2", 0);
+        let stmt = Arc::new(parse_statement("SELECT 2").unwrap());
+        let (tx, rx) = mpsc::channel();
+        let guard = RETIRED.lock();
+        assert!(!guard.is_empty());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                cache.insert(next.clone(), stmt);
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(guard);
+            result.expect("an ordinary cache insert blocked on the retired list");
+        });
+        assert!(cache.get(&next).is_some());
+        drop(owner);
+        reap_retired_charges();
+    }
+
+    #[test]
+    fn cache_admission_rotates_past_retained_asts_without_a_full_sweep() {
+        let cache = ParsedStatementCache::new(128);
+        let mut owners: Vec<_> = (0..64)
+            .map(|i| {
+                let sql = format!("SELECT {i}");
+                let ast = Arc::new(parse_statement(&sql).unwrap());
+                let owner = cache.insert(ParsedStatementKey::new(&sql, 0), ast);
+                cache.clear();
+                owner
+            })
+            .collect();
+        // Keep one owner pinned across multiple incremental passes.
+        owners.truncate(1);
+        let quota = CacheByteQuota::new(1024);
+        drop(quota.charge(64).unwrap());
+        let remaining = RETIRED_COUNT.load(Ordering::Acquire);
+        assert!(remaining > 1 && remaining < 64);
+        for _ in 0..64 {
+            drop(quota.charge(64).unwrap());
+        }
+        assert_eq!(RETIRED_COUNT.load(Ordering::Acquire), 1);
+        drop(owners);
+        drop(quota.charge(64).unwrap());
+        assert_eq!(RETIRED_COUNT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cache_admission_reclaims_expired_owners_behind_live_ones() {
+        use crate::engine::executor::mem_budget::{
+            controlled_memory_snapshot, with_test_effective_memory_limit,
+        };
+
+        let before = controlled_memory_snapshot().2[3];
+        let quota = CacheByteQuota::new(1024 * 1024);
+        let pin = |bytes| {
+            let owner = Arc::new(());
+            let mut lease = quota.reserve(bytes).unwrap().govern().unwrap();
+            lease.track(&owner);
+            owner
+        };
+        let live: Vec<_> = (0..64).map(|_| pin(64)).collect();
+        drop(pin(65536));
+        // Only the expired tail can make room for another large entry.
+        with_test_effective_memory_limit(120000, || {
+            let replacement = quota.reserve(65536).unwrap().govern().unwrap();
+            assert_eq!(controlled_memory_snapshot().2[3], before + 64 * 64 + 65536);
+            drop(replacement);
+        });
+        drop(live);
+        assert_eq!(controlled_memory_snapshot().2[3], before);
+        assert_eq!(quota.denied.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cache_reaudit_pinned_ast_does_not_fund_replacement() {
+        let mut c = ParsedStatementCache::new(8);
+        c.byte_quota = CacheByteQuota::new(65536);
+        let make = |ch: &str| {
+            let sql = format!("SELECT '{}'", ch.repeat(24000));
+            let key = ParsedStatementKey::new(&sql, 0);
+            let ast = c.insert(
+                key.clone(),
+                Arc::new(crate::parser::parse_statement(&sql).unwrap()),
+            );
+            (key, ast)
+        };
+        let (first, owner) = make("a");
+        let (next, _) = make("b");
+        assert!(Arc::ptr_eq(&c.get(&first).unwrap(), &owner));
+        assert!(c.get(&next).is_none());
+        assert_eq!(c.stats().lru_evictions, 0);
+        drop(owner);
+        make("b");
+        assert!(c.get(&next).is_some());
+    }
+
+    #[test]
+    fn cache_reaudit_global_refusal_keeps_local_victims() {
+        let mut c = PreparedDmlBatchCache::with_epoch(8, Arc::new(CacheEpoch::new()));
+        c.inner.quota = CacheByteQuota::new(65536);
+        let first = key(&"x".repeat(40000), "test");
+        let next = key(&"y".repeat(40000), "test");
+        c.insert(first.clone(), vec![], vec![]);
+        assert_eq!(c.stats().size, 1);
+        crate::engine::executor::mem_budget::with_test_effective_memory_limit(16384, || {
+            c.insert(next.clone(), vec![], vec![]);
+        });
+        assert_eq!(c.stats().budget.denied, 1);
+        assert!(c.get(&first, |_| true).is_some());
+        assert_eq!(c.stats().lru_evictions, 0);
+        assert!(c.get(&next, |_| true).is_none());
+    }
+
+    #[test]
+    fn cache_review_batch_byte_turnover() {
+        let mut b = PreparedDmlBatchCache::with_epoch(4096, Arc::new(CacheEpoch::new()));
+        b.inner.quota = CacheByteQuota::new(1024 * 1024);
+        for i in 0..20 {
+            let k = key(&format!("{}-{i}", "a".repeat(70000)), "test");
+            b.insert(k.clone(), vec![], vec![]);
+            assert!(b.get(&k, |_| true).is_some());
+        }
+        assert!(b.stats().lru_evictions > 0);
+        assert!(b.stats().approx_bytes <= 1024 * 1024);
+        let before = b.stats();
+        let huge = key(&"b".repeat(1024 * 1024), "test");
+        b.insert(huge.clone(), vec![], vec![]);
+        assert!(b.get(&huge, |_| true).is_none());
+        assert_eq!(b.stats().budget.too_large, 1);
+        assert_eq!(b.stats().lru_evictions, before.lru_evictions);
+        assert_eq!(b.stats().approx_bytes, before.approx_bytes);
     }
 
     #[test]

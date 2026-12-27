@@ -795,8 +795,13 @@ fn retry_controlled_admission(
     honor_critical_scope: bool,
     initial_error: QueryError,
 ) -> Result<(), QueryError> {
-    crate::engine::cache::reap_retired_charges();
+    let released = crate::engine::cache::reap_retired_charges();
     if !record_rejection {
+        // The bounded admission sweep may have missed an expired owner.
+        // Retry once only when the full sweep actually returned capacity.
+        if released {
+            return charge_controlled_once(category, bytes, false, honor_critical_scope);
+        }
         return Err(initial_error);
     }
     let physical_pressure_failure = initial_error

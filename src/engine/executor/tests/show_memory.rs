@@ -268,7 +268,11 @@ fn show_memory_exposes_scope_peaks_and_rejections() {
         assert_eq!(cache[13], Value::String("thread".into()), "{name}");
         assert_eq!(cache[14], Value::String("process".into()), "{name}");
         assert_eq!(cache[12], Value::String("NO".into()), "{name}");
-        assert_eq!(cache[10], Value::Null, "unknown evictions for {name}");
+        let stats = crate::engine::cache_registry::collect()
+            .into_iter()
+            .find(|row| row.name == name)
+            .unwrap();
+        assert_eq!(u64_value(&cache[10]), stats.evictions, "{name}");
     }
     assert_eq!(find("col_meta_intern")[10], Value::Null);
     assert_eq!(

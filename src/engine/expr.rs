@@ -19559,7 +19559,10 @@ fn resolve_tz_spec(tz: &str) -> Result<TzSpec, QueryError> {
         }
         crate::engine::func_cache::note_tz_miss();
         let spec = resolve_tz_spec_uncached(trimmed)?;
-        cache.put(trimmed.to_string(), spec.clone());
+        if cache.push(trimmed.to_string(), spec.clone()).is_some() {
+            crate::engine::func_cache::TZ_EVICTIONS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(spec)
     })
 }

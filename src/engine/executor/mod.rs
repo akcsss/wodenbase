@@ -63,6 +63,7 @@ use super::system::{
 mod row_decode_macros;
 mod auth_recipe;
 mod compiled_select;
+pub(crate) use compiled_select::PrepareShortcuts;
 pub(crate) mod cte;
 pub(crate) mod cte_store;
 mod ddl_deprecation;
@@ -3096,7 +3097,6 @@ pub struct StorageQueryEngine {
     log_config: QueryLogConfig,
     sql_log: Arc<SqlLogService>,
     registry: Arc<SessionRegistry>,
-    prepare_shortcuts: compiled_select::PrepareShortcuts,
     recent_join_text: parking_lot::Mutex<Option<Arc<workload_execution::DerivedText>>>,
     statement_cache: Arc<crate::engine::cache::StatementCache>,
     plan_cache_enabled: bool,
@@ -3869,7 +3869,6 @@ impl StorageQueryEngine {
             log_config,
             sql_log,
             registry,
-            prepare_shortcuts: Default::default(),
             qualified_text: Default::default(),
             recent_join_text: Default::default(),
             statement_cache,
@@ -3965,7 +3964,6 @@ impl StorageQueryEngine {
             log_config,
             sql_log,
             registry,
-            prepare_shortcuts: Default::default(),
             qualified_text: Default::default(),
             recent_join_text: Default::default(),
             statement_cache,
@@ -4734,7 +4732,9 @@ impl QueryEngine for StorageQueryEngine {
         bytes: usize,
     ) {
         if self.plan_cache_enabled {
-            self.prepare_shortcuts.remember(sql, parsed, memo, bytes);
+            self.plan_cache
+                .prepare_shortcuts
+                .remember(sql, parsed, memo, bytes);
         }
     }
 
@@ -4797,7 +4797,7 @@ impl QueryEngine for StorageQueryEngine {
             authorize_statement(&self.db, session, &source)?;
             let (columns, numeric) = self.describe_bound_statement(session, &qualified)?;
             let initial_memo = if previous.is_none() {
-                self.prepare_shortcuts.lookup(
+                self.plan_cache.prepare_shortcuts.lookup(
                     &self.db,
                     self.plan_cache.current_epoch(),
                     session,
@@ -5874,8 +5874,13 @@ impl QueryEngine for StorageQueryEngine {
                 })
                 .and_then(|w| w.select.clone());
             if let Some(memo) = admitted.or_else(|| {
-                self.prepare_shortcuts
-                    .lookup(&self.db, current_epoch, session, key, parsed)
+                self.plan_cache.prepare_shortcuts.lookup(
+                    &self.db,
+                    current_epoch,
+                    session,
+                    key,
+                    parsed,
+                )
             }) {
                 *state = PreparedSelectMemoState::Ready(memo);
             }
@@ -5961,7 +5966,9 @@ impl QueryEngine for StorageQueryEngine {
                             let bytes = key.len()
                                 + format!("{parsed:?}").capacity()
                                 + format!("{:?}", plan.presentation_select).capacity();
-                            self.prepare_shortcuts.remember(key, parsed, &plan, bytes);
+                            self.plan_cache
+                                .prepare_shortcuts
+                                .remember(key, parsed, &plan, bytes);
                         }
                         let arc = Arc::new(plan);
                         *state = PreparedSelectMemoState::Ready(Arc::clone(&arc));

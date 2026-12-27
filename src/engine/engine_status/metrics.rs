@@ -2,42 +2,6 @@
 
 use crate::storage::Database;
 
-fn statement_cache_field(
-    project: impl FnOnce(&crate::engine::cache::CacheStats) -> String,
-) -> String {
-    crate::engine::cache::global_stats()
-        .as_ref()
-        .map(project)
-        .unwrap_or_else(|| "0".to_string())
-}
-
-fn plan_cache_field(
-    project: impl FnOnce(&crate::engine::cache::PlanCacheStats) -> String,
-) -> String {
-    crate::engine::cache::global_plan_stats()
-        .as_ref()
-        .map(project)
-        .unwrap_or_else(|| "0".to_string())
-}
-
-fn prepared_dml_cache_field(
-    project: impl FnOnce(&crate::engine::cache::PlanCacheStats) -> String,
-) -> String {
-    crate::engine::cache::global_prepared_dml_stats()
-        .as_ref()
-        .map(project)
-        .unwrap_or_else(|| "0".to_string())
-}
-
-fn prepared_dml_batch_cache_field(
-    project: impl FnOnce(&crate::engine::cache::PlanCacheStats) -> String,
-) -> String {
-    crate::engine::cache::global_prepared_dml_batch_stats()
-        .as_ref()
-        .map(project)
-        .unwrap_or_else(|| "0".to_string())
-}
-
 fn plan_cache_hit_pct_string(stats: &crate::engine::cache::PlanCacheStats) -> String {
     let total = stats.hits.saturating_add(stats.misses);
     if total == 0 {
@@ -94,6 +58,7 @@ fn anonymous_huge_pages() -> String {
 
 pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
     let status = db.storage_status();
+    let (projection_bytes, projection_reserved, projection_live) = db.scan_projection_usage();
     let exec_permit = crate::util::exec_permit::status_snapshot();
     let async_row_lock = crate::mysql::session::async_row_lock_retry_stats();
     let async_row_timing = db.async_row_lock_timing_stats();
@@ -105,7 +70,9 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
     let connection_metrics = crate::mysql::server::connection_metrics();
     let (controlled_current, controlled_peak, controlled_categories, controlled_rejections) =
         crate::engine::executor::mem_budget::controlled_memory_snapshot();
-    let known_cache_bytes = crate::engine::cache_registry::collect()
+    let cache = crate::engine::cache_registry::Snapshot::capture();
+    let known_cache_bytes = cache
+        .rows
         .into_iter()
         .filter(|cache| {
             cache.memory_accounting
@@ -115,6 +82,10 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         .fold(0u128, |sum, cache| {
             sum.saturating_add(cache.bytes.unwrap_or(0) as u128)
         });
+    let statement = cache.statement.unwrap_or_default();
+    let plan = cache.plan.unwrap_or_default();
+    let dml = cache.dml.unwrap_or_default();
+    let batch = cache.batch.unwrap_or_default();
     let admission_reclaim = crate::engine::executor::mem_budget::admission_reclaim_snapshot();
     let (available, pending, sample_errors, critical) =
         crate::engine::memory_reclaimer::pressure_status();
@@ -312,6 +283,9 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         "buffer_pool_quota_evictions" => status.buffer_pool_quota_evictions.to_string(),
         "buffer_pool_file_syncs" => status.buffer_pool_file_syncs.to_string(),
         "buffer_pool_file_sync_skipped" => status.buffer_pool_file_sync_skipped.to_string(),
+        "scan_projection_resident_bytes" => projection_bytes.to_string(),
+        "scan_projection_spill_reserved_bytes" => projection_reserved.to_string(),
+        "scan_projection_spill_live_bytes" => projection_live.to_string(),
         "buffer_pool_flush_data_cache_pages" => status.buffer_pool_flush_data_cache_pages.to_string(),
         "buffer_pool_flush_data_cache_us" => status.buffer_pool_flush_data_cache_us.to_string(),
         "buffer_pool_flush_data_cache_short_circuits" =>
@@ -556,9 +530,9 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         "temporal_heap_fallbacks" => status.temporal_heap_fallbacks.to_string(),
         "temporal_hlc_rollbacks" => status.temporal_hlc_rollbacks.to_string(),
         "undo_purged_records" => status.undo_purged_records.to_string(),
-        "plan_cache_hits" => plan_cache_field(|s| s.hits.to_string()),
-        "plan_cache_misses" => plan_cache_field(|s| s.misses.to_string()),
-        "plan_cache_hit_pct" => plan_cache_field(plan_cache_hit_pct_string),
+        "plan_cache_hits" => plan.hits.to_string(),
+        "plan_cache_misses" => plan.misses.to_string(),
+        "plan_cache_hit_pct" => plan_cache_hit_pct_string(&plan),
         "txn_admission_waits" => exec_permit.txn_admission_waits.to_string(),
         "txn_admission_wait_us" => exec_permit.txn_admission_wait_us.to_string(),
         "mixed_admission_waits" => exec_permit.mixed_admission_waits.to_string(),
@@ -582,45 +556,45 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         "prepared_dml_compiles" => status.prepared_dml_compiles.to_string(),
         // Cross-session statement (parse + qualify) cache exposed by the
         // engine. Distinct from the prepared-statement counters above.
-        "statement_cache_hits" => statement_cache_field(|s| s.hits.to_string()),
-        "statement_cache_misses" => statement_cache_field(|s| s.misses.to_string()),
-        "statement_cache_stale_evictions" => statement_cache_field(|s| s.stale_evictions.to_string()),
-        "statement_cache_lru_evictions" => statement_cache_field(|s| s.lru_evictions.to_string()),
-        "statement_cache_size" => statement_cache_field(|s| s.size.to_string()),
-        "statement_cache_capacity" => statement_cache_field(|s| s.capacity.to_string()),
-        "statement_cache_approx_bytes" => statement_cache_field(|s| s.approx_bytes.to_string()),
+        "statement_cache_hits" => statement.hits.to_string(),
+        "statement_cache_misses" => statement.misses.to_string(),
+        "statement_cache_stale_evictions" => statement.stale_evictions.to_string(),
+        "statement_cache_lru_evictions" => statement.lru_evictions.to_string(),
+        "statement_cache_size" => statement.size.to_string(),
+        "statement_cache_capacity" => statement.capacity.to_string(),
+        "statement_cache_approx_bytes" => statement.approx_bytes.to_string(),
         "statement_cache_hit_pct" =>
-            statement_cache_field(|s| { let total = s.hits.saturating_add(s.misses); if total == 0 { "0".to_string() } else { (s.hits.saturating_mul(100) / total).to_string() } }),
+            (statement.hits.saturating_mul(100) / statement.hits.saturating_add(statement.misses).max(1)).to_string(),
         // PhysicalPlan cache (COM_QUERY SELECT, no placeholders).
-        "physical_plan_cache_hits" => plan_cache_field(|s| s.hits.to_string()),
-        "physical_plan_cache_misses" => plan_cache_field(|s| s.misses.to_string()),
-        "physical_plan_cache_stale_evictions" => plan_cache_field(|s| s.stale_evictions.to_string()),
-        "physical_plan_cache_deps_invalidations" => plan_cache_field(|s| s.deps_invalidations.to_string()),
-        "physical_plan_cache_lru_evictions" => plan_cache_field(|s| s.lru_evictions.to_string()),
-        "physical_plan_cache_size" => plan_cache_field(|s| s.size.to_string()),
-        "physical_plan_cache_capacity" => plan_cache_field(|s| s.capacity.to_string()),
-        "physical_plan_cache_approx_bytes" => plan_cache_field(|s| s.approx_bytes.to_string()),
-        "physical_plan_cache_hit_pct" => plan_cache_field(plan_cache_hit_pct_string),
-        "prepared_dml_cache_hits" => prepared_dml_cache_field(|s| s.hits.to_string()),
-        "prepared_dml_cache_misses" => prepared_dml_cache_field(|s| s.misses.to_string()),
-        "prepared_dml_cache_stale_evictions" => prepared_dml_cache_field(|s| s.stale_evictions.to_string()),
+        "physical_plan_cache_hits" => plan.hits.to_string(),
+        "physical_plan_cache_misses" => plan.misses.to_string(),
+        "physical_plan_cache_stale_evictions" => plan.stale_evictions.to_string(),
+        "physical_plan_cache_deps_invalidations" => plan.deps_invalidations.to_string(),
+        "physical_plan_cache_lru_evictions" => plan.lru_evictions.to_string(),
+        "physical_plan_cache_size" => plan.size.to_string(),
+        "physical_plan_cache_capacity" => plan.capacity.to_string(),
+        "physical_plan_cache_approx_bytes" => plan.approx_bytes.to_string(),
+        "physical_plan_cache_hit_pct" => plan_cache_hit_pct_string(&plan),
+        "prepared_dml_cache_hits" => dml.hits.to_string(),
+        "prepared_dml_cache_misses" => dml.misses.to_string(),
+        "prepared_dml_cache_stale_evictions" => dml.stale_evictions.to_string(),
         "prepared_dml_cache_deps_invalidations" =>
-            prepared_dml_cache_field(|s| s.deps_invalidations.to_string()),
-        "prepared_dml_cache_lru_evictions" => prepared_dml_cache_field(|s| s.lru_evictions.to_string()),
-        "prepared_dml_cache_size" => prepared_dml_cache_field(|s| s.size.to_string()),
-        "prepared_dml_cache_capacity" => prepared_dml_cache_field(|s| s.capacity.to_string()),
-        "prepared_dml_cache_hit_pct" => prepared_dml_cache_field(plan_cache_hit_pct_string),
-        "prepared_dml_batch_cache_hits" => prepared_dml_batch_cache_field(|s| s.hits.to_string()),
-        "prepared_dml_batch_cache_misses" => prepared_dml_batch_cache_field(|s| s.misses.to_string()),
+            dml.deps_invalidations.to_string(),
+        "prepared_dml_cache_lru_evictions" => dml.lru_evictions.to_string(),
+        "prepared_dml_cache_size" => dml.size.to_string(),
+        "prepared_dml_cache_capacity" => dml.capacity.to_string(),
+        "prepared_dml_cache_hit_pct" => plan_cache_hit_pct_string(&dml),
+        "prepared_dml_batch_cache_hits" => batch.hits.to_string(),
+        "prepared_dml_batch_cache_misses" => batch.misses.to_string(),
         "prepared_dml_batch_cache_stale_evictions" =>
-            prepared_dml_batch_cache_field(|s| s.stale_evictions.to_string()),
+            batch.stale_evictions.to_string(),
         "prepared_dml_batch_cache_deps_invalidations" =>
-            prepared_dml_batch_cache_field(|s| s.deps_invalidations.to_string()),
+            batch.deps_invalidations.to_string(),
         "prepared_dml_batch_cache_lru_evictions" =>
-            prepared_dml_batch_cache_field(|s| s.lru_evictions.to_string()),
-        "prepared_dml_batch_cache_size" => prepared_dml_batch_cache_field(|s| s.size.to_string()),
-        "prepared_dml_batch_cache_capacity" => prepared_dml_batch_cache_field(|s| s.capacity.to_string()),
-        "prepared_dml_batch_cache_hit_pct" => prepared_dml_batch_cache_field(plan_cache_hit_pct_string),
+            batch.lru_evictions.to_string(),
+        "prepared_dml_batch_cache_size" => batch.size.to_string(),
+        "prepared_dml_batch_cache_capacity" => batch.capacity.to_string(),
+        "prepared_dml_batch_cache_hit_pct" => plan_cache_hit_pct_string(&batch),
         "prepared_dml_inline_would_block_retries" =>
             crate::storage::inline_lock_would_block_retry_count().to_string(),
         "prepared_dml_inline_retry_log_suppressed" =>
@@ -646,43 +620,43 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         // the compiled tree versus falling back to the legacy interpreter,
         // and whether the thread-local program cache is too small.
         "expr_compile_cache_hits" =>
-            crate::engine::expr_program::expr_program_stats() .compile_cache_hits .to_string(),
+            cache.expr.compile_cache_hits .to_string(),
         "expr_compile_cache_misses" =>
-            crate::engine::expr_program::expr_program_stats() .compile_cache_misses .to_string(),
+            cache.expr.compile_cache_misses .to_string(),
         "expr_compile_unsupported" =>
-            crate::engine::expr_program::expr_program_stats() .compile_unsupported .to_string(),
+            cache.expr.compile_unsupported .to_string(),
         "expr_program_eval_rows" =>
-            crate::engine::expr_program::expr_program_stats() .program_eval_rows .to_string(),
+            cache.expr.program_eval_rows .to_string(),
         "expr_column_eval_rows" =>
-            crate::engine::expr_program::expr_program_stats().column_eval_rows.to_string(),
+            cache.expr.column_eval_rows.to_string(),
         "expr_scalar_eval_rows" => {
-            let stats = crate::engine::expr_program::expr_program_stats();
+            let stats = cache.expr;
             stats.program_eval_rows.saturating_sub(stats.column_eval_rows).to_string()
         },
         "expr_legacy_fallback_rows" =>
-            crate::engine::expr_program::expr_program_stats() .legacy_fallback_rows .to_string(),
+            cache.expr.legacy_fallback_rows .to_string(),
         // Sub-expression escapes: rows where an unsupported sub-tree dropped
         // to legacy while the rest of the expression stayed compiled. Rising
         // here while `expr_legacy_fallback_rows` falls is the intended shift.
         "expr_legacy_escape_rows" =>
-            crate::engine::expr_program::expr_program_stats() .legacy_escape_rows .to_string(),
+            cache.expr.legacy_escape_rows .to_string(),
         "expr_compile_source_sensitive_rejections" =>
-            crate::engine::expr_program::expr_program_stats() .source_sensitive_rejections .to_string(),
+            cache.expr.source_sensitive_rejections .to_string(),
         "expr_compile_local_escapes" =>
-            crate::engine::expr_program::expr_program_stats() .local_escape_compiles .to_string(),
+            cache.expr.local_escape_compiles .to_string(),
         "expr_compile_unescapable_rejections" =>
-            crate::engine::expr_program::expr_program_stats() .unescapable_rejections .to_string(),
+            cache.expr.unescapable_rejections .to_string(),
         "expr_legacy_fallback_pct" =>
-            format!( "{:.2}", crate::engine::expr_program::expr_program_stats().legacy_fallback_pct() ),
+            format!( "{:.2}", cache.expr.legacy_fallback_pct() ),
         // Function-input compile caches (regex patterns / JSON paths) and
         // the column-metadata intern pool gauge — see
         // information_schema.WB_CACHES for the unified view.
-        "func_cache_regex_hits" => crate::engine::func_cache::stats().regex_hits.to_string(),
-        "func_cache_regex_misses" => crate::engine::func_cache::stats().regex_misses.to_string(),
-        "func_cache_json_path_hits" => crate::engine::func_cache::stats() .json_path_hits .to_string(),
-        "func_cache_json_path_misses" => crate::engine::func_cache::stats() .json_path_misses .to_string(),
-        "col_meta_intern_entries" => crate::engine::executor::col_meta_intern_stats().0.to_string(),
-        "col_meta_intern_bytes" => crate::engine::executor::col_meta_intern_stats().1.to_string(),
+        "func_cache_regex_hits" => cache.func.regex_hits.to_string(),
+        "func_cache_regex_misses" => cache.func.regex_misses.to_string(),
+        "func_cache_json_path_hits" => cache.func.json_path_hits .to_string(),
+        "func_cache_json_path_misses" => cache.func.json_path_misses .to_string(),
+        "col_meta_intern_entries" => cache.intern.0.to_string(),
+        "col_meta_intern_bytes" => cache.intern.1.to_string(),
         "auto_parameterize_mode" =>
             match crate::engine::auto_param::AutoParameterizeMode::from_env() { crate::engine::auto_param::AutoParameterizeMode::Off => "off".into(), crate::engine::auto_param::AutoParameterizeMode::Select => "select".into(), crate::engine::auto_param::AutoParameterizeMode::All => "all".into(), },
         "checkpoint_interval_ms" => status.checkpoint_interval_ms.to_string(),

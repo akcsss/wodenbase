@@ -746,10 +746,71 @@ pub(crate) fn flush_program_caches() {
         .fetch_add(1, AtomicOrdering::AcqRel)
         .wrapping_add(1);
     PROGRAM_CACHE.with(|cache| {
-        *cache.borrow_mut() = (generation, ProgramCache::default());
+        program_cache_for_generation(&mut cache.borrow_mut(), generation);
     });
     for shard in program_cache_l2() {
-        *shard.lock() = ProgramCache::default();
+        let mut guard = shard.lock();
+        // Concurrent flushes must never move a shard back to an older epoch.
+        if PROGRAM_CACHE_GENERATION.load(AtomicOrdering::Acquire) != generation {
+            break;
+        }
+        let old = std::mem::replace(
+            &mut *guard,
+            ProgramCache {
+                generation,
+                ..Default::default()
+            },
+        );
+        drop(guard);
+        L2_INVALIDATIONS.fetch_add(old.entry_count as u64, AtomicOrdering::Relaxed);
+        drop(old);
+    }
+}
+
+pub(crate) fn reclaim_program_l1() {
+    PROGRAM_CACHE.with(|cache| {
+        if let Ok(mut local) = cache.try_borrow_mut() {
+            let old = std::mem::take(&mut local.1);
+            L1_EVICTIONS.fetch_add(old.entry_count as u64, AtomicOrdering::Relaxed);
+        }
+    });
+}
+
+pub(crate) fn reclaim_program_l2(target: usize) {
+    let Some(shards) = PROGRAM_CACHE_L2.get() else {
+        return;
+    };
+    for shard in shards {
+        let gap = crate::engine::executor::mem_budget::controlled_bytes().saturating_sub(target);
+        if gap == 0 {
+            break;
+        }
+        let Some(mut guard) = shard.try_lock() else {
+            continue;
+        };
+        let before = guard.entry_count;
+        if before == 0 {
+            continue;
+        }
+        if gap >= guard.logical_bytes {
+            let generation = guard.generation;
+            let old = std::mem::replace(
+                &mut *guard,
+                ProgramCache {
+                    generation,
+                    ..Default::default()
+                },
+            );
+            drop(guard);
+            drop(old);
+            L2_EVICTIONS.fetch_add(before as u64, AtomicOrdering::Relaxed);
+        } else {
+            let victim = guard.trim_bytes(gap);
+            let removed = before - guard.entry_count;
+            drop(guard);
+            drop(victim);
+            L2_EVICTIONS.fetch_add(removed as u64, AtomicOrdering::Relaxed);
+        }
     }
 }
 
@@ -759,11 +820,16 @@ fn program_cache_for_generation(
     generation: u64,
 ) -> &mut ProgramCache {
     if cache.0 != generation {
+        L1_INVALIDATIONS.fetch_add(cache.1.entry_count as u64, AtomicOrdering::Relaxed);
         *cache = (generation, ProgramCache::default());
     }
     &mut cache.1
 }
 
+pub(crate) static L1_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static L2_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static L1_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static L2_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 static COMPILE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static COMPILE_CACHE_L2_HITS: AtomicU64 = AtomicU64::new(0);
 static COMPILE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -931,6 +997,7 @@ struct CachedProgram {
 
 #[derive(Default)]
 struct ProgramCache {
+    generation: u64,
     buckets: HashMap<ProgramCacheKey, Vec<CachedProgram>>,
     clock: u64,
     entry_count: usize,
@@ -943,6 +1010,10 @@ impl ProgramCache {
         key: &ProgramCacheKey,
         expression: &Expr,
     ) -> Option<Result<Arc<ExprProgram>, CompileError>> {
+        self.get_entry(key, expression)
+            .map(|entry| entry.value.clone())
+    }
+    fn get_entry(&mut self, key: &ProgramCacheKey, expression: &Expr) -> Option<&CachedProgram> {
         self.clock = self.clock.wrapping_add(1).max(1);
         let entry = self
             .buckets
@@ -950,7 +1021,7 @@ impl ProgramCache {
             .iter_mut()
             .find(|entry| entry.expression.as_ref() == expression)?;
         entry.last_used = self.clock;
-        Some(entry.value.clone())
+        Some(entry)
     }
 
     fn insert(
@@ -992,7 +1063,17 @@ impl ProgramCache {
         if self.entry_count >= max_entries
             || self.logical_bytes.saturating_add(logical_bytes) > max_bytes
         {
-            self.evict_lru_batch(max_entries, max_bytes.saturating_sub(logical_bytes));
+            let before = self.entry_count;
+            // Only normal admission benefits from amortizing the next
+            // several insertions across a single LRU walk.
+            let target_entries = max_entries.saturating_sub((max_entries / 8).max(1));
+            self.evict_lru_batch(target_entries, max_bytes.saturating_sub(logical_bytes));
+            let counter = if max_entries == MAX_PROGRAM_CACHE_L2_SHARD_ENTRIES {
+                &L2_EVICTIONS
+            } else {
+                &L1_EVICTIONS
+            };
+            counter.fetch_add((before - self.entry_count) as u64, AtomicOrdering::Relaxed);
         }
         self.buckets.entry(key).or_default().push(CachedProgram {
             expression,
@@ -1004,10 +1085,41 @@ impl ProgramCache {
         self.logical_bytes = self.logical_bytes.saturating_add(logical_bytes);
     }
 
-    /// Evict the least recently used eighth of the entries (and more while
-    /// above `byte_budget`) in one pass. A full cache then costs amortized
-    /// O(log n) per insert instead of a full scan for every admission.
-    fn evict_lru_batch(&mut self, max_entries: usize, byte_budget: usize) {
+    /// Pressure has no pending insertion. Retire only enough cold entries
+    /// to cover the gap. A small request usually needs one victim, without
+    /// allocating or sorting a shard-sized vector while memory is scarce.
+    fn trim_bytes(&mut self, gap: usize) -> Option<CachedProgram> {
+        if gap == 0 || self.entry_count == 0 {
+            return None;
+        }
+        if gap <= self.logical_bytes / self.entry_count {
+            let oldest = self
+                .buckets
+                .iter()
+                .flat_map(|(key, bucket)| {
+                    bucket
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, entry)| (key, i, entry))
+                })
+                .min_by_key(|(_, _, entry)| entry.last_used)
+                .map(|(key, i, entry)| (*key, i, entry.logical_bytes));
+            if let Some((key, i, bytes)) = oldest.filter(|(_, _, bytes)| *bytes >= gap) {
+                let bucket = self.buckets.get_mut(&key).expect("selected LRU bucket");
+                let victim = bucket.swap_remove(i);
+                if bucket.is_empty() {
+                    self.buckets.remove(&key);
+                }
+                self.entry_count -= 1;
+                self.logical_bytes -= bytes;
+                return Some(victim);
+            }
+        }
+        self.evict_lru_batch(self.entry_count, self.logical_bytes.saturating_sub(gap));
+        None
+    }
+
+    fn evict_lru_batch(&mut self, target_entries: usize, byte_budget: usize) {
         let mut ages: Vec<(u64, usize)> = self
             .buckets
             .values()
@@ -1015,7 +1127,6 @@ impl ProgramCache {
             .map(|entry| (entry.last_used, entry.logical_bytes))
             .collect();
         ages.sort_unstable_by_key(|(last_used, _)| *last_used);
-        let target_entries = max_entries.saturating_sub((max_entries / 8).max(1));
         let mut remaining_entries = self.entry_count;
         let mut remaining_bytes = self.logical_bytes;
         let mut evicted = 0;
@@ -2244,6 +2355,16 @@ pub(crate) enum CompiledTableExpr {
 }
 
 impl CompiledTableExpr {
+    pub(crate) fn unaccounted_bytes(&self) -> usize {
+        match self {
+            Self::Program(p) if p.cache_charge.is_none() => {
+                std::mem::size_of::<ExprProgram>() + p.root.heap_capacity_bytes()
+            }
+            Self::Legacy(e) => expr_ast_heap_bytes(e),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn temporal_fsp(&self, table: &TableSchema) -> Option<u8> {
         use crate::engine::expr_type::ExprTypeKind;
         let kind = match self {
@@ -2615,6 +2736,7 @@ impl ExprCompiler {
         expr: &Expr,
         generation: u64,
     ) -> Option<Result<Arc<ExprProgram>, CompileError>> {
+        crate::engine::func_cache::observe_pressure();
         let l1_hit = PROGRAM_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             program_cache_for_generation(&mut cache, generation).get(key, expr)
@@ -2624,12 +2746,21 @@ impl ExprCompiler {
             return Some(cached);
         }
         let shard = &program_cache_l2()[(key.expr_fingerprint as usize) % PROGRAM_CACHE_L2_SHARDS];
-        if let Some(cached) = shard.lock().get(key, expr) {
+        let entry = {
+            let mut guard = shard.lock();
+            if guard.generation != generation {
+                return None;
+            }
+            guard
+                .get_entry(key, expr)
+                .map(|entry| (entry.expression.clone(), entry.value.clone()))
+        };
+        if let Some((expression, cached)) = entry {
             COMPILE_CACHE_L2_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             Self::store_l1(
                 generation,
                 *key,
-                Arc::new(expr.clone()),
+                expression,
                 cached.clone(),
                 Self::MAX_PROGRAM_CACHE_ENTRIES,
             );
@@ -2648,6 +2779,11 @@ impl ExprCompiler {
         let shard = &program_cache_l2()[(key.expr_fingerprint as usize) % PROGRAM_CACHE_L2_SHARDS];
         {
             let mut guard = shard.lock();
+            if guard.generation != generation
+                || PROGRAM_CACHE_GENERATION.load(AtomicOrdering::Acquire) != generation
+            {
+                return;
+            }
             guard.insert(
                 key,
                 expression.clone(),
@@ -2824,6 +2960,9 @@ impl ExprCompiler {
         value: Result<Arc<ExprProgram>, CompileError>,
         max_entries: usize,
     ) {
+        if PROGRAM_CACHE_GENERATION.load(AtomicOrdering::Acquire) != generation {
+            return;
+        }
         PROGRAM_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             program_cache_for_generation(&mut cache, generation).insert(
@@ -10544,6 +10683,47 @@ mod cache_tests {
     }
 
     #[test]
+    fn cache_review_stale_expression_publish_and_reclaim() {
+        flush_program_caches();
+        let schema = InputSchema::default();
+        let expr = Expr::Literal(Literal::Int(80551));
+        let generation = PROGRAM_CACHE_GENERATION.load(AtomicOrdering::Acquire);
+        let key = ProgramCacheKey {
+            expr_fingerprint: expr_fingerprint(&expr),
+            schema_fingerprint: schema.fingerprint(),
+            semantics: ExprProgramSemantics::current(),
+        };
+        let (program, admitted) = ExprCompiler::compile_for_cache(&expr, &schema);
+        assert!(admitted);
+        flush_program_caches();
+        ExprCompiler::cache_store(key, &expr, generation, &program);
+        assert_eq!(expr_program_stats().l2_entries, 0);
+        let live = ExprCompiler::compile_cached(&expr, &schema).unwrap();
+        assert!(!Arc::ptr_eq(&live, program.as_ref().unwrap()));
+        drop(program);
+        let weak = Arc::downgrade(&live);
+        crate::engine::cache::reclaim_global_caches(0);
+        assert_eq!(expr_program_stats().l1_entries, 0);
+        assert_eq!(expr_program_stats().l2_entries, 0);
+        drop(live);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn cache_review_l2_rejects_previous_generation_during_flush() {
+        flush_program_caches();
+        let expr = Expr::Literal(Literal::Int(910223));
+        let schema = InputSchema::default();
+        let old = ExprCompiler::compile_cached(&expr, &schema).unwrap();
+        // Freeze the interval between bumping the epoch and clearing L2.
+        PROGRAM_CACHE_GENERATION.fetch_add(1, AtomicOrdering::AcqRel);
+        let new = ExprCompiler::compile_cached(&expr, &schema).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(expr_program_stats().l1_entries, 0);
+        flush_program_caches();
+    }
+
+    #[test]
     fn cache_fingerprint_collision_requires_structural_equality() {
         let schema = InputSchema::new(Vec::new());
         let first_expr = Expr::Literal(Literal::Int(1));
@@ -10574,6 +10754,39 @@ mod cache_tests {
         let second_hit = cache.get(&key, &second_expr).unwrap().unwrap();
         assert!(Arc::ptr_eq(&first, &first_hit));
         assert!(Arc::ptr_eq(&second, &second_hit));
+    }
+
+    #[test]
+    fn cache_reaudit_expression_pressure_only_retires_needed_entries() {
+        let mut cache = ProgramCache::default();
+        let schema = InputSchema::default();
+        let expr = Arc::new(Expr::Literal(Literal::Int(17)));
+        let program = Arc::new(ExprCompiler::compile(&expr, &schema).unwrap());
+        let key = |fingerprint| ProgramCacheKey {
+            expr_fingerprint: fingerprint,
+            schema_fingerprint: schema.fingerprint(),
+            semantics: ExprProgramSemantics::current(),
+        };
+        let cap = MAX_PROGRAM_CACHE_L2_SHARD_ENTRIES;
+        for n in 0..cap {
+            cache.insert(
+                key(n as u64),
+                expr.clone(),
+                Ok(program.clone()),
+                cap,
+                MAX_PROGRAM_CACHE_L2_SHARD_BYTES,
+            );
+        }
+        assert_eq!(cache.entry_count, cap);
+        let each = cache.logical_bytes / cap;
+        assert!(cache.get(&key(0), &expr).is_some());
+        drop(cache.trim_bytes(1));
+        assert_eq!(cache.entry_count, cap - 1);
+        assert!(cache.get(&key(0), &expr).is_some());
+        assert!(cache.get(&key(1), &expr).is_none());
+        drop(cache.trim_bytes(each + 1));
+        assert_eq!(cache.entry_count, cap - 3);
+        assert_eq!(cache.logical_bytes, (cap - 3) * each);
     }
 
     #[test]

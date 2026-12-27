@@ -142,7 +142,23 @@ Other job types may report NULL.
 
 `WB_CACHES.CAPACITY_ENTRIES` is measured in cache entries; zero means
 unbounded or not applicable. `HIT_PCT` is currently an integer percentage rounded
-to the nearest whole percentage point. `WB_STATS_HEALTH.STALE_RATIO` is the
+to the nearest whole percentage point. `SCOPE` describes the reported residency
+and capacity. `COUNTER_SCOPE` describes cumulative hits, misses, evictions and
+invalidations. A thread row samples the worker running the query, even when
+the counters cover the entire process. `FALLBACKS` counts uncached column
+metadata allocations separately from evictions.
+
+For the four SQL caches, `APPROX_BYTES` sums resident admission estimates.
+`BYTE_LIMIT` is the local ceiling and `NONRESIDENT_BYTES` is quota reserved
+outside the sampled entries, including plans held by callers or batches.
+Concurrent admissions can also contribute. `OVERSIZE_SKIPS`, `CAPACITY_SKIPS`
+and `ADMISSION_DENIALS` distinguish oversized entries, insufficient local
+room after bounded reclamation, and unavailable memory or child reservations.
+An inapplicable diagnostic is NULL. In `WB_PLAN_CACHE_ENTRIES`, `KEY_KIND`
+identifies whether `SQL_TEXT` holds SQL or a parameterized fingerprint.
+The per-plan byte estimate uses the same reservation as the aggregate.
+
+`WB_STATS_HEALTH.STALE_RATIO` is the
 number of modified rows divided by the analyzed row count and can exceed 1.
 `WB_VECTOR_INDEXES.STALE_RATIO_PCT` is a percentage of stale vector nodes.
 These quantities have different denominators and must not be treated as the

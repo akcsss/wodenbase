@@ -1127,3 +1127,146 @@ fn full_covering_scan_recosts_only_when_mvcc_validation_mode_changes() {
         "the restored leaf-only mode is re-costed"
     );
 }
+
+#[test]
+fn cache_review_dml_payload_is_accounted() {
+    with_test_env(&[("WB_AUTO_PARAMETERIZE", Some("all"))], || {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open_test_engine(dir.path());
+        e.execute("CREATE TABLE counted(id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        e.execute("INSERT INTO counted VALUES(1,12),(2,NULL)")
+            .unwrap();
+        e.execute("UPDATE counted SET v=4 WHERE id=1").unwrap();
+        e.execute("UPDATE counted SET v=v+1 WHERE id BETWEEN 1 AND 2")
+            .unwrap();
+        let stats = e.prepared_dml_cache.stats();
+        assert!(stats.size > 0);
+        assert!(
+            stats.approx_bytes
+                >= stats.size * std::mem::size_of::<crate::engine::api::PreparedDmlPlan>() as u64,
+            "{stats:?}"
+        );
+        assert_eq!(
+            rows(&e, "SELECT v FROM counted ORDER BY id"),
+            vec![vec![Value::Int(5)], vec![Value::Null]]
+        );
+    });
+}
+
+#[test]
+fn cache_review_reporting_scopes_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    seed_join_tables(&engine);
+    let _ = rows(&engine, JOIN_SQL);
+    let snapshot = crate::engine::cache_registry::Snapshot::capture();
+    let before = snapshot.plan.as_ref().unwrap().approx_bytes;
+    assert!(before > 0);
+    let observed = rows(
+        &engine,
+        "SELECT counter_scope,scope,byte_limit,nonresident_bytes,oversize_skips,capacity_skips,admission_denials,fallbacks \
+         FROM information_schema.WB_CACHES WHERE cache_name='regex_compile'",
+    );
+    assert_eq!(observed[0][0], Value::String("process".into()));
+    assert_eq!(observed[0][1], Value::String("thread".into()));
+    assert!(observed[0][2..].iter().all(|v| *v == Value::Null));
+    let info = rows(
+        &engine,
+        "SELECT key_kind, approx_bytes FROM information_schema.WB_PLAN_CACHE_ENTRIES",
+    );
+    assert!(info
+        .iter()
+        .any(|row| matches!(&row[0],Value::String(k) if k=="SQL" || k=="FINGERPRINT")));
+    engine.execute("ALTER SYSTEM FLUSH SQL_CACHE").unwrap();
+    assert_eq!(engine.plan_cache().stats().size, 0);
+    assert_eq!(
+        snapshot
+            .rows
+            .iter()
+            .find(|r| r.name == "physical_plan")
+            .unwrap()
+            .bytes,
+        Some(before)
+    );
+    let rows = rows(
+        &engine,
+        "SELECT byte_limit,oversize_skips,capacity_skips,admission_denials \
+         FROM information_schema.WB_CACHES WHERE cache_name='physical_plan'",
+    );
+    assert!(matches!(rows[0][0],Value::Int(n) if n>=1024*1024));
+    assert_eq!(
+        &rows[0][1..],
+        &[Value::Int(0), Value::Int(0), Value::Int(0)]
+    );
+}
+
+#[test]
+fn cache_review_dml_batch_shares_child_reservation() {
+    use crate::engine::cache::{PlanSemantics, StatementKey};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE share_charge(id INT PRIMARY KEY,v INT)")
+        .unwrap();
+    let session = SessionContext::default();
+    let stmt = crate::parser::parse_statement("UPDATE share_charge SET v=1 WHERE id=2").unwrap();
+    let single = &engine.prepared_dml_cache;
+    let batch = &engine.prepared_dml_batch_cache;
+    let child = engine
+        .get_or_compile_text_prepared_dml(&session, &stmt, "sample", &[])
+        .unwrap();
+    let first = single.stats().approx_bytes;
+    let key = StatementKey {
+        sql: "batch".into(),
+        database: "test".into(),
+        semantics: PlanSemantics::default(),
+    };
+    let shared = batch.insert(key, vec![child.clone(), child], vec![0, 0]);
+    assert!(batch.stats().approx_bytes > 0 && batch.stats().approx_bytes < first);
+    single.clear();
+    let held = single.stats().budget.nonresident;
+    assert!(
+        held >= std::mem::size_of::<crate::engine::api::PreparedDmlPlan>() as u64 && held < first
+    );
+    batch.clear();
+    assert_eq!(single.stats().budget.nonresident, held);
+    drop(shared);
+    assert_eq!(single.stats().budget.nonresident, 0);
+}
+
+#[test]
+fn cache_reaudit_dml_alias_accounting() {
+    use crate::engine::cache::{PlanSemantics, StatementKey};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE alias_charge(id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    let session = SessionContext::default();
+    let stmt = crate::parser::parse_statement("UPDATE alias_charge SET v=3 WHERE id=1").unwrap();
+    let single = &engine.prepared_dml_cache;
+    let plan = engine
+        .get_or_compile_text_prepared_dml(&session, &stmt, "first", &[])
+        .unwrap();
+    let key = StatementKey {
+        sql: "other".into(),
+        database: "test".into(),
+        semantics: PlanSemantics::default(),
+    };
+    let first = single.stats().approx_bytes;
+    single.insert(key.clone(), plan.clone());
+    assert_eq!(single.stats().size, 2);
+    let both = single.stats().approx_bytes;
+    assert!(
+        both > first
+            && both - first < std::mem::size_of::<crate::engine::api::PreparedDmlPlan>() as u64,
+        "one key {first}, two keys {both}"
+    );
+    assert!(single.get(&key, |_| false).is_none());
+    assert_eq!(single.stats().approx_bytes, first);
+    single.clear();
+    assert!(single.stats().budget.nonresident > 0);
+    drop(plan);
+    assert_eq!(single.stats().budget.nonresident, 0);
+}

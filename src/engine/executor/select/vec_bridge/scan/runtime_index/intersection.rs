@@ -504,9 +504,8 @@ mod tests {
     #[test]
     fn two_unmaterializable_index_domains_read_only_their_intersection() {
         use crate::engine::executor::select::bloom::ExactIntKeySetBuilder;
-        use crate::engine::StorageQueryEngine;
         let dir = tempfile::tempdir().unwrap();
-        let engine = StorageQueryEngine::open(dir.path()).unwrap();
+        let engine = open_for_manual_index_gc(dir.path());
         engine
             .execute(
                 "CREATE TABLE index_pairs (k1 INT,k2 INT,v INT,INDEX by_k1(k1),INDEX by_k2(k2))",
@@ -521,6 +520,7 @@ mod tests {
         let db = engine.db_for_tests();
         db.set_undo_retention_ms(0).unwrap();
         db.gc_committed_txn_slots();
+        assert!(!db.has_pending_index_repairs());
         let mut schema = db.table("index_pairs").unwrap();
         let stats = &mut Arc::make_mut(&mut schema).stats;
         stats.row_count = 100_000_000;
@@ -587,13 +587,8 @@ mod tests {
 
     #[test]
     fn streamed_prefix_candidates_match_composite_lookup_and_decline_repairs() {
-        use crate::engine::StorageQueryEngine;
         let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
-        let engine = StorageQueryEngine::open_with_storage_config_without_background_workers(
-            dir.path(),
-            crate::storage::StorageConfig::from_env(),
-        )
-        .unwrap();
+        let engine = open_for_manual_index_gc(dir.path());
         let db = engine.db_for_tests();
         db.set_undo_retention_ms(0).unwrap();
         engine

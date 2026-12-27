@@ -2130,6 +2130,8 @@ pub enum PreparedSelectMemoState {
 ///     trick as `PreparedSelectMemo`).
 #[derive(Debug)]
 pub struct PreparedDmlPlan {
+    /// A shared text memo can outlive its LRU entry through multiple batches.
+    pub(crate) cache_payload: std::sync::OnceLock<crate::engine::cache::DmlPayload>,
     /// Preserve the unmodified SQL for security/schema rebinds. Cached
     /// predicates belong to one captured identity and must never be replayed.
     pub(crate) original_statement: Arc<Statement>,
