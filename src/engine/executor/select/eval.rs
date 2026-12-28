@@ -2321,20 +2321,116 @@ pub(super) fn compile_lateral_plan(
     // Keep preflight-only sources and session-sensitive dispatch on their
     // canonical path. The existing subquery builder performs further scope,
     // locking, window, CTE and nested-subquery eligibility checks.
-    if select.from.len() != 1
-        || !select.joins.is_empty()
-        || select.from[0].has_table_function()
-        || select.from[0].sample.is_some()
-        || !select.from[0].partitions.is_empty()
-        || select.sql_calc_found_rows
-        || select.rls_security_context.is_some()
-        || select.rls_expression_settings.is_some()
-    {
+    if !supports_parameterized_rescan(select) {
         return None;
     }
     let cached = try_build_cached_subquery_plan_inner(db, select, sample, true)?;
     db.record_select_operator_compile();
     Some(LateralPlan(cached))
+}
+
+fn supports_parameterized_rescan(select: &Select) -> bool {
+    select.from.len() == 1
+        && select.joins.is_empty()
+        && !select.from[0].has_table_function()
+        && select.from[0].sample.is_none()
+        && select.from[0].partitions.is_empty()
+        && !select.sql_calc_found_rows
+        && select.rls_security_context.is_none()
+        && select.rls_expression_settings.is_none()
+}
+
+/// Statement-local correlated EXISTS probe for writes. Reuse the parameter
+/// and comparison-domain checks of LATERAL rescans, never their row results.
+pub(in crate::engine::executor) struct WriteExistsPlan {
+    plan: LateralPlan,
+    columns: Vec<(usize, ColMetaRef)>,
+}
+
+impl WriteExistsPlan {
+    pub(in crate::engine::executor) fn compile(
+        db: &Arc<Database>,
+        select: &Select,
+        table: &Arc<TableSchema>,
+        alias: Option<&str>,
+        values: &[Value],
+    ) -> Option<Self> {
+        if !supports_parameterized_rescan(select)
+            || select.limit.is_some()
+            || select.offset.is_some()
+            || !select.group_by.is_empty()
+            || !select.order_by.is_empty()
+            || select.having.is_some()
+            || crate::storage::rowid::demanded()
+            || table.row_security.enabled
+            || db
+                .table(select.table.as_deref()?)
+                .ok()?
+                .row_security
+                .enabled
+        {
+            return None;
+        }
+        let source =
+            crate::planner::PlanTable::new(table.id, Arc::clone(table), alias.map(String::from));
+        let metas = cached_column_metas(&source);
+        let sample = PlanRow::from_fields(
+            metas
+                .iter()
+                .zip(values)
+                .map(|(meta, value)| PlanField {
+                    meta: meta.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
+        );
+        let cached = try_build_cached_subquery_plan_inner(db, select, &sample, true)?;
+        if cached.bindings.is_empty() {
+            return None;
+        }
+        // Only copy values used by the probe. Other fields can contain
+        // large blobs, and must not be retained between candidate rows.
+        let mut columns = Vec::new();
+        for binding in &cached.bindings {
+            let OuterBindingSource::Column { column, .. } = &binding.source else {
+                return None;
+            };
+            let slot = table.column_index(column).ok()?;
+            if !columns.iter().any(|(idx, _)| *idx == slot) {
+                columns.push((slot, metas.get(slot)?.clone()));
+            }
+        }
+        db.record_select_operator_compile();
+        Some(Self {
+            plan: LateralPlan(cached),
+            columns,
+        })
+    }
+
+    pub(in crate::engine::executor) fn exists(
+        &self,
+        db: &Arc<Database>,
+        txn: TxnView,
+        values: &[Value],
+    ) -> Result<bool, QueryError> {
+        let row = PlanRow::from_fields(
+            self.columns
+                .iter()
+                .map(|(slot, meta)| PlanField {
+                    meta: meta.clone(),
+                    value: values[*slot].clone(),
+                })
+                .collect(),
+        );
+        match execute_lateral_plan(db, txn, &self.plan, &row)? {
+            QueryResponse::ResultSet(result) => Ok(!result.rows.is_empty()),
+            QueryResponse::SharedResultSet(result) => Ok(!result.rows.is_empty()),
+            _ => Err(error(
+                crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                "EXISTS subquery must return rows",
+            )),
+        }
+    }
 }
 
 pub(super) fn execute_lateral_plan(

@@ -141,6 +141,18 @@ fn is_simple_single_table_select(stmt: &Select) -> bool {
 }
 
 fn eligible_locking_select(stmt: &Select) -> Option<&str> {
+    let name = locking_select_source(stmt)?;
+    stmt.projection
+        .iter()
+        .all(|item| {
+            matches!(item,
+                SelectItem::Expr { expr, .. } if !expr_contains_subquery(expr)
+            )
+        })
+        .then_some(name)
+}
+
+fn locking_select_source(stmt: &Select) -> Option<&str> {
     if !stmt.for_update && stmt.lock_clause.is_none() {
         return None;
     }
@@ -157,12 +169,6 @@ fn eligible_locking_select(stmt: &Select) -> Option<&str> {
         .is_some_and(|expr| expr_contains_subquery(expr))
     {
         return None;
-    }
-    for item in &stmt.projection {
-        match item {
-            SelectItem::Expr { expr, .. } if !expr_contains_subquery(expr) => {}
-            _ => return None,
-        }
     }
     stmt.table.as_deref()
 }
@@ -1405,10 +1411,10 @@ fn compile_point_write(
     })
 }
 
-fn locking_point_shape<'a>(
+fn locking_point_key<'a>(
     table: &'a TableSchema,
     stmt: &Select,
-) -> Option<(&'a IndexSchema, IndexKey, Vec<usize>)> {
+) -> Option<(&'a IndexSchema, IndexKey)> {
     if !stmt.for_update
         || stmt.lock_clause.as_ref().is_some_and(|clause| {
             !clause.targets.is_empty()
@@ -1418,7 +1424,7 @@ fn locking_point_shape<'a>(
     {
         return None;
     }
-    eligible_locking_select(stmt)?;
+    locking_select_source(stmt)?;
     let selection = stmt.selection.as_ref()?;
     let Some((index, EngineIndexAccess::Lookup { key, exact })) =
         best_index_access(table, selection)
@@ -1434,6 +1440,14 @@ fn locking_point_shape<'a>(
     {
         return None;
     }
+    Some((index, key))
+}
+
+fn locking_point_shape<'a>(
+    table: &'a TableSchema,
+    stmt: &Select,
+) -> Option<(&'a IndexSchema, IndexKey, Vec<usize>)> {
+    let (index, key) = locking_point_key(table, stmt)?;
     // Keep the compiled shape narrow even though the shared locked-row
     // executor below can project more general expressions.
     let projection_indexes = simple_projection_indexes(stmt, table)?;
@@ -1450,13 +1464,22 @@ fn locking_point_shape<'a>(
     Some((index, key, projection_indexes))
 }
 
-/// Use the locking point executor's shape and late-binding proof for admission.
+/// Admission needs a bounded lookup and cheap projection, not the narrower
+/// move-only projection required by the prepared row kernel.
 /// Estimation does not build result metadata or take any storage locks.
 pub(super) fn is_bounded_locking_point_read(table: &TableSchema, stmt: &Select) -> bool {
     if table.is_partitioned() || table.row_security.enabled {
         return false;
     }
-    let Some((index, key, _)) = locking_point_shape(table, stmt) else {
+    if !stmt.projection.iter().all(|item| match item {
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
+        SelectItem::Expr { expr, .. } => {
+            matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        }
+    }) {
+        return false;
+    }
+    let Some((index, key)) = locking_point_key(table, stmt) else {
         return false;
     };
     stmt.selection

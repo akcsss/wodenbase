@@ -5343,6 +5343,7 @@ impl QueryEngine for StorageQueryEngine {
         sql: &str,
         statement: Arc<Statement>,
     ) -> Result<QueryResponse, QueryError> {
+        let _workload = workload_execution::enter_admitted(session, sql);
         self.attach_expression_registry(session);
         let _trace = crate::engine::cbo::trace::statement(
             session.connection_id,
@@ -6400,6 +6401,7 @@ impl QueryEngine for StorageQueryEngine {
                 || self.execute_parsed(session, sql, Arc::new(restored)),
             );
         }
+        let _workload = workload_execution::enter_admitted(session, sql);
         self.attach_expression_registry(session);
         let _trace = crate::engine::cbo::trace::statement(
             session.connection_id,

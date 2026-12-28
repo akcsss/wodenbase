@@ -772,20 +772,31 @@ pub(super) fn execute_update(
             materialize_subqueries(db, txn, &mut literals, &mut assignment.value)?;
         }
     }
-    let selection_for_scan = (!selection_is_correlated)
-        .then_some(stmt.selection.as_ref())
-        .flatten();
-    let compiled_selection =
-        selection_for_scan.map(|expr| CompiledWritePredicate::compile(expr, &table));
+    let correlated = selection_is_correlated.then(|| {
+        CorrelatedWriteFilter::new(
+            stmt.selection.as_ref().unwrap(),
+            &table,
+            outer_alias.as_deref(),
+        )
+    });
+    let selection_for_scan = match &correlated {
+        Some(filter) => filter.scan.as_ref(),
+        None => stmt.selection.as_ref(),
+    };
+    let compiled_selection = if selection_is_correlated {
+        None
+    } else {
+        selection_for_scan.map(|expr| CompiledWritePredicate::compile(expr, &table))
+    };
     let eval_selection = |expr: &Expr, values: &[Value]| {
         if let Some(compiled) = &compiled_selection {
             return compiled.eval_bool(&table, values);
         }
-        eval_delete_selection(
+        eval_write_selection(
             db,
             txn,
             expr,
-            selection_is_correlated,
+            correlated.as_ref(),
             outer_alias.as_deref(),
             &outer_tname,
             &table,
@@ -955,7 +966,11 @@ pub(super) fn execute_update(
             validate_view_check,
         );
     }
-    if assignment_matches.is_empty() && !has_update_triggers && stmt.returning.is_none() {
+    if !selection_is_correlated
+        && assignment_matches.is_empty()
+        && !has_update_triggers
+        && stmt.returning.is_none()
+    {
         if let Some(row_id) =
             unique_row_id_for_exact_write(db, txn, &table, selection_for_scan, true)?
         {
@@ -1258,12 +1273,12 @@ fn execute_delete_candidates(
     session: &mut SessionContext,
     txn: TxnView,
     stmt: &Delete,
-    table: &TableSchema,
+    table: &Arc<TableSchema>,
     registry: &SessionRegistry,
     candidates: DmlCandidateSet,
     recheck: &DeleteRecheck,
     has_triggers: bool,
-    selection_is_correlated: bool,
+    correlated: Option<&CorrelatedWriteFilter>,
     outer_alias: Option<&str>,
     outer_tname: &str,
 ) -> Result<QueryResponse, QueryError> {
@@ -1303,11 +1318,11 @@ fn execute_delete_candidates(
         let result =
             db.delete_row_by_id_at_if(txn, table, row_ref.storage_id, row_ref.row_id, |values| {
                 if let Some(expr) = &stmt.selection {
-                    if !eval_delete_selection(
+                    if !eval_write_selection(
                         db,
                         txn,
                         expr,
-                        selection_is_correlated,
+                        correlated,
                         outer_alias,
                         outer_tname,
                         table,
@@ -2083,13 +2098,22 @@ pub(super) fn execute_delete(
         return Ok(response);
     }
     let recheck = DeleteRecheck::begin(db, &table, txn);
+    let correlated = selection_is_correlated.then(|| {
+        CorrelatedWriteFilter::new(
+            stmt.selection.as_ref().unwrap(),
+            &table,
+            outer_alias.as_deref(),
+        )
+    });
+    let scan_selection = match &correlated {
+        Some(filter) => filter.scan.as_ref(),
+        None => stmt.selection.as_ref(),
+    };
     let ordered_limited_candidates = ordered_limited_dml_candidates(
         db,
         txn,
         &table,
-        (!selection_is_correlated)
-            .then_some(stmt.selection.as_ref())
-            .flatten(),
+        scan_selection,
         &stmt.order_by,
         stmt.limit.as_ref(),
         !selection_is_correlated && !stmt.ignore,
@@ -2106,19 +2130,17 @@ pub(super) fn execute_delete(
             candidate_set,
             &recheck,
             has_delete_triggers,
-            selection_is_correlated,
+            correlated.as_ref(),
             outer_alias.as_deref(),
             &outer_tname,
         );
     }
-    let scan_selection = (!selection_is_correlated)
-        .then_some(stmt.selection.as_ref())
-        .flatten();
-    let exact_candidates = if !has_delete_triggers && stmt.returning.is_none() {
-        unique_row_ids_for_exact_delete(db, txn, &table, scan_selection)?
-    } else {
-        None
-    };
+    let exact_candidates =
+        if !selection_is_correlated && !has_delete_triggers && stmt.returning.is_none() {
+            unique_row_ids_for_exact_delete(db, txn, &table, scan_selection)?
+        } else {
+            None
+        };
     let mut candidate_memory = mem_budget::ScopedCharge::tracked();
     let origin_candidates = if table.is_partitioned() {
         candidate_row_refs_for_write(db, txn, &table, scan_selection, &mut candidate_memory)?
@@ -2153,7 +2175,7 @@ pub(super) fn execute_delete(
             candidate_set,
             &recheck,
             has_delete_triggers,
-            selection_is_correlated,
+            correlated.as_ref(),
             outer_alias.as_deref(),
             &outer_tname,
         );
@@ -2183,11 +2205,11 @@ pub(super) fn execute_delete(
                 return compiled.eval_bool(&table, values);
             }
             match &stmt.selection {
-                Some(expr) => eval_delete_selection(
+                Some(expr) => eval_write_selection(
                     db,
                     txn,
                     expr,
-                    selection_is_correlated,
+                    correlated.as_ref(),
                     outer_alias.as_deref(),
                     &outer_tname,
                     &table,
@@ -2200,26 +2222,140 @@ pub(super) fn execute_delete(
     Ok(QueryResponse::OkAffected { affected_rows })
 }
 
+/// Only leading, simple local conjuncts can restrict the candidate scan.
+/// The original predicate still decides each write on the locked row. In
+/// particular a unique local lookup cannot skip that recheck or consume LIMIT.
+struct CorrelatedWriteFilter {
+    scan: Option<Expr>,
+    plan: std::cell::OnceCell<Option<select::eval::WriteExistsPlan>>,
+}
+
+impl CorrelatedWriteFilter {
+    fn new(expr: &Expr, table: &TableSchema, alias: Option<&str>) -> Self {
+        // A locking or effectful subquery must retain the original set of
+        // invocations even when a leading local condition is selective.
+        struct RequiresOriginal(bool);
+        impl crate::parser::visit::AstVisitor for RequiresOriginal {
+            fn enter_select(&mut self, select: &Select) {
+                self.0 |= select.for_update || select.lock_clause.is_some();
+            }
+            fn enter_expr(&mut self, expr: &Expr) {
+                if let Expr::Function { name, args, .. } = expr {
+                    self.0 |= !crate::engine::expr_program::FunctionRegistry::global()
+                        .deterministic_call(name, args.len());
+                }
+            }
+        }
+        if crate::parser::visit::any_expr_or_subquery(
+            expr,
+            |_| false,
+            |_| true,
+            |select| {
+                let mut visitor = RequiresOriginal(false);
+                crate::parser::visit::visit_select(&mut visitor, select);
+                visitor.0
+            },
+        ) {
+            return Self {
+                scan: None,
+                plan: std::cell::OnceCell::from(None),
+            };
+        }
+        let local = |expr: &Expr| match expr {
+            Expr::Identifier(name) => table.column_index(name).is_ok(),
+            Expr::CompoundIdentifier(parts) => {
+                compound_qualifier_matches_outer(parts, alias, &table.name)
+                    && parts
+                        .last()
+                        .is_some_and(|name| table.column_index(name).is_ok())
+            }
+            _ => false,
+        };
+        let constant = |expr: &Expr| {
+            matches!(
+                expr,
+                Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_)
+            )
+        };
+        let terms = planner::expr_conjuncts(expr);
+        let scan = planner::combine_conjuncts(
+            terms
+                .into_iter()
+                .take_while(|term| match term {
+                    Expr::Binary { left, op, right }
+                        if crate::parser::boolean::is_comparison!(*op) =>
+                    {
+                        local(left) && constant(right) || local(right) && constant(left)
+                    }
+                    Expr::IsNull(inner) | Expr::IsNotNull(inner) => local(inner),
+                    _ => false,
+                })
+                .cloned()
+                .collect(),
+        );
+        Self {
+            scan,
+            plan: Default::default(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn eval_delete_selection(
+fn eval_write_selection(
     db: &Arc<Database>,
     txn: TxnView,
     expr: &Expr,
-    correlated: bool,
+    correlated: Option<&CorrelatedWriteFilter>,
     outer_alias: Option<&str>,
     outer_table_name: &str,
-    table: &TableSchema,
+    table: &Arc<TableSchema>,
     values: &[Value],
 ) -> Result<bool, QueryError> {
-    if !correlated {
+    let Some(filter) = correlated else {
         return eval_bool(expr, table, values);
-    }
+    };
     let outer = UpdateOuterRow {
         alias: outer_alias,
         table_name: outer_table_name,
         table,
         values,
     };
+    let plan = filter.plan.get_or_init(|| {
+        let mut probes = planner::expr_conjuncts(expr)
+            .into_iter()
+            .filter(|term| super::prepared_dml::expr_contains_subquery(term));
+        let Expr::Exists { subquery, .. } = probes.next()? else {
+            return None;
+        };
+        if probes.next().is_some() {
+            return None;
+        }
+        select::eval::WriteExistsPlan::compile(db, subquery, table, outer_alias, values)
+    });
+    if let Some(plan) = plan {
+        // Substitute the same boolean literal as materialize_subqueries,
+        // keeping expression order, NULL semantics and any other functions.
+        fn bind_exists(expr: &mut Expr, exists: bool) {
+            match expr {
+                Expr::Binary {
+                    left,
+                    op: BinaryOp::And,
+                    right,
+                } => {
+                    bind_exists(left, exists);
+                    bind_exists(right, exists);
+                }
+                Expr::Exists { negated, .. } => {
+                    *expr = Expr::Literal(Literal::Int((exists != *negated) as i64))
+                }
+                _ => {}
+            }
+        }
+        let mut resolved = expr.clone();
+        bind_exists(&mut resolved, plan.exists(db, txn, values)?);
+        substitute_outer_in_expr(db, &mut resolved, &outer);
+        return eval_bool(&resolved, table, values);
+    }
     let (resolved, _literals) = resolve_correlated_expr(db, txn, expr, &outer)?;
     eval_bool(&resolved, table, values)
 }

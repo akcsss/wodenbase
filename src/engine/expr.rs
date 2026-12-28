@@ -35161,6 +35161,9 @@ where
             .checked_add(Duration::from_secs_f64(timeout_secs.min(u32::MAX as f64)))
     };
     let (mutex, cv) = user_lock_state();
+    // Keep the guard outside the mutex lifetime. A waiter only lends once
+    // even when cancellation polling or an unrelated unlock wakes it.
+    let mut parked = None;
     let mut state = mutex.lock().unwrap();
     let mut waiting_stage = None;
     let mut waiting_owner = None;
@@ -35203,6 +35206,14 @@ where
                     waiting_stage = crate::engine::cancel::enter_process_stage(
                         crate::engine::session_registry::ProcessState::UserLock,
                     );
+                }
+                if parked.is_none() && deadline.is_none_or(|d| std::time::Instant::now() < d) {
+                    // Scheduler admission must not nest under the user lock
+                    // mutex. Recheck ownership before sleeping to avoid a lost wake.
+                    drop(state);
+                    parked = Some(crate::util::workload::park_for_lock());
+                    state = mutex.lock().unwrap();
+                    continue;
                 }
                 match deadline {
                     Some(d) => {

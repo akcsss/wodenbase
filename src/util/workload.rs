@@ -389,6 +389,25 @@ struct PermitInner {
     priority: Priority,
 }
 
+/// A parked lock waiter keeps its worker reservation but lends its class
+/// slot. On wake it may already hold other locks or head a FIFO, so it must
+/// not queue behind a borrower that can be waiting for this transaction.
+/// Returning waiters count against new grants immediately. The total worker
+/// bound and the reserved progress worker are unchanged throughout.
+pub(crate) struct ParkedPermit(Arc<PermitInner>);
+
+impl Drop for ParkedPermit {
+    fn drop(&mut self) {
+        self.0.scheduler.counters[self.0.priority as usize]
+            .active
+            .fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn park_for_lock() -> Option<ParkedPermit> {
+    current()?.park_for_lock()
+}
+
 impl Drop for PermitInner {
     fn drop(&mut self) {
         self.scheduler.release(self.priority);
@@ -508,6 +527,24 @@ impl Ticket {
         self.cancellation
             .as_ref()
             .map_or(Ok(()), |cancel| cancel.check())
+    }
+
+    pub(crate) fn park_for_lock(&self) -> Option<ParkedPermit> {
+        if self.priority == Priority::High || self.bypass {
+            return None;
+        }
+        let permit = self.active.lock().upgrade()?;
+        // A parallel sibling still doing work, or an existing parking guard,
+        // prevents lending this query's shared slot a second time.
+        if Arc::strong_count(&permit) != 2 {
+            return None;
+        }
+        let mut state = self.scheduler.state.lock();
+        self.scheduler.counters[self.priority as usize]
+            .active
+            .fetch_sub(1, Ordering::Release);
+        self.scheduler.drain(&mut state);
+        Some(ParkedPermit(permit))
     }
 
     fn inherited(&self) -> Option<Permit> {
@@ -775,6 +812,31 @@ mod tests {
         let next = ticket.acquire_sync(|| Ok(())).unwrap().unwrap();
         assert_eq!(scheduler.status(Priority::Low).active, 1);
         drop(next);
+    }
+
+    #[test]
+    fn parked_lock_wait_lends_only_the_class_slot_and_resumes_without_queueing() {
+        let scheduler = Scheduler::new(1, 1, 3);
+        let ticket = Ticket::with_scheduler(Arc::clone(&scheduler), Priority::Low, false);
+        let owner = ticket.acquire_sync(|| Ok(())).unwrap().unwrap();
+        let queued = scheduler.request(Priority::Low).unwrap();
+        assert!(!queued.ready());
+        let sibling = owner.clone();
+        assert!(ticket.park_for_lock().is_none());
+        drop(sibling);
+        let parked = ticket.park_for_lock().unwrap();
+        assert!(ticket.park_for_lock().is_none());
+        assert!(queued.ready());
+        let borrower = queued.take();
+        assert!(scheduler.try_request(Priority::Normal).is_none());
+        assert!(scheduler.try_request(Priority::High).is_some());
+        drop(parked);
+        assert_eq!(scheduler.status(Priority::Low).active, 2);
+        drop(borrower);
+        assert!(scheduler.try_request(Priority::Low).is_none());
+        drop(owner);
+        assert_eq!(scheduler.status(Priority::Low).active, 0);
+        assert_eq!(scheduler.active.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod btree_contract;
 mod bug_hunt_20261209;
 mod bug_report_1107;
 mod collated_constant_in;
+mod correlated_write;
 mod critical_audit;
 mod ddl_lock_contract;
 mod ddl_publish_lock;

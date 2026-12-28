@@ -1403,6 +1403,17 @@ pub(super) fn begin(
     begin_with_cost(engine, session, sql, None)
 }
 
+/// Parsed protocol dispatch already owns the permit and may run on a
+/// different worker. Make that ticket visible to lock waits and nested
+/// operators without taking a second permit or finishing the adapter's ticket.
+pub(super) fn enter_admitted(session: &SessionContext, sql: &str) -> Option<workload::Scope> {
+    if !session.workload_external || workload::current().is_some() {
+        return None;
+    }
+    let prepared = session.workload.as_ref().filter(|entry| entry.sql == sql)?;
+    Some(workload::enter(Some(Arc::clone(&prepared.ticket))))
+}
+
 fn begin_with_cost(
     engine: &StorageQueryEngine,
     session: &mut SessionContext,

@@ -1148,3 +1148,111 @@ fn interleaved_derived_text_recovers_each_parser_checked_template() {
         }
     }
 }
+
+#[test]
+fn workload_wildcard_locking_points_preserve_the_key_proof() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE slots (region VARCHAR(30), code VARCHAR(16), v INT, PRIMARY KEY(region,code))").unwrap();
+    let mut session = SessionContext::default();
+    for sql in [
+        "SELECT * FROM slots WHERE region=? AND code=? FOR UPDATE",
+        "SELECT s.* FROM slots s WHERE code=? AND region=? FOR UPDATE",
+    ] {
+        let parsed = engine.prepare_cached(&mut session, sql, 2).unwrap();
+        let prepared = engine
+            .prepare_execution(
+                &mut session,
+                sql,
+                Some(&parsed),
+                &[Value::String("a".into()), Value::String("b".into())],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.ticket.priority, Priority::High, "{sql}");
+        assert!(prepared.cost.is_some());
+    }
+    for (predicate, expected) in [
+        ("region='r' AND code='c'", "HIGH"),
+        ("region='r'", "LOW"),
+        ("region='r' AND code='c' AND v>1", "LOW"),
+        ("region='r' AND code=1", "LOW"),
+    ] {
+        let rows = rows_of(
+            engine
+                .execute(&format!(
+                    "EXPLAIN FORMAT=JSON SELECT * FROM slots WHERE {predicate} FOR UPDATE"
+                ))
+                .unwrap(),
+        );
+        let Value::String(json) = &rows[0][0] else {
+            panic!("expected JSON")
+        };
+        let plan: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            plan["query_block"]["workload"]["priority"], expected,
+            "{predicate}"
+        );
+    }
+}
+
+#[test]
+fn workload_parsed_lock_wait_lends_the_protocol_permit() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(open_test_engine(dir.path()));
+    let mut owner = SessionContext {
+        connection_id: 6101,
+        ..Default::default()
+    };
+    for sql in [
+        "CREATE TABLE jobs(id INT PRIMARY KEY, v INT)",
+        "INSERT INTO jobs VALUES (1,4),(2,5)",
+        "BEGIN",
+        "SELECT * FROM jobs WHERE id=1 FOR UPDATE",
+    ] {
+        engine.execute_with_session(&mut owner, sql).unwrap();
+    }
+    let sql = "SELECT v FROM jobs WHERE v=4 FOR UPDATE";
+    let mut session = SessionContext {
+        connection_id: 6102,
+        ..Default::default()
+    };
+    let execution = engine
+        .prepare_execution(&mut session, sql, None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(execution.ticket.priority, Priority::Low);
+    let active = || workload::global().status(Priority::Low).active;
+    let before = active();
+    // The adapter owns the permit outside the executor's dispatch scope.
+    let permit = execution.ticket.acquire_sync(|| Ok(())).unwrap().unwrap();
+    session.workload = Some(execution);
+    session.workload_external = true;
+    let other = Arc::clone(&engine);
+    let worker = std::thread::spawn(move || {
+        let stmt = Arc::new(parse_statement("SELECT v FROM jobs WHERE v=? FOR UPDATE").unwrap());
+        other.execute_parsed_with_params(
+            &mut session,
+            sql,
+            stmt,
+            vec![Value::Int(4)],
+            Arc::from("SELECT v FROM jobs WHERE v=? FOR UPDATE"),
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut lent = false;
+    while !worker.is_finished() && Instant::now() < deadline {
+        if !engine.db_for_tests().data_lock_wait_snapshot().is_empty() && active() == before {
+            lent = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    engine.execute_with_session(&mut owner, "ROLLBACK").unwrap();
+    let response = worker.join().unwrap().unwrap();
+    assert!(lent, "adapter permit remained charged during the row wait");
+    assert_eq!(rows_of(response), vec![vec![Value::Int(4)]]);
+    assert_eq!(active(), before + 1);
+    drop(permit);
+    assert_eq!(active(), before);
+}
