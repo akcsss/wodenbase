@@ -2479,6 +2479,43 @@ pub(super) fn probe_key_locality(plan: &PhysicalPlan, key: &Expr) -> f64 {
     }
 }
 
+/// A key present on both sides of a self join is not by itself a
+/// witness for a strict rank comparison. With a unique (key, rank)
+/// the extreme row in each group has no such witness. Use the mean
+/// group size as a cost estimate only; skew and filters can change it.
+fn strict_group_size(
+    left: &PhysicalPlan,
+    right: &PlanTable,
+    key: &str,
+    comparison: &Expr,
+) -> Option<f64> {
+    let outer = scan_plan_table(left)?;
+    if outer.table_id == 0 || outer.table_id != right.table_id {
+        return None;
+    }
+    let Expr::Binary {
+        left: a,
+        op: BinaryOp::Lt | BinaryOp::Gt,
+        right: b,
+    } = comparison
+    else {
+        return None;
+    };
+    let rank = expr_column_name(a)?;
+    if !rank.eq_ignore_ascii_case(expr_column_name(b)?)
+        || !((expr_matches_table_column(a, outer,rank) && expr_matches_table_column(b,right,rank))
+          || (expr_matches_table_column(b,outer,rank) && expr_matches_table_column(a,right,rank)))
+        || !right.schema.live_column(rank)?.data_type.is_integer()
+        || !right.schema.iter_queryable_indexes().any(|idx|
+            idx.unique && idx.predicate.is_none() && !idx.has_prefix_columns()
+            && !idx.has_multi_valued_parts() && !idx.has_expression_parts()
+            && matches!(idx.columns.as_slice(),[first,second] if first.eq_ignore_ascii_case(key) && second.eq_ignore_ascii_case(rank)))
+    {return None;}
+    let groups = ndv_for_column(&right.schema, key)?;
+    let rows = right.schema.stats.row_count;
+    (groups > 0 && rows >= groups).then_some(rows as f64 / groups as f64)
+}
+
 pub(super) fn estimate_index_nlj_operator_cost(
     ctx: &crate::engine::cbo::CboContext,
     left: &PhysicalPlan,
@@ -2514,6 +2551,28 @@ pub(super) fn estimate_index_nlj_operator_cost(
         left_rows,
     )
     .max(1.0);
+    // A strict one-sided probe skips the candidate itself. Under the
+    // uniform model half of the other group members are in range. A
+    // miss still pays for the B-tree descent, but no heap page.
+    let per_match =
+        if join_type == JoinType::Anti && !batchable && eq_prefix_len == 1 && right_index.unique {
+            let group_size = condition.and_then(|cond| {
+                let key = right_index.columns.first()?;
+                let terms = expr_conjuncts(cond);
+                let outer = terms.iter().find_map(|e| {
+                    equality_between_table_column_and_left_plan(e, right_table, key, left)
+                })?;
+                if !expr_column_name(&outer)?.eq_ignore_ascii_case(key) {
+                    return None;
+                }
+                terms
+                    .into_iter()
+                    .find_map(|e| strict_group_size(left, right_table, key, e))
+            });
+            group_size.map_or(per_match, |size| ((size - 1.0) * 0.5).min(per_match))
+        } else {
+            per_match
+        };
     let probe_keys = estimate_index_nlj_probe_keys(
         left,
         right_table,
@@ -2999,6 +3058,18 @@ pub(super) fn estimate_hash_join_operator_cost(
         }
         _ if probe_rows > 0.0 => (match_est / probe_rows).clamp(0.0, 1.0),
         _ => 0.0,
+    };
+    // Equality coverage alone would collapse the anti output to one
+    // estimated row and prevent a bounded ordered lookup alternative.
+    let match_rate = if let (JoinType::Anti, [lk], [rk], Some(test)) =
+        (join_type, left_keys, right_keys, residual)
+    {
+        let size = expr_column_name(lk)
+            .filter(|key| expr_column_name(rk).is_some_and(|r| key.eq_ignore_ascii_case(r)))
+            .and_then(|key| strict_group_size(left, scan_plan_table(right)?, key, test));
+        size.map_or(match_rate, |n| match_rate * (1.0 - 1.0 / n))
+    } else {
+        match_rate
     };
     // Hash-join output cardinality:
     //   * Inner/Cross ≈ match_est (inner-join matches).

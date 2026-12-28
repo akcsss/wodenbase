@@ -3478,6 +3478,18 @@ pub(super) fn prune_grouped_derived_order(
     Ok(())
 }
 
+/// A query hint identifies a reusable physical plan. Once a frozen clock
+/// has entered this execution's predicates the plan must stay local too.
+pub(super) fn bind_execution_ranges(stmt: &mut Select) {
+    if stmt
+        .selection
+        .as_mut()
+        .is_some_and(crate::engine::expr::bind_clock_ranges)
+    {
+        crate::engine::cache::take_query_hint();
+    }
+}
+
 pub(super) fn prepare_select_for_planning(
     db: &Arc<Database>,
     stmt: &mut Select,
@@ -3626,9 +3638,15 @@ fn prepare_select_for_read(
     // clones its input, so a planner-only pass would never reach the
     // row pipeline. Idempotent: rewritten nodes no longer match.
     crate::planner::rewrite_enum_set_numeric_semantics(db, stmt);
+    if consistent_read {
+        bind_execution_ranges(stmt);
+    }
     crate::planner::normalize_select_predicates(db, stmt);
     if crate::planner::decorrelate_enabled_external() {
         crate::planner_decorrelate::derived::merge_join_inputs(db, stmt);
+        if consistent_read {
+            crate::planner_decorrelate::derived::correlated_extreme(db, stmt);
+        }
         crate::planner_decorrelate::scalar::decorrelate_scalar_subqueries(db, stmt);
         if consistent_read {
             crate::planner_decorrelate::derived::optimize_grouped_inputs(db, stmt);

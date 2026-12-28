@@ -657,3 +657,60 @@ fn topk_heap_fetch_reuses_read_view_without_a_primary_key() {
         .unwrap();
     assert_eq!(page(&mut reader)[0][0], Value::Int(998));
 }
+
+#[test]
+fn sorted_inner_lookup_refills_after_missing_and_null_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE visits(id INT PRIMARY KEY, k INT, rev INT, ts INT, payload VARCHAR(80))",
+        "CREATE TABLE detail(k INT, rev INT, label VARCHAR(80), UNIQUE(k,rev))",
+        "INSERT INTO visits SELECT n,IF(n>9990,NULL,n),1,n,REPEAT('a',60) FROM generate_series(1,10000) g(n)",
+        "INSERT INTO detail SELECT n,1,REPEAT('b',60) FROM generate_series(1,9900) g(n)",
+        "INSERT INTO detail VALUES(NULL,1,'x'),(NULL,1,'y')",
+        "ANALYZE TABLE visits","ANALYZE TABLE detail",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let query = "SELECT v.id,d.label,v.payload FROM detail d LEFT JOIN visits v ON v.k=d.k AND v.rev=d.rev WHERE v.ts<=10000 ORDER BY v.ts DESC";
+    let page = format!("{query} LIMIT 3 OFFSET 2");
+    let plan = rows_of(engine.execute(&format!("EXPLAIN ANALYZE {page}")).unwrap())[0][0]
+        .to_display_string();
+    assert!(
+        plan.contains("Index nested loop join") && plan.contains("Sort") && !plan.contains("TopK"),
+        "{plan}"
+    );
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("Index nested loop join") && line.contains("rows=5 loops=")),
+        "{plan}"
+    );
+    // With 100 failed probes the driver must refill, while fetching
+    // only a small prefix of the 10,000 payloads.
+    let fetched = plan
+        .split("deferred_sort_rows=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|n| n.trim_end_matches(')').parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!((105..=360).contains(&fetched), "{plan}");
+    let full = columns_and_rows(engine.execute(query).unwrap()).1;
+    assert_eq!(full.len(), 9900);
+    assert_eq!(full[2][0], Value::Int(9898));
+    assert_eq!(
+        columns_and_rows(engine.execute(&page).unwrap()).1,
+        full[2..5]
+    );
+    let spill = with_test_env(&[("WB_SORT_RUN_BYTES", Some("1048576"))], || {
+        columns_and_rows(engine.execute(&page).unwrap()).1
+    });
+    assert_eq!(spill, full[2..5]);
+    engine.execute("DELETE FROM detail WHERE k > 2").unwrap();
+    let sparse = columns_and_rows(
+        engine
+            .execute(&page.replace("OFFSET 2", "OFFSET 0"))
+            .unwrap(),
+    )
+    .1;
+    assert_eq!(sparse, full[full.len() - 2..]);
+}

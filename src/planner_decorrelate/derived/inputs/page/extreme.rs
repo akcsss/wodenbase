@@ -518,3 +518,422 @@ pub(super) fn rewrite(
         numeric_guard: check,
     })
 }
+
+// A unique (group, rank) means that the candidate itself is the only
+// possible witness at its rank. Check the aggregate's filter on that row,
+// then reject it if a better qualifying row exists *anywhere* in its group.
+// Outer range restrictions must never be copied to the witness side.
+pub(crate) fn correlated_extreme(db: &Database, stmt: &mut Select) {
+    if let Some(next) = filtered_extreme(db, stmt).or_else(|| counted_extreme(db, stmt)) {
+        *stmt = next;
+    }
+}
+
+// COUNT over a page-free input never consumes the payload of a unique
+// LEFT lookup. Keep the original join if it can multiply rows, if the
+// filter references its columns or if its key postdates the snapshot.
+fn counted_extreme(db: &Database, stmt: &Select) -> Option<Select> {
+    let mut inner = merge::extremum_count_input(db, stmt)?.clone();
+    let clock = crate::engine::expr::bind_clock_ranges(inner.selection.as_mut()?);
+    let mut flat = filtered_extreme(db, &inner)?;
+    let lookup = flat.joins.last()?;
+    let schema = grouped::schema(db, &lookup.table)?;
+    if schema.primary_definition_scn != 0
+        || schema
+            .iter_queryable_indexes()
+            .any(|i| i.unique && i.readable_from_scn != 0)
+    {
+        return None;
+    }
+    let owner = flat.from[0].optimizer_hint_name().to_ascii_lowercase();
+    let other = lookup.table.optimizer_hint_name().to_ascii_lowercase();
+    let input = source(db, &lookup.table, None)?;
+    let scope = Scope::from([
+        (owner.clone(), source(db, &flat.from[0], None)?.columns),
+        (other.clone(), input.columns),
+    ]);
+    let mut refs = Required::default();
+    mark(&mut refs, flat.selection.as_ref()?);
+    if !refs.bare.is_empty()
+        || refs.qualified.keys().any(|q| q != &owner)
+        || !covered(&scope, &other, &input.keys, lookup.condition.as_ref()?)
+    {
+        return None;
+    }
+    flat.joins.pop();
+    flat.projection.clone_from(&stmt.projection);
+    flat.order_by.clear();
+    planner::validate_select_column_references(db, &flat).ok()?;
+    if clock {
+        crate::engine::cache::take_query_hint();
+    }
+    Some(flat)
+}
+
+fn filtered_extreme(db: &Database, stmt: &Select) -> Option<Select> {
+    let filter = stmt.selection.as_ref()?;
+    if !visit::value_expr_contains_subquery(filter)
+        || stmt.derived.is_some()
+        || !stmt.group_by.is_empty()
+        || stmt.from.len() != 1
+        || stmt
+            .joins
+            .iter()
+            .any(|j| j.join_type != JoinType::Left || j.derived.is_some())
+    {
+        return None;
+    }
+    let mut terms = vec![];
+    collect_expr_conjuncts(filter, &mut terms);
+    let idx = terms.iter().position(|e| {
+        matches!(e, Expr::Binary {op:BinaryOp::Eq,right,..} if matches!(&**right,Expr::Subquery(_)))
+    })?;
+    let Expr::Binary { left, right, .. } = terms.remove(idx) else {
+        return None;
+    };
+    let Expr::Subquery(inner) = right.as_ref() else {
+        return None;
+    };
+    let (owner, rank) = field(left)?;
+    let base = &stmt.from[0];
+    if !owner.eq_ignore_ascii_case(base.optimizer_hint_name())
+        || !ordinary(inner)
+        || inner.derived.is_some()
+        || !inner.joins.is_empty()
+        || !inner.group_by.is_empty()
+        || inner.limit.is_some()
+        || inner.offset.is_some()
+        || inner.inlined_cte
+        || inner.from[0].name != base.name
+    {
+        return None;
+    }
+    let local = inner.from[0].optimizer_hint_name();
+    if local.eq_ignore_ascii_case(&owner) {
+        return None;
+    }
+    let schema = grouped::schema(db, base)?;
+    if schema.primary_definition_scn != 0 || !schema.live_column(&rank)?.data_type.is_integer() {
+        return None;
+    }
+    let inner_column = |e: &Expr| match e {
+        Expr::Identifier(n) => Some(n.to_ascii_lowercase()),
+        _ => field(e)
+            .filter(|(q, _)| q.eq_ignore_ascii_case(local))
+            .map(|(_, n)| n),
+    };
+    let [SelectItem::Expr {
+        expr:
+            Expr::Function {
+                name,
+                args,
+                distinct: false,
+            },
+        ..
+    }] = inner.projection.as_slice()
+    else {
+        return None;
+    };
+    let [arg] = args.as_slice() else { return None };
+    if inner_column(arg)? != rank {
+        return None;
+    }
+    let op = if name.eq_ignore_ascii_case("MAX") {
+        BinaryOp::Gt
+    } else if name.eq_ignore_ascii_case("MIN") {
+        BinaryOp::Lt
+    } else {
+        return None;
+    };
+    let mut predicates = vec![];
+    collect_expr_conjuncts(inner.selection.as_ref()?, &mut predicates);
+    let mut group = None;
+    let mut residual = vec![];
+    for term in predicates {
+        if let Expr::Binary {
+            left: a,
+            op: BinaryOp::Eq,
+            right: b,
+        } = term
+        {
+            let key = |l: &Expr, r: &Expr| {
+                let n = inner_column(l)?;
+                (field(r)? == (owner.clone(), n.clone())).then_some(n)
+            };
+            if let Some(n) = key(a, b).or_else(|| key(b, a)) {
+                if group.replace(n).is_some() {
+                    return None;
+                }
+                continue;
+            }
+        }
+        let mut bound = term.clone();
+        visit::try_rewrite_value_expr::<()>(&mut bound, |node| match node {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                let n = inner_column(node).ok_or(())?;
+                schema.live_column(&n).ok_or(())?;
+                *node = column(&owner, &n);
+                Ok(false)
+            }
+            _ => Ok(true),
+        })
+        .ok()?;
+        residual.push(bound);
+    }
+    let group = group?;
+    if group == rank
+        || !schema.iter_queryable_indexes().any(|i| {
+            i.unique
+                && i.readable_from_scn == 0
+                && i.columns.len() == 2
+                && supports_probe(i, &group, &rank)
+        })
+    {
+        return None;
+    }
+    let alias = "__extreme_witness";
+    if owner == alias
+        || stmt
+            .joins
+            .iter()
+            .any(|j| j.table.optimizer_hint_name().eq_ignore_ascii_case(alias))
+    {
+        return None;
+    }
+    let mut outer = stmt.clone();
+    outer.selection = combine_conjuncts(terms.into_iter().cloned().collect());
+    if !ordinary_block(&outer)
+        || outer.inlined_cte
+        || outer.merged_output.is_some()
+        || outer
+            .projection
+            .iter()
+            .any(|p| !matches!(p,SelectItem::Expr{expr,..} if repeatable_aggregate_filter(expr)))
+        || outer.order_by.iter().any(|o| field(&o.expr).is_none())
+    {
+        return None;
+    }
+    let mut refs = Required::default();
+    visit::visit_select(&mut refs, &outer);
+    if !refs.bare.is_empty() || refs.qualified.contains_key(alias) {
+        return None;
+    }
+    let mut scope = Scope::from([(owner.clone(), source(db, base, None)?.columns)]);
+    domain(&scope, &column(&owner, &group))?;
+    // A large unfiltered outer should keep the grouped scan. Only admit a
+    // selective, typed driver restriction. Estimates control cost, not truth.
+    let selection = outer.selection.as_ref()?;
+    let total = schema.stats.row_count as f64;
+    if !planner::expr_is_deterministic(selection)
+        || total < 256.0
+        || planner::estimate_filter_rows(&schema, selection, total) > total * 0.25
+        || refs.qualified.keys().any(|n| {
+            n != &owner
+                && !stmt
+                    .joins
+                    .iter()
+                    .any(|j| n.eq_ignore_ascii_case(j.table.optimizer_hint_name()))
+        })
+    {
+        return None;
+    }
+    for j in &stmt.joins {
+        let other = j.table.optimizer_hint_name().to_ascii_lowercase();
+        scope.insert(other, source(db, &j.table, None)?.columns);
+        if !safe_filter(&scope, j.condition.as_ref()?) {
+            return None;
+        }
+    }
+    // The duplicated predicate must be total; do not change evaluation
+    // counts of volatile calls, conversions, or diagnostic-producing code.
+    for expr in &residual {
+        if !simple_membership(&scope, expr) {
+            return None;
+        }
+    }
+    let mut on = vec![];
+    for (n, op) in [(&group, BinaryOp::Eq), (&rank, op)] {
+        on.push(Expr::Binary {
+            left: Box::new(column(alias, n)),
+            op,
+            right: Box::new(column(&owner, n)),
+        });
+    }
+    temporal_presence(&mut residual, &scope);
+    let mut keep = Vec::new();
+    crate::parser::boolean::split_conjuncts_owned(outer.selection.take()?, &mut keep);
+    keep.push(Expr::IsNotNull(Box::new(column(&owner, &group))));
+    keep.push(Expr::IsNotNull(Box::new(column(&owner, &rank))));
+    for mut e in residual {
+        keep.push(e.clone());
+        visit::rewrite_value_expr(&mut e, |node| {
+            if let Expr::CompoundIdentifier(parts) = node {
+                parts[0] = alias.into();
+            }
+            true
+        });
+        on.push(e);
+    }
+    let mut witness = base.clone();
+    witness.alias = Some(alias.into());
+    temporal_presence(&mut keep, &scope);
+    outer.selection = combine_conjuncts(keep);
+    outer.joins.insert(
+        0,
+        Join {
+            table: witness,
+            join_type: JoinType::Anti,
+            condition: combine_conjuncts(on),
+            using_columns: vec![],
+            natural: false,
+            derived: None,
+            straight: false,
+            lateral: false,
+        },
+    );
+    Some(outer)
+}
+
+fn simple_membership(scope: &Scope, e: &Expr) -> bool {
+    match e {
+        Expr::IsNotNull(arg) => domain(scope, arg).is_some(),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Or | BinaryOp::And,
+            right,
+        } => simple_membership(scope, left) && simple_membership(scope, right),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => simple_membership(scope, expr),
+        Expr::Function { name, .. } => {
+            name.eq_ignore_ascii_case("ISNULL")
+                && !crate::engine::expr::is_stored_function_name(name)
+                && safe_filter(scope, e)
+        }
+        Expr::Binary { left, op, right } if crate::parser::boolean::is_comparison!(*op) => {
+            let numeric = |x: &Expr| {
+                matches!(
+                    domain(scope, x).or_else(|| literal(x)),
+                    Some(Domain::Int | Domain::UInt)
+                )
+            };
+            numeric(left) && numeric(right)
+        }
+        _ => false,
+    }
+}
+
+/// An ordered driver may stop probing a strict anti range once the page
+/// fills. Only allow joined comparisons with identical key domains and
+/// right-side tests that cannot raise diagnostics on an unvisited row.
+pub(crate) fn ordered_anti(db: &Database, s: &Select) -> bool {
+    let Some(join) = s.joins.first() else {
+        return false;
+    };
+    if join.join_type != JoinType::Anti
+        || join.derived.is_some()
+        || s.derived.is_some()
+        || s.from.len() != 1
+        || join.table.name != s.from[0].name
+        || s.joins
+            .iter()
+            .skip(1)
+            .any(|j| j.join_type != JoinType::Left)
+    {
+        return false;
+    }
+    let mut scope = Scope::new();
+    for t in [&s.from[0], &join.table] {
+        let Some(base) = source(db, t, None) else {
+            return false;
+        };
+        scope.insert(t.optimizer_hint_name().to_ascii_lowercase(), base.columns);
+    }
+    let Some(on) = join.condition.as_ref() else {
+        return false;
+    };
+    let mut terms = Vec::new();
+    collect_expr_conjuncts(on, &mut terms);
+    let mut range = false;
+    for e in terms {
+        match e {
+            Expr::Binary {
+                left,
+                op: op @ (BinaryOp::Eq | BinaryOp::Gt | BinaryOp::Lt),
+                right,
+            } if domain(&scope, left).is_some_and(|d| Some(d) == domain(&scope, right)) => {
+                range |= *op != BinaryOp::Eq;
+            }
+            _ if simple_membership(&scope, e) => (),
+            _ => return false,
+        }
+    }
+    range
+}
+
+// A DATE/DATETIME always has nonempty text, including zero and incomplete
+// calendar values. After a proven NOT NULL check the default TRIM cannot
+// make that text empty. Keep the null test in place for SQL short circuit
+// and expose the subsequent range to the ordinary Zone Map compiler.
+fn temporal_presence(terms: &mut Vec<Expr>, scope: &Scope) {
+    fn unary<'a>(e: &'a Expr, expected: &str) -> Option<&'a Expr> {
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = e
+        else {
+            return None;
+        };
+        let [arg] = args.as_slice() else { return None };
+        (name.eq_ignore_ascii_case(expected) && !crate::engine::expr::is_stored_function_name(name))
+            .then_some(arg)
+    }
+    let mut present = HashSet::new();
+    terms.retain_mut(|e| {
+        if let Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } = e
+        {
+            if let Some(arg) = unary(expr, "ISNULL") {
+                if matches!(domain(scope, arg), Some(Domain::Date | Domain::DateTime)) {
+                    *e = Expr::IsNotNull(Box::new(arg.clone()));
+                }
+            }
+        }
+        match e {
+            Expr::IsNotNull(arg)
+                if matches!(domain(scope, arg), Some(Domain::Date | Domain::DateTime)) =>
+            {
+                if let Some(key) = field(arg) {
+                    return present.insert(key);
+                }
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::Gt,
+                right,
+            } if !present.is_empty()
+                && matches!(
+                    crate::engine::expr::expr_literal_value(right),
+                    Some(Value::Int(0) | Value::UInt(0))
+                ) =>
+            {
+                if let Some(checked) = unary(left, "LENGTH").or_else(|| unary(left, "OCTET_LENGTH"))
+                {
+                    let arg = unary(checked, "TRIM").unwrap_or(checked);
+                    if field(arg).is_some_and(|key| present.contains(&key)) {
+                        if matches!(**right, Expr::Placeholder(_)) {
+                            crate::engine::cache::take_query_hint();
+                        }
+                        return false;
+                    }
+                }
+            }
+            _ => (),
+        }
+        true
+    });
+}

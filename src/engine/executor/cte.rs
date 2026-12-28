@@ -2493,7 +2493,10 @@ fn materialize_non_recursive(
 fn fold_query_block_constants<'q>(statement: impl Into<crate::parser::QueryMut<'q>>) {
     let statement = statement.into();
     match statement {
-        crate::parser::QueryMut::Select(select) => super::select::fold_select_constants(select),
+        crate::parser::QueryMut::Select(select) => {
+            super::select::bind_execution_ranges(select);
+            super::select::fold_select_constants(select);
+        }
         crate::parser::QueryMut::Rrf(rrf) => {
             for branch in &mut rrf.branches {
                 fold_query_block_constants(&mut branch.query);

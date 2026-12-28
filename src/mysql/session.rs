@@ -4749,8 +4749,9 @@ where
             // merge a derived source. Prefer a parser-proven filter template
             // so changing a non-prefix search can reuse the physical plan.
             let exact = exact.or_else(|| {
-                if needs_syntax
-                    || self.context.sysvars.wb_skip_corrupt_pages
+                // Bound text predicates still pass through the syntax and
+                // parameter-domain checks in parsed_and_class below.
+                if self.context.sysvars.wb_skip_corrupt_pages
                     || crate::engine::auto_param::AutoParameterizeMode::from_env()
                         == crate::engine::auto_param::AutoParameterizeMode::Off
                 {

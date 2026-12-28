@@ -3097,7 +3097,9 @@ pub struct StorageQueryEngine {
     log_config: QueryLogConfig,
     sql_log: Arc<SqlLogService>,
     registry: Arc<SessionRegistry>,
-    recent_join_text: parking_lot::Mutex<Option<Arc<workload_execution::DerivedText>>>,
+    // Keep a small, bounded set of separately charged syntax templates.
+    // Interleaved queries must not displace each other on every request.
+    recent_join_text: parking_lot::Mutex<[Option<Arc<workload_execution::DerivedText>>; 4]>,
     statement_cache: Arc<crate::engine::cache::StatementCache>,
     plan_cache_enabled: bool,
     plan_cache: Arc<crate::engine::cache::PlanCache>,

@@ -2410,7 +2410,21 @@ pub(super) fn try_build_direct_batch_scan<'a>(
         // entire expression above it. This is a rejection filter, not a
         // split expression: UNKNOWN and every survivor use the same oracle.
         let mut runtime_filtered_candidate = None;
-        if predicate_first && output_columns.len() >= 2 * predicate_columns.len() {
+        if let Some(guard) = super::super::plan::text_rejection_filter(f, &table.schema) {
+            runtime_filtered_candidate = FilteredStorageBatchStream::new(
+                db,
+                txn,
+                table,
+                &guard,
+                proj,
+                &scan_tasks,
+                morsel_pages,
+            )?;
+        }
+        if runtime_filtered_candidate.is_none()
+            && predicate_first
+            && output_columns.len() >= 2 * predicate_columns.len()
+        {
             if let Some(prefix) = super::super::plan::storage_rejection_prefix(f, &table.schema) {
                 let rows = crate::planner::estimate_filter_rows(
                     &table.schema,

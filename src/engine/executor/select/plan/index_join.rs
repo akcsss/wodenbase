@@ -1790,6 +1790,29 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                 crate::storage::ParamTarget::Int | crate::storage::ParamTarget::UInt
             )
         });
+    // Probing the complete unique key of the same base scan, with only
+    // the last column converted to a range endpoint, produces a different
+    // range per candidate. Avoid retaining those one-use results in MRR.
+    // Still perform the ordinary MVCC lookup and all residual rechecks.
+    let distinct_ranges = semi_or_anti
+        && right_index.unique
+        && plan.eq_exprs.len() + 1 == right_index.columns.len()
+        && matches!(left, PhysicalPlan::SeqScan {table,..} | PhysicalPlan::ZoneMapScan{table,..}
+            if table.table_id==right_table.table_id)
+        && plan
+            .eq_exprs
+            .iter()
+            .zip(&right_index.columns)
+            .all(|(expr, name)| {
+                crate::planner::expr_column_name(expr).is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+        && plan.range.as_ref().is_some_and(|range| {
+            range.low.iter().chain(&range.high).any(|(expr, _)| {
+                crate::planner::expr_column_name(expr).is_some_and(|n| {
+                    n.eq_ignore_ascii_case(&right_index.columns[plan.eq_exprs.len()])
+                })
+            })
+        });
     if stream_anti {
         db.check_index_read_view(&right_table.schema, right_index, txn)?;
     }
@@ -1934,6 +1957,16 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                         txn,
                     )?);
                     None
+                }
+                Some((low, high)) if distinct_ranges => {
+                    Some(Arc::new(db.join_index_row_ids_with_handle(
+                        &index_handle,
+                        &right_table.schema,
+                        right_index,
+                        low.clone(),
+                        high.clone(),
+                        txn,
+                    )?))
                 }
                 Some(bounds) => {
                     if let Some(cached) = ids_cache.get(bounds) {

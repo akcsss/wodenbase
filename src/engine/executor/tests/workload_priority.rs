@@ -1098,3 +1098,53 @@ fn workload_join_text_preserves_filter_boundaries() {
         assert!(memo.join_binding(&other, bits).is_none(), "{other}");
     }
 }
+
+#[test]
+fn interleaved_derived_text_recovers_each_parser_checked_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut ctx = SessionContext::default();
+    engine
+        .execute("CREATE TABLE items(k INT, label VARCHAR(40))")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE labels(k INT, kind INT)")
+        .unwrap();
+    let page="SELECT i.k FROM items i JOIN (SELECT k FROM labels WHERE kind=1) d ON i.k=d.k WHERE !ISNULL(i.label) AND i.label LIKE '%abc%'";
+    let count = format!("SELECT COUNT(*) FROM ({page}) q");
+    let mode = crate::engine::api::parse_temporal_sql_mode_bits(&ctx.sql_mode);
+    let mut sources = Vec::new();
+    for sql in [page, count.as_str()] {
+        engine
+            .prepare_execution(&mut ctx, sql, None, &[])
+            .unwrap()
+            .unwrap();
+        sources.push(
+            ctx.derived_text
+                .as_ref()
+                .unwrap()
+                .join_binding(sql, mode)
+                .unwrap()
+                .0,
+        );
+    }
+    assert!(!Arc::ptr_eq(&sources[0], &sources[1]));
+    let mut other = SessionContext::default();
+    for pattern in ["%中文%", "%new!", "%abc%"] {
+        for (sql, expected) in [page, count.as_str()].into_iter().zip(&sources) {
+            let query = sql.replace("%abc%", pattern);
+            engine
+                .try_prepare_execution(&mut other, &query, None, &[])
+                .unwrap()
+                .expect("each template should support conservative admission");
+            let (source, values, _) = other
+                .derived_text
+                .as_ref()
+                .unwrap()
+                .join_binding(&query, mode)
+                .unwrap();
+            assert!(Arc::ptr_eq(&source, expected));
+            assert_eq!(values, vec![Value::String(pattern.into())]);
+        }
+    }
+}

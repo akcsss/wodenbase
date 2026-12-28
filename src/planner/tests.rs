@@ -7641,3 +7641,49 @@ fn spatial_range_prunes_unused_payload_and_keeps_filters_and_sort_keys() {
         assert_eq!(projected_columns.as_deref(), expected.as_ref(), "{sql}");
     }
 }
+
+#[test]
+fn strict_self_anti_cost_accounts_for_extrema_even_with_full_key_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE ranked_events(k INT, rev INT, UNIQUE KEY ux(k,rev))")
+        .unwrap();
+    e.execute("INSERT INTO ranked_events SELECT MOD(n,100),n FROM generate_series(1,200) g(n)")
+        .unwrap();
+    e.execute("ANALYZE TABLE ranked_events").unwrap();
+    let db = e.db_for_tests();
+    let schema = db.table("ranked_events").unwrap();
+    let scan = |owner: &str| PhysicalPlan::SeqScan {
+        table: PlanTable::new(schema.id, schema.clone(), Some(owner.into())),
+        filter: None,
+        estimated_rows: 200.0,
+        access_rows: 200.0,
+        cost: crate::engine::cbo::Cost::scalar(4.0),
+        possible_keys: vec![],
+        runtime_filters: vec![],
+        hint_note: None,
+        projected_columns: None,
+    };
+    let key = |owner: &str| Expr::CompoundIdentifier(vec![owner.into(), "k".into()]);
+    let ctx = crate::engine::cbo::CboContext::from_db(db);
+    let rows = |cmp: &str| {
+        let test = crate::parser::parse_expr_fragment(cmp).unwrap();
+        estimate_hash_join_operator_cost(
+            &ctx,
+            &scan("a"),
+            &scan("b"),
+            JoinType::Anti,
+            &[key("a")],
+            &[key("b")],
+            &[false],
+            Some(&test),
+            200.0,
+            200.0,
+        )
+        .2
+    };
+    let winners = rows("b.rev>a.rev");
+    assert!((80.0..=120.0).contains(&winners), "{winners}");
+    assert_eq!(winners, rows("a.rev>b.rev"));
+    assert!(rows("b.rev>=a.rev") < winners);
+}
