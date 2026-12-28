@@ -10178,6 +10178,11 @@ where
                         std::time::Instant::now(),
                     )
                 });
+                let _parked = self
+                    .context
+                    .workload
+                    .as_ref()
+                    .and_then(|execution| execution.ticket.park_for_lock());
                 match tokio::time::timeout_at(deadline, signal.changed()).await {
                     Ok(Ok(())) => {
                         ASYNC_ROW_LOCK_WAKEUPS.fetch_add(1, Ordering::Relaxed);

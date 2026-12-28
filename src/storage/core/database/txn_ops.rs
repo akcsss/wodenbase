@@ -1738,6 +1738,7 @@ impl Database {
         // Register as a parked waiter only for the span of the actual block, so
         // uncontended paths keep `lock_wait_waiters` at 0 and the gate in
         // `notify_lock_waiters` stays effective.
+        let _parked = crate::util::workload::park_for_lock();
         let _waiter = LockWaiterGuard::new(&self.lock_wait_waiters);
         let guard = self.lock_wait_mutex.lock().map_err(|_| {
             error(
@@ -2504,6 +2505,7 @@ impl Database {
         let max_slice = Duration::from_millis(50);
         let wait_started = Instant::now();
         {
+            let _parked = crate::util::workload::park_for_lock();
             let _waiter = LockWaiterGuard::new(&self.row_lock_waiters);
             let slice = remaining.min(max_slice);
             if row_lock_direct_wake_enabled() {
@@ -2555,6 +2557,7 @@ impl Database {
         let remaining = timeout.saturating_sub(elapsed);
         let wait_started = Instant::now();
         let slice = remaining.min(Duration::from_millis(20));
+        let _parked = crate::util::workload::park_for_lock();
         if row_lock_direct_wake_enabled() {
             std::thread::park_timeout(slice);
         } else {

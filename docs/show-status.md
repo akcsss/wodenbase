@@ -116,6 +116,28 @@ third-party tools must disable those collectors/sections. For example,
 `pt-mysql-summary` may warn in its unconditional MyISAM section even when the
 supported database diagnostics complete successfully.
 
+## Statement admission and lock waits
+
+Use `SHOW GLOBAL STATUS LIKE 'Wb_workload_%'` together with
+[`SHOW FULL PROCESSLIST`](statement/metadata/show-processlist.md). For each
+priority, `active` and `queued` are current counts. The change in `wait_us`
+divided by the change in `waits` gives the mean duration in microseconds
+of waits that ended in the sample interval, including cancelled requests.
+A statement reporting `execution_admission` can be waiting to start or to
+resume execution.
+
+A simple `FOR UPDATE` lookup can use its point-read cost with a wildcard
+projection when the complete predicate proves a single unique key in the
+bound comparison domain. Partial keys, residual filters and unproven
+conversions retain conservative admission.
+
+A blocked NORMAL or LOW statement can lend its class slot while parked on
+a storage or named lock if it owns its execution permit exclusively. The global
+worker reservation remains in force. The waiter resumes without a second
+admission wait so it can make progress while holding locks. The active class
+count can briefly exceed its target on wakeup, limiting new grants until
+active work falls below the target again.
+
 ## Performance Schema collection counters
 
 `SHOW GLOBAL STATUS` and `performance_schema.global_status` expose the
