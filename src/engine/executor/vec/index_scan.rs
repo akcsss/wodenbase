@@ -2449,6 +2449,14 @@ impl IndexBatchStream {
     }
 
     fn next_row_ids(&mut self) -> Result<Option<Vec<RowId>>, QueryError> {
+        // A serial streaming range may have a large MRR window. Start with
+        // a short prefix in index order, preserving the cursor, repair checks,
+        // and the normal window for every subsequent pull.
+        let batch_rows = if crate::engine::executor::select::stream::take_short_read() {
+            self.batch_rows.min(64)
+        } else {
+            self.batch_rows
+        };
         loop {
             let mut chunk = match &mut self.state {
                 ScanState::Forward(cursor) => {
@@ -2461,7 +2469,7 @@ impl IndexBatchStream {
                         self.db
                             .index_repair_rollback_epoch(self.table.schema.id, &self.index.name)
                     });
-                    let chunk = cursor.next_chunk_row_ids(self.batch_rows)?;
+                    let chunk = cursor.next_chunk_row_ids(batch_rows)?;
                     let appeared = scoped_repairs_appeared(
                         &mut self.repair_probe,
                         self.repair_scope.as_ref(),
@@ -2491,8 +2499,8 @@ impl IndexBatchStream {
                     }
                     chunk
                 }
-                ScanState::RepairAwareForward(cursor) => cursor.next_row_ids(self.batch_rows)?,
-                ScanState::RepairAwareReverse(cursor) => cursor.next_row_ids(self.batch_rows)?,
+                ScanState::RepairAwareForward(cursor) => cursor.next_row_ids(batch_rows)?,
+                ScanState::RepairAwareReverse(cursor) => cursor.next_row_ids(batch_rows)?,
                 ScanState::Reverse(cursor) => {
                     let emitted = self
                         .repair_scope
@@ -2503,7 +2511,7 @@ impl IndexBatchStream {
                         self.db
                             .index_repair_rollback_epoch(self.table.schema.id, &self.index.name)
                     });
-                    let chunk = cursor.next_chunk_row_ids(self.batch_rows)?;
+                    let chunk = cursor.next_chunk_row_ids(batch_rows)?;
                     let appeared = scoped_repairs_appeared(
                         &mut self.repair_probe,
                         self.repair_scope.as_ref(),
@@ -2536,7 +2544,7 @@ impl IndexBatchStream {
                         self.state = ScanState::Done;
                         return Ok(None);
                     }
-                    let end = (*offset + self.batch_rows).min(values.len());
+                    let end = (*offset + batch_rows).min(values.len());
                     let chunk = values[*offset..end].to_vec();
                     *offset = end;
                     chunk

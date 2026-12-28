@@ -1400,3 +1400,321 @@ fn json_table_stream_switches_between_row_and_chunk_pulls() {
         );
     }
 }
+
+#[test]
+fn json_table_streams_computed_projection_through_derived_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE measures (id INT PRIMARY KEY, y INT, m INT, a DECIMAL(9,2), b DECIMAL(9,2), c DECIMAL(9,2))").unwrap();
+    engine.execute("INSERT INTO measures VALUES (1,2024,12,1.25,NULL,-3.50),(2,2021,1,0,8,42),(3,NULL,1,NULL,NULL,NULL)").unwrap();
+    let body = "SELECT t.id, t.y, t.m,
+        STR_TO_DATE(CONCAT(t.y,'-',t.m,'-',j.n),'%Y-%m-%d') AS dt,
+        CASE j.n WHEN 1 THEN t.a WHEN 2 THEN t.b WHEN 31 THEN t.c END AS amount
+        FROM (measures t JOIN JSON_TABLE(JSON_ARRAY(1,2,31),'$[*]'
+            COLUMNS(n INT PATH '$')) j ON 1=1) WHERE t.id > 0";
+    let sql = format!(
+        "SELECT v.id, v.dt, v.amount, WEEK(v.dt,3) AS wk,
+        CASE WHEN WEEK(v.dt,3)=1 AND v.m=12 THEN v.y+1 ELSE v.y END AS yr FROM ({body}) v"
+    );
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(&sql).unwrap()
+    else {
+        panic!("a scalar consumer should not spool the full lateral join");
+    };
+    assert_eq!(stream.columns[1].column_type, ColumnType::Date);
+    assert!(matches!(
+        stream.columns[2].column_type,
+        ColumnType::Decimal { scale: 2, .. }
+    ));
+    let mut rows = Vec::new();
+    while let Some(row) = stream.cursor.next_row().unwrap() {
+        rows.push(row);
+    }
+    drop(stream);
+    assert_eq!(rows.len(), 9);
+    assert_eq!(rows[0][2].to_display_string(), "1.25");
+    assert_eq!(rows[1][2], Value::Null);
+    assert_eq!(rows[2][2].to_display_string(), "-3.50");
+    assert_eq!(rows[2][3..], [Value::Int(1), Value::Int(2025)]);
+    assert_eq!(rows[3][3..], [Value::Int(53), Value::Int(2021)]);
+    assert!(rows[6][1..].iter().all(|v| *v == Value::Null));
+    // A blocking consumer and an ordered inner query exercise the
+    // materializing paths with the same projection and column domains.
+    let ordered = sql.replace(body, &format!("{body} ORDER BY t.id,j.n"));
+    assert_eq!(rows, super::support::query_rows(&engine, &ordered));
+}
+
+#[test]
+fn json_table_computed_left_join_checks_on_before_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE inputs (id INT PRIMARY KEY, payload JSON)")
+        .unwrap();
+    engine
+        .execute(r#"INSERT INTO inputs VALUES (1,'[0,1,2]'),(2,'[]'),(3,NULL),(4,'[0]')"#)
+        .unwrap();
+    let query = "SELECT i.id, CASE j.n WHEN 1 THEN i.id+10 WHEN 2 THEN i.id+20 ELSE NULL END
+        FROM inputs i LEFT JOIN JSON_TABLE(i.payload,'$[*]' COLUMNS(n INT PATH '$')) j ON j.n>0";
+    let rows = super::support::query_rows(&engine, query);
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::Int(11)],
+            vec![Value::Int(1), Value::Int(21)],
+            vec![Value::Int(2), Value::Null],
+            vec![Value::Int(3), Value::Null],
+            vec![Value::Int(4), Value::Null]
+        ]
+    );
+    assert_eq!(
+        rows,
+        super::support::query_rows(&engine, &format!("{query} ORDER BY i.id, j.n"))
+    );
+}
+
+#[test]
+fn json_table_replay_is_lazy_and_scoped_to_one_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE driver (id INT PRIMARY KEY)")
+        .unwrap();
+    let late = r#"SELECT d.id, j.n+1 FROM driver d JOIN JSON_TABLE('[1,"oops"]',
+        '$[*]' COLUMNS(n INT PATH '$' ERROR ON ERROR)) j"#;
+    assert!(super::support::query_rows(&engine, late).is_empty());
+    engine
+        .execute("INSERT INTO driver VALUES (1),(2),(3)")
+        .unwrap();
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(late).unwrap()
+    else {
+        panic!("do not read ahead to populate a constant document cache");
+    };
+    assert_eq!(
+        stream.cursor.next_row().unwrap(),
+        Some(vec![Value::Int(1), Value::Int(2)])
+    );
+    assert_eq!(stream.cursor.next_row().unwrap_err().code(), 3155);
+    drop(stream);
+
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut session,
+            "PREPARE ps FROM 'SELECT d.id, j.n
+        FROM driver d JOIN JSON_TABLE(?, ''$[*]'' COLUMNS(n INT PATH ''$'')) j ON d.id=j.n'",
+        )
+        .unwrap();
+    for n in [1, 3, 2] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @p='[{n}]'"))
+            .unwrap();
+        let result =
+            super::support::execute_materialized(&engine, &mut session, "EXECUTE ps USING @p")
+                .unwrap();
+        assert_eq!(
+            super::support::result_rows(result),
+            vec![vec![Value::Int(n), Value::Int(n)]]
+        );
+    }
+    let correlated = "SELECT j.n FROM driver d JOIN JSON_TABLE(JSON_ARRAY(d.id),
+        '$[*]' COLUMNS(n INT PATH '$')) j ORDER BY d.id";
+    assert_eq!(
+        super::support::query_rows(&engine, correlated),
+        (1..=3).map(|id| vec![Value::Int(id)]).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn json_table_integer_case_preserves_branch_domains_and_lazy_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE metrics (id INT PRIMARY KEY, a DECIMAL(8,3), b INT, c DECIMAL(8,2))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO metrics VALUES (1, -2.125, 5, NULL), (2, 1.5, -3, 4.75)")
+        .unwrap();
+    let query = "SELECT t.id, j.n,
+        CASE j.n WHEN 5 THEN t.a WHEN 6 THEN t.b WHEN 7 THEN t.c WHEN 8 THEN t.b ELSE -7 END AS x,
+        CASE j.n WHEN 5 THEN 1 WHEN 5 THEN 2 ELSE NULL END AS first_match
+        FROM metrics t JOIN JSON_TABLE('[5,6,7,8,9,null]', '$[*]' COLUMNS(n INT PATH '$')) j";
+    let expected = super::support::query_rows(&engine, &format!("{query} LIMIT 100"));
+    assert_eq!(expected.len(), 12);
+    assert_eq!(expected[0][2].to_display_string(), "-2.125");
+    assert_eq!(expected[0][3], Value::Int(1));
+    assert_eq!(expected[2][2], Value::Null);
+    assert_eq!(expected[5][1], Value::Null);
+    assert_eq!(expected[4][2], expected[5][2]);
+    assert_eq!(super::support::query_rows(&engine, query), expected);
+}
+
+#[test]
+fn json_table_repeated_temporal_values_keep_each_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE months (id INT PRIMARY KEY, m INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO months VALUES (1,12),(2,2),(3,2),(4,12)")
+        .unwrap();
+    let days = std::iter::repeat_n("31", 320).collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT t.id, STR_TO_DATE(CONCAT(2024,'-',t.m,'-',j.n),'%Y-%m-%d') AS dt
+        FROM months t JOIN JSON_TABLE('[{days}]','$[*]' COLUMNS(n INT PATH '$')) j"
+    );
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(&sql).unwrap()
+    else {
+        panic!("expected streaming temporal projection");
+    };
+    let mut rows = Vec::new();
+    while let Some(row) = stream.cursor.next_row().unwrap() {
+        rows.push(row);
+    }
+    assert_eq!(rows.len(), 1280);
+    assert_eq!(rows.iter().filter(|r| r[1] == Value::Null).count(), 640);
+    assert!(rows.iter().all(|r| match r[0] {
+        Value::Int(1 | 4) => r[1].to_display_string() == "2024-12-31",
+        _ => r[1] == Value::Null,
+    }));
+    assert_eq!(stream.cursor.take_warnings().total_len(), 640);
+}
+
+#[test]
+fn json_table_repeated_projection_allows_partial_runs_and_row_resumption() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE repeated_src (id INT PRIMARY KEY, label VARCHAR(20), unused TEXT)")
+        .unwrap();
+    engine.execute("INSERT INTO repeated_src VALUES (1,'one',NULL),(2,'two','x'),(3,NULL,'y'),(4,'four','z')").unwrap();
+    let values = (5..=128)
+        .map(|i| format!("({i},'x',NULL)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO repeated_src VALUES {values}"))
+        .unwrap();
+    let sql = "SELECT t.label, j.i, j.n, t.id, t.label FROM repeated_src t
+        JOIN JSON_TABLE('[1,null,-5]','$[*]' COLUMNS(i FOR ORDINALITY,n INT PATH '$')) j ON 1=1";
+    let expected = super::support::query_rows(&engine, sql);
+    let QueryResponse::StreamingResultSet(mut stream) =
+        engine.execute_streaming_for_test(sql).unwrap()
+    else {
+        panic!("expected a streaming join");
+    };
+    let mut actual = Vec::new();
+    let mut repeated = 0;
+    loop {
+        let count = stream
+            .cursor
+            .visit_repeated(&mut |group| {
+                let mut row = group.fixed.to_vec();
+                let values = &group.dictionary[group.offset][group.columns];
+                row[group.start..group.start + values.len()].clone_from_slice(values);
+                actual.push(row);
+                Ok((1, false))
+            })
+            .unwrap();
+        repeated += count;
+        let Some(row) = stream.cursor.next_row().unwrap() else {
+            break;
+        };
+        actual.push(row);
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 384);
+    assert!(repeated > 0);
+}
+
+#[test]
+fn small_product_projection_matches_sorted_join_and_preserves_false_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE product_l (id INT PRIMARY KEY, label VARCHAR(16), y INT, a DECIMAL(9,3))",
+        )
+        .unwrap();
+    engine
+        .execute("CREATE TABLE product_r (n INT PRIMARY KEY, extra INT)")
+        .unwrap();
+    engine.execute("INSERT INTO product_l VALUES (1,'alpha',2024,-1.125),(2,NULL,NULL,3.5),(3,'gamma',2021,NULL)").unwrap();
+    let sql = "SELECT x.id, x.label, y.n, CASE y.n WHEN 1 THEN x.a ELSE y.extra END,
+        WEEK(STR_TO_DATE(CONCAT(x.y,'-1-',y.n),'%Y-%m-%d'),3)
+        FROM product_l x JOIN product_r y ON 1=1 WHERE x.id>0";
+    assert!(super::support::query_rows(&engine, sql).is_empty());
+    engine
+        .execute("INSERT INTO product_r VALUES(1,42),(2,NULL),(3,-5)")
+        .unwrap();
+    let rows = super::support::query_rows(&engine, sql);
+    assert_eq!(rows.len(), 9);
+    let ordered = super::support::query_rows(&engine, &format!("{sql} ORDER BY x.id,y.n"));
+    let mut rows = rows;
+    rows.sort_by_key(|r| (r[0].to_display_string(), r[2].to_display_string()));
+    assert_eq!(rows, ordered);
+    assert_eq!(rows[0][3].to_display_string(), "-1.125");
+    assert_eq!(rows[3][4], Value::Null);
+    assert!(super::support::query_rows(&engine, &sql.replace("1=1", "1=0")).is_empty());
+    assert_eq!(
+        super::support::query_rows(&engine, &sql.replace("1=1", "x.id=y.n")).len(),
+        3
+    );
+}
+
+#[test]
+fn joined_numeric_projection_preserves_nulls_unmatched_keys_and_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE amounts (id INT PRIMARY KEY, k INT, a DECIMAL(8,2), b DECIMAL(8,2))")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE periods (k INT, m INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO periods VALUES (1,1),(2,2),(3,NULL),(4,3),(5,12)")
+        .unwrap();
+    let values = (0..640)
+        .map(|i| format!("({i},{},-1.25,NULL)", i % 8))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO amounts VALUES {values}"))
+        .unwrap();
+    for join in ["INNER", "LEFT"] {
+        let sql = format!(
+            "SELECT x.id, y.k, CASE y.k WHEN 1 THEN x.a WHEN 2 THEN x.b
+            WHEN 3 THEN x.a WHEN 4 THEN x.b END,
+            STR_TO_DATE(CONCAT('2024-',y.m,'-31'),'%Y-%m-%d')
+            FROM amounts x {join} JOIN periods y ON x.k=y.k"
+        );
+        let QueryResponse::StreamingResultSet(mut stream) =
+            engine.execute_streaming_for_test(&sql).unwrap()
+        else {
+            panic!("expected a streaming join");
+        };
+        let mut rows = Vec::new();
+        while let Some(row) = stream.cursor.next_row().unwrap() {
+            rows.push(row);
+        }
+        assert_eq!(stream.cursor.take_warnings().total_len(), 80);
+        rows.sort_by_key(|row| match row[0] {
+            Value::Int(i) => i,
+            _ => unreachable!(),
+        });
+        assert_eq!(rows.len(), if join == "INNER" { 400 } else { 640 });
+        let ordered = super::support::query_rows(&engine, &format!("{sql} ORDER BY x.id"));
+        assert_eq!(rows, ordered);
+        for row in &rows {
+            if matches!(row[1], Value::Int(1 | 3)) {
+                assert_eq!(row[2].to_display_string(), "-1.25");
+            } else {
+                assert_eq!(row[2], Value::Null);
+            }
+        }
+    }
+}

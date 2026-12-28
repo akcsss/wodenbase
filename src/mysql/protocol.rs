@@ -1224,6 +1224,15 @@ fn write_text_row<const VECTOR_TEXT: bool>(
     columns: Option<&[Column]>,
 ) {
     payload.clear();
+    append_text_cells::<VECTOR_TEXT>(row, payload, charset, columns);
+}
+
+pub(super) fn append_text_cells<const VECTOR_TEXT: bool>(
+    row: &[Value],
+    payload: &mut Vec<u8>,
+    charset: Option<&'static crate::charset::CharsetInfo>,
+    columns: Option<&[Column]>,
+) {
     let estimate = if VECTOR_TEXT {
         estimate_vector_text_row_packet_bytes(row, charset, columns)
     } else {

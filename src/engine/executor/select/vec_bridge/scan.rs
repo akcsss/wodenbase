@@ -352,10 +352,14 @@ impl BatchOperator for StorageBatchStream {
         let batch_rows = scan_decode_batch_rows(&self.schema);
         while self.pending.is_empty() {
             crate::engine::cancel::check_cancelled()?;
-            let Some(task) = pop_bounded_scan_task(
-                &mut self.tasks,
-                bounded_scan_morsel_pages(self.morsel_pages),
-            ) else {
+            let (pages, batch_rows) = if super::super::stream::take_short_read() {
+                (1, batch_rows.min(64))
+            } else {
+                (self.morsel_pages, batch_rows)
+            };
+            let Some(task) =
+                pop_bounded_scan_task(&mut self.tasks, bounded_scan_morsel_pages(pages))
+            else {
                 return Ok(None);
             };
             if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {
@@ -928,10 +932,14 @@ impl BatchOperator for FilteredStorageBatchStream {
         let batch_rows = scan_decode_batch_rows(&self.schema);
         while self.pending.is_empty() {
             crate::engine::cancel::check_cancelled()?;
-            let Some(task) = pop_bounded_scan_task(
-                &mut self.tasks,
-                bounded_scan_morsel_pages(self.morsel_pages),
-            ) else {
+            let (pages, batch_rows) = if super::super::stream::take_short_read() {
+                (1, batch_rows.min(64))
+            } else {
+                (self.morsel_pages, batch_rows)
+            };
+            let Some(task) =
+                pop_bounded_scan_task(&mut self.tasks, bounded_scan_morsel_pages(pages))
+            else {
                 return Ok(None);
             };
             if let Some(io) = crate::storage::current_shared_operator_buffer_stats() {

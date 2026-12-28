@@ -1475,6 +1475,21 @@ impl std::fmt::Debug for ResultBatch {
     }
 }
 
+/// One row with a consecutive run of columns supplied by an immutable
+/// dictionary. The dictionary and slot mapping are stable for this cursor.
+/// The consumer may localize the fixed fields of this temporary row.
+pub struct RepeatedProjection<'a> {
+    pub(crate) fixed: &'a mut [Value],
+    pub(crate) start: usize,
+    pub(crate) columns: std::ops::Range<usize>,
+    pub(crate) dictionary: &'a [Vec<Value>],
+    pub(crate) offset: usize,
+}
+
+/// Return the number consumed from this run and whether to keep pulling.
+pub type RepeatVisitor<'a> =
+    dyn FnMut(RepeatedProjection<'_>) -> Result<(usize, bool), QueryError> + 'a;
+
 pub trait ResultCursor: Send + std::fmt::Debug {
     /// The next pull can start a different operator or a costly new input.
     /// Publish the first row before asking for more, then resume batching.
@@ -1502,6 +1517,12 @@ pub trait ResultCursor: Send + std::fmt::Debug {
 
     fn next_chunk(&mut self) -> Result<Option<ResultChunk>, QueryError> {
         self.next_row().map(|row| row.map(ResultChunk::Row))
+    }
+
+    /// Optionally consume runs without allocating each repeated row.
+    /// Zero means resume with next_chunk, including at end of input.
+    fn visit_repeated(&mut self, _visit: &mut RepeatVisitor<'_>) -> Result<usize, QueryError> {
+        Ok(0)
     }
 
     /// Drain diagnostics produced by workers behind this cursor. Consumers
@@ -1561,6 +1582,14 @@ struct TimestampLocalizingCursor {
 }
 
 impl ResultCursor for TimestampLocalizingCursor {
+    fn visit_repeated(&mut self, visit: &mut RepeatVisitor<'_>) -> Result<usize, QueryError> {
+        self.inner.visit_repeated(&mut |group| {
+            // Producers only advertise timestamp-free dictionaries.
+            localize_timestamp_row(group.fixed, &self.time_zone)?;
+            visit(group)
+        })
+    }
+
     fn flush_first_row(&self) -> bool {
         self.inner.flush_first_row()
     }

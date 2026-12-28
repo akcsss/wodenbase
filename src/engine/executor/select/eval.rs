@@ -249,7 +249,7 @@ pub(in crate::engine::executor) fn eval_contextual_subquery_expr(
     eval_plan_expr(expr, &PlanRow::default())
 }
 
-struct PlanRowSource<'a>(&'a PlanRow);
+pub(super) struct PlanRowSource<'a>(pub(super) &'a PlanRow);
 
 impl crate::engine::expr_program::RowSource for PlanRowSource<'_> {
     fn value_ref(&self, idx: usize) -> Option<&Value> {
