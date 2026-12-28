@@ -1814,6 +1814,9 @@ pub fn plan_select(db: &Database, select: &Select) -> Result<PlannedSelect, Quer
     validate_select_column_references(db, &select_owned)?;
     rewrite_enum_set_numeric_semantics(db, &mut select_owned);
     normalize_select_predicates(db, &mut select_owned);
+    if let Some(joined) = crate::planner_decorrelate::scalar::lookup::rewrite(db, &select_owned) {
+        select_owned = joined;
+    }
     // Sideways predicate propagation: push small-dimension constant
     // filters across multi-hop inner-join equi-chains so the fact
     // table sees its effective cardinality drop before join-order
@@ -2118,7 +2121,9 @@ pub(crate) fn plan_prepared_physical_select(
         Ok(physical)
     }
 
-    if select.joins.is_empty() && select.from.len() <= 1 {
+    if let Some(joined) = crate::planner_decorrelate::scalar::lookup::rewrite(db, select) {
+        build(db, &joined)
+    } else if select.joins.is_empty() && select.from.len() <= 1 {
         build(db, select)
     } else {
         let mut planner_owned = select.clone();
@@ -18225,7 +18230,7 @@ fn plan_constraint_is_null_literal(value: &PlanConstraintValue) -> bool {
     matches!(value, PlanConstraintValue::Concrete(Value::Null))
 }
 
-fn expr_to_plan_constraint(expr: &Expr) -> Option<PlanConstraintValue> {
+pub(crate) fn expr_to_plan_constraint(expr: &Expr) -> Option<PlanConstraintValue> {
     if let Some(value) = crate::storage::schema::StatementValue::for_expression(expr) {
         return Some(PlanConstraintValue::Statement(value));
     }
@@ -24512,7 +24517,7 @@ fn shared_leading_pk_or_unique_composite(schema: &TableSchema, column: &str) -> 
     })
 }
 
-fn expr_conjuncts(expr: &Expr) -> Vec<&Expr> {
+pub(crate) fn expr_conjuncts(expr: &Expr) -> Vec<&Expr> {
     let mut out = Vec::new();
     collect_expr_conjuncts(expr, &mut out);
     out

@@ -3258,3 +3258,220 @@ fn derived_join_text_rebinds_search_patterns_with_negation_warnings() {
         assert!(shape.join_binding(&other, bits).is_none());
     }
 }
+
+const SCALAR_LOOKUP: &str = "SELECT payload FROM tasks WHERE tid=(SELECT tid FROM runs WHERE rid=? AND deleted=0) AND deleted=0";
+const JOIN_LOOKUP: &str = "SELECT t.payload FROM runs r JOIN tasks t ON t.tid=r.tid AND t.deleted=0 WHERE r.rid=? AND r.deleted=0";
+
+fn scalar_lookup_fixture(path: &std::path::Path) -> StorageQueryEngine {
+    let engine = open_test_engine(path);
+    for sql in [
+        "CREATE TABLE runs (rid VARCHAR(64) NOT NULL, deleted BIGINT UNSIGNED NOT NULL, tid VARCHAR(32), UNIQUE KEY uk_run(rid,deleted)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci ZONE_MAP=ON ZONE_SIZE=64K",
+        "CREATE TABLE tasks (tid VARCHAR(32) NOT NULL, deleted BIGINT UNSIGNED NOT NULL, payload LONGTEXT, UNIQUE KEY uk_task(tid,deleted)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+        "INSERT INTO runs VALUES ('1',0,'alpha'),('1',1,'beta'),('01',0,'beta'),('2',0,NULL),('3',1,'alpha'),('4',0,'gone')",
+        "INSERT INTO tasks VALUES ('ALPHA',0,'a'),('alpha',1,'old'),('beta',0,'b'),('gone',1,'old')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    // A four-row probe table legitimately costs less to scan and hash.
+    // Exercise the lookup crossover with unrelated rows on the probe side.
+    let extra = (0..512)
+        .map(|id| format!("('unused-{id}',0,'x')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO tasks VALUES {extra}"))
+        .unwrap();
+    engine.execute("ANALYZE TABLE tasks").unwrap();
+    engine.execute("ANALYZE TABLE runs").unwrap();
+    engine
+}
+
+#[test]
+fn scalar_lookup_uses_both_unique_keys_and_rebinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = scalar_lookup_fixture(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [JOIN_LOOKUP, SCALAR_LOOKUP] {
+        let parsed = engine.prepare_cached(&mut session, sql, 1).unwrap();
+        let mut state = PreparedSelectMemoState::default();
+        for (id, expected) in [
+            ("1", "a"),
+            ("01", "b"),
+            ("2", ""),
+            ("3", ""),
+            ("4", ""),
+            ("5", ""),
+            ("1", "a"),
+        ] {
+            let response = compiled(
+                &engine,
+                &mut session,
+                &mut state,
+                &parsed,
+                sql,
+                &[Value::String(id.into())],
+            )
+            .unwrap()
+            .unwrap();
+            let rows = rows_of(response);
+            if expected.is_empty() {
+                assert!(rows.is_empty(), "{sql}: {id}: {rows:?}");
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][0].to_display_string(), expected);
+            }
+            let PreparedSelectMemoState::Ready(memo) = &state else {
+                panic!("compiled memo")
+            };
+            let plan = crate::planner::explain_rows(&memo.compiled.physical);
+            assert_eq!(plan.len(), 2, "{plan:?}");
+            assert_eq!(
+                (&*plan[0].access_type, &*plan[0].key),
+                ("const", "uk_run"),
+                "{plan:?}"
+            );
+            assert_eq!(
+                (&*plan[1].access_type, &*plan[1].key),
+                ("eq_ref", "uk_task"),
+                "{plan:?}"
+            );
+        }
+        if sql == SCALAR_LOOKUP {
+            // Numeric comparison matches both '01' and '1'. A cached string
+            // point lookup would suppress the scalar cardinality error.
+            let result = compiled(
+                &engine,
+                &mut session,
+                &mut state,
+                &parsed,
+                sql,
+                &[Value::Int(1)],
+            )
+            .unwrap()
+            .and_then(QueryResponse::materialize);
+            assert_eq!(result.unwrap_err().code(), 1242);
+        }
+    }
+}
+
+#[test]
+fn scalar_lookup_explain_binds_string_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = scalar_lookup_fixture(dir.path());
+    // With zone metadata the old untyped EXPLAIN can fall back to a zone
+    // scan. Neither a zone scan nor ALL is a valid substitute for this key.
+    let values = (0..1024)
+        .map(|i| format!("('other-{i:04}',0,'beta')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO runs VALUES {values}"))
+        .unwrap();
+    engine.execute("REPAIR ZONE MAP runs").unwrap();
+    let mut session = SessionContext::default();
+    for sql in [JOIN_LOOKUP, SCALAR_LOOKUP] {
+        engine
+            .execute_with_session(&mut session, &format!("PREPARE ep FROM 'EXPLAIN {sql}'"))
+            .unwrap();
+        engine
+            .execute_with_session(&mut session, "SET @r='1'")
+            .unwrap();
+        let rows = rows_of(
+            engine
+                .execute_with_session(&mut session, "EXECUTE ep USING @r")
+                .unwrap(),
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for (row, (access, key)) in rows
+            .iter()
+            .zip([("const", "uk_run"), ("eq_ref", "uk_task")])
+        {
+            assert_eq!(row[4].to_display_string(), access, "{rows:?}");
+            assert_eq!(row[6].to_display_string(), key, "{rows:?}");
+        }
+    }
+}
+
+#[test]
+fn scalar_lookup_text_plan_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = scalar_lookup_fixture(dir.path());
+    let sql = SCALAR_LOOKUP.replace('?', "'1'");
+    let reversed = "SELECT t.payload FROM tasks t WHERE t.deleted=0 AND \
+        (SELECT r.tid FROM runs r WHERE 0=r.deleted AND r.rid='1')=t.tid";
+    for query in [sql.as_str(), reversed] {
+        let plan = rows_of(
+            engine
+                .execute(&format!("EXPLAIN ANALYZE FORMAT=TREE {query}"))
+                .unwrap(),
+        );
+        let text = format!("{plan:?}");
+        assert!(
+            text.contains("uk_run")
+                && text.contains("uk_task")
+                && !text.contains("Apply")
+                && !text.contains("Table scan"),
+            "{text}"
+        );
+        assert_eq!(
+            rows_of(engine.execute(query).unwrap())[0][0].to_display_string(),
+            "a"
+        );
+    }
+    assert_eq!(
+        engine
+            .execute(&sql.replace(" AND deleted=0) ", ") "))
+            .unwrap_err()
+            .code(),
+        1242
+    );
+    for query in [
+        sql.replace("rid='1'", "rid=tasks.tid"),
+        sql.replace("rid='1'", "rid='1' OR rid='01'"),
+        sql.replace("tid=(", "tid <=> ("),
+        sql.replace("deleted=0)", "deleted=0 LIMIT 1)"),
+    ] {
+        let plan = rows_of(
+            engine
+                .execute(&format!("EXPLAIN FORMAT=TREE {query}"))
+                .unwrap(),
+        );
+        assert!(format!("{plan:?}").contains("Apply"), "{query}: {plan:?}");
+    }
+}
+
+#[test]
+fn scalar_lookup_snapshot_and_ddl_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = scalar_lookup_fixture(dir.path());
+    let mut reader = SessionContext::default();
+    for sql in [
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SET @r='1'",
+        &format!("PREPARE s FROM '{SCALAR_LOOKUP}'"),
+        "BEGIN",
+    ] {
+        engine.execute_with_session(&mut reader, sql).unwrap();
+    }
+    let read = |session: &mut SessionContext| {
+        engine
+            .execute_with_session(session, "EXECUTE s USING @r")
+            .map(rows_of)
+    };
+    assert_eq!(read(&mut reader).unwrap()[0][0].to_display_string(), "a");
+    engine
+        .execute("UPDATE runs SET tid='beta' WHERE rid='1' AND deleted=0")
+        .unwrap();
+    assert_eq!(read(&mut reader).unwrap()[0][0].to_display_string(), "a");
+    engine.execute_with_session(&mut reader, "COMMIT").unwrap();
+    assert_eq!(read(&mut reader).unwrap()[0][0].to_display_string(), "b");
+    // The same projected value twice must still raise 1242 after the
+    // cardinality proof disappears.
+    engine
+        .execute("ALTER TABLE runs DROP INDEX uk_run")
+        .unwrap();
+    engine
+        .execute("INSERT INTO runs VALUES ('1',0,'beta')")
+        .unwrap();
+    assert_eq!(read(&mut reader).unwrap_err().code(), 1242);
+}

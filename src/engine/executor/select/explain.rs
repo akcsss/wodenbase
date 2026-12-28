@@ -17,6 +17,16 @@ use crate::parser::{ExplainFormat, SetOp};
 /// the stats collector. Absent / empty for plain-SELECT CTEs.
 type CteExtraBranches = std::collections::HashMap<String, Vec<planner::PhysicalPlan>>;
 
+// SQL EXECUTE installs runtime bindings, but a VARCHAR = ? probe also
+// needs the comparison domain during planning. Keep the scope out of
+// ANALYZE execution, where nested statements can install other bindings.
+fn with_explain_params<R>(plan: impl FnOnce() -> R) -> R {
+    crate::engine::params::with_current_params(|params, _| match params {
+        Some(values) if !values.is_empty() => planner::with_planning_params(values, plan),
+        _ => plan(),
+    })
+}
+
 fn is_source_free_select(select: &Select) -> bool {
     select.table.is_none()
         && select.from.is_empty()
@@ -800,7 +810,7 @@ fn execute_explain_inner(
     // Keep the prepared forest at a stable address across execution and
     // formatting. Runtime observations are being migrated to OperatorId, but
     // legacy executor hooks still resolve their id from the node address.
-    let planned = Box::new(planner::plan_select(db, &select)?);
+    let planned = Box::new(with_explain_params(|| planner::plan_select(db, &select))?);
     let mut rows = planner::explain_rows(&planned.physical);
     let before_subquery_count = rows.len();
     let mut normalized_select = select.clone();
@@ -3078,7 +3088,13 @@ pub(super) fn append_select_subquery_explain_rows(
         }
     }
     if let Some(selection) = &select.selection {
-        append_expr_subquery_explain_rows(db, selection, rows)?;
+        // The lookup rule consumes the only subquery in this block. Both
+        // tables already have physical rows in the traditional EXPLAIN.
+        if !with_explain_params(|| {
+            crate::planner_decorrelate::scalar::lookup::rewrite(db, select).is_some()
+        }) {
+            append_expr_subquery_explain_rows(db, selection, rows)?;
+        }
     }
     for join in &select.joins {
         if let Some(condition) = &join.condition {
@@ -3422,7 +3438,7 @@ pub(super) fn append_subquery_explain_rows(
         nested
     } else {
         refresh_stale_stats_for_select(db, subquery)?;
-        match planner::plan_select(db, subquery) {
+        match with_explain_params(|| planner::plan_select(db, subquery)) {
             Ok(planned) => {
                 let mut subquery_rows = planner::explain_rows(&planned.physical);
                 append_select_subquery_explain_rows(db, subquery, &mut subquery_rows)?;
@@ -3609,7 +3625,7 @@ fn execute_explain_formatted(
             physical,
             hint_warnings: vec![],
         },
-        None => planner::plan_select(db, select)?,
+        None => with_explain_params(|| planner::plan_select(db, select))?,
     });
     let analyze_compiled = analyze.then(|| {
         crate::engine::cache::CompiledSelectPlan::new(
