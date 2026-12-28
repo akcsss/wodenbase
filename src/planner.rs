@@ -22,6 +22,7 @@ mod sip;
 pub(crate) use enum_set::{rewrite_enum_set_dml, rewrite_enum_set_numeric_semantics};
 use sip::*;
 mod enum_set;
+mod json_projection;
 mod prune;
 use prune::*;
 pub(crate) use prune::{
@@ -1542,6 +1543,8 @@ pub struct PlanTable {
     /// `intern_col_meta`. Hot path: TPC-H Q5 worker threads spent ~38 %
     /// of CPU re-interning ColMeta per cell before this cache existed.
     pub(crate) column_metas: Arc<OnceLock<Vec<crate::engine::executor::select::plan::ColMetaRef>>>,
+    /// Exclusive JSON_TABLE path demand for this scan, never part of the shared index layout.
+    pub(crate) json_projection: Option<Arc<crate::engine::json::JsonArrayProjection>>,
     pub(crate) index_batch_layout:
         Arc<OnceLock<Arc<crate::engine::executor::vec::index_scan::IndexBatchLayout>>>,
     /// Shared row schema for the common full logical-row materializer.
@@ -1578,6 +1581,7 @@ impl PlanTable {
             zone_map_hint: None,
             join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
+            json_projection: None,
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
             stats_sidecar_delta: 0,
@@ -1645,6 +1649,7 @@ impl PlanTable {
             zone_map_hint: None,
             join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
+            json_projection: None,
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
             stats_sidecar_delta: sidecar_delta,
@@ -8713,6 +8718,7 @@ fn finish_plan(
     // S2: join-level output projection pruning — intermediates of multi-level joins carry only the
     // columns still referenced above, so leaf columns along a K-level chain are no longer cloned K times.
     apply_join_output_pruning(&mut plan, select);
+    json_projection::apply(&mut plan, select);
     if select.group_by_modifier == GroupByModifier::None
         && !select
             .from

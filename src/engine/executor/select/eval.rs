@@ -968,18 +968,53 @@ fn eval_plan_like(
     ))
 }
 
+fn direct_field<'a>(expr: &Expr, row: &'a PlanRow) -> Option<&'a PlanField> {
+    match expr {
+        Expr::Identifier(name) => resolve_plan_field(row, None, name).ok(),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            resolve_plan_field(row, Some(&parts[parts.len() - 2]), parts.last()?).ok()
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StructuralContext {
+    Plain,
+    WithDb,
+    Aggregate,
+}
+
 /// Shared structural evaluation; context-specific column, aggregate and
 /// subquery resolution is supplied through a monomorphized recursive callback.
 #[inline]
 fn eval_plan_structural_expr(
     expr: &Expr,
     row: &PlanRow,
-    collation_before_bounds: bool,
+    context: StructuralContext,
     mut eval: impl FnMut(&Expr) -> Result<Value, QueryError>,
 ) -> Result<Value, QueryError> {
     match expr {
-        Expr::IsNull(value) => Ok(Value::Int(matches!(eval(value)?, Value::Null) as i64)),
-        Expr::IsNotNull(value) => Ok(Value::Int(!matches!(eval(value)?, Value::Null) as i64)),
+        Expr::IsNull(value) | Expr::IsNotNull(value) => {
+            // A direct test needs only the discriminant, not an owned LOB.
+            // Aggregate evaluation can use a different sample or hidden fields.
+            let field = (context != StructuralContext::Aggregate && row.agg_values.is_none())
+                .then(|| direct_field(value, row))
+                .flatten();
+            let is_null = if let Some(field) = field {
+                // Match the recursion guards of with-db -> legacy -> column.
+                let _db = (context == StructuralContext::WithDb)
+                    .then(crate::engine::expr::ExpressionDepthGuard::enter)
+                    .transpose()?;
+                let _leaf = crate::engine::expr::ExpressionDepthGuard::enter()?;
+                matches!(field.value, Value::Null)
+            } else {
+                matches!(eval(value)?, Value::Null)
+            };
+            Ok(Value::Int(
+                (is_null == matches!(expr, Expr::IsNull(_))) as i64,
+            ))
+        }
         Expr::InList {
             expr,
             list,
@@ -996,7 +1031,7 @@ fn eval_plan_structural_expr(
             high,
             *negated,
             row,
-            collation_before_bounds,
+            context == StructuralContext::Aggregate,
             eval,
         ),
         Expr::Like {
@@ -1181,7 +1216,9 @@ fn eval_plan_expr_legacy_inner(expr: &Expr, row: &PlanRow) -> Result<Value, Quer
         | Expr::Like { .. }
         | Expr::Case { .. }
         | Expr::Between { .. } => {
-            eval_plan_structural_expr(expr, row, false, |e| eval_plan_expr_legacy(e, row))
+            eval_plan_structural_expr(expr, row, StructuralContext::Plain, |e| {
+                eval_plan_expr_legacy(e, row)
+            })
         }
         Expr::Wildcard => Ok(Value::Int(row.fields.len() as i64)),
         Expr::Identifier(name) => {
@@ -2220,6 +2257,9 @@ pub(super) struct EvalQueryContext {
     tuple_in_sets: SubqueryMemo<Arc<TupleInSet>>,
     quantified_subqueries: SubqueryMemo<Vec<Value>>,
     scalar_subqueries: SubqueryMemo<Value>,
+    // Binary document keys must not alias canonical SQL equality keys. Keep
+    // the map lazy and share the statement's retention budget.
+    json_aggregates: Option<Box<SubqueryMemo<Value>>>,
     row_subqueries: SubqueryMemo<(Vec<Value>, Vec<Option<u16>>)>,
     exists_subqueries: SubqueryMemo<bool>,
     /// Per-statement plan cache for correlated/uncorrelated subqueries
@@ -2623,7 +2663,7 @@ fn eval_plan_expr_with_db_inner(
 ) -> Result<Value, QueryError> {
     match expr {
         Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::InList { .. } | Expr::Between { .. } => {
-            eval_plan_structural_expr(expr, row, false, |e| {
+            eval_plan_structural_expr(expr, row, StructuralContext::WithDb, |e| {
                 eval_plan_expr_with_db(db, txn, e, row, eval_ctx)
             })
         }
@@ -3113,6 +3153,10 @@ fn eval_plan_expr_with_db_inner(
                     return Ok(cached.clone());
                 }
             }
+            if let Some(result) = try_document_subquery(db, txn, subquery, row, eval_ctx, cacheable)
+            {
+                return result;
+            }
             let call = prepare_subquery_call(db, txn, eval_ctx, subquery, row)?;
             let is_uncorrelated = call.outer_binding().is_empty();
             let use_cache = (cacheable && (subquery_cache_enabled() || is_uncorrelated))
@@ -3126,25 +3170,8 @@ fn eval_plan_expr_with_db_inner(
                     return Ok(cached.clone());
                 }
             }
-            let QueryResponse::ResultSet(result) = execute_subquery_call(db, txn, call)? else {
-                return Err(error(
-                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                    "scalar subquery must return rows",
-                ));
-            };
-            if result.columns.len() != 1 {
-                return Err(crate::engine::expr::operand_columns_error(1));
-            }
-            let value = if result.rows.len() > 1 {
-                crate::engine::expr::multiple_subquery_rows_value()?
-            } else {
-                result
-                    .rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            };
+            let value =
+                super::super::dml::scalar_subquery_value(execute_subquery_call(db, txn, call)?)?;
             if use_cache {
                 eval_ctx.memo_budget.insert(
                     &mut eval_ctx.scalar_subqueries,
@@ -3465,7 +3492,9 @@ fn eval_aggregate_expr_inner(
         | Expr::Like { .. }
         | Expr::IsNull(_)
         | Expr::IsNotNull(_) => {
-            eval_plan_structural_expr(expr, row, true, |e| eval_aggregate_expr(e, group, row))
+            eval_plan_structural_expr(expr, row, StructuralContext::Aggregate, |e| {
+                eval_aggregate_expr(e, group, row)
+            })
         }
         Expr::Function { name, .. } if planner::is_aggregate_function(name) => {
             // Phase A: prefer pre-computed accumulator results when the
@@ -5169,6 +5198,94 @@ fn build_dedup_in_subquery(sub: &Select) -> Option<Select> {
     // an ORDER BY on a non-grouped column would be rejected — drop it.
     deduped.order_by.clear();
     Some(deduped)
+}
+
+/// Keep large documents out of cloned syntax and plan nodes. Only the
+/// verified single-binding aggregate can reuse an exact document result.
+/// All other shapes retain the normal scalar planner and cardinality checks.
+fn try_document_subquery(
+    db: &Arc<Database>,
+    txn: TxnView,
+    subquery: &Select,
+    row: &PlanRow,
+    eval_ctx: &mut EvalQueryContext,
+    cacheable: bool,
+) -> Option<Result<Value, QueryError>> {
+    use crate::engine::json::PROJECTION_MIN_BYTES;
+    use crate::engine::{api::statement_warning_count, expr::KeyBytes, params};
+    let source = super::json_lateral::source(subquery.derived.as_ref()?)?;
+    let field = direct_field(&source.expr, row)?;
+    let Value::Json(bytes) = &field.value else {
+        return None;
+    };
+    if source.spatial_selector().is_some() {
+        return None;
+    }
+    if let Some((source, expr)) = super::json_aggregate::eligible(subquery) {
+        let execute = || super::json_aggregate::execute(db, subquery, source, expr, bytes);
+        if bytes.len() >= PROJECTION_MIN_BYTES || !cacheable || !subquery_cache_enabled() {
+            return Some(execute());
+        }
+        let key = (
+            subquery as *const Select as usize,
+            vec![ValueKey::Bytes(KeyBytes::from_slice(bytes))],
+        );
+        let cache = eval_ctx
+            .json_aggregates
+            .get_or_insert_with(Default::default);
+        if let Some(value) = cache.get(&key) {
+            return Some(Ok(value.clone()));
+        }
+        let warnings = statement_warning_count();
+        return Some(execute().and_then(|value| {
+            // Distinct source documents may have the same projected bytes.
+            // Replaying such a row must not suppress conversion diagnostics.
+            if statement_warning_count() == warnings {
+                eval_ctx
+                    .memo_budget
+                    .insert(cache, key, value.clone(), false)?;
+            }
+            Ok(value)
+        }));
+    }
+    if bytes.len() < PROJECTION_MIN_BYTES {
+        return None;
+    }
+
+    params::with_current_params(|active, _| {
+        let active = active.unwrap_or_default();
+        // Only retain the parameter prefix actually in scope for this
+        // block. Unrelated outer parameters may themselves be large LOBs.
+        let index = next_placeholder_index_in_select(subquery);
+        let active = active.get(..index)?;
+        let mut bound = subquery.clone();
+        let body = bound.derived.as_mut()?.as_select_mut()?;
+        let scan = if body.json_table.is_some() {
+            body
+        } else {
+            body.derived.as_mut()?.as_select_mut()?
+        };
+        scan.json_table.as_mut()?.expr = Expr::Placeholder(index);
+        let outer_binding = bind_correlated_subquery_in_place(db, &mut bound, row);
+        let call = SubqueryCall::Legacy {
+            bound,
+            outer_binding,
+        };
+        let run = || {
+            let response = execute_subquery_call(db, txn, call)?;
+            super::super::dml::scalar_subquery_value(response)
+        };
+        Some(params::with_internal_param_start(index, || {
+            if active.is_empty() {
+                params::with_params_slice(std::slice::from_ref(&field.value), run)
+            } else {
+                let mut values = Vec::with_capacity(index + 1);
+                values.extend_from_slice(active);
+                values.push(field.value.clone());
+                params::with_params_slice(&values, run)
+            }
+        }))
+    })
 }
 
 fn prepare_subquery_call(
@@ -8323,6 +8440,62 @@ mod compiled_plan_expr_tests {
             budget.release(budget.limit());
         });
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn json_table_repeated_documents_use_statement_local_results() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(root.path()).unwrap());
+        let txn = TxnView::read_only(0, crate::storage::IsolationLevel::RepeatableRead);
+        let expr = first_projection_expr(
+            "SELECT (SELECT SUM(x)+COUNT(*) FROM
+            JSON_TABLE(t.j,'$[*]' COLUMNS(x INT PATH '$')) jt)",
+        );
+        let mut ctx = EvalQueryContext::default();
+        let before = super::super::json_aggregate::FUSED.get();
+        for (doc, expected) in [("[2,3]", 7), ("[7]", 8), ("[2,3]", 7)] {
+            let row = PlanRow::from_fields(vec![PlanField::new(
+                "t",
+                None,
+                "j",
+                ColumnType::Json,
+                Value::Json(crate::engine::json::parse_text_opt(doc).unwrap()),
+            )]);
+            let value = eval_plan_expr_with_db(&db, txn, &expr, &row, &mut ctx).unwrap();
+            assert_eq!(value.to_display_string(), expected.to_string());
+        }
+        let executions = super::super::json_aggregate::FUSED.get() - before;
+        assert_eq!(executions, if subquery_cache_enabled() { 2 } else { 3 });
+    }
+
+    #[test]
+    fn json_table_large_scalar_bindings_do_not_retain_document_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(root.path()).unwrap());
+        let txn = TxnView::read_only(0, crate::storage::IsolationLevel::RepeatableRead);
+        let expr = first_projection_expr(
+            "SELECT (SELECT COUNT(*) FROM JSON_TABLE(t.doc,'$.a[*]'
+             COLUMNS(v VARCHAR(8) CHARACTER SET utf8mb4 PATH '$')) j WHERE j.v='x')",
+        );
+        let mut context = EvalQueryContext::default();
+        for (items, expected) in [(r#"["x","x"]"#, "2"), ("[]", "0"), (r#"["y","x"]"#, "1")] {
+            let bytes = crate::engine::json::parse_text_opt(&format!(
+                r#"{{"pad":"{}","a":{items}}}"#,
+                "z".repeat(70000)
+            ))
+            .unwrap();
+            let row = PlanRow::from_fields(vec![PlanField::new(
+                "t",
+                None,
+                "doc",
+                ColumnType::Json,
+                Value::Json(bytes),
+            )]);
+            let value = eval_plan_expr_with_db(&db, txn, &expr, &row, &mut context).unwrap();
+            assert_eq!(value.to_display_string(), expected);
+            assert!(context.scalar_subqueries.is_empty());
+            assert!(context.uncorrelated_subqueries.is_empty());
+        }
     }
 
     #[test]

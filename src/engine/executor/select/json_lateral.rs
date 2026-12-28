@@ -38,7 +38,7 @@ fn is_domain_column(item: &SelectItem) -> bool {
 
 /// The parser emits a wildcard scan, optionally inside a non-mergeable
 /// character-domain projection. Never unwrap an arbitrary lateral SELECT.
-fn source(derived: &SubQuery) -> Option<&JsonTableSource> {
+pub(super) fn source(derived: &SubQuery) -> Option<&JsonTableSource> {
     let body = derived.as_select()?;
     let scan = if body.json_table.is_some() {
         body

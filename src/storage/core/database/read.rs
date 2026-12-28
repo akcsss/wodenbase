@@ -227,8 +227,9 @@ impl Database {
     ///
     /// The all-or-fallback contract is important: it preserves index order
     /// without retaining borrowed page payloads or constructing a RowId map,
-    /// while invisible top versions, forwarding rows, cold pages and old row
-    /// layouts still go through the existing MVCC/default-value oracle.
+    /// while invisible top versions, forwarding rows and old row layouts
+    /// still go through the existing MVCC/default-value oracle. A JSON
+    /// projection can load missing heap pages before reading overflow ranges.
     pub(crate) fn read_row_columns_many_into_sink<S: crate::storage::RowDecodeSink>(
         &self,
         heap: &HeapHandle,
@@ -252,7 +253,8 @@ impl Database {
             return Ok(None);
         }
         let complete = heap_read.with_lob(|| {
-            heap_read.visit_projected_payloads(row_ids, columns, &[], |row| {
+            let project_json = sink.json_array_projection().is_some();
+            let mut decode = |row: PayloadMvccStoredRow<'_>| {
                 if !self.row_version_visible_cached(&mut vis_cache, row.header, txn)? {
                     return Ok(false);
                 }
@@ -271,7 +273,23 @@ impl Database {
                     rows += 1;
                 }
                 Ok(decoded)
-            })
+            };
+            if !project_json {
+                return heap_read.visit_projected_payloads(row_ids, columns, &[], decode);
+            }
+            // A cold heap miss must not force a full read of every JSON LOB
+            // in the window. The bounded probe reader admits missing pages
+            // once per chunk and still visits the original RID order.
+            for window in row_ids.chunks(HeapFile::INLINE_PROBE_WINDOW) {
+                crate::engine::cancel::check_cancelled()?;
+                let count = heap_read.visit_mvcc_payload_prefix::<true, _>(
+                    window, columns, &mut decode,
+                )?;
+                if count != window.len() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })?;
         if complete {
             _io.rows(rows as u64);

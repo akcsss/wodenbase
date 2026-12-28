@@ -23,6 +23,10 @@ mod compare;
 mod jsonb;
 pub(crate) mod mysql_binary;
 mod path;
+mod projection;
+pub use projection::JsonArrayProjection;
+/// Above this size, prefer range reads / late binding over document-sized memo keys.
+pub(crate) const PROJECTION_MIN_BYTES: usize = 64 * 1024;
 pub(crate) mod schema_numbers;
 
 #[cfg(test)]

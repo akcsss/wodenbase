@@ -88,6 +88,14 @@ pub(crate) trait LobMaterializer: Send + Sync + std::fmt::Debug {
         lob: LobRef,
     ) -> Result<Value, QueryError>;
 
+    fn project_json_array(
+        &self,
+        _lob: LobRef,
+        _projection: &crate::engine::json::JsonArrayProjection,
+    ) -> Result<Option<Value>, QueryError> {
+        Ok(None)
+    }
+
     /// M2 (partial materialization) — returns the externalized column's byte length, **reading no overflow
     /// pages** (takes `LobRef.total_len` directly). `LENGTH/OCTET_LENGTH` push down to this.
     /// The default implementation just returns `total_len`, correct for every implementation (total_len is a byte count
@@ -3509,6 +3517,11 @@ pub(crate) const OP_DATETIME: u8 = 35;
 ///     `Value`. Used by `scan_columns_as_batches` so the vectorized
 ///     executor's per-row Value envelope evaporates.
 pub trait RowDecodeSink {
+    /// Only a scan whose consumer proved exclusive use can narrow a JSON value.
+    fn json_array_projection(&self) -> Option<&crate::engine::json::JsonArrayProjection> {
+        None
+    }
+
     /// Opt-in demand from a consumer that never observes the unused suffix.
     /// Text limits count Unicode scalar values; binary limits count bytes.
     /// NULL and non-string kinds retain the ordinary decoder semantics.
@@ -4057,6 +4070,18 @@ fn materialize_external_for_sink<S: RowDecodeSink>(
     kind: &ColumnKind,
     lob: LobRef,
 ) -> Result<Value, QueryError> {
+    if matches!(kind, ColumnKind::Json) && lob.total_len >= crate::engine::json::PROJECTION_MIN_BYTES as u64
+    {
+        if let Some(projection) = sink.json_array_projection().filter(|p| p.column == col_pos) {
+            let value = LOB_MATERIALIZER.with(|cell| match cell.borrow().as_ref() {
+                Some(reader) => reader.project_json_array(lob, projection),
+                None => Ok(None),
+            })?;
+            if let Some(value) = value {
+                return Ok(value);
+            }
+        }
+    }
     let Some(limit) = sink
         .column_prefix_limit(dest)
         .filter(|_| matches!(kind, ColumnKind::VarString | ColumnKind::VarBytes))

@@ -2659,7 +2659,10 @@ pub(super) fn global_scan_plan_row(
     Ok(Some(row))
 }
 
-fn synthetic_plan_metas(relation: &str, columns: &[crate::types::Column]) -> Vec<ColMetaRef> {
+pub(super) fn synthetic_plan_metas(
+    relation: &str,
+    columns: &[crate::types::Column],
+) -> Vec<ColMetaRef> {
     columns
         .iter()
         .map(|column| {

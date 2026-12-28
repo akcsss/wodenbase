@@ -3970,7 +3970,7 @@ fn execute_scalar_subquery(
 }
 
 /// Validate the materialized scalar result after qualification and locking.
-fn scalar_subquery_value(response: QueryResponse) -> Result<Value, QueryError> {
+pub(super) fn scalar_subquery_value(response: QueryResponse) -> Result<Value, QueryError> {
     let QueryResponse::ResultSet(result) = response else {
         return Err(error(
             crate::error::catalog::ER_NOT_SUPPORTED_YET,

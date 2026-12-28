@@ -669,8 +669,26 @@ memoization shares a retention allowance of one quarter of the query
 budget. A statement-constant table-function argument must keep its value
 and uses a mandatory reservation.
 
-JSON_TABLE walks nested paths on demand and retains document-relative
-match ranges. Large unordered GRAPH_TABLE projections without DISTINCT
+`JSON_TABLE` walks nested paths on demand. A terminal array wildcard
+after a concrete path can stream elements directly from the binary array.
+When a correlated scalar subquery binds only the document, eligible
+`COUNT`, `SUM` and `AVG` calls can consume these rows in one pass. The
+ordinary expression evaluator combines the final aggregate values.
+Repeated small documents can reuse a warning-free result within the
+statement's memoization budget. Grouped, distinct, volatile and unsupported
+conversion domains retain the ordinary derived-table execution path.
+
+For non-covering index reads, the planner can request only the object
+members used by a single eligible `JSON_TABLE` over `$[*]` or
+`$.member[*]`. Any other use of the document except a direct SQL NULL
+test prevents this projection. For external documents of at least 64 KiB,
+the range reader skips unused subtrees on contiguous, uncompressed chains.
+Compressed or fragmented chains are read sequentially before projection.
+Dense output or insufficient scratch space can trigger a full-value read.
+The same visibility and undo rules apply in both cases. Compare page
+reads in `EXPLAIN ANALYZE` on equivalent snapshots and cache states.
+
+Large unordered GRAPH_TABLE projections without DISTINCT
 can spill their SQL output. Graph traversal, ordering and deduplication
 can still require blocking work before the first row.
 
