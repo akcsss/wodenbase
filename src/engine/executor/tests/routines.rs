@@ -1927,7 +1927,7 @@ fn automatic_sp_privileges_are_granted_and_removed_with_routine() {
     exec(
         &engine,
         &mut creator,
-        "CREATE PROCEDURE auto_granted() SET @auto_grant_called = 1",
+        "CREATE PROCEDURE Auto_Granted() SET @auto_grant_called = 1",
     )
     .unwrap();
     creator.auth_epoch = engine.db.auth_catalog().epoch;
@@ -1956,7 +1956,7 @@ fn routine_metadata_requires_routine_privilege_and_redacts_definition() {
     exec(
         &engine,
         &mut root,
-        "CREATE PROCEDURE hidden_metadata() SELECT 42",
+        "CREATE PROCEDURE Hidden_Metadata() SELECT 42",
     )
     .unwrap();
     exec(
@@ -2011,6 +2011,7 @@ fn routine_metadata_requires_routine_privilege_and_redacts_definition() {
     else {
         panic!("expected SHOW CREATE result set");
     };
+    assert_eq!(show.rows[0][0], Value::String("Hidden_Metadata".into()));
     assert_eq!(show.rows[0][2], Value::Null);
 }
 

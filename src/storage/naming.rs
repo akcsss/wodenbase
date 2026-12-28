@@ -141,13 +141,25 @@ pub(crate) fn normalize_table_key(current_database: &str, name: &str) -> String 
 }
 
 pub fn split_table_name(current_database: &str, name: &str) -> (String, String) {
+    let (database, table) = split_name_parts(current_database, name);
+    (normalize_name(database), normalize_name(table))
+}
+
+/// Preserve the declared spelling in stored object definitions. Lookup keys
+/// are folded independently by routine_key, trigger_key and event_key.
+pub(crate) fn split_stored_object_name(current_database: &str, name: &str) -> (String, String) {
+    let (database, object) = split_name_parts(current_database, name);
+    (normalize_name(database), object.to_owned())
+}
+
+fn split_name_parts<'a>(current_database: &'a str, name: &'a str) -> (&'a str, &'a str) {
     if let Some(encoded) = name.strip_prefix('\0') {
         if let Some((length, components)) = encoded.split_once(':') {
             if let Ok(length) = length.parse::<usize>() {
                 if let (Some(database), Some(table)) =
                     (components.get(..length), components.get(length..))
                 {
-                    return (normalize_name(database), normalize_name(table));
+                    return (database, table);
                 }
             }
         }
@@ -159,8 +171,8 @@ pub fn split_table_name(current_database: &str, name: &str) -> (String, String) 
     let first = parts.next().unwrap_or(name);
     let second = parts.next();
     match second {
-        Some(table) => (normalize_name(first), normalize_name(table)),
-        None => (normalize_name(current_database), normalize_name(first)),
+        Some(table) => (first, table),
+        None => (current_database, first),
     }
 }
 

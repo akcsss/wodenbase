@@ -39,7 +39,8 @@ use super::format_versions::{HEAP_PAGE_VERSION, MVCC_ROW_VERSION};
 use super::mdl::{MdlDuration, MdlLockType, MdlManager, MdlObjectKey, MdlRequest, MetadataLockRow};
 use super::naming::{
     current_unix_ms, event_key, is_system_database, normalize_name, normalize_name_cow,
-    normalize_table_key, routine_key, split_table_name, table_key, trigger_key,
+    normalize_table_key, routine_key, split_stored_object_name, split_table_name, table_key,
+    trigger_key,
 };
 use super::schema::{
     build_fk_runtime, Catalog, CheckConstraintSchema, ColumnSchema, ColumnState, DataTypeKind,

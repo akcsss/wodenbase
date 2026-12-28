@@ -354,3 +354,191 @@ fn routine_limit_parameters_rebind_and_shadow() {
         1327
     );
 }
+
+#[test]
+fn stored_object_case_metadata_and_lookup() {
+    let (_dir, e, mut s) = fixture();
+    setup(&e, &mut s, &[
+        "CREATE TABLE MixedTable(n INT)",
+        "CREATE PROCEDURE `CreateNewPartition`() SET @called=42",
+        "CREATE FUNCTION TeSt.AddOne(n INT) RETURNS INT DETERMINISTIC RETURN n+1",
+        "CREATE TRIGGER TeSt.`BeforeAdd` BEFORE INSERT ON MixedTable FOR EACH ROW SET NEW.n=NEW.n+1",
+        "CREATE EVENT TeSt.`NightlyClean` ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1",
+        "CREATE PROCEDURE IF NOT EXISTS createnewpartition() SET @called=0",
+        "CALL CREATENEWPARTITION()",
+        "INSERT INTO mixedtable VALUES(10)",
+        "CREATE VIEW v_case AS SELECT addone(n) AS v FROM mixedtable",
+    ]);
+    assert_eq!(
+        rows(&e, &mut s, "SELECT @called, ADDONE(n) FROM MixedTable"),
+        [["42", "12"]]
+    );
+    assert_eq!(rows(&e, &mut s, "SELECT v FROM v_case"), [["12"]]);
+    for (sql, code) in [
+        ("CREATE PROCEDURE createnewpartition() SELECT 0", 1304),
+        ("CREATE FUNCTION ADDONE() RETURNS INT RETURN 0", 1304),
+        (
+            "CREATE TRIGGER beforeadd BEFORE INSERT ON mixedtable FOR EACH ROW SET NEW.n=0",
+            1359,
+        ),
+        (
+            "CREATE EVENT NIGHTLYCLEAN ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 0",
+            1537,
+        ),
+    ] {
+        assert_eq!(exec(&e, &mut s, sql).unwrap_err().code(), code, "{sql}");
+    }
+    for (kind, name, list, col, ddl_col) in [
+        (
+            "PROCEDURE",
+            "CreateNewPartition",
+            "SHOW PROCEDURE STATUS WHERE Db='test'",
+            1,
+            2,
+        ),
+        (
+            "FUNCTION",
+            "AddOne",
+            "SHOW FUNCTION STATUS LIKE 'addone'",
+            1,
+            2,
+        ),
+        ("TRIGGER", "BeforeAdd", "SHOW TRIGGERS", 0, 2),
+        ("EVENT", "NightlyClean", "SHOW EVENTS", 1, 3),
+    ] {
+        let listed = rows(&e, &mut s, list);
+        assert_eq!(listed.len(), 1, "{list}");
+        assert_eq!(listed[0][col], name, "{list}");
+        let create = rows(
+            &e,
+            &mut s,
+            &format!("SHOW CREATE {kind} {}", name.to_ascii_lowercase()),
+        );
+        assert_eq!(create[0][0], name);
+        assert!(
+            create[0][ddl_col].contains(&format!("{kind} `{name}`")),
+            "{create:?}"
+        );
+    }
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT ROUTINE_NAME, SPECIFIC_NAME FROM information_schema.ROUTINES
+              WHERE ROUTINE_SCHEMA='test' ORDER BY ROUTINE_NAME"
+        ),
+        [
+            ["AddOne", "AddOne"],
+            ["CreateNewPartition", "CreateNewPartition"]
+        ]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT SPECIFIC_NAME FROM information_schema.PARAMETERS WHERE SPECIFIC_SCHEMA='test'"
+        ),
+        [["AddOne"], ["AddOne"]]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS
+              WHERE TRIGGER_SCHEMA='test'"
+        ),
+        [["BeforeAdd", "mixedtable"]]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA='test'"
+        ),
+        [["NightlyClean"]]
+    );
+}
+
+#[test]
+fn stored_object_case_survives_changes_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = open_strict_test_engine(dir.path());
+        let mut s = SessionContext::default();
+        setup(&e, &mut s, &[
+            "CREATE TABLE t(n INT)",
+            "CREATE PROCEDURE ProcOne() SET @x=1",
+            "ALTER PROCEDURE procone COMMENT 'updated'",
+            "CREATE FUNCTION FnOne() RETURNS INT RETURN 1",
+            "CREATE OR REPLACE FUNCTION fNOne() RETURNS INT RETURN 2",
+            "CREATE TRIGGER FirstTr BEFORE INSERT ON t FOR EACH ROW SET NEW.n=NEW.n+1",
+            "CREATE TRIGGER OtherTr BEFORE INSERT ON t FOR EACH ROW PRECEDES FIRSTTR SET NEW.n=NEW.n*2",
+            "DROP TRIGGER othertr",
+            "CREATE EVENT OneEv ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1",
+            "CREATE OR REPLACE EVENT oneEV ON SCHEDULE EVERY 2 DAY DISABLE DO SELECT 2",
+            "ALTER EVENT ONEEV RENAME TO TwoEv",
+            "ALTER EVENT twoev RENAME TO TWoev",
+        ]);
+        let db = e.database();
+        let event = db.event_definition("test", "twoev").unwrap();
+        db.record_event_run("test", "TWOEV", event.schema_version, 12345)
+            .unwrap()
+            .unwrap();
+    }
+    {
+        let e = open_strict_test_engine(dir.path());
+        let mut s = SessionContext::default();
+        assert_eq!(
+            e.database()
+                .event_definition("test", "TWOEV")
+                .unwrap()
+                .last_executed_ms,
+            12345
+        );
+        let p = rows(&e, &mut s, "SHOW PROCEDURE STATUS WHERE Db='test'");
+        assert_eq!(p[0][1], "ProcOne");
+        assert_eq!(p[0][7], "updated");
+        assert_eq!(
+            rows(&e, &mut s, "SHOW CREATE FUNCTION FNONE")[0][0],
+            "fNOne"
+        );
+        assert_eq!(rows(&e, &mut s, "SELECT fnone()"), [["2"]]);
+        assert_eq!(
+            rows(
+                &e,
+                &mut s,
+                "SELECT TRIGGER_NAME, ACTION_ORDER FROM information_schema.TRIGGERS
+                  WHERE TRIGGER_SCHEMA='test'"
+            ),
+            [["FirstTr", "1"]]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &mut s,
+                "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA='test'"
+            ),
+            [["TWoev"]]
+        );
+        setup(
+            &e,
+            &mut s,
+            &[
+                "DROP PROCEDURE PROCONE",
+                "DROP FUNCTION fnone",
+                "DROP TRIGGER FIRSTTR",
+                "DROP EVENT twoev",
+            ],
+        );
+    }
+    let e = open_strict_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    for sql in [
+        "SHOW PROCEDURE STATUS WHERE Db='test'",
+        "SHOW FUNCTION STATUS WHERE Db='test'",
+        "SHOW TRIGGERS",
+        "SHOW EVENTS",
+    ] {
+        assert!(rows(&e, &mut s, sql).is_empty(), "{sql}");
+    }
+}

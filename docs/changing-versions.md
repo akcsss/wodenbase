@@ -33,6 +33,27 @@ covers changes to replication defaults, persisted settings and rollback.
 The recorded formats match 1.1.0. Binaries from 1.1.0 and earlier cannot
 use tables created with the collations introduced in 1.1.1.
 
+## Stored object name casing
+
+This build preserves the declared spelling of procedure, function, trigger and
+event names in the existing dictionary name columns. Physical formats are
+unchanged. Previously stored lowercase names remain lowercase. Use the original
+DDL if you need to restore their spelling.
+
+**Do not open a directory containing mixed-case stored object names for writes
+with an older build that lowercases dictionary keys.** Version 1.2.0 can read
+these definitions but can report a successful DROP and show the object again
+after restart. This also applies to physical copies and restored backups that
+contain such names.
+
+To return to 1.2.0 after creating these objects, transfer the schema and data
+logically to a fresh directory initialized by 1.2.0. Recreate the objects from
+their SHOW CREATE definitions and verify grants, trigger ordering and event
+schedules. The old server stores the names in lowercase. Rehearse changes and
+a restart on a copy before cutover. If reverting to a pre-upgrade backup,
+account for every write since the backup as described in
+[Rehearsal and cutover](#rehearsal-and-cutover).
+
 ## Jieba FULLTEXT indexes
 
 The catalog stores a per-index version for [Jieba segmentation](fulltext-search.md#jieba-chinese-segmentation).

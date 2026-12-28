@@ -1065,13 +1065,15 @@ pub(crate) fn register_view_stored_function(
             next.set(identity + 1);
             identity
         });
-        let name = format!(
+        let mut name = format!(
             "\0view_function_{identity}:{}:{}{}:{}",
             routine.database.len(),
             routine.database,
             routine.name.len(),
             routine.name
         );
+        // Expression lookup folds the entire binding, including the routine name.
+        name.make_ascii_lowercase();
         functions.insert(
             name.clone(),
             ResolvedStoredFunction {

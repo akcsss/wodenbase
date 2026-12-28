@@ -18,6 +18,7 @@ use crate::parser::{
     RoutineCall, RoutineCondition, RoutineDef, RoutineHandlerAction, RoutineKind, RoutineParamMode,
     RoutineSecurity, RoutineSqlDataAccess, RoutineStmt, RoutineTarget, UnaryOp,
 };
+use crate::storage::naming::split_stored_object_name;
 use crate::storage::{
     error, split_table_name, DataTypeKind, Database, RoutineKindSchema, RoutineParamModeSchema,
     RoutineParamSchema, RoutineSchema, RoutineSecuritySchema, RoutineSqlDataAccessSchema,
@@ -655,7 +656,7 @@ fn routine_schema_from_def(
     session: &SessionContext,
     def: RoutineDef,
 ) -> RoutineSchema {
-    let (database, name) = split_table_name(&session.current_database, &def.name);
+    let (database, name) = split_stored_object_name(&session.current_database, &def.name);
     let database_collation = db
         .catalog()
         .databases

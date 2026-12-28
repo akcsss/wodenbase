@@ -1233,6 +1233,15 @@ that cannot be used in persistent expressions such as generated columns.
 
 ## 7. Stored Routines, Triggers, and Events
 
+`SHOW` and `information_schema` preserve the spelling of procedure, function,
+trigger, and event names declared by `CREATE`, including unquoted names.
+Lookup and duplicate checks remain ASCII case-insensitive. `IF NOT EXISTS`
+keeps the existing spelling. A replacement definition or `ALTER EVENT ... RENAME TO`
+uses the new spelling. Database and table names still follow `lower_case_table_names=1`.
+Names stored in lowercase by earlier releases remain lowercase after upgrade.
+See [downgrade precautions](changing-versions.md#stored-object-name-casing)
+before using an older binary with mixed-case definitions.
+
 ### Stored Procedures / Functions
 
 **✅** `CREATE [DEFINER=] {PROCEDURE|FUNCTION} [IF NOT EXISTS]` (IN/OUT/INOUT, RETURNS, DETERMINISTIC, SQL DATA ACCESS, SQL SECURITY, COMMENT), `ALTER`/`DROP`, `CALL`, `SHOW CREATE`, `SHOW {PROCEDURE|FUNCTION} STATUS`, `I_S.ROUTINES` (31 columns)/`PARAMETERS` (16 columns).

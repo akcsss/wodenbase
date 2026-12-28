@@ -1128,12 +1128,13 @@ impl Database {
         let _auth_mdl = if automatic_privileges && creator.is_some() {
             Some(self.lock_auth_catalog_write_mdl()?)
         } else { None };
-        let (database, name) = split_table_name(current_database, &routine.name);
+        let (database, name) = split_stored_object_name(current_database, &routine.name);
         let key = routine_key(&database, routine.kind.lower(), &name);
         let routine_kind = routine.kind.lower().to_string();
         let is_function = routine.kind == RoutineKindSchema::Function;
         let now = current_unix_ms();
         let mut next_version = 1;
+        let mut previous_name = None;
         let mut invalidated_views = Vec::new();
         {
             let mut catalog = self.catalog_write()?;
@@ -1153,6 +1154,7 @@ impl Database {
                         format!("{} {} already exists", routine.kind.as_str(), routine.name),
                     ));
                 }
+                previous_name = Some(existing.name.clone());
                 next_version = existing.schema_version.saturating_add(1).max(1);
             }
             routine.database = database.clone();
@@ -1173,7 +1175,7 @@ impl Database {
                     auth.install_store_charge(store_charge);
                     let scope = crate::engine::auth::PrivilegeScope::Routine {
                         database: database.clone(),
-                        routine: name.clone(),
+                        routine: normalize_name(&name),
                         kind: routine_kind.clone(),
                     };
                     let ctx = crate::engine::auth::AuthorizationContext {
@@ -1224,7 +1226,11 @@ impl Database {
                 }
             }
         }
-        self.note_catalog_routine(&database, &routine_kind, &name);
+        self.note_catalog_routine(
+            &database,
+            &routine_kind,
+            previous_name.as_deref().unwrap_or(&name),
+        );
         for (schema, view) in invalidated_views {
             self.note_catalog_view(&schema, &view);
         }
@@ -1247,7 +1253,7 @@ impl Database {
     ) -> Result<(), QueryError> {
         let (database, routine_name) = split_table_name(current_database, name);
         let key = routine_key(&database, kind.lower(), &routine_name);
-        {
+        let stored_name = {
             let mut catalog = self.catalog_write()?;
             let Some(routine) = catalog.routines.get_mut(&key) else {
                 return Err(error(
@@ -1255,12 +1261,14 @@ impl Database {
                     format!("{} {} does not exist", kind.as_str(), name),
                 ));
             };
+            let stored_name = routine.name.clone();
             let routine = Arc::make_mut(routine);
             mutate(routine);
             routine.bump_schema_version();
             routine.updated_ms = current_unix_ms();
-        }
-        self.note_catalog_routine(&database, kind.as_str(), &routine_name);
+            stored_name
+        };
+        self.note_catalog_routine(&database, kind.as_str(), &stored_name);
         self.commit_ddl_catalog_txn()
     }
 
@@ -1275,9 +1283,10 @@ impl Database {
         let (database, routine_name) = split_table_name(current_database, name);
         let key = routine_key(&database, kind.lower(), &routine_name);
         let mut invalidated_views = Vec::new();
+        let stored_name;
         {
             let mut catalog = self.catalog_write()?;
-            if catalog.routines.remove(&key).is_none() {
+            let Some(removed) = catalog.routines.remove(&key) else {
                 if if_exists {
                     return Ok(false);
                 }
@@ -1285,7 +1294,8 @@ impl Database {
                     crate::error::catalog::ER_SP_DOES_NOT_EXIST,
                     format!("{} {} does not exist", kind.as_str(), name),
                 ));
-            }
+            };
+            stored_name = removed.name.clone();
             let store_charge =
                 crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
                     crate::engine::executor::mem_budget::ControlledMemoryCategory::SystemMetadata,
@@ -1325,7 +1335,7 @@ impl Database {
                 }
             }
         }
-        self.note_catalog_routine(&database, kind.as_str(), &routine_name);
+        self.note_catalog_routine(&database, kind.as_str(), &stored_name);
         self.note_catalog_auth();
         for (schema, view) in invalidated_views {
             self.note_catalog_view(&schema, &view);
@@ -1382,7 +1392,7 @@ impl Database {
         if_not_exists: bool,
         order: Option<TriggerOrderSchema>,
     ) -> Result<bool, QueryError> {
-        let (database, name) = split_table_name(current_database, &trigger.name);
+        let (database, name) = split_stored_object_name(current_database, &trigger.name);
         if name.chars().count() > 64 {
             return Err(error(
                 crate::error::catalog::ER_TOO_LONG_IDENT,
@@ -1549,6 +1559,7 @@ impl Database {
         let mut changed_triggers = Vec::new();
         let target_table_id;
         let target_version;
+        let stored_name;
         {
             let mut catalog = self.catalog_write()?;
             let Some(removed) = catalog.triggers.remove(&key) else {
@@ -1561,6 +1572,7 @@ impl Database {
                 ));
             };
             let ordered = trigger_peer_keys(&catalog, &removed);
+            stored_name = removed.name;
             for (idx, peer_key) in ordered.iter().enumerate() {
                 if let Some(peer) = catalog.triggers.get_mut(peer_key) {
                     peer.action_order = idx as u32 + 1;
@@ -1586,7 +1598,7 @@ impl Database {
                 ));
             }
         }
-        self.note_catalog_trigger(&database, &trigger_name);
+        self.note_catalog_trigger(&database, &stored_name);
         for (schema, trigger) in changed_triggers {
             self.note_catalog_trigger(&schema, &trigger);
         }
@@ -1690,9 +1702,10 @@ impl Database {
         } else {
             event.database.as_str()
         };
-        let (database, name) = split_table_name(default_db, &event.name);
+        let (database, name) = split_stored_object_name(default_db, &event.name);
         let key = event_key(&database, &name);
         let now = current_unix_ms();
+        let mut previous_name = None;
         {
             let mut catalog = self.catalog_write()?;
             if !catalog.databases.contains_key(&database) {
@@ -1704,6 +1717,7 @@ impl Database {
             event.database_collation = catalog.databases[&database].collation.clone();
             if let Some(existing) = catalog.events.get(&key) {
                 if or_replace {
+                    previous_name = Some(existing.name.clone());
                     event.schema_version = existing.schema_version;
                     event.bump_schema_version();
                     self.catalog.event_version_highwater.fetch_max(event.schema_version, Ordering::Relaxed);
@@ -1729,7 +1743,7 @@ impl Database {
             event.last_altered_ms = now;
             catalog.events.insert(key, event);
         }
-        self.note_catalog_event(&database, &name);
+        self.note_catalog_event(&database, previous_name.as_deref().unwrap_or(&name));
         self.commit_ddl_catalog_txn()?;
         Ok(true)
     }
@@ -1794,7 +1808,7 @@ impl Database {
         let (database, event_name) = split_table_name(current_database, name);
         let key = event_key(&database, &event_name);
         let now = current_unix_ms();
-        let resolved = {
+        let (resolved, stored_name, key_changed) = {
             let mut catalog = self.catalog_write()?;
             let mut event = catalog.events.get(&key).cloned().ok_or_else(|| {
                 error(
@@ -1802,6 +1816,7 @@ impl Database {
                     format!("Unknown event '{}'", name),
                 )
             })?;
+            let stored_name = event.name.clone();
             let original_schedule = event.schedule.clone();
             mutate(&mut event)?;
             // A claimed but still queued job is superseded. A body already
@@ -1815,7 +1830,7 @@ impl Database {
             }
             event.last_altered_ms = now;
             let final_key = if let Some(new_name) = rename {
-                let (new_db, new_name) = split_table_name(current_database, &new_name);
+                let (new_db, new_name) = split_stored_object_name(current_database, &new_name);
                 if !catalog.databases.contains_key(&new_db) {
                     return Err(error(
                         crate::error::catalog::ER_BAD_DB_ERROR,
@@ -1838,11 +1853,15 @@ impl Database {
             event.bump_schema_version();
             self.catalog.event_version_highwater.fetch_max(event.schema_version, Ordering::Relaxed);
             catalog.events.remove(&key);
-            catalog.events.insert(final_key.clone(), event.clone());
-            event
+            let key_changed = final_key != key;
+            catalog.events.insert(final_key, event.clone());
+            (event, stored_name, key_changed)
         };
-        self.note_catalog_event(&database, &event_name);
-        self.note_catalog_event(&resolved.database, &resolved.name);
+        // A case-only rename replaces one dictionary row under its old spelling.
+        self.note_catalog_event(&database, &stored_name);
+        if key_changed {
+            self.note_catalog_event(&resolved.database, &resolved.name);
+        }
         self.commit_ddl_catalog_txn()?;
         Ok(resolved)
     }
@@ -1855,9 +1874,9 @@ impl Database {
     ) -> Result<bool, QueryError> {
         let (database, event_name) = split_table_name(current_database, name);
         let key = event_key(&database, &event_name);
-        {
+        let stored_name = {
             let mut catalog = self.catalog_write()?;
-            if catalog.events.remove(&key).is_none() {
+            let Some(removed) = catalog.events.remove(&key) else {
                 if if_exists {
                     return Ok(false);
                 }
@@ -1865,9 +1884,10 @@ impl Database {
                     crate::error::catalog::ER_EVENT_DOES_NOT_EXIST,
                     format!("Unknown event '{}'", name),
                 ));
-            }
-        }
-        self.note_catalog_event(&database, &event_name);
+            };
+            removed.name
+        };
+        self.note_catalog_event(&database, &stored_name);
         self.commit_ddl_catalog_txn()?;
         Ok(true)
     }
@@ -1944,11 +1964,11 @@ impl Database {
                 return Ok(None);
             }
             event.last_executed_ms = event.last_executed_ms.max(executed_ms);
-            Some(event.clone())
+            event.clone()
         };
-        self.note_catalog_event(database, name);
+        self.note_catalog_event(&snapshot.database, &snapshot.name);
         self.commit_ddl_catalog_txn()?;
-        Ok(snapshot)
+        Ok(Some(snapshot))
     }
 
     #[cfg(test)]
@@ -1969,11 +1989,11 @@ impl Database {
             };
             event.status = status;
             event.last_altered_ms = current_unix_ms();
-            Some(event.clone())
+            event.clone()
         };
-        self.note_catalog_event(database, name);
+        self.note_catalog_event(&snapshot.database, &snapshot.name);
         self.commit_ddl_catalog_txn()?;
-        Ok(snapshot)
+        Ok(Some(snapshot))
     }
 
     /// Complete only the definition observed by the scheduler. The version

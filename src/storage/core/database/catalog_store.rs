@@ -1842,25 +1842,28 @@ impl Database {
         });
     }
 
+    // Dictionary primary keys compare exact bytes. Select the persisted spelling
+    // even when replacing it with a differently cased name. The in-memory
+    // lookup in build_catalog_txn_incremental folds the key independently.
     fn note_catalog_routine(&self, schema: &str, kind: &str, name: &str) {
         self.note_catalog_mutation(CatalogMutation::Routine {
             schema: normalize_name(schema),
             kind: kind.to_ascii_uppercase(),
-            name: normalize_name(name),
+            name: name.to_owned(),
         });
     }
 
     fn note_catalog_trigger(&self, schema: &str, name: &str) {
         self.note_catalog_mutation(CatalogMutation::Trigger {
             schema: normalize_name(schema),
-            name: normalize_name(name),
+            name: name.to_owned(),
         });
     }
 
     fn note_catalog_event(&self, schema: &str, name: &str) {
         self.note_catalog_mutation(CatalogMutation::Event {
             schema: normalize_name(schema),
-            name: normalize_name(name),
+            name: name.to_owned(),
         });
     }
 

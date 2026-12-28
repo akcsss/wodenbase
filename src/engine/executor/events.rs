@@ -40,10 +40,10 @@ use crate::parser::{
     parse_expr_fragment, parse_statements, AlterEventStmt, EventDef, EventOnCompletion,
     EventSchedule, EventStatus,
 };
+use crate::storage::naming::split_stored_object_name;
 use crate::storage::{
-    error, parse_datetime_to_micros, split_table_name, value_to_string, Database,
-    EventIntervalSchema, EventOnCompletionSchema, EventScheduleSchema, EventSchema,
-    EventStatusSchema,
+    error, parse_datetime_to_micros, value_to_string, Database, EventIntervalSchema,
+    EventOnCompletionSchema, EventScheduleSchema, EventSchema, EventStatusSchema,
 };
 use crate::types::{QueryError, Value};
 
@@ -965,7 +965,7 @@ fn event_schema_from_def(
     session: &SessionContext,
     def: EventDef,
 ) -> Result<StagedEvent, QueryError> {
-    let (database, name) = split_table_name(&session.current_database, &def.name);
+    let (database, name) = split_stored_object_name(&session.current_database, &def.name);
     // G8: validate the body syntactically at CREATE time. MySQL only
     // performs a parse-level check (not semantic), raising 1064 on a
     // malformed body before the event is stored.
