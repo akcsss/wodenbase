@@ -235,6 +235,36 @@ impl JsonPath {
         )
     }
 
+    /// A single array reached without branching. Let JSON_TABLE advance
+    /// over its elements without building an intermediate match list.
+    pub(crate) fn wildcard_array<'a>(&self, root: JsonbRef<'a>) -> Option<Option<JsonbRef<'a>>> {
+        let (Leg::IndexWild, prefix) = self.legs.split_last()? else {
+            return None;
+        };
+        if !prefix
+            .iter()
+            .all(|leg| matches!(leg, Leg::Member(_) | Leg::Index(_)))
+        {
+            return None;
+        }
+        Some(Self::navigate::<true>(root, prefix))
+    }
+
+    pub(super) fn array_member(&self) -> Option<Option<&str>> {
+        match self.legs.as_slice() {
+            [Leg::IndexWild] => Some(None),
+            [Leg::Member(key), Leg::IndexWild] => Some(Some(key)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn member(&self) -> Option<&str> {
+        match self.legs.as_slice() {
+            [Leg::Member(key)] => Some(key),
+            _ => None,
+        }
+    }
+
     pub(crate) fn array_wildcard(&self) -> bool {
         matches!(self.legs.as_slice(), [Leg::IndexWild])
     }

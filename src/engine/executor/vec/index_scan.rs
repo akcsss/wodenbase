@@ -2860,7 +2860,9 @@ impl IndexBatchStream {
                 ids,
                 self.txn,
                 &self.schema_cols,
-                &mut BatchAccumSink::new(&mut accumulators).with_prefix_limits(&self.prefix_limits),
+                &mut BatchAccumSink::new(&mut accumulators)
+                    .with_prefix_limits(&self.prefix_limits)
+                    .with_json_projection(self.table.json_projection.as_deref()),
             )?;
             let batch = if let Some(count) = direct {
                 (count != 0)
@@ -3661,7 +3663,7 @@ impl BatchOperator for IndexBatchStream {
             // into the column accumulators. Any cold/forwarded/historical or
             // old-layout row rejects the whole attempt; discard these lanes
             // and let the established row oracle handle the complete window.
-            if row_ids.len() >= DIRECT_HEAP_BATCH_MIN_ROWS {
+            if row_ids.len() >= DIRECT_HEAP_BATCH_MIN_ROWS || self.table.json_projection.is_some() {
                 let mut direct_accumulators = self
                     .schema
                     .fields()
@@ -3675,7 +3677,8 @@ impl BatchOperator for IndexBatchStream {
                     self.txn,
                     &self.schema_cols,
                     &mut BatchAccumSink::new(&mut direct_accumulators)
-                        .with_prefix_limits(&self.prefix_limits),
+                        .with_prefix_limits(&self.prefix_limits)
+                        .with_json_projection(self.table.json_projection.as_deref()),
                 )?;
                 if let Some(count) = direct_rows {
                     #[cfg(test)]

@@ -16,6 +16,7 @@ pub(crate) mod generate_series;
 pub(crate) mod grace;
 pub(crate) mod hybrid;
 pub(crate) mod join_stream;
+pub(crate) mod json_aggregate;
 mod json_lateral;
 pub(crate) mod loser_tree;
 pub(crate) mod mrr_lru;
@@ -6724,9 +6725,12 @@ impl JsonTableLevel {
         } else {
             let root = crate::engine::json::JsonbRef::new(&doc[context.clone()])?;
             let path = crate::engine::func_cache::cached_json_path(path)?;
-            if path.array_wildcard() {
-                let range = root.array_payload();
-                payload = context.start + range.start..context.start + range.end;
+            if let Some(array) = path.wildcard_array(root) {
+                if let Some(array) = array {
+                    let start = array.identity() - doc.as_ptr() as usize;
+                    let range = array.array_payload();
+                    payload = start + range.start..start + range.end;
+                }
                 Vec::new()
             } else {
                 let nodes = path.eval(root)?;

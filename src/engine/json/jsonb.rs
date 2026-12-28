@@ -458,6 +458,19 @@ impl<'a> JsonbRef<'a> {
 
     /// Total on-disk byte length of the node at the start of `b`.
     pub(crate) fn node_len(b: &[u8]) -> Result<usize, QueryError> {
+        let len = Self::encoded_len(b)?;
+        if len > b.len() {
+            return Err(json_err(
+                crate::error::catalog::ER_INVALID_JSON_TEXT,
+                "truncated jsonb node",
+            ));
+        }
+        Ok(len)
+    }
+
+    /// A range reader has only the header. The caller must check the
+    /// computed end against its enclosing container before skipping.
+    pub(super) fn encoded_len(b: &[u8]) -> Result<usize, QueryError> {
         let tag = *b.first().ok_or_else(|| {
             json_err(
                 crate::error::catalog::ER_INVALID_JSON_TEXT,
@@ -508,12 +521,6 @@ impl<'a> JsonbRef<'a> {
                 ))
             }
         };
-        if len > b.len() {
-            return Err(json_err(
-                crate::error::catalog::ER_INVALID_JSON_TEXT,
-                "truncated jsonb node",
-            ));
-        }
         Ok(len)
     }
 

@@ -3509,12 +3509,21 @@ impl ColumnAccumulator {
 /// schema) fall back to the legacy [`ColumnAccumulator::push`] path so
 /// behaviour stays byte-identical with the pre-sink code.
 pub struct BatchAccumSink<'a> {
+    json_projection: Option<&'a crate::engine::json::JsonArrayProjection>,
     prefix_limits: &'a [Option<usize>],
     accs: &'a mut [ColumnAccumulator],
     mapping: Option<&'a [usize]>,
 }
 
 impl<'a> BatchAccumSink<'a> {
+    pub(crate) fn with_json_projection(
+        mut self,
+        projection: Option<&'a crate::engine::json::JsonArrayProjection>,
+    ) -> Self {
+        self.json_projection = projection;
+        self
+    }
+
     pub(crate) fn with_prefix_limits(mut self, limits: &'a [Option<usize>]) -> Self {
         self.prefix_limits = limits;
         self
@@ -3522,6 +3531,7 @@ impl<'a> BatchAccumSink<'a> {
     #[inline]
     pub fn new(accs: &'a mut [ColumnAccumulator]) -> Self {
         Self {
+            json_projection: None,
             prefix_limits: &[],
             accs,
             mapping: None,
@@ -3534,6 +3544,7 @@ impl<'a> BatchAccumSink<'a> {
     #[inline]
     pub fn mapped(accs: &'a mut [ColumnAccumulator], mapping: &'a [usize]) -> Self {
         Self {
+            json_projection: None,
             prefix_limits: &[],
             accs,
             mapping: Some(mapping),
@@ -3548,6 +3559,10 @@ impl<'a> BatchAccumSink<'a> {
 }
 
 impl<'a> crate::storage::RowDecodeSink for BatchAccumSink<'a> {
+    fn json_array_projection(&self) -> Option<&crate::engine::json::JsonArrayProjection> {
+        self.json_projection
+    }
+
     fn column_prefix_limit(&self, col: usize) -> Option<usize> {
         let index = self.mapping.map_or(col, |mapping| mapping[col]);
         self.prefix_limits.get(index).copied().flatten()

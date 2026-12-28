@@ -1633,6 +1633,17 @@ impl OverflowFile {
             })?;
             return Ok(out);
         }
+        self.read_uncompressed_range(lob, flags, offset, len)
+    }
+
+    fn read_uncompressed_range(
+        &self,
+        lob: LobRef,
+        flags: u16,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, QueryError> {
+        let total = lob.total_len;
         let start = offset as usize;
         // End upper bound (exclusive), clamped by total to guard against offset+len overflow.
         let end = offset.saturating_add(len).min(total) as usize;
@@ -1965,6 +1976,37 @@ impl LobMaterializer for OverflowReader {
         LOB_FULL_MATERIALIZATIONS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
         let bytes = self.overflow.read().read_chain(lob)?;
         overflow_bytes_to_value(kind, bytes)
+    }
+
+    fn project_json_array(
+        &self,
+        lob: LobRef,
+        projection: &crate::engine::json::JsonArrayProjection,
+    ) -> Result<Option<Value>, QueryError> {
+        let file = self.overflow.read();
+        let flags = file.chain_flags(lob)?;
+        let total = lob.total_len as usize;
+        if flags & (OVFL_FLAG_CONTIGUOUS | OVFL_FLAG_COMPRESSED) == OVFL_FLAG_CONTIGUOUS {
+            if lob
+                .first_page_id
+                .checked_add(lob.total_len.div_ceil(OVFL_PAGE_PAYLOAD as u64) - 1)
+                != Some(lob.last_page_id)
+            {
+                return Err(invalid_lob_stream());
+            }
+            return projection
+                .project(total, OVFL_PAGE_PAYLOAD, &mut |offset, len| {
+                    file.read_uncompressed_range(lob, flags, offset as u64, len as u64)
+                })
+                .map(|v| v.map(Value::Json));
+        }
+        // Seeking a fragmented chain repeatedly would be quadratic. Read it
+        // once and prune before building any batch or join intermediates.
+        let full = file.read_chain(lob)?;
+        let narrow = projection.project(total, OVFL_PAGE_PAYLOAD, &mut |offset, len| {
+            Ok(full[offset..offset + len].to_vec())
+        })?;
+        Ok(Some(Value::Json(narrow.unwrap_or(full))))
     }
 
     // `materialize_len` uses the trait default implementation (returns total_len, zero page reads).
