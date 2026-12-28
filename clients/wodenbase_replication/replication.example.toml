@@ -27,3 +27,17 @@ user = "migrator"
 # Only for offline targets with historical object collations. Requires ALTER.
 # restore-database-collations = true
 # ssl-ca = "/path/to/target-ca.pem"
+
+# Use read-only accounts for compare-sql. Preview is the default.
+# wodenbase_replication compare-sql --config replication.example.toml -p --from pfs
+# wodenbase_replication compare-sql --config replication.example.toml -p --from file --sql-file queries.sql --execute
+[compare-sql]
+warmup = 2
+runs = 20
+seed = 42
+timeout-ms = 5000
+max-qps = 5
+max-duration-s = 1800
+regression-ratio = 1.20
+regression-ms = 1.0
+min-coverage = 0.0

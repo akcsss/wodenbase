@@ -16,6 +16,8 @@ pub enum Command {
     Load,
     /// Read back restored data, definitions, dependencies and selected grants.
     Verify,
+    /// Preview or time read-only table queries on MySQL and Wodenbase.
+    CompareSql,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize, Deserialize, PartialEq)]
@@ -63,7 +65,7 @@ struct Settings {
     port: Option<u16>,
     #[arg(short = 'u', long, alias = "source-user")]
     user: Option<String>,
-    /// Prompt without echo. For copy, diff and repair, prompt for each endpoint separately.
+    /// Prompt without echo. Prompt separately for each required endpoint.
     #[arg(short = 'p', long)]
     password: bool,
     /// Source database. Repeat for a group (one --dir each for dump).
@@ -118,21 +120,23 @@ struct Cli {
     settings: Settings,
     #[command(flatten)]
     target: TargetArgs,
+    #[command(flatten)]
+    compare: compare_sql::Args,
 }
 
 #[derive(Default, PartialEq, clap::Args)]
 #[group(skip)]
 struct TargetArgs {
-    /// Wodenbase host for copy, diff and repair (default 127.0.0.1).
+    /// Wodenbase host for dual-endpoint commands (default 127.0.0.1).
     #[arg(long)]
     target_host: Option<String>,
-    /// Wodenbase port for copy, diff and repair (default 8738).
+    /// Wodenbase port for dual-endpoint commands (default 8738).
     #[arg(long)]
     target_port: Option<u16>,
-    /// Wodenbase user for copy, diff and repair (default root).
+    /// Wodenbase user for dual-endpoint commands (default root).
     #[arg(long)]
     target_user: Option<String>,
-    /// CA for the Wodenbase connection during copy, diff or repair.
+    /// CA for the Wodenbase connection.
     #[arg(long)]
     target_ssl_ca: Option<PathBuf>,
     /// Disable TLS on the Wodenbase connection only.
@@ -171,6 +175,13 @@ struct FileConfig {
     dump: Settings,
     #[serde(alias = "target")]
     load: Settings,
+    #[serde(rename = "compare-sql")]
+    compare: compare_sql::Tuning,
+}
+
+pub enum Invocation {
+    Transfer(Vec<Config>),
+    Compare(Box<compare_sql::Task>),
 }
 
 #[derive(Clone)]
@@ -200,7 +211,7 @@ pub struct Config {
 pub const RESET_SQL_MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'";
 
 impl Config {
-    pub fn read() -> Result<Vec<Self>> {
+    pub fn read() -> Result<Invocation> {
         // Reserve status 2 for a completed comparison with differences.
         // Clap otherwise uses the same status for invalid arguments.
         let cli = Cli::try_parse().unwrap_or_else(|e| {
@@ -215,6 +226,13 @@ impl Config {
         } else {
             FileConfig::default()
         };
+        if matches!(cli.command, Command::CompareSql) {
+            return Self::compare(cli.settings, cli.target, cli.compare, file);
+        }
+        ensure!(
+            cli.compare == compare_sql::Args::default(),
+            "SQL comparison options require compare-sql"
+        );
         let repair = matches!(cli.command, Command::Repair);
         ensure!(
             repair || (cli.target.input.is_none() && !cli.target.dry_run && !cli.target.parallel),
@@ -250,19 +268,83 @@ impl Config {
             for cfg in &mut configs {
                 cfg.command = cli.command;
             }
-            return Ok(configs);
+            return Ok(Invocation::Transfer(configs));
         }
         ensure!(
             cli.target == TargetArgs::default(),
             "target and difference options apply to copy, diff or repair"
         );
-        Self::merge(cli.command, cli.settings, file)
+        Self::merge(cli.command, cli.settings, file).map(Invocation::Transfer)
+    }
+
+    fn compare(
+        mut a: Settings,
+        t: TargetArgs,
+        args: compare_sql::Args,
+        file: FileConfig,
+    ) -> Result<Invocation> {
+        ensure!(
+            a.threads.is_none()
+                && a.dir.is_none()
+                && a.format.is_none()
+                && a.chunk_rows.is_none()
+                && a.users.is_none()
+                && a.on_existing.is_none()
+                && !a.no_local_infile
+                && !a.restore_database_collations
+                && !a.create_missing_srs
+                && !t.client_verify
+                && t.max_diffs.is_none()
+                && t.input.is_none()
+                && !t.parallel
+                && !t.dry_run
+                && t.table.is_empty(),
+            "compare-sql does not accept migration or diff options"
+        );
+        let db = a
+            .database
+            .take()
+            .or(file.dump.database.clone())
+            .unwrap_or_default();
+        ensure!(
+            db.len() == 1
+                && !db[0].trim().is_empty()
+                && !db[0].contains('\0')
+                && !matches!(
+                    db[0].to_ascii_lowercase().as_str(),
+                    "mysql"
+                        | "sys"
+                        | "performance_schema"
+                        | "information_schema"
+                        | "__wb_recyclebin__"
+                ),
+            "compare-sql requires exactly one business database (-D)"
+        );
+        let mut task = compare_sql::Task::new(db[0].clone(), args, file.compare, t.output)?;
+        let dst = Settings {
+            host: t.target_host,
+            port: t.target_port,
+            user: t.target_user,
+            password: a.password,
+            ssl_ca: t.target_ssl_ca,
+            no_tls: t.target_no_tls,
+            ..Default::default()
+        };
+        if task.args.execute || task.source.online() {
+            task.source_opts = Some(Self::endpoint(a, file.dump, true)?);
+        }
+        if task.args.execute {
+            task.target_opts = Some(Self::endpoint(dst, file.load, false)?);
+        }
+        Ok(Invocation::Compare(Box::new(task)))
     }
     fn merge(command: Command, mut a: Settings, file: FileConfig) -> Result<Vec<Self>> {
         let mut b = match command {
             Command::Dump => file.dump,
             Command::Load | Command::Verify => file.load,
-            Command::Copy | Command::Diff | Command::Repair => bail!("copy requires two endpoints"),
+            Command::CompareSql | Command::Copy | Command::Diff | Command::Repair => {
+                bail!("copy requires two endpoints")
+            }
         };
         let dirs = a
             .dir
@@ -360,7 +442,7 @@ impl Config {
         let format = a.format.or(b.format);
         let existing = a.on_existing.or(b.on_existing);
         match command {
-            Command::Copy | Command::Diff | Command::Repair => {
+            Command::CompareSql | Command::Copy | Command::Diff | Command::Repair => {
                 bail!("expected source or destination settings")
             }
             Command::Dump => {
@@ -417,39 +499,16 @@ impl Config {
         );
         let create_missing_srs =
             matches!(command, Command::Load) && (a.create_missing_srs || b.create_missing_srs);
-        let (prompt, variable, port) = match (direct, command) {
-            (true, Command::Dump) => ("Source password: ", "WB_REPLICATION_SOURCE_PASSWORD", 3306),
-            (true, Command::Load) => ("Target password: ", "WB_REPLICATION_TARGET_PASSWORD", 8738),
-            _ => ("Password: ", "WB_REPLICATION_PASSWORD", 3306),
-        };
-        let pass = if a.password || b.password {
-            Some(rpassword::prompt_password(prompt)?)
-        } else {
-            std::env::var(variable).ok()
-        };
-        let mut opts = OptsBuilder::new()
-            .ip_or_hostname(Some(
-                a.host.or(b.host).unwrap_or_else(|| "127.0.0.1".into()),
-            ))
-            .tcp_port(a.port.or(b.port).unwrap_or(port))
-            .prefer_socket(false)
-            .user(Some(a.user.or(b.user).unwrap_or_else(|| "root".into())))
-            .pass(pass)
-            .tcp_connect_timeout(Some(Duration::from_secs(10)));
-        let ca = a.ssl_ca.or(b.ssl_ca);
-        if !a.no_tls && !b.no_tls {
-            let tls = if let Some(path) = ca {
-                SslOpts::default().with_root_cert_path(Some(path))
-            } else {
-                SslOpts::default()
-                    .with_danger_accept_invalid_certs(true)
-                    .with_danger_skip_domain_validation(true)
-            };
-            opts = opts.ssl_opts(Some(tls));
-        } else {
-            ensure!(ca.is_none(), "--ssl-ca conflicts with --no-tls")
-        }
-        let opts: mysql::Opts = opts.into();
+        let opts = Self::build_opts(
+            command,
+            direct,
+            a.password || b.password,
+            a.host.or(b.host),
+            a.port.or(b.port),
+            a.user.or(b.user),
+            a.ssl_ca.or(b.ssl_ca),
+            a.no_tls || b.no_tls,
+        )?;
         databases.resize(dirs.len(), String::new());
         let users = users.unwrap_or_else(|| "related".into());
         Ok(dirs
@@ -478,6 +537,61 @@ impl Config {
                 opts: opts.clone(),
             })
             .collect())
+    }
+    fn endpoint(a: Settings, b: Settings, source: bool) -> Result<mysql::Opts> {
+        Self::build_opts(
+            if source { Command::Dump } else { Command::Load },
+            true,
+            a.password || b.password,
+            a.host.or(b.host),
+            a.port.or(b.port),
+            a.user.or(b.user),
+            a.ssl_ca.or(b.ssl_ca),
+            a.no_tls || b.no_tls,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_opts(
+        command: Command,
+        direct: bool,
+        prompt_password: bool,
+        host: Option<String>,
+        tcp_port: Option<u16>,
+        user: Option<String>,
+        ca: Option<PathBuf>,
+        no_tls: bool,
+    ) -> Result<mysql::Opts> {
+        let (prompt, variable, port) = match (direct, command) {
+            (true, Command::Dump) => ("Source password: ", "WB_REPLICATION_SOURCE_PASSWORD", 3306),
+            (true, Command::Load) => ("Target password: ", "WB_REPLICATION_TARGET_PASSWORD", 8738),
+            _ => ("Password: ", "WB_REPLICATION_PASSWORD", 3306),
+        };
+        let pass = if prompt_password {
+            Some(rpassword::prompt_password(prompt)?)
+        } else {
+            std::env::var(variable).ok()
+        };
+        let mut opts = OptsBuilder::new()
+            .ip_or_hostname(Some(host.unwrap_or_else(|| "127.0.0.1".into())))
+            .tcp_port(tcp_port.unwrap_or(port))
+            .prefer_socket(false)
+            .user(Some(user.unwrap_or_else(|| "root".into())))
+            .pass(pass)
+            .tcp_connect_timeout(Some(Duration::from_secs(10)));
+        if !no_tls {
+            let tls = if let Some(path) = ca {
+                SslOpts::default().with_root_cert_path(Some(path))
+            } else {
+                SslOpts::default()
+                    .with_danger_accept_invalid_certs(true)
+                    .with_danger_skip_domain_validation(true)
+            };
+            opts = opts.ssl_opts(Some(tls));
+        } else {
+            ensure!(ca.is_none(), "--ssl-ca conflicts with --no-tls")
+        }
+        Ok(opts.into())
     }
     pub fn connect(&self) -> Result<Conn> {
         let mut c = Conn::new(self.opts.clone())?;

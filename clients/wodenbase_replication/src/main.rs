@@ -1,6 +1,7 @@
 mod auth;
 mod auth_scope;
 mod collation;
+mod compare_sql;
 mod config;
 mod copy;
 mod creation;
@@ -35,7 +36,7 @@ use std::{
 
 fn main() -> std::process::ExitCode {
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(status) => std::process::ExitCode::from(status),
         Err(e) => {
             eprintln!("Error: {e:#}");
             if e.is::<diff::Mismatch>() {
@@ -47,11 +48,15 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run() -> Result<()> {
-    let configs = Config::read()?;
+fn run() -> Result<u8> {
+    let configs = match Config::read()? {
+        config::Invocation::Compare(task) => return compare_sql::run(*task),
+        config::Invocation::Transfer(configs) => configs,
+    };
     let command = configs[0].command;
     let start = Instant::now();
     let rows = match command {
+        config::Command::CompareSql => unreachable!(),
         config::Command::Repair => diff::repair::run(&configs)?,
         config::Command::Diff => diff::run(&configs, None)?,
         config::Command::Dump => dump::run(&configs)?,
@@ -64,7 +69,7 @@ fn run() -> Result<()> {
         command,
         rows as f64 / elapsed
     );
-    Ok(())
+    Ok(0)
 }
 
 // Keep connections thread-local. Only jobs and completed metadata cross threads.

@@ -12,6 +12,9 @@ description = "Parallel offline logical transfers between MySQL and Wodenbase"
 [dependencies]
 wodenbase-charset = { path = "../../crates/wodenbase-charset" }
 anyhow = "1"
+sqlparser = { version = "0.61.0", features = ["visitor"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+chrono = { version = "0.4", default-features = false, features = ["std","clock","serde"] }
 base64 = "0.22.1"
 blake3 = "1"
 clap = { version = "4.6", features = ["derive"] }
@@ -30,3 +33,6 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization"] }
