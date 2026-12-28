@@ -472,10 +472,10 @@ scalar_catalog! {
             [("UTC_TIME", "utc_time")] => (Unknown, Time, ( CurrentTemporal, 0, 1, Stable, fixed_temporal_result(Time, false)), false);
         }
         Version => (false, |_arity| true) {
-            [("VERSION", "version")] => (SessionDependent, VarString, ( Version, 0, 0, Stable, fixed_string_result(Some(60 * 4), false)), false);
+            [("VERSION", "version")] => (SessionDependent, VarString, ( Version, 0, 0, Stable, system_string_result(Some(60 * 3), false)), false);
         }
         Database => (false, |_arity| true) {
-            [("DATABASE", "database"), ("SCHEMA", "schema")] => (SessionDependent, VarString, ( Database, 0, 0, Stable, fixed_string_result(Some(64 * 4), true)), false);
+            [("DATABASE", "database"), ("SCHEMA", "schema")] => (SessionDependent, VarString, ( Database, 0, 0, Stable, system_string_result(Some(64 * 3), true)), false);
         }
         User => (false, |_arity| true) {
             [("USER", "user"), ("SESSION_USER", "session_user")] => (SessionDependent, VarString, None, false);

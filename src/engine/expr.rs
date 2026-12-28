@@ -139,8 +139,8 @@ impl PolicyExpressionSettings {
             sql_mode: session.sql_mode.clone(),
             temporal_sql_mode_bits: session.temporal_sql_mode_bits,
             character_set_client: session.character_set_client.clone(),
-            character_set_connection: session.character_set_connection.clone(),
-            collation_connection: session.collation_connection.clone(),
+            character_set_connection: session.expression_charset().to_string(),
+            collation_connection: session.expression_collation().to_string(),
             div_precision_increment: session.sysvars.div_precision_increment.min(30) as u8,
             time_zone: session.sysvars.time_zone.clone(),
             lc_time_names: session.sysvars.lc_time_names.clone(),
@@ -170,8 +170,8 @@ impl PolicyExpressionSettings {
         self.sql_mode == session.sql_mode
             && self.temporal_sql_mode_bits == session.temporal_sql_mode_bits
             && self.character_set_client == session.character_set_client
-            && self.character_set_connection == session.character_set_connection
-            && self.collation_connection == session.collation_connection
+            && self.character_set_connection == session.expression_charset()
+            && self.collation_connection == session.expression_collation()
             && self.div_precision_increment == session.sysvars.div_precision_increment.min(30) as u8
             && self.matches_zone(&session.sysvars.time_zone, normalize_system)
             && self.lc_time_names == session.sysvars.lc_time_names
@@ -535,8 +535,8 @@ fn capture_session_expr_info_with_variables(
         last_row_count: session.last_row_count,
         found_rows: session.found_rows,
         character_set_client: session.character_set_client.clone(),
-        character_set_connection: session.character_set_connection.clone(),
-        collation_connection: session.collation_connection.clone(),
+        character_set_connection: session.expression_charset().to_string(),
+        collation_connection: session.expression_collation().to_string(),
         user_variables,
         expression_registry: session.expression_registry.clone(),
         rls: session.rls.snapshot(),
@@ -1713,13 +1713,13 @@ impl SessionView<'_> {
 
     fn character_set_connection(&self) -> &str {
         match self {
-            SessionView::Borrowed(s) => &s.character_set_connection,
+            SessionView::Borrowed(s) => s.expression_charset(),
             SessionView::Owned(i) => &i.character_set_connection,
         }
     }
     fn collation_connection(&self) -> &str {
         match self {
-            SessionView::Borrowed(s) => &s.collation_connection,
+            SessionView::Borrowed(s) => s.expression_collation(),
             SessionView::Owned(i) => &i.collation_connection,
         }
     }
@@ -22014,6 +22014,9 @@ fn derive_coercibility(expr: &Expr) -> i64 {
             _ => 5,
         },
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => 2,
+        Expr::SystemVariable { name, .. } => crate::engine::sysvar::registry()
+            .select_type(name)
+            .map_or(4, |ty| i64::from(ty.coercibility)),
         // User variables carry implicit coercibility in MySQL.
         Expr::UserVariable(_) => 2,
         Expr::Function { name, args, .. } => {
@@ -22028,7 +22031,9 @@ fn derive_coercibility(expr: &Expr) -> i64 {
                 // These functions manufacture a character result from a
                 // non-character operand. The result is coercible (4), not a
                 // numeric/temporal value inheriting level 5.
-                "BIN" | "OCT" | "CONV" | "HEX" | "CHAR" | "FORMAT" => 4,
+                "BIN" | "OCT" | "CONV" | "HEX" | "CHAR" | "FORMAT" | "CHARSET" | "COLLATION" => 4,
+                "__TYPED_CONST" => crate::engine::expr_type::typed_constant_descriptor(args)
+                    .map_or(4, |ty| i64::from(ty.coercibility)),
                 "JSON_UNQUOTE" | "JSON_TYPE" => i64::from(JSON_UNQUOTE_COLLATION.coercibility),
                 "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE"
                 | "SCHEMA" | "VERSION" | "CURRENT_ROLE" | "ICU_VERSION" => 3,
@@ -22094,6 +22099,13 @@ pub(crate) struct ExprCollation {
     pub(crate) collation_id: u16,
     pub(crate) coercibility: u8,
 }
+
+/// Server identity strings and text system variables use the system charset.
+pub(crate) const SYSTEM_TEXT_COLLATION: ExprCollation = ExprCollation {
+    charset: "utf8mb3",
+    collation_id: 33, // utf8mb3_general_ci
+    coercibility: 3,
+};
 
 /// JSON_UNQUOTE and ->> manufacture coercible UTF-8 text rather than
 /// inheriting an argument's derivation or the connection collation.
@@ -22879,6 +22891,10 @@ fn expr_collation_checked(
     ) {
         return Some(JSON_UNQUOTE_COLLATION);
     }
+    if let Expr::SystemVariable { name, .. } = expr {
+        let ty = crate::engine::sysvar::registry().select_type(name)?;
+        return ty.collation_id.map(|_| SYSTEM_TEXT_COLLATION);
+    }
     if let Expr::Function { name, args, .. } = expr {
         if name.eq_ignore_ascii_case("JSON_UNQUOTE") || name.eq_ignore_ascii_case("JSON_TYPE") {
             return Some(JSON_UNQUOTE_COLLATION);
@@ -23083,18 +23099,11 @@ fn expr_collation_checked(
         ) {
             // Server identity strings and charset names use utf8mb3
             // independently of the input and connection character sets.
-            let info = crate::charset::resolve_collation("utf8mb3_general_ci").ok()?;
-            return Some(ExprCollation {
-                charset: info.charset,
-                collation_id: info.id,
-                coercibility: if name.eq_ignore_ascii_case("CHARSET")
-                    || name.eq_ignore_ascii_case("COLLATION")
-                {
-                    4
-                } else {
-                    3
-                },
-            });
+            let mut domain = SYSTEM_TEXT_COLLATION;
+            if name.eq_ignore_ascii_case("CHARSET") || name.eq_ignore_ascii_case("COLLATION") {
+                domain.coercibility = 4;
+            }
+            return Some(domain);
         }
         if xml::is_xml(name) {
             return aggregate_expr_collation_details(args.iter(), table, memo, name)
@@ -23514,7 +23523,26 @@ where
             }
         }
 
-        let spec = match string_operands {
+        // Static validation cannot choose between coercible literals when
+        // an unbound column may supply the stronger comparison collation.
+        // The schema-aware pass still checks the complete operand list,
+        // including empty inputs. Explicit COLLATE conflicts are final here.
+        if memo.is_some()
+            && table.columns.is_empty()
+            && min_coercibility > 2
+            && matches!(operation, "in" | "between")
+            && operands.clone().any(is_direct_column_reference)
+        {
+            return Ok(None);
+        }
+        // MySQL selects the IN/BETWEEN diagnostic by total arity, even
+        // when static binding has no collation for the column yet.
+        let arity = if matches!(operation, "in" | "between") {
+            operands.clone().count()
+        } else {
+            string_operands
+        };
+        let spec = match arity {
             0..=2 => crate::error::catalog::ER_CANT_AGGREGATE_2COLLATIONS,
             3 => crate::error::catalog::ER_CANT_AGGREGATE_3COLLATIONS,
             _ => crate::error::catalog::ER_CANT_AGGREGATE_NCOLLATIONS,
@@ -25790,6 +25818,8 @@ fn fold_constant_subexprs_inner_checked(expr: &mut Expr) {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
                     "REGEXP_REPLACE"
+                        | "CHARSET"
+                        | "COLLATION"
                         | "ST_GEOMETRYTYPE"
                         | "WEIGHT_STRING"
                         | "WEIGHT_STRING_TYPED"

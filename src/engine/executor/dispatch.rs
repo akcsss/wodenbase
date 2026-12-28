@@ -8680,6 +8680,7 @@ pub(super) fn execute_sql_prepare(
     session.insert_sql_prepared_statement(
         key,
         crate::engine::api::SessionSqlPreparedStatement {
+            expression_collation: session.prepare_query_collation(&statement),
             numeric_context,
             xml_parameter_types: crate::engine::expr::xml::parameter_history(
                 &sql,
@@ -8764,6 +8765,10 @@ fn execute_sql_prepared(
     }
     let saved_precision = session.prepared_div_precision_increment;
     let saved_parameter_types = session.prepared_numeric_parameter_types.take();
+    let saved_collation = std::mem::replace(
+        &mut session.prepared_expression_collation,
+        prepared.expression_collation,
+    );
     let mut response = (|| {
         session.prepared_div_precision_increment = super::prepared_numeric::refresh(
             db,
@@ -8796,6 +8801,7 @@ fn execute_sql_prepared(
     })();
     session.prepared_div_precision_increment = saved_precision;
     session.prepared_numeric_parameter_types = saved_parameter_types;
+    session.prepared_expression_collation = saved_collation;
     session.update_sql_prepared_numeric_context(name, prepared.numeric_context.clone());
     session.current_database = saved_database;
     session.xml_parameter_types = saved_xml_types;

@@ -913,6 +913,8 @@ impl PreparedParamLongData {
 
 #[derive(Debug)]
 struct PreparedStatement {
+    /// Query literals and inferred text parameters retain the PREPARE domain.
+    expression_collation: Option<&'static crate::charset::CollationInfo>,
     numeric_context: Option<crate::engine::api::PreparedNumericContext>,
     /// Client text retained only for general/slow logging.
     original_sql: Arc<str>,
@@ -1294,6 +1296,13 @@ where
         let Some(charset) = self.context.character_set_results.as_deref() else {
             return 0;
         };
+        if let Some(info) = self
+            .context
+            .result_collation
+            .filter(|info| info.charset == charset)
+        {
+            return info.id;
+        }
         LAST.with(|last| {
             let mut last = last.borrow_mut();
             if let Some((_, id)) = last.as_ref().filter(|(name, _)| name.as_ref() == charset) {
@@ -2268,10 +2277,7 @@ where
                     return Err(io::Error::new(io::ErrorKind::OutOfMemory, err.message()));
                 }
                 self.context.connection_attrs = handshake.connection_attrs.clone();
-                self.context.character_set_client = handshake_collation.charset.to_string();
-                self.context.character_set_connection = handshake_collation.charset.to_string();
-                self.context.character_set_results = Some(handshake_collation.charset.to_string());
-                self.context.collation_connection = handshake_collation.name.to_string();
+                self.context.set_names(handshake_collation);
                 self.authenticated = true;
                 self.init_connection_timeouts();
                 if let Some(limit) = self.admin_connection_limit {
@@ -3624,10 +3630,7 @@ where
         if let Some(collation_id) = request.character_set {
             match crate::charset::resolve_collation_id_checked(collation_id) {
                 Ok(collation) => {
-                    context.character_set_client = collation.charset.to_string();
-                    context.character_set_connection = collation.charset.to_string();
-                    context.character_set_results = Some(collation.charset.to_string());
-                    context.collation_connection = collation.name.to_string();
+                    context.set_names(collation);
                 }
                 Err(err) => {
                     self.write_error_packet(self.command_response_sequence, &err)
@@ -5942,6 +5945,9 @@ where
                 || statement_contains_blocking_function(statement)
         });
         let mut prepared = PreparedStatement {
+            expression_collation: parsed
+                .as_deref()
+                .and_then(|stmt| self.context.prepare_query_collation(stmt)),
             numeric_context,
             original_sql_sensitivity: crate::engine::http::SensitivityMemo::new(&sql),
             original_sql: Arc::from(sql.as_str()),
@@ -6113,6 +6119,7 @@ where
     }
 
     async fn handle_stmt_execute(&mut self, payload: &[u8]) -> io::Result<()> {
+        let saved_collation = self.context.prepared_expression_collation.take();
         let saved_precision = self.context.prepared_div_precision_increment;
         let saved_parameter_types = self.context.prepared_numeric_parameter_types.take();
         let result = self.handle_stmt_execute_inner(payload).await;
@@ -6122,6 +6129,7 @@ where
             self.context.workload_spare = Some(execution);
         }
         self.context.workload_external = false;
+        self.context.prepared_expression_collation = saved_collation;
         self.context.prepared_div_precision_increment = saved_precision;
         self.context.prepared_numeric_parameter_types = saved_parameter_types;
         if result.is_ok() && !self.kill_flag.load(Ordering::Acquire) {
@@ -6188,6 +6196,7 @@ where
                     .await?;
                 return Ok(());
             };
+            self.context.prepared_expression_collation = prepared.expression_collation;
             let precision = self.engine.refresh_prepared_numeric_context(
                 &self.context,
                 prepared.parsed.as_deref(),
@@ -6453,9 +6462,11 @@ where
             values.clear();
             let mut decode = || {
                 for param in &parsed.params {
+                    // EXECUTE text arrives in the current client encoding,
+                    // independently of the expression and result collations.
                     values.push(stmt_param_to_value(
                         param,
-                        &self.context.character_set_connection,
+                        &self.context.character_set_client,
                     )?);
                 }
                 Ok(())
@@ -14934,6 +14945,7 @@ SELECT 1 +";
 
     fn empty_prepared_statement() -> PreparedStatement {
         PreparedStatement {
+            expression_collation: None,
             numeric_context: None,
             original_sql_sensitivity: crate::engine::http::SensitivityMemo::new("SELECT ?"),
             original_sql: Arc::from("SELECT ?"),

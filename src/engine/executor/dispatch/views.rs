@@ -207,7 +207,7 @@ fn bind_view_literals(
     session: &SessionContext,
 ) -> Result<(), QueryError> {
     if view.collation_connection.is_empty()
-        || view.collation_connection == session.collation_connection
+        || view.collation_connection == session.expression_collation()
     {
         return Ok(());
     }

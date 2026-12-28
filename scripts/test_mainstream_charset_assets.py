@@ -12,7 +12,7 @@ class MainstreamCharsetAssets(unittest.TestCase):
     def test_captured_asset_lengths_and_hashes(self):
         manifest = json.loads((ROOT / 'mainstream-manifest.json').read_text())
         self.assertEqual(manifest['mysql_version'], '8.0.46')
-        self.assertEqual(len(manifest['files']), 7)
+        self.assertEqual(len(manifest['files']), 8)
         for name, expected in manifest['files'].items():
             data = (ROOT / name).read_bytes()
             self.assertEqual(len(data), expected['bytes'], name)

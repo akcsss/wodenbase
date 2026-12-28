@@ -648,11 +648,12 @@ pub(super) fn execute_set_names_statement(
         None => crate::charset::resolve_client_charset(crate::charset::DEFAULT_CHARSET)?,
     };
     let collation_name = match collation {
-        Some(collation) => crate::charset::resolve_collation(collation)?.name,
+        Some(collation) => collation,
         None if charset_info.name == "utf8mb4" => session.sysvars.default_collation_for_utf8mb4,
         None => crate::charset::default_collation_for_charset(charset_info.name)?,
     };
-    crate::charset::validate_charset_collation_pair(charset_info.name, collation_name)?;
+    let (_, collation) =
+        crate::charset::validate_charset_collation_pair(charset_info.name, collation_name)?;
     if charset_info.name == "utf8mb3" {
         crate::engine::api::push_statement_warning(
             crate::error::ConditionLevel::Warning,
@@ -660,10 +661,7 @@ pub(super) fn execute_set_names_statement(
             "'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead",
         );
     }
-    session.character_set_client = charset_info.name.to_string();
-    session.character_set_connection = charset_info.name.to_string();
-    session.character_set_results = Some(charset_info.name.to_string());
-    session.collation_connection = collation_name.to_string();
+    session.set_names(collation);
     note_charset_changes(session);
     Ok(QueryResponse::Ok)
 }
@@ -699,6 +697,7 @@ pub(super) fn execute_set_character_set_statement(
         .to_display_string();
     session.character_set_client = charset_info.name.to_string();
     session.character_set_results = Some(charset_info.name.to_string());
+    session.result_collation = None;
     session.character_set_connection = connection_charset;
     session.collation_connection = connection_collation;
     note_charset_changes(session);

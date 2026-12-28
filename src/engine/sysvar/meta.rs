@@ -2,7 +2,9 @@
 //! `SysVarDef`. The registry stores a `&'static SysVarDef` per variable
 //! alongside its read / write function pointers (see `backend.rs`).
 
-use crate::engine::expr_type::{fixed_integer_result, ExprType, ExprTypeKind, IntegerWidth};
+use crate::engine::expr_type::{
+    fixed_integer_result, system_string_result, ExprType, ExprTypeKind, IntegerWidth,
+};
 use crate::types::{QueryError, Value};
 
 use super::errors::{
@@ -472,9 +474,9 @@ pub(crate) enum SelectType {
 }
 
 impl SelectType {
-    pub(crate) fn descriptor(self) -> Option<ExprType> {
+    pub(crate) fn descriptor(self) -> ExprType {
         let mut result = match self {
-            Self::Text => return None,
+            Self::Text => return system_string_result(None, true),
             Self::Bool | Self::Int | Self::UInt => {
                 fixed_integer_result(IntegerWidth::Big, self == Self::UInt, true)
             }
@@ -493,7 +495,7 @@ impl SelectType {
             Self::Double => 23,
             Self::Text => unreachable!(),
         });
-        Some(result)
+        result
     }
 
     pub(crate) fn sql_value(self, name: &str, value: SysVarValue) -> Result<Value, QueryError> {

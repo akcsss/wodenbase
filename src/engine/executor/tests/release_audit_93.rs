@@ -545,11 +545,19 @@ fn audit93_charset_octets_and_paired_defaults() {
         ),
         vec![vec!["utf8mb4", "utf8mb4_bin"]]
     );
+    run(&e, &mut s, "SET NAMES latin1");
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT NAME_CONST('var','value') COLLATE latin1_general_cs AS v"
+        ),
+        vec![vec!["value"]]
+    );
     for collation in [
         "utf8mb4_spanish_ci",
         "utf8mb4_turkish_ci",
         "utf8mb4_swedish_ci",
-        "latin1_general_cs",
     ] {
         assert_eq!(
             e.execute_with_session(&mut s, &format!("SELECT 'a' COLLATE {collation}"))

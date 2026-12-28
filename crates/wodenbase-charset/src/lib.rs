@@ -38,8 +38,8 @@ mod error;
 pub use error::{Error, ErrorKind};
 pub mod pad_space;
 
-fn native_primary(info: &CollationInfo) -> bool {
-    matches!(info.id, 5 | 8 | 11 | 15 | 28 | 31 | 48 | 94 | 248)
+fn native_primary_id(id: u16) -> bool {
+    matches!(id, 5 | 8 | 11 | 15 | 28 | 31 | 48 | 49 | 94 | 248)
 }
 
 fn native_binary(info: &CollationInfo) -> bool {
@@ -113,7 +113,7 @@ fn legacy_primary(info: &CollationInfo) -> bool {
 }
 
 fn legacy_scalar(info: &CollationInfo, ch: char, out: &mut impl FnMut(u8)) {
-    if native_primary(info) {
+    if native_primary_id(info.id) {
         native_scalar(info, ch, out);
     } else {
         let mut emit = |weight: u16| {
@@ -766,12 +766,12 @@ fn seed_to_collation(seed: CollationSeed) -> CollationInfo {
     CollationInfo {
         pad_key: None,
         native_charset: native_charset(seed.charset),
-        primary_stream: matches!(seed.id, 5 | 8 | 11 | 15 | 28 | 31 | 48 | 94 | 248 | 250),
+        primary_stream: native_primary_id(seed.id) || seed.id == 250,
         name: seed.name,
         charset: seed.charset,
         id: seed.id,
         is_default: default_collation_name(seed.charset) == Some(seed.name),
-        is_compiled: seed.name != "latin1_general_cs",
+        is_compiled: true,
         sort_len: match seed.name {
             "latin2_czech_cs" | "tis620_thai_ci" => 4,
             "latin1_german2_ci" | "cp1250_czech_cs" | "gb18030_chinese_ci" => 2,
@@ -2951,7 +2951,7 @@ pub fn weight_string(value: &str, collation: Option<&str>) -> Vec<u8> {
         return CollationWeights::new(info, value).collect();
     }
 
-    if native_primary(info) {
+    if native_primary_id(info.id) {
         let mut out = Vec::with_capacity(value.len());
         for ch in value.chars() {
             if info.charset == "ascii" {

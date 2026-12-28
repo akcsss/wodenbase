@@ -35,7 +35,9 @@ pub(super) enum Units<'a> {
 impl<'a> Units<'a> {
     fn new(info: &'a CollationInfo, text: &'a str) -> Self {
         match info.pad_key.expect("PAD key descriptor") {
-            PadKeyMode::Byte if native_binary(info) || native_primary(info) || !info.binary => {
+            PadKeyMode::Byte
+                if native_binary(info) || native_primary_id(info.id) || !info.binary =>
+            {
                 Self::Bytes(CollationWeights::new(info, text))
             }
             PadKeyMode::Byte => Self::Binary(binary_collation_bytes(info, text), 0),
@@ -388,7 +390,7 @@ pub(super) fn write(info: &CollationInfo, value: &str, out: &mut Vec<u8>) {
         if info.binary {
             // Printable raw binary weights already sort above the terminator.
         } else if info.native_charset == Some(NativeCharset::Latin1) {
-            // Captured ASCII weights are one printable unit in all six
+            // Captured ASCII weights are one printable unit in all
             // latin1 collations, including Danish V/W equivalence.
             for byte in &mut out[start..] {
                 *byte = latin1::weights(info.id, char::from(*byte)).unwrap()[0];

@@ -27,9 +27,14 @@ to CP932.
 | `utf8mb4` | `utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_cs`, `utf8mb4_0900_bin`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, `utf8mb4_unicode_520_ci`, `utf8mb4_bin` | Supplementary Unicode characters are supported. The 0900 collations use NO PAD; legacy collations use PAD SPACE. |
 | `utf8mb3` (`utf8`) | `utf8mb3_general_ci`, `utf8mb3_unicode_ci`, `utf8mb3_unicode_520_ci`, `utf8mb3_bin` | BMP repertoire only; supplementary characters are rejected by strict conversion. |
 | `ascii` | `ascii_general_ci`, `ascii_bin` | Seven-bit repertoire. |
-| `latin1` | `latin1_swedish_ci`, `latin1_bin`, `latin1_german1_ci`, `latin1_danish_ci`, `latin1_german2_ci`, `latin1_general_ci`, `latin1_spanish_ci` | MySQL latin1 mappings, including the euro sign at byte `80`; binary ordering uses latin1 codes. |
+| `latin1` | `latin1_swedish_ci`, `latin1_bin`, `latin1_german1_ci`, `latin1_danish_ci`, `latin1_german2_ci`, `latin1_general_ci`, `latin1_general_cs`, `latin1_spanish_ci` | MySQL latin1 mappings, including the euro sign at byte `80`; binary ordering uses latin1 codes. |
 | `gbk` | `gbk_chinese_ci`, `gbk_bin` | Exact MySQL GBK repertoire; the default collation supplies Chinese weights. |
 | `gb18030` | `gb18030_chinese_ci`, `gb18030_bin`, `gb18030_unicode_520_ci` | MySQL 8.0.46 GB18030-2005 mappings, supplementary characters and default Chinese pinyin weights. |
+
+`latin1_general_cs` (ID 49) distinguishes case and accents. It uses one
+MySQL 8.0.46 weight per character and PAD SPACE comparisons. For example,
+`A`, `a`, `À`, `à`, and `B` sort in that order. The default for `SET NAMES latin1`
+remains `latin1_swedish_ci`.
 
 Base `unicode_520_ci` collations also support `utf16`, `ucs2` and `utf32`.
 They use Unicode 5.2 primary weights, MySQL's eight-element expansion limit,
@@ -81,6 +86,21 @@ collation expansion does not turn one character into several pattern characters.
 serve different purposes. `SET NAMES` updates them together; setting
 `character_set_results=NULL` disables result conversion. Text and prepared
 protocol results use the selected result encoding and corresponding metadata.
+For example, a client can request ID 49 in the handshake or run
+`SET NAMES latin1 COLLATE latin1_general_cs`. Converted text fields then
+advertise ID 49. Changing `collation_connection` alone leaves that ID intact.
+Setting `character_set_results=latin1` restores the default ID 8.
+
+With `character_set_results=NULL`, each field advertises its native collation.
+For example, after selecting `latin1_general_cs` and disabling result conversion,
+`SELECT 'a', COLLATION('a'), @@collation_connection` advertises IDs 49, 33 and
+33. Both name fields contain `latin1_general_cs`. The names themselves use
+`utf8mb3_general_ci` (ID 33), as do `CHARSET()` and other text system variables.
+This also applies to prepared result columns and empty result sets.
+
+Prepared SELECT expressions retain their connection collation from PREPARE.
+EXECUTE decodes text parameters using the current client character set.
+Explicit references to `@@collation_connection` read the live session value.
 BLOB columns remain binary. Quoted SQL literals containing invalid client-charset
 octets preserve those octets for binary destinations and report warning 1300;
 strict text assignment rejects invalid character data. Invalid identifiers are
@@ -97,8 +117,8 @@ recognized rules that are not implemented; those have an empty `Compiled`
 field. Registration does not authorize approximate comparisons. The base `utf8mb4_0900_as_cs` rule uses three UCA 9 levels (primary, accent
 and case), NO PAD, and the same keys for ordering, grouping and indexes.
 LIKE still matches individual characters; substring search preserves character
-identity. Other unsupported 0900 accent-sensitive or language-tailored rules and
-`latin1_general_cs` return an explicit not-supported error.
+identity. Other unsupported 0900 accent-sensitive or language-tailored rules
+return an explicit not-supported error.
 
 ## Storage compatibility
 
@@ -108,8 +128,8 @@ earlier key semantics, use logical migration into a fresh directory. Format
 validation rejects incompatible directories before recovery.
 Physical backups and replicas must use matching format semantics.
 
-Adding the previously rejected base UCA 5.2 and `utf8mb4_0900_as_cs` collations does not change existing
-collation keys or persistent format versions. Older binaries still reject
+Support for base UCA 5.2, `utf8mb4_0900_as_cs`, and `latin1_general_cs` preserves existing
+collation keys and persistent format versions. Older binaries still reject
 these collations; logical export is required to move their tables to a binary
 that does not implement them.
 

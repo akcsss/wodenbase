@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 const RECORD: usize = 34;
 const DATA: &[u8; 256 * RECORD] = include_bytes!("latin1.bin");
+const GENERAL_CS: &[u8; 256] = include_bytes!("latin1_general_cs.bin");
 
 #[inline]
 pub(super) fn character(byte: u8) -> char {
@@ -88,6 +89,7 @@ pub(super) fn weights(id: u16, ch: char) -> Option<&'static [u8]> {
         15 => 2,
         31 => 3,
         48 => 4,
+        49 => return Some(std::slice::from_ref(&GENERAL_CS[usize::from(scalar(ch)?)])),
         94 => 5,
         _ => return None,
     };

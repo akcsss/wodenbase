@@ -240,9 +240,9 @@ impl Registry {
 
     pub(crate) fn select_type(&self, name: &str) -> Option<crate::engine::expr_type::ExprType> {
         if matches!(name, "warning_count" | "error_count") {
-            return super::meta::SelectType::UInt.descriptor();
+            return Some(super::meta::SelectType::UInt.descriptor());
         }
-        self.get_entry(name)?.def.select_type().descriptor()
+        Some(self.get_entry(name)?.def.select_type().descriptor())
     }
 
     pub(crate) fn read_value(
