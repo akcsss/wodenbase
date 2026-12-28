@@ -436,6 +436,16 @@ pub(crate) fn fixed_string_result(max_octets: Option<u32>, nullable: bool) -> Ex
     result
 }
 
+/// MySQL system strings keep their native domain even when the session
+/// disables result conversion or a variable currently contains NULL.
+pub(crate) fn system_string_result(max_octets: Option<u32>, nullable: bool) -> ExprType {
+    let mut result = fixed_string_result(max_octets, nullable);
+    let collation = crate::engine::expr::SYSTEM_TEXT_COLLATION;
+    result.collation_id = Some(collation.collation_id);
+    result.coercibility = collation.coercibility;
+    result
+}
+
 fn json_unquote_result_type() -> ExprType {
     let collation = crate::engine::expr::JSON_UNQUOTE_COLLATION;
     let mut result = fixed_string_result(None, true);
@@ -2940,8 +2950,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 }
                 "CHARSET" | "COLLATION" if args.len() == 1 => {
                     // System names are text even when describing raw bytes.
-                    let mut result = fixed_string_result(None, false);
-                    result.collation_id = Some(33); // utf8mb3_general_ci
+                    let mut result = system_string_result(Some(64 * 3), false);
                     result.coercibility = 4;
                     result
                 }
@@ -3158,16 +3167,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     result
                 }
                 "USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER" => {
-                    let mut result = ExprType::new(
-                        String {
-                            kind: StringKind::Character,
-                        },
-                        true,
-                    );
-                    result.collation_id = Some(33); // utf8mb3_general_ci
-                    result.max_octets = Some(288 * 3);
-                    result.coercibility = 3;
-                    result
+                    system_string_result(Some(288 * 3), true)
                 }
                 "CONCAT"
                 | "__GROUP_CONCAT_VALUE"

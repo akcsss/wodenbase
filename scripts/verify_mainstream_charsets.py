@@ -43,17 +43,22 @@ def lenenc(value):
     return b'\xfd' + size.to_bytes(3, 'little') + value
 
 
+def read_fields(connection, count):
+    fields = [FieldDescriptorPacket(connection._read_packet().get_all_data(), 'utf8')
+              for _ in range(count)]
+    if count:
+        assert connection._read_packet().is_eof_packet()
+    return fields
+
+
 def prepare(connection, sql):
     connection._execute_command(COMMAND.COM_STMT_PREPARE, sql)
     packet = connection._read_packet().get_all_data()
     assert packet[0] == 0, packet
     statement, columns, parameters = struct.unpack_from('<IHH', packet, 1)
-    for count in [parameters, columns]:
-        for _ in range(count):
-            connection._read_packet()
-        if count:
-            assert connection._read_packet().is_eof_packet()
-    return statement, parameters
+    read_fields(connection, parameters)
+    fields = read_fields(connection, columns)
+    return statement, parameters, [field.charsetnr for field in fields]
 
 
 def prepared_values(connection, sql, values, field_type=FIELD_TYPE.VAR_STRING, long_first=False,
@@ -61,7 +66,7 @@ def prepared_values(connection, sql, values, field_type=FIELD_TYPE.VAR_STRING, l
     owned = statement is None
     parameters = len(values)
     if owned:
-        statement, parameters = prepare(connection, sql)
+        statement, parameters, _ = prepare(connection, sql)
         assert parameters == len(values)
     try:
         if long_first:
@@ -76,9 +81,7 @@ def prepared_values(connection, sql, values, field_type=FIELD_TYPE.VAR_STRING, l
                             if not (long_first and index == 0))
         connection._execute_command(COMMAND.COM_STMT_EXECUTE, payload)
         columns = connection._read_packet().read_length_encoded_integer()
-        fields = [FieldDescriptorPacket(connection._read_packet().get_all_data(), 'utf8')
-                  for _ in range(columns)]
-        assert connection._read_packet().is_eof_packet()
+        fields = read_fields(connection, columns)
         result = []
         while True:
             row = connection._read_packet()
@@ -201,6 +204,7 @@ def main():
                       prepared_values(connection,'SELECT HEX(UPPER(?)),HEX(CHAR_LENGTH(?)),CHARSET(UPPER(?))',
                                       [raw]*3,field_type=field_type))
         for charset,collation in [('latin1','latin1_bin'),('latin1','latin1_swedish_ci'),
+                                  ('latin1','latin1_general_cs'),
                                   ('gbk','gbk_chinese_ci'),('gb18030','gb18030_chinese_ci'),
                                   ('utf8mb4','utf8mb4_bin'),('utf8mb3','utf8mb3_general_ci'),
                                   ('utf8mb4','utf8mb4_unicode_ci'),
@@ -230,6 +234,78 @@ def main():
                     records[-1]['mysql_reference_sql']=reference
             check('pad/'+collation+'/distinct',lambda connection:execute(connection,'SELECT COUNT(DISTINCT s) FROM pad_values'))
             check('pad/'+collation+'/find-in-set',lambda connection:execute(connection,"SELECT FIND_IN_SET(s,CONCAT(s,' ,x')) FROM pad_values WHERE id=5"))
+        # Check both result conversion and original expression metadata. A
+        # connection-only change must preserve the result collation until reset.
+        for sql in [
+            "SHOW COLLATION LIKE 'latin1_general_cs'",
+            "SELECT COLLATION_NAME,CHARACTER_SET_NAME,ID,IS_DEFAULT,IS_COMPILED,SORTLEN,"
+            "PAD_ATTRIBUTE FROM information_schema.collations WHERE ID=49",
+            "SET NAMES latin1",
+            "SELECT NAME_CONST('var','value') COLLATE latin1_general_cs AS v",
+            "SET NAMES latin1 COLLATE latin1_general_cs",
+            "SELECT @@collation_connection, COLLATION('a'), CHARSET('a'), "
+            "COERCIBILITY('a' COLLATE latin1_general_cs)",
+            "SELECT STRCMP('a','B'),'a'='A','a'='a ','a' LIKE 'a ',"
+            "'a' LIKE 'A',LOCATE('a','Aa'),'a' REGEXP 'A'",
+            "SELECT HEX(WEIGHT_STRING(_latin1 0x" + bytes(range(256)).hex()
+            + " COLLATE latin1_general_cs))",
+            "SET NAMES utf8mb4 COLLATE latin1_general_cs",
+        ]:
+            check(sql, lambda connection: execute(connection, sql))
+        stmt = ("SELECT ? COLLATE latin1_general_cs AS v,HEX(WEIGHT_STRING(? COLLATE latin1_general_cs)),"
+                "CHARSET('a'),COLLATION('a'),@@collation_connection")
+        handles = {conn: prepare(conn, stmt)[0] for conn in [oracle, candidate]}
+        try:
+            for sql in [
+                "SET NAMES latin1 COLLATE latin1_general_cs",
+                "SET collation_connection=latin1_general_ci",
+                "SET character_set_results=latin1",
+                "SET character_set_results=NULL",
+                "SET CHARACTER SET latin1",
+            ]:
+                check(sql, lambda connection: execute(connection, sql))
+                check('text/' + sql, lambda connection: execute(
+                    connection, "SELECT NAME_CONST('var','value') COLLATE latin1_general_cs AS v"))
+                check('prepared/' + sql, lambda connection: prepared_values(
+                    connection, stmt, [b'\xc0\xbf\xff'] * 2, statement=handles[connection]))
+        finally:
+            for connection, handle in handles.items():
+                connection._execute_command(COMMAND.COM_STMT_CLOSE, struct.pack('<I', handle))
+        # With conversion disabled, inspect the native ID in all three
+        # ColumnDefinition41 paths, including folded fields and empty results.
+        metadata_sql = ("SELECT ?, HEX(?), CHARSET(?), COLLATION(?), COLLATION('a'), "
+                        "CHARSET('a'), @@collation_connection, @@character_set_results")
+
+        def check_prepared_metadata(connection):
+            handle, count, ids = prepare(connection, metadata_sql)
+            try:
+                result = prepared_values(connection, metadata_sql, [b'a'] * count, statement=handle)
+                return dict(prepare=ids, execute=result)
+            finally:
+                connection._execute_command(COMMAND.COM_STMT_CLOSE, struct.pack('<I', handle))
+
+        for collation in ['latin1_general_cs', 'latin1_general_ci', 'utf8mb4_bin', 'gbk_chinese_ci']:
+            prefix = 'native-metadata/' + collation + '/'
+            for sql in [
+                'SET NAMES ' + collation.split('_')[0] + ' COLLATE ' + collation,
+                'SET character_set_results=NULL',
+                "SELECT 'a', CHARSET('a'), COLLATION('a'), @@collation_connection, "
+                "@@session.character_set_connection, @@global.collation_server, @@character_set_results",
+                "SELECT CHARSET(@@collation_connection), COLLATION(@@collation_connection), "
+                "COERCIBILITY(@@collation_connection), CHARSET(@@character_set_results), "
+                "COLLATION(@@character_set_results), COERCIBILITY(@@autocommit), @@autocommit",
+                "SELECT CHARSET(COLLATION('a')), COLLATION(CHARSET('a')), COERCIBILITY(CHARSET(1)), "
+                "COERCIBILITY(COLLATION(NULL)), COLLATION(@@autocommit)",
+                "SELECT l, CHARSET(l), COLLATION(l), COLLATION('a'), @@collation_connection "
+                "FROM letters WHERE id=1",
+                "SELECT CHARSET('a'), COLLATION('a'), @@collation_connection FROM letters WHERE 1=0",
+            ]:
+                check(prefix + sql, lambda connection: execute(connection, sql))
+            check(prefix + 'prepared', check_prepared_metadata)
+            check(prefix + 'convert', lambda connection: execute(connection, 'SET character_set_results=latin1'))
+            check(prefix + 'converted-prepared', check_prepared_metadata)
+        for connection in [oracle, candidate]:
+            execute(connection, 'SET NAMES utf8mb4')
         check('ascii/punctuation',lambda connection:execute(connection,"SELECT (_ascii'a' COLLATE ascii_general_ci)<(_ascii'[')"))
         for charset, raw in [('ascii', b'ab'), ('utf8mb3', b'ab'), ('latin1', b'\x80\xe9'), ('gbk', b'\xd6\xd0'),
                              ('gb18030', b'\xa3\xa0'), ('utf8mb4', '😀'.encode())]:

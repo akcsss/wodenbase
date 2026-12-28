@@ -488,6 +488,7 @@ fn mainstream_pad_space_control_order_matches_indexes_scans_and_grouping() {
     for (charset, collation) in [
         ("latin1", "latin1_bin"),
         ("latin1", "latin1_swedish_ci"),
+        ("latin1", "latin1_general_cs"),
         ("gbk", "gbk_chinese_ci"),
         ("gb18030", "gb18030_chinese_ci"),
         ("utf8mb4", "utf8mb4_bin"),
@@ -573,6 +574,7 @@ fn mainstream_pad_like_prefix_bounds_preserve_control_suffixes_and_prepared_rebi
     for (charset, collation) in [
         ("latin1", "latin1_bin"),
         ("latin1", "latin1_swedish_ci"),
+        ("latin1", "latin1_general_cs"),
         ("gbk", "gbk_chinese_ci"),
         ("gb18030", "gb18030_chinese_ci"),
         ("utf8mb4", "utf8mb4_bin"),
@@ -651,4 +653,199 @@ fn mainstream_pad_like_prefix_bounds_preserve_control_suffixes_and_prepared_rebi
             .execute_with_session(&mut session, "DROP TABLE like_pad")
             .unwrap();
     }
+}
+
+#[test]
+fn latin1_general_cs_index_order_grouping_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = SessionContext::default();
+    let ids = |values: &[i64]| {
+        values
+            .iter()
+            .map(|&n| vec![Value::Int(n)])
+            .collect::<Vec<_>>()
+    };
+    {
+        let engine = StorageQueryEngine::open(dir.path()).unwrap();
+        for sql in [
+            "CREATE TABLE cs(id INT PRIMARY KEY,s VARCHAR(10),KEY ix(s)) DEFAULT CHARSET=latin1 COLLATE=latin1_general_cs",
+            "INSERT INTO cs VALUES(1,'B'),(2,'a'),(3,'A'),(4,'À'),(5,'à'),(6,NULL),(7,'€'),(8,'aX'),(9,'Ax'),(10,'¿'),(11,'a '),(12,'ÿ')",
+            "ANALYZE TABLE cs",
+        ] {
+            engine.execute_with_session(&mut session, sql).unwrap();
+        }
+        engine
+            .execute_with_session(&mut session, "SET NAMES latin1 COLLATE latin1_general_cs")
+            .unwrap();
+        for sql in [
+            "SELECT 'a' IN ('A',_latin1 0x61)",
+            "SELECT id FROM cs WHERE s BETWEEN 'a' COLLATE latin1_general_cs \
+             AND 'B' COLLATE latin1_swedish_ci",
+        ] {
+            assert_eq!(
+                engine
+                    .execute_with_session(&mut session, sql)
+                    .unwrap_err()
+                    .code(),
+                1270,
+                "{sql}"
+            );
+        }
+        for hint in ["FORCE INDEX(ix)", "IGNORE INDEX(ix)"] {
+            for (suffix, expected) in [
+                (
+                    "ORDER BY s,id",
+                    ids(&[6, 3, 9, 2, 11, 8, 4, 5, 1, 12, 7, 10]),
+                ),
+                ("WHERE s='a' ORDER BY id", ids(&[2, 11])),
+                (
+                    "WHERE s IN ('a',_latin1 0x42) ORDER BY id",
+                    ids(&[1, 2, 11]),
+                ),
+                (
+                    "WHERE s BETWEEN 'a' AND _latin1 0xC0 ORDER BY id",
+                    ids(&[2, 4, 8, 11]),
+                ),
+                ("WHERE s LIKE 'a' ORDER BY id", ids(&[2])),
+                ("WHERE s LIKE 'a%' ORDER BY id", ids(&[2, 8, 11])),
+                (
+                    "WHERE s>='a' AND s<'B' ORDER BY s,id",
+                    ids(&[2, 11, 8, 4, 5]),
+                ),
+            ] {
+                let sql = format!("SELECT id FROM cs {hint} {suffix}");
+                assert_eq!(rows(&engine, &mut session, &sql), expected, "{sql}");
+            }
+        }
+        assert_eq!(
+            rows(&engine, &mut session, "SELECT COUNT(DISTINCT s) FROM cs"),
+            ids(&[10])
+        );
+        assert_eq!(
+            rows(
+                &engine,
+                &mut session,
+                "SELECT MIN(id),COUNT(*) FROM cs GROUP BY s HAVING COUNT(*)>1"
+            ),
+            vec![vec![Value::Int(2), Value::Int(2)]]
+        );
+        for sql in [
+            "DELETE FROM cs WHERE id=11",
+            "CREATE UNIQUE INDEX uq ON cs(s)",
+            "BEGIN",
+            "UPDATE cs SET s='X' WHERE id=2",
+            "ROLLBACK",
+        ] {
+            engine.execute_with_session(&mut session, sql).unwrap();
+        }
+    }
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    assert_eq!(
+        rows(
+            &engine,
+            &mut session,
+            "SELECT id FROM cs FORCE INDEX(uq) WHERE s BETWEEN 'A' AND 'B' ORDER BY s"
+        ),
+        ids(&[3, 9, 2, 8, 4, 5, 1])
+    );
+    assert_eq!(
+        engine
+            .execute_with_session(&mut session, "INSERT INTO cs VALUES(13,'a ')")
+            .unwrap_err()
+            .code(),
+        1062
+    );
+}
+
+#[test]
+fn latin1_general_cs_prepared_query_keeps_expression_collation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "SET NAMES latin1 COLLATE latin1_general_cs",
+        "PREPARE ps FROM 'SELECT NAME_CONST(''var'',''value'') COLLATE latin1_general_cs, \
+         COLLATION(''a''), ''a''=''A'', @@collation_connection'",
+        "SET NAMES utf8mb4",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    assert_eq!(
+        rows(&engine, &mut session, "EXECUTE ps"),
+        vec![vec![
+            Value::String("value".into()),
+            Value::String("latin1_general_cs".into()),
+            Value::Int(0),
+            Value::String("utf8mb4_0900_ai_ci".into())
+        ]]
+    );
+    assert_eq!(
+        rows(&engine, &mut session, "SELECT 'a'='A'"),
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn mainstream_system_text_retains_native_metadata_after_folding() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "SET NAMES latin1 COLLATE latin1_general_cs",
+        "SET character_set_results=NULL",
+        "CREATE TABLE names(s VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_bin)",
+        "INSERT INTO names VALUES ('a')",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    let ids = |columns: &[Column]| {
+        columns
+            .iter()
+            .map(|c| c.source.collation_id)
+            .collect::<Vec<_>>()
+    };
+    let fields = "CHARSET('a'), COLLATION('a'), @@collation_connection, @@character_set_results, \
+                  @@session.character_set_client, @@global.collation_server, DATABASE(), VERSION()";
+    let prepared = engine
+        .describe_prepared_statement(
+            &mut session,
+            &format!("SELECT ?, CHARSET(?), COLLATION(?), {fields}"),
+        )
+        .unwrap();
+    let mut expected = vec![Some(33); 11];
+    expected[0] = Some(49);
+    assert_eq!(ids(&prepared), expected);
+
+    for filter in ["", " WHERE 1=0"] {
+        let sql = format!("SELECT s, CHARSET(s), COLLATION(s), {fields} FROM names{filter}");
+        let QueryResponse::ResultSet(result) = engine
+            .execute_with_session(&mut session, &sql)
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!("{sql}")
+        };
+        expected[0] = Some(47);
+        assert_eq!(ids(&result.columns), expected, "{sql}");
+        assert_eq!(result.rows.len(), usize::from(filter.is_empty()));
+    }
+    assert_eq!(
+        rows(
+            &engine,
+            &mut session,
+            "SELECT CHARSET(@@collation_connection), COLLATION(@@character_set_results), \
+             COERCIBILITY(@@collation_connection), COERCIBILITY(@@autocommit), \
+             CHARSET(@@autocommit), COLLATION(COLLATION('a'))"
+        ),
+        vec![vec![
+            Value::String("utf8mb3".into()),
+            Value::String("utf8mb3_general_ci".into()),
+            Value::Int(3),
+            Value::Int(5),
+            Value::String("binary".into()),
+            Value::String("utf8mb3_general_ci".into()),
+        ]]
+    );
 }

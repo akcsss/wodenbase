@@ -2199,6 +2199,7 @@ struct CursorState {
 #[derive(Debug)]
 struct RoutineInvocationSnapshot {
     current_database: String,
+    prepared_expression_collation: Option<&'static crate::charset::CollationInfo>,
     character_set_client: String,
     character_set_connection: String,
     collation_connection: String,
@@ -2223,6 +2224,7 @@ impl RoutineInvocationSnapshot {
         let connection = crate::charset::resolve_collation(collation)?.charset;
         Ok(Self {
             current_database: session.current_database.clone(),
+            prepared_expression_collation: session.prepared_expression_collation.take(),
             character_set_client: std::mem::replace(
                 &mut session.character_set_client,
                 client.into(),
@@ -2250,6 +2252,7 @@ impl RoutineInvocationSnapshot {
 
     fn restore(self, session: &mut SessionContext, restore_last_insert_id: bool) {
         session.current_database = self.current_database;
+        session.prepared_expression_collation = self.prepared_expression_collation;
         session.character_set_client = self.character_set_client;
         session.character_set_connection = self.character_set_connection;
         session.collation_connection = self.collation_connection;
@@ -4755,6 +4758,10 @@ fn exec_stmt(
                 std::mem::replace(&mut session.current_database, prepared.database);
             let saved_precision = session.prepared_div_precision_increment;
             let saved_parameter_types = session.prepared_numeric_parameter_types.take();
+            let saved_collation = std::mem::replace(
+                &mut session.prepared_expression_collation,
+                prepared.expression_collation,
+            );
             let mut response = (|| -> Result<QueryResponse, RoutineExecError> {
                 session.prepared_div_precision_increment = super::prepared_numeric::refresh(
                     db,
@@ -4792,6 +4799,7 @@ fn exec_stmt(
             })();
             session.prepared_div_precision_increment = saved_precision;
             session.prepared_numeric_parameter_types = saved_parameter_types;
+            session.prepared_expression_collation = saved_collation;
             session.update_sql_prepared_numeric_context(name, prepared.numeric_context.clone());
             session.current_database = saved_database;
             session.xml_parameter_types = saved_xml_types;

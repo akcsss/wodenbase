@@ -128,6 +128,20 @@ async fn native_login_with_charset(
     assert_eq!(result.payload[0], if accepted { 0x00 } else { 0xff });
     if accepted {
         if let Some(sql) = set_names {
+            // Verify the handshake before SET NAMES can mask a default fallback.
+            write_packet(&mut client, 0, b"\x03SELECT @@collation_connection")
+                .await
+                .unwrap();
+            assert_eq!(packet(&mut client).await.payload, [1]);
+            let field = &packet(&mut client).await.payload;
+            // ColumnDefinition41 ends with twelve fixed bytes starting with the ID.
+            assert_eq!(&field[field.len() - 13..][..3], &[12, charset_id, 0]);
+            assert_eq!(packet(&mut client).await.payload[0], 0xfe);
+            let row = &packet(&mut client).await.payload;
+            let expected = crate::charset::resolve_collation_id_checked(charset_id.into()).unwrap();
+            assert_eq!(&row[1..], expected.name.as_bytes());
+            assert_eq!(packet(&mut client).await.payload[0], 0xfe);
+
             let mut command = vec![0x03];
             command.extend_from_slice(sql.as_bytes());
             write_packet(&mut client, 0, &command).await.unwrap();
@@ -162,7 +176,7 @@ async fn native_login_with_charset(
 }
 
 #[tokio::test]
-async fn handshake_accepts_gbk_client_collation_and_set_names() {
+async fn handshake_accepts_gbk_and_latin1_general_cs_client_collations() {
     std::fs::create_dir_all("/tmp/mydb").unwrap();
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
     let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
@@ -172,16 +186,21 @@ async fn handshake_accepts_gbk_client_collation_and_set_names() {
             "CREATE USER 'native'@'%' IDENTIFIED WITH mysql_native_password BY 'secret'",
         )
         .unwrap();
-    native_login_with_charset(
-        engine,
-        "native",
-        "secret",
-        false,
-        true,
-        28,
-        Some("SET NAMES gbk"),
-    )
-    .await;
+    for (id, sql) in [
+        (28, "SET NAMES gbk"),
+        (49, "SET NAMES latin1 COLLATE latin1_general_cs"),
+    ] {
+        native_login_with_charset(
+            engine.clone(),
+            "native",
+            "secret",
+            false,
+            true,
+            id,
+            Some(sql),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

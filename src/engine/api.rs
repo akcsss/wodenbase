@@ -3125,6 +3125,7 @@ pub struct SessionContext {
     pub(crate) expression_database: std::sync::Weak<Database>,
     /// Execution-local PREPARE binding; never replaces the live sysvar.
     pub(crate) prepared_div_precision_increment: Option<u8>,
+    pub(crate) prepared_expression_collation: Option<&'static crate::charset::CollationInfo>,
     pub(crate) prepared_numeric_parameter_types: Option<Arc<PreparedNumericParameters>>,
     pub(crate) xml_parameter_binding: usize,
     pub(crate) xml_parameter_types: Option<Arc<Vec<crate::engine::expr::xml::ParameterType>>>,
@@ -3289,6 +3290,9 @@ pub struct SessionContext {
     pub character_set_client: String,
     pub character_set_connection: String,
     pub character_set_results: Option<String>,
+    /// SET NAMES and the handshake select a result collation independently
+    /// of later changes to collation_connection. None uses the charset default.
+    pub(crate) result_collation: Option<&'static crate::charset::CollationInfo>,
     pub collation_connection: String,
     /// Default `EXPLAIN` output format used when the query omits an
     /// explicit `FORMAT=...` clause. Mirrors MySQL 8.x's
@@ -3830,6 +3834,7 @@ pub struct PreparedNumericContext {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSqlPreparedStatement {
+    pub(crate) expression_collation: Option<&'static crate::charset::CollationInfo>,
     pub(crate) numeric_context: Option<PreparedNumericContext>,
     pub(crate) xml_parameter_types:
         Option<Arc<parking_lot::Mutex<Vec<crate::engine::expr::xml::ParameterType>>>>,
@@ -4139,6 +4144,38 @@ impl SessionContext {
         }
     }
 
+    /// Bind query expressions without changing the live connection variables
+    /// or the encoding used to read parameters and send result columns.
+    pub(crate) fn prepare_query_collation(
+        &self,
+        statement: &Statement,
+    ) -> Option<&'static crate::charset::CollationInfo> {
+        match statement {
+            Statement::Select(_) | Statement::SetOperation(_) => {
+                crate::charset::resolve_collation(&self.collation_connection).ok()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expression_charset(&self) -> &str {
+        self.prepared_expression_collation
+            .map_or(&self.character_set_connection, |info| info.charset)
+    }
+
+    pub(crate) fn expression_collation(&self) -> &str {
+        self.prepared_expression_collation
+            .map_or(&self.collation_connection, |info| info.name)
+    }
+
+    pub(crate) fn set_names(&mut self, collation: &'static crate::charset::CollationInfo) {
+        self.character_set_client = collation.charset.to_string();
+        self.character_set_connection = collation.charset.to_string();
+        self.character_set_results = Some(collation.charset.to_string());
+        self.result_collation = Some(collation);
+        self.collation_connection = collation.name.to_string();
+    }
+
     pub(crate) fn without_sysvar_inheritance() -> Self {
         let sql_mode = crate::engine::sysvar::builtin::query::global_sql_mode();
         let temporal_sql_mode_bits =
@@ -4181,6 +4218,7 @@ impl SessionContext {
             expression_registry: None,
             expression_database: std::sync::Weak::new(),
             prepared_div_precision_increment: None,
+            prepared_expression_collation: None,
             prepared_numeric_parameter_types: None,
             xml_parameter_binding: 0,
             xml_parameter_types: None,
@@ -4232,6 +4270,7 @@ impl SessionContext {
             character_set_client: crate::charset::DEFAULT_CHARSET.to_string(),
             character_set_connection: crate::charset::DEFAULT_CHARSET.to_string(),
             character_set_results: Some(crate::charset::DEFAULT_CHARSET.to_string()),
+            result_collation: None,
             collation_connection: crate::charset::DEFAULT_COLLATION.to_string(),
             explain_format: global_explain_format(),
             workload: None,

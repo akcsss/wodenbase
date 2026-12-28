@@ -143,6 +143,14 @@ def main():
                 assert 1 <= len(raw) <= 4, raw
                 data.extend(bytes([len(raw)]) + raw.ljust(4, b'\0'))
         save('latin1.bin', data)
+
+        # This single-byte permutation needs no expansion slots. Keep the
+        # existing latin1 codec and weight records byte-for-byte unchanged.
+        cursor.execute('SELECT HEX(WEIGHT_STRING(_latin1 0x' + bytes(range(256)).hex()
+                       + ' COLLATE latin1_general_cs))')
+        weights = bytes.fromhex(cursor.fetchone()[0])
+        assert sorted(weights) == list(range(256))
+        save('latin1_general_cs.bin', weights)
     connection.close()
     manifest = dict(mysql_version=version, format='WB factual charset mappings v1',
                     generator='scripts/generate_mainstream_charsets.py', files=outputs)

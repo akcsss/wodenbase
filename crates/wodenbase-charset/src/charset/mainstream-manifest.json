@@ -30,6 +30,10 @@
     "latin1.bin": {
       "bytes": 8704,
       "sha256": "fbaf0c196c7805abad1021946e503b792e8da7f1e2f315175c703629223fdc51"
+    },
+    "latin1_general_cs.bin": {
+      "bytes": 256,
+      "sha256": "5ae43634f7b7ba74787cca9f81a3b140de4f4a8687bd2cf15ff7a386cfd934d0"
     }
   }
 }

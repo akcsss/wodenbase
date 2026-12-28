@@ -262,6 +262,11 @@ fn expression_column_source_for_expr(
         source.wire_type = Some(5);
     }
     source.dynamic_parameter = descriptor.dynamic_parameter;
+    // PREPARE has no bound value for a bare parameter, but its string
+    // presentation already has the connection collation.
+    if descriptor.dynamic_parameter && matches!(expr, Expr::Placeholder(_)) {
+        source.collation_id = descriptor.collation_id;
+    }
     if !matches!(
         descriptor.kind,
         crate::engine::expr_type::ExprTypeKind::Unknown

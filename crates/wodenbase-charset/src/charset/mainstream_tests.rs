@@ -160,6 +160,7 @@ fn mysql80_native_keys_preserve_domains_prefixes_padding_and_weights() {
     for name in [
         "latin1_bin",
         "latin1_swedish_ci",
+        "latin1_general_cs",
         "latin1_general_ci",
         "latin1_german2_ci",
         "gbk_bin",
@@ -294,6 +295,7 @@ fn mysql80_pad_space_orders_control_suffixes_against_virtual_spaces() {
     for name in [
         "latin1_bin",
         "latin1_swedish_ci",
+        "latin1_general_cs",
         "gbk_bin",
         "gbk_chinese_ci",
         "gb18030_bin",
@@ -362,7 +364,7 @@ fn mysql80_ascii_primary_weights_include_punctuation_and_control_order() {
         collation_key("ascii_bin", "e")
     );
     // Prove the printable bulk-key assumption against captured data.
-    for id in [5, 8, 15, 31, 48, 94] {
+    for id in [5, 8, 15, 31, 48, 49, 94] {
         for byte in 33u8..128 {
             let weights = latin1::weights(id, char::from(byte)).unwrap();
             assert_eq!(weights.len(), 1);
@@ -376,6 +378,7 @@ fn mysql80_order_prefix_never_excludes_a_literal_completion() {
     for name in [
         "latin1_bin",
         "latin1_swedish_ci",
+        "latin1_general_cs",
         "gbk_chinese_ci",
         "gb18030_chinese_ci",
         "utf8mb4_bin",
@@ -525,4 +528,44 @@ fn base_uca9_as_cs_three_levels_match_mysql_and_all_key_writers() {
     assert!(!strings_equal_for_info(info, "a", "a "));
     assert!(like_chars_equal_for_info(info, 'Å', 'Å'));
     assert!(!like_chars_equal_for_info(info, 'a', 'A'));
+}
+
+#[test]
+fn mysql80_latin1_general_cs_weights_and_order() {
+    let name = "latin1_general_cs";
+    let info = resolve_collation(name).unwrap();
+    assert_eq!(info.id, 49);
+    assert!(info.case_sensitive && info.accent_sensitive && !info.binary);
+    assert_eq!(info.pad_key, Some(PadKeyMode::Byte));
+    assert_eq!(
+        weight_string("AaBbÀàÁáÄäéÿ€ß¿", Some(name)),
+        [
+            0x41, 0x42, 0x51, 0x52, 0x43, 0x44, 0x45, 0x46, 0x4b, 0x4c, 0x60, 0xae, 0xc0, 0x97,
+            0xff
+        ]
+    );
+    // Check the entire repertoire, including the escaped private 0xff
+    // weight, against the public single-byte order.
+    let alphabet = decode_bytes("latin1", &(0..=255).collect::<Vec<_>>()).unwrap();
+    let mut ranked: Vec<_> = weight_string(&alphabet, Some(name))
+        .into_iter()
+        .zip(alphabet.chars().map(|ch| ch.to_string()))
+        .collect();
+    ranked.sort_unstable();
+    assert_eq!(ranked.len(), 256);
+    for (rank, (weight, text)) in ranked.iter().enumerate() {
+        assert_eq!(usize::from(*weight), rank);
+        if rank > 0 {
+            let previous = &ranked[rank - 1].1;
+            assert_eq!(
+                compare_strings_for_info(info, previous, text),
+                Ordering::Less
+            );
+            assert!(collation_key(name, previous) < collation_key(name, text));
+        }
+    }
+    assert_eq!(compare_strings(name, "a", "B"), Ordering::Less);
+    assert_eq!(compare_strings(name, "a ", "a"), Ordering::Equal);
+    assert!(!like_chars_equal_for_info(info, 'A', 'a'));
+    assert!(!like_chars_equal_for_info(info, 'é', 'e'));
 }

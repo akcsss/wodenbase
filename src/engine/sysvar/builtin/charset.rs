@@ -230,18 +230,18 @@ pub(crate) fn register(reg: &mut Registry) {
             None => SysVarValue::String(crate::charset::DEFAULT_CHARSET.to_string()),
         },
         |ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-            if matches!(v, SysVarValue::Null) {
-                ctx.session.character_set_results = None;
-                return Ok(());
-            }
             let raw = v.to_display_string();
-            if raw.is_empty() || raw.eq_ignore_ascii_case("NULL") {
-                ctx.session.character_set_results = None;
-                return Ok(());
-            }
-            let cs = crate::charset::resolve_charset(&raw)?;
-            warn_deprecated_charset(cs.name);
-            ctx.session.character_set_results = Some(cs.name.to_string());
+            ctx.session.character_set_results = if matches!(v, SysVarValue::Null)
+                || raw.is_empty()
+                || raw.eq_ignore_ascii_case("NULL")
+            {
+                None
+            } else {
+                let cs = crate::charset::resolve_charset(&raw)?;
+                warn_deprecated_charset(cs.name);
+                Some(cs.name.to_string())
+            };
+            ctx.session.result_collation = None;
             Ok(())
         },
     ));
