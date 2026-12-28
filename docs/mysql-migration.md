@@ -6,6 +6,13 @@ transactions from your application against a test instance. Use the
 [compatibility reference](mysql80-compatibility.md) to check results,
 metadata, warnings and concurrency behavior.
 
+To evaluate query latency after verifying data, use
+[`wodenbase_replication compare-sql`](../clients/wodenbase_replication/README.md#compare-query-performance)
+from the current source tree. Preview table-reading queries from a SQL file,
+the MySQL slow log or Performance Schema. Review the selection before using
+`--execute` on static copies. The report separates result mismatches and
+execution errors from paired performance measurements.
+
 Choose a transfer method based on how long the source can pause writes.
 
 - **Planned downtime.** Stop source writes, DDL and scheduled jobs, drain

@@ -98,6 +98,7 @@ def run(mysql, wb, root):
         )
         invoke("wb", "dump", "-D", db.lower(), "--users", "related")
         manifest = json.loads((root / "manifest.json").read_text())
+        assert [o["name"] for o in manifest["objects"] if o["kind"] == "PROCEDURE"] == ["ReadMe"]
         principals = {
             s["account"][0] for s in manifest["auth"]["statements"] if s["identity"]
         }
@@ -123,6 +124,7 @@ def run(mysql, wb, root):
             login(e, column_user, f"SELECT ItemId FROM {scope}.notes", "11")
             login(e, column_user, f"SELECT n FROM {scope}.notes")
             login(e, procedure_user, f"CALL {scope}.readme()", "23")
+            login(e, procedure_user, f"CALL {scope}.ReadMe()", "23")
             login(e, procedure_user, f"SELECT * FROM {scope}.notes")
             print(
                 json.dumps({"source": "wb", "target": e, "status": "ok", "users": 3}),

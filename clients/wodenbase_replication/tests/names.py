@@ -202,7 +202,23 @@ def run(mysql, wb, root):
                 manifest = json.loads((paths[1] / "manifest.json").read_text())
                 assert manifest["database"] == db
                 assert {t["name"] for t in manifest["tables"]} == {child, tbl}
+                assert ("PROCEDURE", "ReadIt") in {
+                    (o["kind"], o["name"]) for o in manifest["objects"]
+                }
                 cmd(src, "verify", *paths)
+            if src == "wb":
+                # A different catalog spelling must still resolve to the same
+                # routine. A changed body must fail both readback and preflight.
+                paths = pair(src + "csv")
+                q(src, f"""USE {db}; DROP PROCEDURE readit;
+                    CREATE PROCEDURE rEaDiT() SELECT ItemId FROM {dep}.{parent}""")
+                cmd(src, "verify", *paths)
+                q(src, f"""USE {db}; DROP PROCEDURE READIT;
+                    CREATE PROCEDURE rEaDiT() SELECT ItemId+1 FROM {dep}.{parent}""")
+                cmd(src, "verify", *paths, error="definition mismatch: PROCEDURE")
+                cmd(src, "load", *paths, "--on-existing", "skip",
+                    error="definition mismatch: PROCEDURE")
+                assert q(src, f"CALL {db}.readit()") == "2"
             drop(src)
             for dst in ports:
                 canonical = str.lower if dst == "wb" else str

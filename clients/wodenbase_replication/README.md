@@ -201,6 +201,156 @@ rows. Hash subdivision can reread an entire range. Many differences or
 a highly skewed key can cost more than a sparse comparison. This is a
 non-cryptographic consistency check, and hash collisions are possible.
 
+### Compare query performance
+
+Build this checkout to use `compare-sql`. Start with a preview. The file
+preview runs offline. Online previews read the selected MySQL instrumentation
+tables without sending candidate queries to either server. Only the CLI
+flag `--execute` starts a paired run. Use one database, specified with
+`-D app` or `[source].database`, and the same endpoint and password options
+as `copy`. The aliases `[dump]` and `[load]` also work. File settings and
+migration worker counts have no effect on comparison.
+
+Use dedicated accounts with SELECT on the required base tables and metadata
+visibility. Give the collecting account SELECT on the relevant log or
+Performance Schema tables. Use a trusted CA on each endpoint. A connection
+without a CA does not verify server identity. Prefer collecting on the
+original server, reviewing a private export, and timing on two isolated
+copies. Freeze writes and DDL and check the data with `diff` first.
+Even read-only queries consume resources and can enter the logs again.
+There is no shared snapshot between servers.
+
+```sh
+# Preview the most expensive templates by cumulative statement time.
+"$WR" compare-sql --config pair.toml -p --from pfs --top 20
+
+# Collect concrete statements from recent events.
+"$WR" compare-sql --config pair.toml -p --from pfs --pfs-mode history-long \
+  --rank count --samples-per-template 2 --export-sql selected.sql --output preview.json
+
+# Read the source log table or a complete, local slow log copy.
+"$WR" compare-sql --config pair.toml -p --from slow-table --min-ms 100
+"$WR" compare-sql -D app --from slow-file --slow-log-file mysql-slow.log \
+  --since 2026-12-01T00:00:00Z --until 2026-12-02T00:00:00Z
+
+# Preview a reviewed SQL file, then measure against both servers.
+"$WR" compare-sql -D app --from file --sql-file selected.sql
+"$WR" compare-sql --config pair.toml -p --from file --sql-file selected.sql \
+  --execute --runs 40 --output comparison.json
+```
+
+**Inputs and selection**
+
+- `file` accepts UTF-8 SQL, an optional BOM, MySQL comments, quoted
+  semicolons and multiline statements. Semicolons separate statements.
+  The last terminator is optional. Repeated statements retain separate
+  positions. Only read-only SELECT queries referencing business tables are
+  candidates. For example, a file with the following three statements yields
+  one candidate.
+
+  ```sql
+  SHOW TABLES;
+  SELECT 1;
+  SELECT id, total FROM orders WHERE id = 7;
+  ```
+
+- `slow-table` reads `mysql.slow_log` over the last hour by default.
+  Historical rows can be previewed when TABLE logging is inactive. Check
+  the producer time zone and use explicit bounds if necessary. The collector
+  reads timestamps in UTC. A CSV log may require a full scan even with filters.
+  `slow-file` reads a local, stable MySQL 8.0 log copy with time, user,
+  timing, schema and timestamp records. Entries without a known database
+  require every base table to be explicitly qualified with the selected schema. Both support an inclusive `--since`, exclusive `--until`
+  (RFC3339 with offset), and `--min-ms`. File input defaults to the entire log.
+- `pfs` uses `--pfs-mode digest` by default. Each cumulative digest bucket
+  supplies at most one actual `QUERY_SAMPLE_TEXT`. Its count is a proxy
+  for the template's frequency. `--pfs-mode history-long` samples concrete
+  `SQL_TEXT` from the bounded recent event history. The client skips missing
+  or potentially truncated text and never replaces placeholders in
+  `DIGEST_TEXT`. Enable the corresponding consumers separately. The client
+  never changes global collection settings or switches input sources.
+- Automatic inputs rank templates by `--rank total-time`, `count` or
+  `max-time`. Defaults are `--top 20` and up to three distinct statements
+  per template outside digest mode. The client takes the most frequent
+  statement, the slowest remaining one and then seeded samples. A preview
+  can save sensitive original SQL with `--export-sql`. Review this private
+  file before use. The exported SQL retains literals and loses historical
+  weights. Repeating live collection can select different events.
+
+The client skips DDL, DML, SET, SHOW, DESC, EXPLAIN, HELP and table-free
+queries, including DUAL and constant-only CTEs or derived tables.
+Only a conservative subset of MySQL query syntax is eligible. It checks
+nested expressions, joins, nonrecursive CTEs and set operations. It rejects
+cross-schema references, unbound parameters, variables, locking reads,
+INTO, executable comments, optimizer hints and functions outside the
+deterministic allowlist. Only simple single-table pagination with an
+ORDER BY covering a non-null unique key can run. A file containing
+client commands, USE, compound routine definitions or ambiguous framing
+can fail as a whole. Provide independent queries in one database.
+Execution checks the catalogs on both endpoints and rejects views, unknown
+objects and unsupported engines. Preview cannot confirm catalog eligibility.
+
+**Timing and validation**
+
+Each endpoint uses a persistent text-protocol connection, utf8mb4 with
+utf8mb4_bin, UTC, strict SQL mode and READ COMMITTED. Every candidate runs
+in its own read-only transaction followed by ROLLBACK. The client alternates
+which endpoint goes first and shuffles the query order every round. The
+elapsed time includes sending the query, waiting for results, transferring
+rows and decoding the last packet. It excludes connection setup, transaction
+control and rate limiting. Historical log times only affect selection.
+This serial measurement includes network latency and cache effects.
+
+Before warmup and after measurement, the client checks metadata, row counts,
+NULLs and BLAKE3 digests of text-protocol values. It preserves duplicates
+and sorts row digests for unordered results. Use a total ORDER BY to avoid
+differences between tied rows. Different encodings or metadata can prevent
+a match even when logical values agree. Timed rounds check result shape,
+row counts, NULL counts, bytes and warnings. An error or failed validation
+excludes the sample from performance conclusions.
+
+The optional `[compare-sql]` section in [replication.example.toml](replication.example.toml)
+shows the defaults. CLI values override the section. Each sample gets two
+validation pairs, two warmup pairs and 20 measured pairs by default. The
+default maximum rate is five candidate queries per second across both
+servers. `--timeout-ms` defaults to 5000 and `--max-duration-s` to 1800.
+Cancellation requests KILL QUERY on the active connection when possible and
+interrupts the TCP stream. A disconnected client cannot guarantee immediate
+server termination. Check the cancellation field and server activity.
+
+Limits include 50,000 records, 64 MiB of SQL, 256 KiB per statement,
+100 selected samples and 10,000 candidate executions including validation
+and warmup. A slow log file can be up to 256 MiB. Results are capped at
+100,000 rows, 64 MiB of field bytes, 1024 columns and 16 MiB per packet.
+Reduce the input or scope if the client reports a limit.
+
+**Reports and exit status**
+
+Stdout contains one versioned JSON document. Use `--output` for a new file.
+Diagnostics go to stderr. The report omits raw SQL and returned values.
+Find each sample by location or export position. Inspect `complete`,
+`mode`, `collection.skipped`, `summary.coverage` and the per-sample verdicts.
+Raw timings use nanoseconds and list source then target regardless of
+`source_first`. The report cannot be used as a repair plan.
+
+`paired_ratio` is the median of target/source latency ratios.
+`paired_delta_ms` is the median of paired target minus source times.
+Regression requires a ratio of at least 1.20, a delta of at least 1 ms,
+at least 80% slower pairs and a positive median delta in both orderings.
+Improvement uses the reciprocal ratio and opposite direction. Conflicting
+directions are inconclusive. At least 20 pairs are needed for a decision
+and p95, and 100 for p99. `impact_ms` multiplies the median delta by the
+observed count. Treat it as a prioritization estimate within the covered
+input. `--min-coverage` sets a fraction from 0 to 1, default 0.
+
+- **0** means a complete nonempty preview or a run meeting the configured gates.
+- **2** means a completed comparison found a regression, a result or
+  capability difference, a failed coverage gate or unresolved samples
+  alongside conclusive results.
+- **1** means invalid configuration, no samples, an operational failure,
+  cancellation or no conclusive measurement and no clear endpoint difference.
+  A run with fewer than 20 pairs can still provide exploratory timings.
+
 ### Repair Wodenbase rows
 
 **Pause writes, DDL and scheduled jobs on both servers.** MySQL is authoritative.
@@ -895,6 +1045,12 @@ The loader checks SQL INSERT headers against the source table before
 substituting the target table. Column names, index names and data strings
 retain their original spelling.
 
+Wodenbase can list procedures, functions and events with their original
+capitalization. The exporter preserves that spelling. When restoring to
+Wodenbase, preflight and verification apply the same ASCII case folding
+to the manifest and the destination catalog. Object type, definer and
+definition checks still apply.
+
 The preflight checks the entire group and identified external dependencies
 before changing any database. For example, a MySQL schema containing both
 `Item` and `item` cannot be restored into one folded namespace, even with
@@ -1072,6 +1228,11 @@ python3 tests/direct_copy.py --mysql 3306 --wb 8738
 python3 tests/transfer_guards.py --mysql 3306 --wb 8738
 python3 tests/server_digest.py --mysql 3306 --wb 8738
 python3 tests/live_diff.py --mysql 3306 --wb 8738
+python3 tests/compare_sql.py --mysql 3306 --wb 8738
+python3 tests/compare_sql_faults.py --mysql 3306 --wb 8738
+# On disposable MySQL enable slow_query_log, TABLE output, long_query_time=0
+# and the events_statements_history_long and statements_digest consumers.
+python3 tests/compare_sql_sources.py --mysql 3306 --wb 8738
 python3 tests/repair.py --mysql 3306 --wb 8738
 python3 tests/parallel_repair.py --mysql 3306 --wb 8738 --large
 python3 tests/roundtrip.py --mysql 3306 --wb 8738

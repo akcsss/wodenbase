@@ -273,6 +273,7 @@ pub(crate) struct InnerOpts {
     /// `CLIENT_SSL` or `CLIENT_COMPRESS`). Also note that some capabilities are reserved,
     /// pointless or may broke the connection, so this option should be used with caution.
     additional_capabilities: CapabilityFlags,
+    restricted_queries: bool,
 
     /// Connect attributes
     connect_attrs: Option<HashMap<String, String>>,
@@ -336,6 +337,7 @@ impl Default for InnerOpts {
             compress: None,
             #[cfg(feature = "binlog")]
             zstd_level: None,
+            restricted_queries: false,
             additional_capabilities: CapabilityFlags::empty(),
             connect_attrs: Some(HashMap::new()),
             secure_auth: true,
@@ -361,6 +363,10 @@ impl TryFrom<&'_ str> for Opts {
 pub struct Opts(pub(crate) Box<InnerOpts>);
 
 impl Opts {
+    pub(crate) fn restricted_queries(&self) -> bool {
+        self.0.restricted_queries
+    }
+
     #[cfg(feature = "binlog")]
     pub(crate) fn zstd_level(&self) -> Option<u8> {
         self.0.zstd_level
@@ -653,6 +659,13 @@ pub struct OptsBuilder {
 }
 
 impl OptsBuilder {
+    /// Disable multi-statements, multiple results and LOCAL INFILE, and cap
+    /// result metadata at 1024 columns for bounded single-query consumers.
+    pub fn restricted_queries(mut self, enabled: bool) -> Self {
+        self.opts.0.restricted_queries = enabled;
+        self
+    }
+
     /// Offer Zstandard protocol compression to the replication source.
     #[cfg(feature = "binlog")]
     pub fn zstd_compression(mut self, level: Option<u8>) -> Self {

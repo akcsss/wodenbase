@@ -356,6 +356,22 @@ impl Conn {
         self.0.has_results = false;
     }
 
+    /// Create a cancellation handle tied to this TCP connection (including TLS).
+    /// The handle can interrupt a blocked read without taking ownership of Conn.
+    pub fn tcp_interrupt_handle(&self) -> io::Result<impl Fn() + Send + Sync + 'static> {
+        use crate::io::TcpStream;
+        let stream = match self.0.stream.as_ref().map(|s| s.get_ref()) {
+            Some(Stream::TcpStream(TcpStream::Insecure(s))) => s.get_ref(),
+            #[cfg(any(feature = "rustls", feature = "native-tls"))]
+            Some(Stream::TcpStream(TcpStream::Secure(s))) => s.get_ref().get_ref(),
+            _ => return Err(io::ErrorKind::NotConnected.into()),
+        };
+        let socket = stream.try_clone()?;
+        Ok(move || {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        })
+    }
+
     /// Whether the current connection uses TLS.
     pub fn is_secure(&self) -> bool {
         self.0
@@ -664,6 +680,14 @@ impl Conn {
         let ok = ParseBuf(buffer)
             .parse::<OkPacketDeserializer<T>>(self.0.capability_flags)?
             .into_inner();
+        if self.0.opts.restricted_queries()
+            && ok
+                .status_flags()
+                .contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS)
+        {
+            self.handle_err();
+            return Err(DriverError(UnexpectedPacket));
+        }
         self.0.status_flags = ok.status_flags();
         self.0.ok_packet = Some(ok.clone().into_owned());
         Ok(ok)
@@ -847,7 +871,16 @@ impl Conn {
         if self.is_insecure() && self.0.opts.get_ssl_opts().is_some() {
             client_flags.insert(CapabilityFlags::CLIENT_SSL);
         }
-        client_flags | self.0.opts.get_additional_capabilities()
+        client_flags |= self.0.opts.get_additional_capabilities();
+        if self.0.opts.restricted_queries() {
+            client_flags.remove(
+                CapabilityFlags::CLIENT_LOCAL_FILES
+                    | CapabilityFlags::CLIENT_MULTI_STATEMENTS
+                    | CapabilityFlags::CLIENT_MULTI_RESULTS
+                    | CapabilityFlags::CLIENT_PS_MULTI_RESULTS,
+            );
+        }
+        client_flags
     }
 
     /// Get MariaDB client capabilities.
@@ -1313,6 +1346,7 @@ impl Conn {
                 let ok = self.handle_ok::<CommonOkPacket>(&pld)?;
                 Ok(ResultSetInfo::Empty(ok.into_owned()))
             }
+            0xfb if self.0.opts.restricted_queries() => Err(DriverError(UnexpectedPacket)),
             0xfb => match self.send_local_infile(&pld[1..]) {
                 Ok(ok) => Ok(ResultSetInfo::Empty(ok)),
                 Err(err) => Err(err),
@@ -1320,6 +1354,9 @@ impl Conn {
             _ => {
                 let mut reader = &pld[..];
                 let column_count = reader.read_lenenc_int()?;
+                if self.0.opts.restricted_queries() && column_count > 1024 {
+                    return Err(DriverError(UnexpectedPacket));
+                }
 
                 let mut columns: Vec<Column> = Vec::new();
 
@@ -1329,8 +1366,14 @@ impl Conn {
                     && reader.first().copied() == Some(0x00))
                 {
                     columns.reserve(column_count as usize);
+                    let mut remaining = 16 * 1024 * 1024usize;
                     for _ in 0..column_count {
                         let pld = self.read_packet()?;
+                        if self.0.opts.restricted_queries() {
+                            remaining = remaining
+                                .checked_sub(pld.len())
+                                .ok_or(DriverError(crate::DriverError::PacketTooLarge))?;
+                        }
                         let column = ParseBuf(&pld).parse(())?;
                         columns.push(column);
                     }
