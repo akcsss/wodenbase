@@ -23,6 +23,8 @@
 //! get only their outermost level rewritten; subsequent calls (or
 //! recursive planning of the resulting derived) take care of the rest.
 
+pub(crate) mod lookup;
+
 use crate::parser::boolean::split_conjuncts_owned;
 
 use crate::parser::{
