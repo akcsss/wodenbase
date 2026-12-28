@@ -255,7 +255,7 @@ fn preflight<'a>(
     if let Some(actual) = catalog_db {
         c.query_drop(format!("USE {quoted}"))?;
         tables.extend(schema::table_names(c, db)?);
-        let mut inventory = schema::inventory(c, db)?;
+        let mut inventory = schema::inventory(c, db, m.target)?;
         names::check_spelling(
             m,
             &actual,
@@ -1206,7 +1206,7 @@ fn verify_objects(c: &mut Conn, m: &Manifest, cfg: &Config) -> Result<()> {
     let mut aliases = triggers::Aliases::new();
     if !m.objects.is_empty() {
         c.query_drop(format!("USE {}", ident(&m.database)))?;
-        let mut actual = schema::inventory(c, &m.database)?;
+        let mut actual = schema::inventory(c, &m.database, m.target)?;
         aliases = triggers::resolve(c, m, &mut actual)?;
         let identities: HashSet<_> = actual.iter().map(|(k, n, d)| (k, n, d)).collect();
         for o in &m.objects {

@@ -492,7 +492,11 @@ pub fn tables(c: &mut Conn, cfg: &Config) -> Result<Vec<Table>> {
 
 pub const KINDS: [&str; 5] = ["FUNCTION", "PROCEDURE", "VIEW", "TRIGGER", "EVENT"];
 
-pub fn inventory(c: &mut Conn, db: &str) -> Result<Vec<(String, String, String)>> {
+pub fn inventory(
+    c: &mut Conn,
+    db: &str,
+    target: names::Target,
+) -> Result<Vec<(String, String, String)>> {
     let mut all = Vec::new();
     for kind in KINDS {
         let (field, source, condition) = match kind {
@@ -512,7 +516,12 @@ pub fn inventory(c: &mut Conn, db: &str) -> Result<Vec<(String, String, String)>
             "SELECT {field},DEFINER FROM information_schema.{source} WHERE {condition}={}{extra}",
             lit(db)
         ))?;
-        all.extend(rows.into_iter().map(|(n, d)| (kind.to_string(), n, d)));
+        // Wodenbase preserves routine and event spelling in INFORMATION_SCHEMA.
+        // Compare using the same identity as the bound manifest, keeping definers exact.
+        all.extend(rows.into_iter().map(|(mut name, definer)| {
+            target.object(kind, &mut name);
+            (kind.to_string(), name, definer)
+        }));
     }
     all.extend(
         sequence::names(c, db)?
@@ -524,7 +533,8 @@ pub fn inventory(c: &mut Conn, db: &str) -> Result<Vec<(String, String, String)>
 
 pub fn objects(c: &mut Conn, cfg: &Config) -> Result<Vec<Object>> {
     let mut out = vec![];
-    for (kind, name, definer) in inventory(c, &cfg.database)? {
+    // Export the original catalog spelling even when the source folds lookups.
+    for (kind, name, definer) in inventory(c, &cfg.database, names::Target::Exact)? {
         if kind == sequence::KIND {
             out.push(sequence::export(c, cfg, name, out.len())?);
             continue;

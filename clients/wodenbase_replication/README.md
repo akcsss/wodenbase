@@ -1045,6 +1045,12 @@ The loader checks SQL INSERT headers against the source table before
 substituting the target table. Column names, index names and data strings
 retain their original spelling.
 
+Wodenbase can list procedures, functions and events with their original
+capitalization. The exporter preserves that spelling. When restoring to
+Wodenbase, preflight and verification apply the same ASCII case folding
+to the manifest and the destination catalog. Object type, definer and
+definition checks still apply.
+
 The preflight checks the entire group and identified external dependencies
 before changing any database. For example, a MySQL schema containing both
 `Item` and `item` cannot be restored into one folded namespace, even with
