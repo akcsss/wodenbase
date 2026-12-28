@@ -2,7 +2,9 @@
 
 Released on December 27, 2026. See the
 [official release](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)
-for downloads. The release tag identifies the packaged source revision.
+for downloads. The `v1.2.0` tag identifies the original release source. The
+corrected packages record their later packaging source revision in the build
+information; the published tag is unchanged.
 
 These notes cover changes after
 [1.1.5](release-notes-1.1.5.md) through source revision `4f5136f4`, plus
@@ -336,8 +338,8 @@ reverse new index definitions or SQL semantic changes.
 ## Validation and distribution
 
 All four platform packages use two-pass profile-guided optimization (PGO) for
-the server, CLI, backup launcher, migration client and their Rust dependencies. Builds use the
-pinned Rust 1.95.0 toolchain and the existing release profile. Training runs an
+the server, CLI, backup launcher, migration client and their Rust dependencies.
+Builds use the pinned Rust 1.95.0 toolchain and the existing release profile. Training runs an
 isolated general SQL application covering TLS, typed values, joins, aggregation,
 NULLs, commits, rollbacks and backup commands. Migration training additionally
 exports, loads and verifies CSV, SQL and Parquet, exercises INSERT fallback, and
