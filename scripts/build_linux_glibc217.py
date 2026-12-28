@@ -221,7 +221,8 @@ def inside(args):
     call(['cargo', 'build', '--manifest-path', 'clients/wodenbase-cli/Cargo.toml', '--release',
           '--locked', *(['--offline'] if args.offline else [])], cwd=args.source)
     call(['cargo', 'build', '--manifest-path', 'clients/wodenbase_replication/Cargo.toml', '--release',
-          '--locked', *(['--offline'] if args.offline else [])], cwd=args.source)
+          '--config', 'profile.release.strip="symbols"', '--locked',
+          *(['--offline'] if args.offline else [])], cwd=args.source)
     binaries.extend(['wodenbase-cli', 'wodenbase_replication'])
     artifacts = args.output / 'bin'
     artifacts.mkdir(exist_ok=True)

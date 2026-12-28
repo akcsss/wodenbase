@@ -5,8 +5,13 @@
 
 use std::borrow::Cow;
 
-const GBK_BMP: &[u8; 65536 * 12] = include_bytes!("gbk_bmp.bin");
-const GB18030_BMP: &[u8; 65536 * 12] = include_bytes!("gb18030_bmp.bin");
+type BmpTable = &'static [u8; 65536 * 4];
+const GBK_CODES: BmpTable = include_bytes!(concat!(env!("OUT_DIR"), "/gbk_codes.bin"));
+const GB18030_CODES: BmpTable = include_bytes!(concat!(env!("OUT_DIR"), "/gb18030_codes.bin"));
+const GBK_WEIGHTS: BmpTable = include_bytes!(concat!(env!("OUT_DIR"), "/gbk_weights.bin"));
+const GB18030_WEIGHTS: BmpTable = include_bytes!(concat!(env!("OUT_DIR"), "/gb18030_weights.bin"));
+const GBK_CASES: BmpTable = include_bytes!(concat!(env!("OUT_DIR"), "/gbk_cases.bin"));
+const GB18030_CASES: BmpTable = include_bytes!(concat!(env!("OUT_DIR"), "/gb18030_cases.bin"));
 const GBK_DECODE: &[u8; 126 * 190 * 2] = include_bytes!("gbk_decode2.bin");
 const GB18030_DECODE: &[u8; 126 * 190 * 2] = include_bytes!("gb18030_decode2.bin");
 const FOUR: &[u8; 39420 * 2] = include_bytes!("gb18030_decode4.bin");
@@ -14,18 +19,18 @@ const SUPPLEMENT: &[u8] = include_bytes!("gb18030_supplement.bin");
 
 #[derive(Clone, Copy)]
 pub(super) struct Codec {
-    bmp: &'static [u8; 65536 * 12],
+    codes: BmpTable,
     decode: &'static [u8; 126 * 190 * 2],
     extended: bool,
 }
 
 pub(super) const GBK: Codec = Codec {
-    bmp: GBK_BMP,
+    codes: GBK_CODES,
     decode: GBK_DECODE,
     extended: false,
 };
 pub(super) const GB18030: Codec = Codec {
-    bmp: GB18030_BMP,
+    codes: GB18030_CODES,
     decode: GB18030_DECODE,
     extended: true,
 };
@@ -92,7 +97,7 @@ impl Codec {
             return Some(cp);
         }
         if cp < 65536 {
-            let code = u32_at(self.bmp, cp as usize * 12);
+            let code = u32_at(self.codes, cp as usize * 4);
             return (code != u32::MAX).then_some(code);
         }
         self.extended.then(|| four_code(189000 + cp - 65536))
@@ -209,9 +214,17 @@ impl Codec {
         if cp < 128 {
             return Some(u32::from(ch.to_ascii_uppercase()));
         }
-        self.scalar(ch)?;
         if cp < 65536 {
-            return Some(u32_at(self.bmp, cp as usize * 12 + 4));
+            let table = if self.extended {
+                GB18030_WEIGHTS
+            } else {
+                GBK_WEIGHTS
+            };
+            let weight = u32_at(table, cp as usize * 4);
+            return (weight != u32::MAX).then_some(weight);
+        }
+        if !self.extended {
+            return None;
         }
         Some(supplement(cp).map_or(0xff000000 + 189000 + cp - 65536, |record| u32_at(record, 4)))
     }
@@ -226,10 +239,12 @@ impl Codec {
             };
         }
         let mapped = if cp < 65536 {
-            if self.scalar(ch).is_none() {
-                return ch;
-            }
-            let pair = u32_at(self.bmp, cp as usize * 12 + 8);
+            let table = if self.extended {
+                GB18030_CASES
+            } else {
+                GBK_CASES
+            };
+            let pair = u32_at(table, cp as usize * 4);
             if upper {
                 pair >> 16
             } else {
@@ -241,5 +256,31 @@ impl Codec {
             cp
         };
         char::from_u32(mapped).unwrap_or(ch)
+    }
+}
+
+#[test]
+fn split_tables_match_original_bmp_records() {
+    for (codec, records) in [
+        (GBK, include_bytes!("gbk_bmp.bin")),
+        (GB18030, include_bytes!("gb18030_bmp.bin")),
+    ] {
+        for (cp, record) in records.chunks_exact(12).enumerate().skip(128) {
+            let Some(ch) = char::from_u32(cp as u32) else {
+                continue;
+            };
+            let code = u32_at(record, 0);
+            let valid = code != u32::MAX;
+            assert_eq!(codec.scalar(ch), valid.then_some(code));
+            assert_eq!(codec.weight(ch), valid.then(|| u32_at(record, 4)));
+            for (upper, offset) in [(false, 8), (true, 10)] {
+                let expected = if valid {
+                    u16::from_le_bytes([record[offset], record[offset + 1]]) as u32
+                } else {
+                    cp as u32
+                };
+                assert_eq!(codec.case_char(ch, upper) as u32, expected);
+            }
+        }
     }
 }

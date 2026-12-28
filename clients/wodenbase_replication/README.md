@@ -19,10 +19,12 @@ before starting. Keep the source frozen through verification and cutover.
 Keep other writers and scheduled events off the target. The client does not
 lock the whole server, coordinate online snapshots or replay the binlog.
 
-Build the client from this directory.
+Build the client from this directory. Release packages strip symbols from
+the migration executable. Omit the `--config` option to retain symbols
+for profiling or crash diagnosis.
 
 ```sh
-cargo build --release --locked
+cargo build --release --locked --config 'profile.release.strip="symbols"'
 WR=./target/release/wodenbase_replication
 ```
 

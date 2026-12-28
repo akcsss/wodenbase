@@ -6,21 +6,12 @@
 // option. All files in the project carrying such notice may not be copied,
 // modified, or distributed except according to those terms.
 
-use btoi::btoi;
 use bytes::BufMut;
-use regex::bytes::Regex;
 use uuid::Uuid;
 
 use std::{
-    borrow::Cow,
-    cmp::max,
-    collections::HashMap,
-    convert::TryFrom,
-    fmt, io,
-    marker::PhantomData,
-    mem,
-    str::FromStr,
-    sync::{Arc, LazyLock},
+    borrow::Cow, cmp::max, collections::HashMap, convert::TryFrom, fmt, io, marker::PhantomData,
+    mem, str::FromStr, sync::Arc,
 };
 
 use crate::{
@@ -53,10 +44,24 @@ use crate::{
 
 use self::session_state_change::SessionStateChange;
 
-static MARIADB_VERSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:5.5.5-)?(\d{1,2})\.(\d{1,2})\.(\d{1,3})-MariaDB").unwrap());
-static VERSION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\d{1,2})\.(\d{1,2})\.(\d{1,3})(.*)").unwrap());
+// The handshake has a numeric prefix and an arbitrary vendor suffix.
+// Preserve the historical 2/2/3 digit limits, including a truncated patch.
+fn version_prefix(bytes: &[u8]) -> Option<((u16, u16, u16), &[u8])> {
+    fn component(bytes: &[u8], width: usize) -> Option<(u16, &[u8])> {
+        let mut value = 0;
+        let mut len = 0;
+        for &digit in bytes.iter().take(width).take_while(|b| b.is_ascii_digit()) {
+            value = value * 10 + u16::from(digit - b'0');
+            len += 1;
+        }
+        (len != 0).then_some((value, &bytes[len..]))
+    }
+
+    let (major, rest) = component(bytes, 2)?;
+    let (minor, rest) = component(rest.strip_prefix(b".")?, 2)?;
+    let (patch, rest) = component(rest.strip_prefix(b".")?, 3)?;
+    Some(((major, minor, patch), rest))
+}
 
 macro_rules! define_header {
     ($name:ident, $err:ident($msg:literal), $val:literal) => {
@@ -1882,30 +1887,35 @@ impl<'a> HandshakePacket<'a> {
     ///
     /// Will parse first \d+.\d+.\d+ of a server version string (if any).
     pub fn server_version_parsed(&self) -> Option<(u16, u16, u16)> {
-        VERSION_RE
-            .captures(self.server_version_ref())
-            .map(|captures| {
-                // Should not panic because validated with regex
-                (
-                    btoi::<u16>(captures.get(1).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(2).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(3).unwrap().as_bytes()).unwrap(),
-                )
-            })
+        version_prefix(self.server_version_ref()).map(|(version, _)| version)
     }
 
     /// Parsed mariadb server version.
     pub fn maria_db_server_version_parsed(&self) -> Option<(u16, u16, u16)> {
-        MARIADB_VERSION_RE
-            .captures(self.server_version_ref())
-            .map(|captures| {
-                // Should not panic because validated with regex
-                (
-                    btoi::<u16>(captures.get(1).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(2).unwrap().as_bytes()).unwrap(),
-                    btoi::<u16>(captures.get(3).unwrap().as_bytes()).unwrap(),
-                )
-            })
+        fn parse(bytes: &[u8]) -> Option<(u16, u16, u16)> {
+            let (version, suffix) = version_prefix(bytes)?;
+            suffix.starts_with(b"-MariaDB").then_some(version)
+        }
+
+        // The legacy expression used unescaped dots in "5.5.5-" only.
+        // Each separator consumes one UTF-8 scalar other than a newline.
+        fn compatibility_prefix(mut bytes: &[u8]) -> Option<&[u8]> {
+            for _ in 0..2 {
+                bytes = bytes.strip_prefix(b"5")?;
+                let head = &bytes[..bytes.len().min(4)];
+                let separator = head.utf8_chunks().next()?.valid().chars().next()?;
+                if separator == '\n' {
+                    return None;
+                }
+                bytes = &bytes[separator.len_utf8()..];
+            }
+            bytes.strip_prefix(b"5-")
+        }
+
+        let bytes = self.server_version_ref();
+        compatibility_prefix(bytes)
+            .and_then(parse)
+            .or_else(|| parse(bytes))
     }
 
     /// Value of the connection_id field of an initial handshake packet.

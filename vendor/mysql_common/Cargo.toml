@@ -97,6 +97,10 @@ time = ["dep:time"]
 name = "mysql_common"
 path = "src/lib.rs"
 
+[[test]]
+name = "protocol_text"
+path = "tests/protocol_text.rs"
+
 [dependencies.base64]
 version = "0.22"
 
@@ -176,9 +180,6 @@ default-features = false
 [dependencies.rand]
 version = "0.9.2"
 optional = true
-
-[dependencies.regex]
-version = "1.5"
 
 [dependencies.rust_decimal]
 version = "1.0"

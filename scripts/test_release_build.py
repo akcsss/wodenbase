@@ -217,6 +217,9 @@ class RuntimeSetupTests(unittest.TestCase):
                 self.assertTrue((output / name).is_file(), name)
             release = next(c for c in call.call_args_list if c.args[0][:2] == ['cargo', 'build'])
             archive = next(c for c in call.call_args_list if c.args[0][0] == 'cargo-nextest')
+            stripped = [c.args[0] for c in call.call_args_list if 'profile.release.strip="symbols"' in c.args[0]]
+            self.assertEqual(len(stripped), 1)
+            self.assertIn('clients/wodenbase_replication/Cargo.toml', stripped[0])
             self.assertNotIn('env', release.kwargs)
             self.assertEqual(archive.kwargs['env']['CARGO_INCREMENTAL'], '0')
             runtime = tomllib.loads((output / 'nextest-runtime.toml').read_text())

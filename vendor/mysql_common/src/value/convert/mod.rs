@@ -8,7 +8,6 @@
 
 use btoi::{btoi, btou};
 use num_traits::ToPrimitive;
-use regex::bytes::Regex;
 
 use std::{
     any::type_name,
@@ -16,7 +15,7 @@ use std::{
     convert::{TryFrom, TryInto},
     rc::Rc,
     str::from_utf8,
-    sync::{Arc, LazyLock},
+    sync::Arc,
     time::Duration,
 };
 
@@ -29,77 +28,32 @@ pub mod decimal;
 pub mod time;
 pub mod uuid;
 
-#[cfg(feature = "chrono")]
-static DATETIME_RE_YMD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
-#[cfg(feature = "chrono")]
-static DATETIME_RE_YMD_HMS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$").unwrap());
-#[cfg(feature = "chrono")]
-static DATETIME_RE_YMD_HMS_NS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{1,6}$").unwrap());
-static TIME_RE_HH_MM_SS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{2}:[0-5]\d:[0-5]\d$").unwrap());
-static TIME_RE_HH_MM_SS_MS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{2}:[0-5]\d:[0-5]\d\.\d{1,6}$").unwrap());
-static TIME_RE_HHH_MM_SS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-8]\d\d:[0-5]\d:[0-5]\d$").unwrap());
-static TIME_RE_HHH_MM_SS_MS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-8]\d\d:[0-5]\d:[0-5]\d\.\d{1,6}$").unwrap());
-
-/// Returns (year, month, day, hour, minute, second, micros)
+/// Returns (year, month, day, hour, minute, second, micros).
+/// Calendar validation belongs to the target chrono type.
 #[cfg(feature = "chrono")]
 fn parse_mysql_datetime_string(bytes: &[u8]) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
-    let len = bytes.len();
-
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
-    #[repr(u8)]
-    enum DateTimeKind {
-        Ymd = 0,
-        YmdHms,
-        YmdHmsMs,
-    }
-
-    let kind = if len == 10 && DATETIME_RE_YMD.is_match(bytes) {
-        DateTimeKind::Ymd
-    } else if len == 19 && DATETIME_RE_YMD_HMS.is_match(bytes) {
-        DateTimeKind::YmdHms
-    } else if 20 < len && len < 27 && DATETIME_RE_YMD_HMS_NS.is_match(bytes) {
-        DateTimeKind::YmdHmsMs
-    } else {
+    let (date, time) = bytes.split_at_checked(10)?;
+    if date[4] != b'-' || date[7] != b'-' {
         return None;
-    };
-
-    let (year, month, day, hour, minute, second, micros) = match kind {
-        DateTimeKind::Ymd => (..4, 5..7, 8..10, None, None, None, None),
-        DateTimeKind::YmdHms => (
-            ..4,
-            5..7,
-            8..10,
-            Some(11..13),
-            Some(14..16),
-            Some(17..19),
-            None,
-        ),
-        DateTimeKind::YmdHmsMs => (
-            ..4,
-            5..7,
-            8..10,
-            Some(11..13),
-            Some(14..16),
-            Some(17..19),
-            Some(20..),
-        ),
-    };
-
+    }
+    let year = btou(&date[..4]).ok()?;
+    let month = btou(&date[5..7]).ok()?;
+    let day = btou(&date[8..]).ok()?;
+    if time.is_empty() {
+        return Some((year, month, day, 0, 0, 0, 0));
+    }
+    let (clock, fraction) = time.strip_prefix(b" ")?.split_at_checked(8)?;
+    if clock[2] != b':' || clock[5] != b':' {
+        return None;
+    }
     Some((
-        btou(&bytes[year]).unwrap(),
-        btou(&bytes[month]).unwrap(),
-        btou(&bytes[day]).unwrap(),
-        hour.map(|pos| btou(&bytes[pos]).unwrap()).unwrap_or(0),
-        minute.map(|pos| btou(&bytes[pos]).unwrap()).unwrap_or(0),
-        second.map(|pos| btou(&bytes[pos]).unwrap()).unwrap_or(0),
-        micros.map(|pos| parse_micros(&bytes[pos])).unwrap_or(0),
+        year,
+        month,
+        day,
+        btou(&clock[..2]).ok()?,
+        btou(&clock[3..5]).ok()?,
+        btou(&clock[6..]).ok()?,
+        parse_micros(fraction)?,
     ))
 }
 
@@ -645,72 +599,34 @@ impl<const N: usize> FromValue for [u8; N] {
     type Intermediate = [u8; N];
 }
 
-fn parse_micros(micros_bytes: &[u8]) -> u32 {
-    let mut micros = btou(micros_bytes).unwrap();
-
-    let mut pad_zero_cnt = 0;
-    for b in micros_bytes.iter() {
-        if *b == b'0' {
-            pad_zero_cnt += 1;
-        } else {
-            break;
+// The fractional part is absent or a dot followed by one to six digits.
+fn parse_micros(suffix: &[u8]) -> Option<u32> {
+    match suffix {
+        [] => Some(0),
+        [b'.', digits @ ..] if (1..=6).contains(&digits.len()) => {
+            Some(btou::<u32>(digits).ok()? * 10u32.pow(6 - digits.len() as u32))
         }
+        _ => None,
     }
-
-    for _ in 0..(6 - pad_zero_cnt - (micros_bytes.len() - pad_zero_cnt)) {
-        micros *= 10;
-    }
-    micros
 }
 
 /// Returns (is_neg, hours, minutes, seconds, microseconds)
-fn parse_mysql_time_string(mut bytes: &[u8]) -> Option<(bool, u32, u8, u8, u32)> {
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
-    #[repr(u8)]
-    enum TimeKind {
-        HhMmSs = 0,
-        HhhMmSs,
-        HhMmSsMs,
-        HhhMmSsMs,
-    }
-
-    if bytes.len() < 8 {
+fn parse_mysql_time_string(bytes: &[u8]) -> Option<(bool, u32, u8, u8, u32)> {
+    let negative = bytes.starts_with(b"-");
+    let bytes = &bytes[usize::from(negative)..];
+    let width = if bytes.get(2) == Some(&b':') { 2 } else { 3 };
+    let (hours, tail) = bytes.split_at_checked(width)?;
+    let (clock, fraction) = tail.split_at_checked(6)?;
+    if clock[0] != b':' || clock[3] != b':' {
         return None;
     }
-
-    let is_neg = bytes[0] == b'-';
-    if is_neg {
-        bytes = &bytes[1..];
-    }
-
-    let len = bytes.len();
-
-    let kind = if len == 8 && TIME_RE_HH_MM_SS.is_match(bytes) {
-        TimeKind::HhMmSs
-    } else if len == 9 && TIME_RE_HHH_MM_SS.is_match(bytes) {
-        TimeKind::HhhMmSs
-    } else if TIME_RE_HH_MM_SS_MS.is_match(bytes) {
-        TimeKind::HhMmSsMs
-    } else if TIME_RE_HHH_MM_SS_MS.is_match(bytes) {
-        TimeKind::HhhMmSsMs
-    } else {
+    let hours = btou(hours).ok()?;
+    let minutes = btou(&clock[1..3]).ok()?;
+    let seconds = btou(&clock[4..]).ok()?;
+    if hours > 899 || minutes > 59 || seconds > 59 {
         return None;
-    };
-
-    let (hour_pos, min_pos, sec_pos, micros_pos) = match kind {
-        TimeKind::HhMmSs => (..2, 3..5, 6..8, None),
-        TimeKind::HhMmSsMs => (..2, 3..5, 6..8, Some(9..)),
-        TimeKind::HhhMmSs => (..3, 4..6, 7..9, None),
-        TimeKind::HhhMmSsMs => (..3, 4..6, 7..9, Some(10..)),
-    };
-
-    Some((
-        is_neg,
-        btou(&bytes[hour_pos]).unwrap(),
-        btou(&bytes[min_pos]).unwrap(),
-        btou(&bytes[sec_pos]).unwrap(),
-        micros_pos.map(|pos| parse_micros(&bytes[pos])).unwrap_or(0),
-    ))
+    }
+    Some((negative, hours, minutes, seconds, parse_micros(fraction)?))
 }
 
 impl From<Duration> for Value {

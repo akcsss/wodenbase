@@ -8,7 +8,6 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use num_bigint::BigUint;
-use regex::bytes::Regex;
 use std::mem::size_of;
 
 /// Type of a der-encoded public key.
@@ -20,29 +19,38 @@ pub enum PubKeyFileType {
 
 /// Converts pem encoded RSA public key to der.
 pub fn pem_to_der(pem: impl AsRef<[u8]>) -> (Vec<u8>, PubKeyFileType) {
-    let pkcs1_re = Regex::new(
-        "-----BEGIN RSA PUBLIC KEY-----\
-         ([^-]*)\
-         -----END RSA PUBLIC KEY-----",
-    )
-    .unwrap();
-    let pkcs8_re = Regex::new(
-        "-----BEGIN PUBLIC KEY-----\
-         ([^-]*)\
-         -----END PUBLIC KEY-----",
-    )
-    .unwrap();
+    // Search the entire input for PKCS#1 first, even if PKCS#8 occurs earlier.
+    // A body cannot cross a hyphen or contain invalid UTF-8.
+    fn body<'a>(bytes: &'a [u8], begin: &[u8], end: &[u8]) -> Option<&'a [u8]> {
+        for (i, window) in bytes.windows(begin.len()).enumerate() {
+            if window != begin {
+                continue;
+            }
+            let rest = &bytes[i + begin.len()..];
+            let stop = rest.iter().position(|&b| b == b'-')?;
+            if rest[stop..].starts_with(end) && std::str::from_utf8(&rest[..stop]).is_ok() {
+                return Some(&rest[..stop]);
+            }
+        }
+        None
+    }
 
-    let (captures, key_file_type) = pkcs1_re
-        .captures(pem.as_ref())
-        .map(|captures| (captures, PubKeyFileType::Pkcs1))
-        .unwrap_or_else(|| {
-            pkcs8_re
-                .captures(pem.as_ref())
-                .map(|captures| (captures, PubKeyFileType::Pkcs8))
-                .expect("valid PEM is mandatory here")
-        });
-    let pem_body = captures.get(1).unwrap().as_bytes();
+    let pem = pem.as_ref();
+    let (pem_body, key_file_type) = body(
+        pem,
+        b"-----BEGIN RSA PUBLIC KEY-----",
+        b"-----END RSA PUBLIC KEY-----",
+    )
+    .map(|bytes| (bytes, PubKeyFileType::Pkcs1))
+    .or_else(|| {
+        body(
+            pem,
+            b"-----BEGIN PUBLIC KEY-----",
+            b"-----END PUBLIC KEY-----",
+        )
+        .map(|bytes| (bytes, PubKeyFileType::Pkcs8))
+    })
+    .expect("valid PEM is mandatory here");
     let pem_body = pem_body
         .iter()
         .filter(|x| !b" \n\t\r\x0b\x0c".contains(x))

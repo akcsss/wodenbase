@@ -1937,7 +1937,6 @@ dependencies = [
  "getrandom 0.3.4",
  "num-bigint",
  "num-traits",
- "regex",
  "saturating",
  "serde",
  "serde_json",

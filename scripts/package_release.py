@@ -82,21 +82,30 @@ def main():
         collect_third_party(ROOT, payload, metadata, extra_metadata=[client_metadata, replication_metadata],
                             extra_lockfiles=[client_manifest.with_name("Cargo.lock"), replication_manifest.with_name("Cargo.lock")])
         cargo_build = ["cargo", "zigbuild" if args.zig else "build"]
+        replication_build = [*cargo_build, "--manifest-path", str(replication_manifest),
+                             "--locked", "--release", "--target", target_arg]
         commands = [[*cargo_build, "--locked", "--release", "--target", target_arg, "--features", "tools",
                      "--bin", "wodenbase", "--bin", "wodenbase-backup"],
                     [*cargo_build, "--manifest-path", str(client_manifest), "--locked", "--release", "--target", target_arg],
-                    [*cargo_build, "--manifest-path", str(replication_manifest), "--locked", "--release", "--target", target_arg]]
+                    replication_build]
         pgo = {"enabled": False}
         if args.pgo:
             from release_pgo import build
             pgo = build(ROOT, build_dir, env, commands, target)
         else:
+            replication_build.extend(["--config", 'profile.release.strip="symbols"'])
             for build_command in commands:
                 subprocess.run(build_command, cwd=ROOT, env=env, check=True)
         binary_dir = Path(metadata["target_directory"]) / target / "release"
         for name in RELEASE_BINARIES:
             executable = name + (".exe" if os.name == "nt" else "")
             shutil.copy2(binary_dir / executable, payload / executable)
+        if args.pgo:
+            # Keep symbols through the PGO runtime check. Strip only the staged copy.
+            sysroot = Path(command("rustc", "--print", "sysroot"))
+            suffix = ".exe" if os.name == "nt" else ""
+            strip = sysroot / "lib/rustlib" / host / "bin" / ("llvm-strip" + suffix)
+            subprocess.run([strip, payload / ("wodenbase_replication" + suffix)], check=True)
         shutil.copy2(ROOT / "LICENSE", payload / "LICENSE")
         linux = 'linux' in target
         write_runtime_readme(payload, version, windows=os.name == "nt", linux=linux)
