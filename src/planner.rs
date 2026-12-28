@@ -13,6 +13,7 @@ pub(crate) use join_cost::adaptive_candidate_cost;
 pub(crate) use join_cost::reverse_semi_anti_hash_join_eligible;
 pub(crate) use join_cost::semi_anti_probe_reduction_eligible;
 pub(crate) use semi_anti::expr_has_window_function;
+pub(crate) use semi_anti::other_member::shared_literals as self_join_guard_literals;
 pub(crate) use semi_anti::qualify_outer_idents_by_owner;
 use semi_anti::*;
 mod join_cost;
@@ -18824,6 +18825,12 @@ fn index_access_candidates(
                 Some(crate::storage::IndexKeyPart::Column(name)) => {
                     let column_key = normalize_expr_column(name);
                     let Some(v) = eq_values.get(&column_key) else {
+                        if let Some(part) =
+                            index_bounds::correlated_string_part(table, index, pos, expr)
+                        {
+                            parts.push(part);
+                            continue;
+                        }
                         break;
                     };
                     v.clone()

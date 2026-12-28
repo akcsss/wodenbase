@@ -819,8 +819,16 @@ fn rewrite_select<const PAD_IN: bool>(
     params: &mut Vec<Value>,
     cache_sensitive: &mut bool,
 ) {
+    let guards = crate::planner::self_join_guard_literals(select);
     if let Some(selection) = &mut select.selection {
-        rewrite_predicate_expr::<true, PAD_IN>(&[], selection, next_idx, params, cache_sensitive);
+        let protected: Vec<_> = guards.iter().collect();
+        rewrite_predicate_expr::<true, PAD_IN>(
+            &protected,
+            selection,
+            next_idx,
+            params,
+            cache_sensitive,
+        );
     }
     if let Some(having) = &mut select.having {
         let protected: Vec<&Expr> = select.group_by.iter().map(|group| {

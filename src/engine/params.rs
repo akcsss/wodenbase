@@ -160,6 +160,10 @@ pub(crate) fn with_internal_param_start<R>(start: usize, f: impl FnOnce() -> R) 
     with_parameter_scope(start, f)
 }
 
+pub(crate) fn is_correlated_param(index: usize) -> bool {
+    INTERNAL_PARAM_START.with(|start| index >= start.get())
+}
+
 pub(crate) fn has_correlated_bindings() -> bool {
     INTERNAL_PARAM_START.with(|slot| slot.get() != usize::MAX)
 }
