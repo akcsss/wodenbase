@@ -2234,6 +2234,15 @@ fn subquery_cache_enabled() -> bool {
     }
 }
 
+/// Per-statement JSON_TABLE state. Like subquery_plans, the source AST
+/// address is stable within this context. Cache only the shape decision:
+/// document data, placeholder values and field lookups remain row-local.
+#[derive(Default)]
+struct JsonSubqueries {
+    streamable: hashbrown::HashMap<usize, bool, ahash::RandomState>,
+    results: SubqueryMemo<Value>,
+}
+
 #[derive(Default)]
 pub(super) struct EvalQueryContext {
     /// A scalar query inside a table-function argument is an invocation's
@@ -2259,7 +2268,7 @@ pub(super) struct EvalQueryContext {
     scalar_subqueries: SubqueryMemo<Value>,
     // Binary document keys must not alias canonical SQL equality keys. Keep
     // the map lazy and share the statement's retention budget.
-    json_aggregates: Option<Box<SubqueryMemo<Value>>>,
+    json_aggregates: Option<Box<JsonSubqueries>>,
     row_subqueries: SubqueryMemo<(Vec<Value>, Vec<Option<u16>>)>,
     exists_subqueries: SubqueryMemo<bool>,
     /// Per-statement plan cache for correlated/uncorrelated subqueries
@@ -5213,26 +5222,34 @@ fn try_document_subquery(
 ) -> Option<Result<Value, QueryError>> {
     use crate::engine::json::PROJECTION_MIN_BYTES;
     use crate::engine::{api::statement_warning_count, expr::KeyBytes, params};
-    let source = super::json_lateral::source(subquery.derived.as_ref()?)?;
+    let derived = subquery.derived.as_ref()?;
+    let scan = derived.as_select()?;
+    let source = match &scan.json_table {
+        Some(source) => source,
+        None => super::json_lateral::source(derived)?,
+    };
     let field = direct_field(&source.expr, row)?;
     let Value::Json(bytes) = &field.value else {
         return None;
     };
-    if source.spatial_selector().is_some() {
-        return None;
-    }
-    if let Some((source, expr)) = super::json_aggregate::eligible(subquery) {
+    let id = subquery as *const Select as usize;
+    let state = eval_ctx
+        .json_aggregates
+        .get_or_insert_with(Default::default);
+    let stream = *state
+        .streamable
+        .entry(id)
+        .or_insert_with(|| super::json_aggregate::eligible(subquery).is_some());
+    if stream {
+        let [SelectItem::Expr { expr, .. }] = subquery.projection.as_slice() else {
+            return None;
+        };
         let execute = || super::json_aggregate::execute(db, subquery, source, expr, bytes);
         if bytes.len() >= PROJECTION_MIN_BYTES || !cacheable || !subquery_cache_enabled() {
             return Some(execute());
         }
-        let key = (
-            subquery as *const Select as usize,
-            vec![ValueKey::Bytes(KeyBytes::from_slice(bytes))],
-        );
-        let cache = eval_ctx
-            .json_aggregates
-            .get_or_insert_with(Default::default);
+        let key = (id, vec![ValueKey::Bytes(KeyBytes::from_slice(bytes))]);
+        let cache = &mut state.results;
         if let Some(value) = cache.get(&key) {
             return Some(Ok(value.clone()));
         }
@@ -5248,7 +5265,10 @@ fn try_document_subquery(
             Ok(value)
         }));
     }
-    if bytes.len() < PROJECTION_MIN_BYTES {
+    if bytes.len() < PROJECTION_MIN_BYTES
+        || source.spatial_selector().is_some()
+        || super::json_lateral::source(derived).is_none()
+    {
         return None;
     }
 
@@ -8494,6 +8514,10 @@ mod compiled_plan_expr_tests {
             let value = eval_plan_expr_with_db(&db, txn, &expr, &row, &mut context).unwrap();
             assert_eq!(value.to_display_string(), expected);
             assert!(context.scalar_subqueries.is_empty());
+            assert!(context
+                .json_aggregates
+                .as_ref()
+                .is_none_or(|s| s.results.is_empty()));
             assert!(context.uncorrelated_subqueries.is_empty());
         }
     }
