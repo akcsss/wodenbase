@@ -140,7 +140,7 @@ pub(super) fn plan_write_candidates<'a>(
 ) -> Option<WriteCandidateAccess<'a>> {
     let single = best_index_access(table, expr);
     let unique_point = single.as_ref().is_some_and(|(index, access)| {
-        index.unique && matches!(access, EngineIndexAccess::Lookup { exact: true, .. })
+        matches!(access, EngineIndexAccess::Lookup { exact: true, key } if unique_write_probe(index, &key.0))
     });
     if !unique_point {
         if let Some(access) = crate::planner::write_in_index_access(table, expr) {
@@ -658,6 +658,22 @@ fn best_global_index_access<'a>(
     )
 }
 
+/// Only a complete, untruncated key in a comparison-preserving domain
+/// bounds the candidate count. IS NULL can match multiple UNIQUE entries.
+fn unique_write_probe(index: &IndexSchema, parts: &[KeyPart]) -> bool {
+    index.unique
+        && !index.expanded_unique()
+        && index.key_parts_are_exact(parts.len())
+        && parts.len() == index.columns.len()
+        && parts.iter().all(|part| match part {
+            KeyPart::Null => false,
+            KeyPart::Param { idx, .. } => crate::planner::with_planning_param(*idx, |value| {
+                !matches!(value, Some(Value::Null))
+            }),
+            _ => true,
+        })
+}
+
 fn best_index_access_in<'a>(
     table: &'a TableSchema,
     expr: &Expr,
@@ -668,6 +684,7 @@ fn best_index_access_in<'a>(
     collect_index_constraints(table, expr, &mut eq_values, &mut ranges);
     let mut best = None;
     let mut best_score = 0usize;
+    let mut unique = None;
     for index in indexes.filter(|index| index.supports_scalar_access()) {
         let mut parts = Vec::new();
         for (pos, column) in index.columns.iter().enumerate() {
@@ -682,6 +699,22 @@ fn best_index_access_in<'a>(
                 break;
             };
             parts.push(part);
+        }
+        // Rank guaranteed singletons ahead of prefix length, retaining
+        // the original predicate for the locked current-row recheck.
+        if !parts.is_empty() && unique_write_probe(index, &parts) {
+            let point = (
+                index,
+                EngineIndexAccess::Lookup {
+                    key: IndexKey::from(parts),
+                    exact: true,
+                },
+            );
+            if index.primary {
+                return Some(point);
+            }
+            unique.get_or_insert(point);
+            continue;
         }
         let mut score = parts.len() * 2;
         if parts.len() == index.columns.len() {
@@ -742,7 +775,7 @@ fn best_index_access_in<'a>(
             ));
         }
     }
-    best
+    unique.or(best)
 }
 
 pub(super) fn collect_index_constraints(

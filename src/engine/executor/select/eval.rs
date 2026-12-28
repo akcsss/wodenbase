@@ -6837,6 +6837,14 @@ fn try_build_cached_subquery_plan_inner(
             crate::planner::plan_prepared_physical_select(db, &sub)
         })
         .ok()?
+    } else if !bindings.is_empty() {
+        // Publish only the internal slot boundary. A plan reused across
+        // outer rows must not derive bounds from the first row's values.
+        crate::engine::params::with_internal_param_start(active_param_count, || {
+            crate::planner::plan_select(db, &sub)
+        })
+        .ok()?
+        .physical
     } else {
         crate::planner::plan_select(db, &sub).ok()?.physical
     });

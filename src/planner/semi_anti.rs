@@ -2,6 +2,7 @@
 use super::*;
 
 mod lift;
+pub(crate) mod other_member;
 
 // ============================================================
 // Phase B #B1: IN/EXISTS/NOT EXISTS → Semi/Anti join rewrite
@@ -121,6 +122,9 @@ fn try_rewrite_subquery_predicate(
     predicate: Expr,
     extra_conjuncts: &mut Vec<Expr>,
 ) -> Option<Expr> {
+    if let Some(rewritten) = other_member::rewrite(db, select, sibling_conjuncts, &predicate) {
+        return Some(rewritten);
+    }
     if let Some(join) = build_or_exists_union_join(db, select, &predicate) {
         select.joins.push(join);
         return None;

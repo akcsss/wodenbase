@@ -1199,3 +1199,245 @@ fn alias_shadowing_preserves_where_zero_date_semantics() {
         }
     }
 }
+
+const PEER_SETUP: &[&str] = &[
+    "CREATE TABLE jobs(id INT PRIMARY KEY, grp VARCHAR(32), kind VARCHAR(16), org INT, parent INT, removed VARCHAR(8), KEY by_grp(grp,kind,removed)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE job_state(id INT PRIMARY KEY)",
+    "INSERT INTO jobs VALUES
+     (1,NULL,NULL,1,NULL,''),(2,'','',1,NULL,''),(3,'aa','forward',1,NULL,''),
+     (4,NULL,'backward',1,NULL,''),(5,'','backward',1,NULL,''),
+     (6,'alone','backward',1,NULL,''),(7,'pair','backward',1,NULL,''),
+     (8,'PAIR','backward',1,NULL,''),(9,'foreign','backward',1,NULL,''),
+     (10,'foreign','other',2,NULL,''),(11,'child','backward',1,NULL,''),
+     (12,'child','other',1,11,''),(13,'deleted','backward',1,NULL,''),
+     (14,'deleted','other',1,NULL,'yes'),(15,'nostate','backward',1,NULL,''),
+     (16,'nostate','other',1,NULL,''),(17,'unused','other',1,NULL,''),
+     (18,'xx','period',1,NULL,''),(19,'x','backward',1,NULL,'')",
+    "INSERT INTO job_state VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15),(17),(18)",
+];
+const PEER_WHERE: &str = "FROM jobs j JOIN job_state s ON s.id=j.id
+    WHERE j.removed='' AND j.org=1 AND j.parent IS NULL
+    AND (j.kind IS NULL OR j.kind IN ('','forward','period')
+      OR (j.kind='backward' AND j.grp<>'' AND NOT EXISTS
+         (SELECT 1 FROM jobs p WHERE j.grp=p.grp AND p.id<>j.id AND p.removed='')))";
+
+#[test]
+fn other_member_materializes_duplicates_and_preserves_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in PEER_SETUP {
+        engine.execute(sql).unwrap();
+    }
+    let ids = format!("SELECT j.id {PEER_WHERE} ORDER BY j.id DESC");
+    let expected: Vec<_> = [18, 13, 6, 3, 2, 1]
+        .into_iter()
+        .map(|id| vec![Value::Int(id)])
+        .collect();
+    assert_eq!(super::support::query_rows(&engine, &ids), expected);
+    for offset in [0, 2, 4] {
+        assert_eq!(
+            super::support::query_rows(&engine, &format!("{ids} LIMIT {offset},2")),
+            expected[offset..offset + 2]
+        );
+    }
+    let count = format!("SELECT COUNT(1) {PEER_WHERE}");
+    assert_eq!(
+        super::support::query_rows(&engine, &count),
+        vec![vec![Value::Int(6)]]
+    );
+    for query in [&ids, &count] {
+        let rows = super::support::query_rows(&engine, &format!("EXPLAIN {query}"));
+        let plan = format!("{rows:?}");
+        assert!(
+            plan.contains("MATERIALIZED") && !plan.contains("DEPENDENT SUBQUERY"),
+            "{plan}"
+        );
+    }
+    // Reuse the same plan across organizations. The group membership
+    // itself remains global even when only one organization is requested.
+    let mut session = SessionContext::default();
+    let sql = count.replace("j.org=1", "j.org=?");
+    let parsed = engine.prepare_cached(&mut session, &sql, 1).unwrap();
+    let mut memo = crate::engine::api::PreparedSelectMemoState::default();
+    for (org, n) in [(1, 6), (2, 0), (1, 6)] {
+        let response = engine
+            .execute_prepared_select(&mut session, &mut memo, &parsed, &sql, &[Value::Int(org)])
+            .unwrap()
+            .unwrap()
+            .materialize()
+            .unwrap();
+        assert_eq!(
+            super::support::result_rows(response)[0][0].to_display_string(),
+            n.to_string()
+        );
+        let crate::engine::api::PreparedSelectMemoState::Ready(plan) = &memo else {
+            panic!("prepared membership plan")
+        };
+        assert!(crate::parser::visit::any_expr(
+            plan.presentation_select.selection.as_ref().unwrap(),
+            |e| matches!(e, crate::parser::Expr::InSubquery { negated: true, .. })
+        ));
+    }
+    // No grouped result is retained between executions.
+    engine
+        .execute("UPDATE jobs SET removed='gone' WHERE id=10")
+        .unwrap();
+    assert_eq!(
+        super::support::query_rows(&engine, &count),
+        vec![vec![Value::Int(7)]]
+    );
+    // Auto-parameterization must not erase the proof for the matching
+    // outer visibility filter or reuse it for a different literal.
+    let diff = ids
+        .replace("j.removed=''", "j.removed='yes'")
+        .replace("j.kind='backward'", "j.kind='other'");
+    assert!(super::support::query_rows(&engine, &diff).is_empty());
+}
+
+#[test]
+fn other_member_rejects_unproven_membership_or_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in PEER_SETUP {
+        engine.execute(sql).unwrap();
+    }
+    for cond in [
+        PEER_WHERE.replace("j.grp<>'' AND ", ""),
+        PEER_WHERE.replace("p.removed=''", "p.removed='yes'"),
+        PEER_WHERE.replace("p.id<>j.id", "p.org<>j.org"),
+        PEER_WHERE.replace("p.removed=''", "p.removed='' AND p.org=2"),
+        PEER_WHERE.replace("j.grp=p.grp", "j.grp<=>p.grp"),
+        PEER_WHERE.replace("p.removed=''", "p.removed='' LIMIT 0"),
+        PEER_WHERE.replace("p.id<>j.id", "p.id<>j.org"),
+    ] {
+        let sql = format!("EXPLAIN SELECT j.id {cond}");
+        let plan = format!("{:?}", super::support::query_rows(&engine, &sql));
+        assert!(plan.contains("DEPENDENT SUBQUERY"), "{sql}: {plan}");
+    }
+    let unguarded = PEER_WHERE.replace("j.grp<>'' AND ", "");
+    let rows = super::support::query_rows(&engine, &format!("SELECT j.id {unguarded}"));
+    assert!(rows.contains(&vec![Value::Int(4)]));
+    let mut session = SessionContext::default();
+    let parameterized = PEER_WHERE
+        .replace("j.removed=''", "j.removed=?")
+        .replace("j.kind='backward'", "j.kind='other'");
+    let sql = format!("SELECT j.id {parameterized} ORDER BY j.id");
+    let mut state = crate::engine::api::PreparedSelectMemoState::default();
+    let parsed = engine.prepare_cached(&mut session, &sql, 1).unwrap();
+    for (value, expected) in [
+        ("", vec![1, 2, 3, 17, 18]),
+        ("yes", vec![]),
+        ("", vec![1, 2, 3, 17, 18]),
+    ] {
+        let response = engine
+            .execute_prepared_select(
+                &mut session,
+                &mut state,
+                &parsed,
+                &sql,
+                &[Value::String(value.into())],
+            )
+            .unwrap()
+            .unwrap()
+            .materialize()
+            .unwrap();
+        assert_eq!(
+            super::support::result_rows(response),
+            expected
+                .into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn other_member_batch_reduces_scalar_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in PEER_SETUP {
+        engine.execute(sql).unwrap();
+    }
+    let values = (100..612)
+        .map(|id| format!("({id},NULL,NULL,1,NULL,'')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO jobs VALUES {values}"))
+        .unwrap();
+    // Isolate the filter: the join fixture also permits a status-driven
+    // index join that evaluates its residual inside the join operator.
+    let filter = PEER_WHERE.replace(" JOIN job_state s ON s.id=j.id", "");
+    for sql in [
+        format!("SELECT COUNT(*) {filter}"),
+        format!("SELECT j.id {filter} ORDER BY j.id DESC LIMIT 20"),
+    ] {
+        let text =
+            super::support::query_one_row(&engine, &format!("EXPLAIN ANALYZE FORMAT=TREE {sql}"))
+                [0]
+            .to_display_string();
+        let apply = text
+            .lines()
+            .find(|line| line.contains("-> Apply"))
+            .unwrap_or_else(|| panic!("{text}"));
+        let fallback = apply
+            .split("fallback_expression_rows=")
+            .nth(1)
+            .map(|s| {
+                s.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .unwrap_or(0);
+        assert!(
+            fallback < 32 && !apply.contains("expression_mode=scalar "),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn correlated_string_probe_rebinds_preserves_null_and_collation() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE parents(id INT PRIMARY KEY,k VARCHAR(32)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci").unwrap();
+    engine.execute("CREATE TABLE children(k VARCHAR(32),v INT, KEY lookup_k(k,v)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci").unwrap();
+    engine
+        .execute(
+            "INSERT INTO parents VALUES(1,NULL),(2,'ALPHA'),(3,'missing'),(4,'beta'),(5,'alpha')",
+        )
+        .unwrap();
+    engine
+        .execute("INSERT INTO children VALUES(NULL,0),('alpha',1),('beta',2)")
+        .unwrap();
+    let values = (0..512)
+        .map(|id| format!("('extra-{id}',3)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO children VALUES {values}"))
+        .unwrap();
+    engine.execute("ANALYZE TABLE children").unwrap();
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    // The projection keeps this correlated, outside the OR rewrite.
+    let q =
+        "SELECT p.id,EXISTS(SELECT 1 FROM children c WHERE p.k=c.k) FROM parents p ORDER BY p.id";
+    let rows = super::support::result_rows(engine.execute_with_session(&mut session, q).unwrap());
+    let expected: Vec<_> = [0, 1, 0, 1, 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| vec![Value::Int(i as i64 + 1), Value::Int(v)])
+        .collect();
+    assert_eq!(rows, expected);
+    assert!(
+        status.snapshot().value(SessionCounter::RowsRead) < 64,
+        "correlation scanned the inner relation"
+    );
+}

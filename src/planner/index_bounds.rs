@@ -219,6 +219,72 @@ pub(crate) fn target_for_index_column(
     }
 }
 
+/// An outer string column is bound as __COLLATED_CONST(slot, collation, 2).
+/// Use the slot only for candidate access. Keep the collated expression
+/// (including its NULL semantics) as the residual. Never infer a string
+/// comparison for a client parameter, an ENUM/SET or a truncated key.
+pub(super) fn correlated_string_part(
+    table: &TableSchema,
+    index: &IndexSchema,
+    pos: usize,
+    predicate: &Expr,
+) -> Option<KeyPart> {
+    use crate::parser::Literal;
+    if !crate::engine::params::has_correlated_bindings() || index.column_prefix_len(pos).is_some() {
+        return None;
+    }
+    let column = &index.columns[pos];
+    let slot = table.find_column_index(column)?;
+    if !matches!(
+        table.columns[slot].data_type,
+        crate::storage::DataTypeKind::VarChar { .. }
+    ) {
+        return None;
+    }
+    let id = table.wire_column_source(slot).collation_id?;
+    let info = crate::charset::resolve_collation_id(id)?;
+    let target = target_for_index_column(table, index, pos);
+    let matches_key =
+        |expr| expr_column_name(expr).is_some_and(|name| name.eq_ignore_ascii_case(column));
+    for term in super::expr_conjuncts(predicate) {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = term
+        else {
+            continue;
+        };
+        let value = if matches_key(left) {
+            right
+        } else if matches_key(right) {
+            left
+        } else {
+            continue;
+        };
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = value.as_ref()
+        else {
+            continue;
+        };
+        let [Expr::Placeholder(idx), Expr::Literal(Literal::String(collation)), Expr::Literal(Literal::Int(2))] =
+            args.as_slice()
+        else {
+            continue;
+        };
+        if name == "__COLLATED_CONST"
+            && crate::engine::params::is_correlated_param(*idx)
+            && collation.eq_ignore_ascii_case(info.name)
+        {
+            return Some(KeyPart::Param { idx: *idx, target });
+        }
+    }
+    None
+}
+
 pub(crate) fn like_prefix_key_parts(
     index: &IndexSchema,
     pos: usize,
