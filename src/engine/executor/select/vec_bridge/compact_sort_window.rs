@@ -223,6 +223,8 @@ impl BatchOperator for Replay<'_> {
 }
 
 struct Window<'a> {
+    // For a sorted lookup driver the first page is a pull hint, never a cap.
+    refill_plan: Option<&'a PhysicalPlan>,
     input: Option<Box<dyn BatchOperator + 'a>>,
     schema: Arc<BatchSchema>,
     keys: TopNKeyPlan,
@@ -236,6 +238,8 @@ struct Window<'a> {
 }
 
 struct ResidentOutput {
+    // Encoded keys remain charged until the unsorted suffix is consumed.
+    refill: Option<(Vec<u8>, usize)>,
     schema: Arc<BatchSchema>,
     properties: BatchProperties,
     batches: Vec<(Option<Batch>, usize)>,
@@ -253,7 +257,21 @@ impl BatchOperator for ResidentOutput {
         self.properties.clone()
     }
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
-        let count = self.entries.len().min(DEFAULT_BATCH_ROWS);
+        let mut count = self.entries.len().min(DEFAULT_BATCH_ROWS);
+        if let Some((arena, ready)) = &mut self.refill {
+            if *ready == 0 {
+                // Some leading rows failed the lookup. Complete the order
+                // only now, without repeating a scan or a filter evaluation.
+                crate::engine::cancel::check_cancelled()?;
+                self.entries
+                    .as_mut_slice()
+                    .sort_unstable_by(|a, b| compare_entries(arena, a, b));
+                self.refill = None;
+            } else {
+                count = count.min(*ready);
+                *ready -= count;
+            }
+        }
         if count == 0 {
             return Ok(None);
         }
@@ -412,24 +430,26 @@ impl<'a> Window<'a> {
                 TopNKeySource::UnseededRand(_) => unreachable!("immutable key preflight"),
             })
             .collect();
-        self.output = Some(Box::new(
-            vec_sort::ExternalSortBatchOperator::new(
-                None,
-                Box::new(Replay {
-                    prefix: prefix.into(),
-                    spool,
-                    position: 0,
-                    input,
-                    charge,
-                }),
-                self.schema.clone(),
-                self.keys.properties.clone(),
-                sources,
-                self.fields.to_vec(),
-                &self.data_dir,
-            )
-            .with_topn(self.offset.saturating_add(self.limit), self.offset),
-        ));
+        let sort = vec_sort::ExternalSortBatchOperator::new(
+            self.refill_plan,
+            Box::new(Replay {
+                prefix: prefix.into(),
+                spool,
+                position: 0,
+                input,
+                charge,
+            }),
+            self.schema.clone(),
+            self.keys.properties.clone(),
+            sources,
+            self.fields.to_vec(),
+            &self.data_dir,
+        );
+        self.output = Some(Box::new(if self.refill_plan.is_some() {
+            sort
+        } else {
+            sort.with_topn(self.offset.saturating_add(self.limit), self.offset)
+        }));
     }
 
     fn initialize<const DECIMAL_KEYS: bool>(&mut self) -> Result<(), QueryError> {
@@ -763,31 +783,41 @@ impl<'a> Window<'a> {
         }
         #[cfg(test)]
         RESIDENT_WINDOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let compare = |a: &Entry, b: &Entry| {
-            arena[a.start as usize..a.end as usize]
-                .cmp(&arena[b.start as usize..b.end as usize])
-                .then_with(|| a.ordinal.cmp(&b.ordinal))
-        };
+        let compare = |a: &Entry, b: &Entry| compare_entries(&arena, a, b);
         let end = self.offset.saturating_add(self.limit).min(entries.len());
         if self.offset < end {
-            entries.select_nth_unstable_by(self.offset, compare);
+            if self.offset != 0 {
+                entries.select_nth_unstable_by(self.offset, compare);
+            }
             if end < entries.len() {
                 entries[self.offset..].select_nth_unstable_by(end - self.offset, compare);
             }
             entries[self.offset..end].sort_unstable_by(compare);
         }
         let input_rows = entries.len();
-        entries.truncate(end);
-        entries.drain(..self.offset.min(end));
-        let mut retained = work.split(
-            entries
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Entry>()),
-        );
-        payload.absorb(&mut retained);
+        let refill = if let Some(plan) = self.refill_plan {
+            debug_assert_eq!(self.offset, 0);
+            analyze_stats::add_peak_memory(
+                plan,
+                resident_bytes.saturating_add(work.charged()) as u64,
+            );
+            payload.absorb(&mut work);
+            Some((arena, end))
+        } else {
+            entries.truncate(end);
+            entries.drain(..self.offset.min(end));
+            let mut retained = work.split(
+                entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Entry>()),
+            );
+            payload.absorb(&mut retained);
+            None
+        };
         crate::engine::executor::select::eval::ORDER_BY_KEY_ROWS_PREPARED
             .fetch_add(input_rows as u64, std::sync::atomic::Ordering::Relaxed);
         self.output = Some(Box::new(ResidentOutput {
+            refill,
             schema: self.schema.clone(),
             properties: self.keys.properties.clone(),
             batches,
@@ -824,6 +854,54 @@ impl BatchOperator for Window<'_> {
     }
 }
 
+fn compare_entries(arena: &[u8], a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    arena[a.start as usize..a.end as usize]
+        .cmp(&arena[b.start as usize..b.end as usize])
+        .then_with(|| a.ordinal.cmp(&b.ordinal))
+}
+
+/// A late-fetch scan supplies only direct keys, filter inputs and row IDs.
+/// Keep the complete permutation so a sparse join can pull beyond its goal.
+pub(super) fn ordered_driver<'a>(
+    db: &Database,
+    plan: &'a PhysicalPlan,
+    scan: VecBatchInput<'a>,
+    keys: &TopNKeyPlan,
+    sources: Vec<TopNKeySource>,
+    goal: usize,
+) -> Box<dyn BatchOperator + 'a> {
+    let fields = keys
+        .specs
+        .iter()
+        .zip(&keys.collations)
+        .map(|(spec, id)| SortField {
+            ascending: spec.ascending,
+            nulls_first: spec.nulls_first,
+            collation_id: *id,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    Box::new(Window {
+        refill_plan: Some(plan),
+        schema: scan.stream.schema().clone(),
+        input: Some(scan.stream),
+        keys: TopNKeyPlan {
+            template: scan.template,
+            sources,
+            specs: keys.specs.clone(),
+            collations: keys.collations.clone(),
+            properties: keys.properties.clone(),
+        },
+        fields,
+        offset: 0,
+        limit: goal,
+        estimated_rows: crate::planner::estimated_rows(plan),
+        data_dir: db.data_dir().to_path_buf(),
+        output: None,
+        preserve_value_shape: false,
+    })
+}
+
 pub(super) fn build<'a>(
     db: &'a Arc<Database>,
     txn: TxnView,
@@ -854,6 +932,7 @@ pub(super) fn build<'a>(
         .into();
     Ok(Some(VecBatchInput {
         stream: Box::new(Window {
+            refill_plan: None,
             input: Some(stream),
             schema,
             keys,
@@ -957,6 +1036,7 @@ mod tests {
                 vec![ColumnVector::from_values(values.clone())],
             );
             let mut output = ResidentOutput {
+                refill: None,
                 schema,
                 properties: BatchProperties::UNORDERED_SINGLE,
                 batches: vec![(Some(batch), 0)],

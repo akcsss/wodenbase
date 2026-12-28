@@ -7573,7 +7573,9 @@ fn try_plan_ordered_limit_join(
         .joins
         .iter()
         .all(|join| matches!(join.join_type, JoinType::Inner | JoinType::Cross));
+    let anti_range = crate::planner_decorrelate::derived::ordered_anti(db, select);
     if !all_inner
+        && !anti_range
         && select.joins.iter().any(|join| {
             !matches!(
                 join.join_type,
@@ -7619,40 +7621,75 @@ fn try_plan_ordered_limit_join(
         };
         let mut candidate =
             choose_scan_for_source(db, reference, table, predicates[driver].clone(), &hints)?;
-        let push_topk = !plan_satisfies_order_by(&candidate, &select.order_by);
-        if push_topk {
-            // Only a chain of unique LEFT lookups can preserve every driver
-            // row here. Verify the actual access paths below before accepting
-            // this candidate. Keep the ordinary plan in the cost competition.
+        let needs_sort = !plan_satisfies_order_by(&candidate, &select.order_by);
+        let sort_driver = needs_sort && (all_inner || anti_range);
+        if needs_sort {
             let rows = estimated_rows(&candidate);
-            if all_inner
+            // Sorting before an inner lookup must keep every row. Consider
+            // just one lookup with a projected driver. A wildcard has no
+            // column mask here and may benefit from deferred payload reads.
+            let eligible = if all_inner || anti_range {
+                (anti_range || tables.len() == 2)
+                    && !select_has_wildcard_projection(select)
+                    && (driver_goal as f64) < rows
+            } else {
+                // A bounded TopK is safe only for row-preserving LEFT
+                // lookups. Check the actual unique paths below as well.
+                goal <= topk_max_heap_from_env()
+                    && rows > goal as f64
+                    && select.joins.iter().all(|j| j.join_type == JoinType::Left)
+            };
+            if !eligible
                 || goal == 0
-                || goal > topk_max_heap_from_env()
-                || rows <= goal as f64
                 || select.distinct
                 || select.sql_calc_found_rows
                 || select.for_update
                 || select.lock_clause.is_some()
                 || !residuals.is_empty()
-                || predicates.iter().skip(1).any(Option::is_some)
+                || predicates
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| i != driver && !(anti_range && i == 1) && p.is_some())
                 || tables
                     .iter()
                     .any(|t| t.sample.is_some() || t.system_time.is_some())
-                || select.joins.iter().any(|j| {
-                    j.join_type != JoinType::Left
-                        || j.lateral
-                        || j.natural
-                        || !j.using_columns.is_empty()
-                })
+                || select
+                    .joins
+                    .iter()
+                    .any(|j| j.lateral || j.natural || !j.using_columns.is_empty())
                 || select.order_by.iter().any(|o| !expr_is_column(&o.expr))
-                || !conditions.iter().all(|condition| {
-                    condition
-                        .as_ref()
-                        .is_some_and(|expr| topk_lookup_condition(db, sources, expr))
-                })
+                || !conditions
+                    .iter()
+                    .skip(usize::from(anti_range))
+                    .all(|condition| {
+                        condition
+                            .as_ref()
+                            .is_some_and(|expr| topk_lookup_condition(db, sources, expr))
+                    })
             {
                 continue;
             }
+        }
+        if sort_driver {
+            // The first K rows can all fail to join. Only the parent LIMIT
+            // may stop the probe stream, after enough matches survive.
+            let rows = estimated_rows(&candidate);
+            let cost = crate::engine::cbo::operator_cost::ordered_sort(
+                ctx,
+                &plan_cost(&candidate),
+                rows,
+                plan_output_width(&candidate),
+                sort_keys_in_plan(&candidate, &select.order_by),
+                None,
+            );
+            candidate = PhysicalPlan::Sort {
+                input: Box::new(candidate),
+                order_by: select.order_by.clone(),
+                estimated_rows: rows,
+                cost,
+            };
+        } else if needs_sort {
+            let rows = estimated_rows(&candidate);
             let cost = crate::engine::cbo::operator_cost::top_k_with_keys(
                 ctx,
                 &plan_cost(&candidate),
@@ -7735,8 +7772,8 @@ fn try_plan_ordered_limit_join(
                     ..
                 } => {
                     join_preserves_left_row_uniqueness(*join_type, right_index, *eq_prefix_len)
-                        && (!push_topk
-                            || (*join_type == JoinType::Left
+                        && (!needs_sort
+                            || ((sort_driver || *join_type == JoinType::Left)
                                 && right_index.predicate.is_none()
                                 && !right_index.has_prefix_columns()
                                 && !right_index.has_expression_parts()
@@ -7751,6 +7788,13 @@ fn try_plan_ordered_limit_join(
         }
         if !viable {
             continue;
+        }
+        if sort_driver {
+            // The blocking sort is paid in full. Only the streaming lookup
+            // tail scales with the expected number of probes for this page.
+            let cost = plan_cost_mut(&mut candidate);
+            let fraction = driver_goal as f64 / estimated_rows(&scans[driver]).max(1.0);
+            cost.total = cost.startup + (cost.total - cost.startup) * fraction.min(1.0);
         }
         if !all_inner {
             pending.extend_from_slice(residuals);

@@ -2505,3 +2505,193 @@ fn empty_driver_joined_producer_keeps_binding_and_side_effects() {
     assert!(rows_of(run(&warning).unwrap()).is_empty());
     assert!(!rows_of(run("SHOW WARNINGS").unwrap()).is_empty());
 }
+
+#[test]
+fn clock_range_rebinds_before_correlated_aggregate_and_cte_planning() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut session, sql).unwrap();
+    for sql in [
+        "SET time_zone='+00:00'",
+        "SET timestamp=1706832000",
+        "CREATE TABLE history(k INT, rev INT, ts DATETIME, active INT, UNIQUE(k,rev))",
+        "INSERT INTO history VALUES (1,1,'2024-02-02',1),(1,2,'2023-01-01',1),(2,1,'2024-02-01',1),(2,2,'2024-02-02',0),(3,1,NULL,1),(4,1,'2024-02-02',1)",
+    ] {
+        run(sql);
+    }
+    let sql = "SELECT h.k FROM history h WHERE h.ts >= DATE_SUB(NOW(), INTERVAL 1 DAY)
+        AND h.rev=(SELECT MAX(i.rev) FROM history i WHERE i.k=h.k AND i.active=1) ORDER BY h.k";
+    let plan = rows_of(run(&format!("EXPLAIN ANALYZE {sql}")))[0][0].to_display_string();
+    assert!(
+        plan.contains("__corr_domain") && !plan.contains("DATE_SUB("),
+        "{plan}"
+    );
+    assert_eq!(
+        rows_of(run(sql)),
+        vec![vec![Value::Int(2)], vec![Value::Int(4)]]
+    );
+    run("PREPARE recent FROM 'SELECT k FROM history WHERE ts>=DATE_SUB(NOW(),INTERVAL ? DAY) ORDER BY k,rev'");
+    run("SET @days=1");
+    let prepared = "EXECUTE recent USING @days";
+    assert_eq!(rows_of(run(prepared)).len(), 4);
+    let cte = "WITH r AS (SELECT k FROM history WHERE ts>=DATE_SUB(CURDATE(),INTERVAL 1 DAY)) SELECT COUNT(*) FROM r";
+    assert_eq!(rows_of(run(cte))[0][0], Value::Int(4));
+    run("SET timestamp=1706918400");
+    assert_eq!(rows_of(run(sql)), vec![vec![Value::Int(4)]]);
+    assert_eq!(rows_of(run(prepared)).len(), 3);
+    assert_eq!(rows_of(run(cte))[0][0], Value::Int(3));
+    run("SET @days=0");
+    assert!(rows_of(run(prepared)).is_empty());
+    run("SET time_zone='-01:00'");
+    assert_eq!(rows_of(run(cte))[0][0], Value::Int(4));
+}
+
+#[test]
+fn filtered_wildcard_prunes_payload_without_moving_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE entries(k INT,v INT,unused TEXT,ts DATETIME)",
+        "INSERT INTO entries VALUES(1,10,'x',NOW()),(2,11,'y',NOW()),(NULL,12,'z',NOW())",
+        "CREATE TABLE blocked(k INT)",
+        "INSERT INTO blocked VALUES (2)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT r.v FROM (SELECT * FROM entries WHERE k NOT IN (SELECT k FROM blocked) AND DATEDIFF(NOW(),ts)<=7) r WHERE r.v>0";
+    let crate::parser::Statement::Select(mut plan) = crate::parser::parse_statement(sql).unwrap()
+    else {
+        unreachable!()
+    };
+    crate::engine::executor::select::prepare_select_for_planning(engine.db_for_tests(), &mut plan)
+        .unwrap();
+    let child = plan.derived.as_ref().unwrap().as_select().unwrap();
+    assert_eq!(child.projection.len(), 1, "{child:?}");
+    assert!(plan.selection.is_some());
+    assert_eq!(
+        rows_of(engine.execute(sql).unwrap()),
+        vec![vec![Value::Int(10)]]
+    );
+    engine.execute("INSERT INTO blocked VALUES(NULL)").unwrap();
+    assert!(rows_of(engine.execute(sql).unwrap()).is_empty());
+}
+
+#[test]
+fn filtered_self_extremum_checks_the_whole_key_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE revisions(id INT PRIMARY KEY, k VARCHAR(12), rev INT, ts DATETIME, a INT, b INT, UNIQUE KEY ux(k,rev))",
+        "CREATE TABLE extra(k VARCHAR(12), rev INT, v INT, UNIQUE(k,rev))",
+        "INSERT INTO revisions SELECT n, CONCAT('old',n),1,'2022-01-01',1,0 FROM generate_series(1,2000) g(n)",
+        "INSERT INTO revisions VALUES(2001,'A',1,'2026-01-02',1,0),(2002,'a',2,'2022-01-01',0,1),
+        (2003,'B',1,'2026-01-03',NULL,1),(2004,'B',2,'2026-01-04',NULL,0),
+        (2005,'C',NULL,'2026-01-05',1,1),(2006,NULL,1,'2026-01-06',1,1),
+        (2007,'D',1,'2026-01-07',1,0),(2008,'D',2,NULL,1,0),
+        (2009,'E',1,'2026-01-08',0,0),(2010,'F',1,'2026-01-09',1,0),(2011,'F',2,'2026-01-10',0,1)",
+        "INSERT INTO extra VALUES('b',1,6),('F',2,7)",
+        "ANALYZE TABLE revisions", "ANALYZE TABLE extra",
+    ] {e.execute(sql).unwrap();}
+    let sql = "SELECT t.id,x.v FROM revisions t LEFT JOIN extra x ON t.k=x.k AND t.rev=x.rev
+        WHERE !ISNULL(t.ts) AND LENGTH(TRIM(t.ts))>0 AND t.ts>'2025-12-01'
+        AND t.rev=(SELECT MAX(rev) FROM revisions WHERE !ISNULL(ts) AND k=t.k AND (a>0 OR b>0))
+        ORDER BY t.ts DESC";
+    let run = |q: &str| rows_of(e.execute(q).unwrap().materialize().unwrap());
+    let plan = run(&format!("EXPLAIN ANALYZE {sql} LIMIT 2"))[0][0].to_display_string();
+    assert!(
+        plan.contains("anti join") && !plan.contains("__corr_domain"),
+        "{plan}"
+    );
+    assert!(!plan.contains("LENGTH(TRIM"), "{plan}");
+    let count_plan =
+        run(&format!("EXPLAIN ANALYZE SELECT COUNT(0) FROM ({sql}) d"))[0][0].to_display_string();
+    assert!(
+        !count_plan.contains("left join") && count_plan.contains("anti join"),
+        "{count_plan}"
+    );
+    assert!(run(&sql.replace(">0 AND t.ts", ">30 AND t.ts")).is_empty());
+    assert!(run(&sql
+        .replace("TRIM(t.ts)", "TRIM('0' FROM t.ts)")
+        .replace(">0 AND t.ts", ">30 AND t.ts"))
+    .is_empty());
+    let expected = vec![
+        vec![Value::Int(2011), Value::Int(7)],
+        vec![Value::Int(2007), Value::Null],
+        vec![Value::Int(2003), Value::Int(6)],
+    ];
+    assert_eq!(run(sql), expected);
+    assert_eq!(run(&format!("{sql} LIMIT 1,2")), expected[1..]);
+    assert_eq!(
+        run(&format!("SELECT COUNT(0) FROM ({sql}) d")),
+        vec![vec![Value::Int(3)]]
+    );
+    let min = sql.replace(
+        "MAX(rev) FROM revisions WHERE !ISNULL(ts) AND k=t.k AND (a>0 OR b>0)",
+        "MIN(r.rev) FROM revisions r WHERE !ISNULL(r.ts) AND t.k=r.k AND (r.a>0 OR r.b>0)",
+    );
+    let ids = run(&min)
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec![
+            Value::Int(2010),
+            Value::Int(2007),
+            Value::Int(2003),
+            Value::Int(2001)
+        ]
+    );
+    e.execute("CREATE TABLE multiples(k VARCHAR(12),rev INT,v INT)")
+        .unwrap();
+    e.execute("INSERT INTO multiples VALUES('B',1,6),('b',1,7)")
+        .unwrap();
+    let many = sql.replace("extra x", "multiples x");
+    assert_eq!(
+        run(&format!("SELECT COUNT(0) FROM ({many}) d"))[0][0],
+        Value::Int(4)
+    );
+    let required = sql.replace("WHERE !ISNULL(t.ts)", "WHERE x.v IS NULL AND !ISNULL(t.ts)");
+    assert_eq!(
+        run(&format!("SELECT COUNT(0) FROM ({required}) d"))[0][0],
+        Value::Int(1)
+    );
+    e.execute("ALTER TABLE revisions DROP INDEX ux").unwrap();
+    e.execute("INSERT INTO revisions VALUES(2012,'F',2,'2026-01-11',0,0)")
+        .unwrap();
+    let tied = run(sql);
+    assert_eq!(tied[0][0], Value::Int(2012));
+    assert_eq!(tied[1..], expected);
+}
+
+#[test]
+fn empty_driver_skips_safe_disjunction_but_validates_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE users_list(id INT, z VARCHAR(8))",
+        "CREATE TABLE details_list(id INT,a INT,b INT)",
+        "INSERT INTO users_list VALUES(1,'A')",
+        "INSERT INTO details_list VALUES(1,1,NULL),(1,NULL,1),(1,NULL,NULL)",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sql = "SELECT r.id,d.a FROM (SELECT * FROM users_list WHERE z='x' LIMIT 5) r JOIN
+        (SELECT * FROM details_list v WHERE !ISNULL(v.a) OR !ISNULL(v.b)) d ON r.id=d.id";
+    let run = |q: &str| rows_of(e.execute(q).unwrap().materialize().unwrap());
+    assert!(run(sql).is_empty());
+    let plan = run(&format!("EXPLAIN ANALYZE {sql}"))[0][0].to_display_string();
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("scan on v ") && line.contains("never executed")),
+        "{plan}"
+    );
+    assert_eq!(run(&sql.replace("z='x'", "z='A'")).len(), 2);
+    assert_eq!(
+        e.execute(&sql.replace("v.b", "v.missing"))
+            .unwrap_err()
+            .code(),
+        1054
+    );
+}

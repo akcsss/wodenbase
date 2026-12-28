@@ -129,23 +129,67 @@ pub(super) fn build<'a>(
         }))
     })?
     .expect("native scan");
-    let top = TopNBatchOperator {
-        data_dir: db.data_dir().to_path_buf(),
-        external_output: None,
-        schema: scan.stream.schema().clone(),
-        upstream: scan.stream,
-        properties: BatchProperties::default(),
-        sources,
-        row_major_keys: false,
-        specs: keys.specs.clone(),
-        collations: keys.collations.clone(),
-        parallel_workers: 1,
-        k,
-        offset: 0,
-        output: None,
-        reservation: None,
-        exact_rand_index_top_one: None,
-        spatial_knn: None,
+    // A lookup can reject arbitrary candidates. Keep the complete
+    // ordered address stream (including spill runs) for a Sort driver.
+    // Only a real TopK is allowed to discard the tail.
+    let full_order = matches!(plan, PhysicalPlan::Sort { .. });
+    let compact = full_order && crate::engine::executor::sort::key_encode::sort_key_encode_enabled()
+        && sources.iter().all(|source| matches!(source, TopNKeySource::Column(i)
+            if matches!(scan.template[*i].column_type, ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+                    | ColumnType::Tiny | ColumnType::Short | ColumnType::MediumInt | ColumnType::Long | ColumnType::LongLong)));
+    let ordered: Box<dyn BatchOperator + 'a> = if compact {
+        super::compact_sort_window::ordered_driver(db, plan, scan, keys, sources, k)
+    } else if full_order {
+        let fields = keys
+            .specs
+            .iter()
+            .zip(&keys.collations)
+            .map(
+                |(spec, collation)| crate::engine::executor::sort::SortField {
+                    ascending: spec.ascending,
+                    nulls_first: spec.nulls_first,
+                    collation_id: *collation,
+                },
+            )
+            .collect();
+        let columns = sources
+            .into_iter()
+            .map(|source| {
+                let TopNKeySource::Column(slot) = source else {
+                    unreachable!("only direct keys admitted")
+                };
+                vec_sort::SortKeySource::Column(slot)
+            })
+            .collect();
+        let schema = scan.stream.schema().clone();
+        Box::new(vec_sort::ExternalSortBatchOperator::new(
+            Some(plan),
+            scan.stream,
+            schema,
+            keys.properties.clone(),
+            columns,
+            fields,
+            db.data_dir(),
+        ))
+    } else {
+        Box::new(TopNBatchOperator {
+            data_dir: db.data_dir().to_path_buf(),
+            external_output: None,
+            schema: scan.stream.schema().clone(),
+            upstream: scan.stream,
+            properties: BatchProperties::default(),
+            sources,
+            row_major_keys: false,
+            specs: keys.specs.clone(),
+            collations: keys.collations.clone(),
+            parallel_workers: 1,
+            k,
+            offset: 0,
+            output: None,
+            reservation: None,
+            exact_rand_index_top_one: None,
+            spatial_knn: None,
+        })
     };
     Ok(Some(VecBatchInput {
         stream: Box::new(Fetch {
@@ -154,7 +198,9 @@ pub(super) fn build<'a>(
             plan,
             table,
             output,
-            top,
+            ordered,
+            pending: None,
+            batch_rows: k,
             properties: keys.properties.clone(),
             schema: template_to_batch_schema(&keys.template),
         }),
@@ -168,7 +214,9 @@ struct Fetch<'a> {
     plan: &'a PhysicalPlan,
     table: &'a crate::planner::PlanTable,
     output: Vec<usize>,
-    top: TopNBatchOperator<'a>,
+    ordered: Box<dyn BatchOperator + 'a>,
+    pending: Option<(Batch, usize)>,
+    batch_rows: usize,
     properties: BatchProperties,
     schema: Arc<BatchSchema>,
 }
@@ -182,22 +230,26 @@ impl BatchOperator for Fetch<'_> {
     }
 
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
-        let batch = loop {
-            match self.top.next_batch()? {
-                Some(batch) if batch.visible_rows() != 0 => break batch,
-                Some(_) => continue,
-                None => return Ok(None),
-            }
+        let (batch, start) = match self.pending.take() {
+            Some(pending) => pending,
+            None => loop {
+                match self.ordered.next_batch()? {
+                    Some(batch) if batch.visible_rows() != 0 => break (batch, 0),
+                    Some(_) => continue,
+                    None => return Ok(None),
+                }
+            },
         };
-        let count = batch.visible_rows();
+        let remaining = batch.visible_rows() - start;
+        let count = remaining.min(self.batch_rows);
         let ids = batch.columns().last().expect("row address lane");
         let mut charge = mem_budget::ScopedCharge::new(0);
         let mut output = ScanBatchBuilder::new(self.schema.clone(), count);
-        for row in batch.visible_indices() {
+        for row in batch.visible_indices().skip(start).take(count) {
             crate::engine::cancel::check_cancelled()?;
             let Value::Int(address) = ids.try_value_at(row)? else {
                 return Err(
-                    crate::error::catalog::ER_INTERNAL_ERROR.error("invalid TopK heap row address")
+                    crate::error::catalog::ER_INTERNAL_ERROR.error("invalid sort heap row address")
                 );
             };
             let (_, id) = crate::storage::rowid::decode(address as u64);
@@ -207,7 +259,7 @@ impl BatchOperator for Fetch<'_> {
                 .read_row_columns_at(schema.id, schema, id, self.txn, &self.output)?
                 .ok_or_else(|| {
                     crate::error::catalog::ER_INTERNAL_ERROR
-                        .error("TopK row missing from statement snapshot")
+                        .error("sorted row missing from statement snapshot")
                 })?;
             charge.add_force(mem_budget::estimate_row_bytes(&values))?;
             for (column, value) in output.columns.iter_mut().zip(&values) {
@@ -215,8 +267,14 @@ impl BatchOperator for Fetch<'_> {
             }
             output.finish_row()?;
         }
+        if count < remaining {
+            self.pending = Some((batch, start + count));
+        }
+        // If many probes miss, amortize subsequent pulls while keeping
+        // the same upper bound as a standalone late-fetch window.
+        self.batch_rows = (self.batch_rows * 2).min(256);
         analyze_stats::add_deferred_sort_rows(self.plan, count as u64);
-        let batch = output.finish()?.pop().expect("one batch per TopK page");
+        let batch = output.finish()?.pop().expect("one batch per fetch window");
         Ok(Some(batch.with_memory_charge(charge)?))
     }
 }

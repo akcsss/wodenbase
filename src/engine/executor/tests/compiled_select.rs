@@ -3204,3 +3204,57 @@ fn merged_join_date_ranges_rebind_across_sessions() {
         .unwrap();
     assert_eq!(params, [Value::Int(100)]);
 }
+
+#[test]
+fn derived_join_text_rebinds_search_patterns_with_negation_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    for stmt in [
+        "CREATE TABLE tags(k INT,code VARCHAR(32),members VARCHAR(64))",
+        "CREATE TABLE groups_list(k INT,kind VARCHAR(16))",
+        "INSERT INTO tags VALUES(1,'alpha','b,c'),(2,'β!',NULL),(3,'alpha','a,b'),(4,NULL,'c'),(5,'alpha','b')",
+        "INSERT INTO groups_list VALUES(1,'ok'),(2,'ok'),(3,'ok'),(4,'ok'),(5,'other')",
+    ] {
+        e.execute(stmt).unwrap();
+    }
+    let first = "SELECT t.k FROM tags t INNER JOIN (SELECT k FROM groups_list WHERE kind='ok') d ON t.k=d.k WHERE (t.members IS NULL OR !FIND_IN_SET('a',t.members) OR !FIND_IN_SET('b',t.members)) AND t.code LIKE '%alp%' ORDER BY t.k";
+    e.prepare_execution(&mut s, first, None, &[])
+        .unwrap()
+        .unwrap();
+    let bits = crate::engine::api::parse_temporal_sql_mode_bits(&s.sql_mode);
+    let shape = s.derived_text.clone().expect("reusable text join");
+    let (parsed, _, _) = shape.join_binding(first, bits).unwrap();
+    let qualified = e.prepare_text_template(&mut s, first, &parsed).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    for (needle, want) in [
+        ("%alp%", Some(1)),
+        ("%β!", Some(2)),
+        ("%miss%", None),
+        ("%a%", Some(1)),
+    ] {
+        let sql = first.replace("%alp%", needle);
+        let (source, params, key) = shape.join_binding(&sql, bits).unwrap();
+        assert_eq!(params, vec![Value::String(needle.into())]);
+        let actual = crate::engine::params::with_auto_params_slice(&params, || {
+            compiled(&e, &mut s, &mut state, &qualified, &sql, &params)
+        })
+        .unwrap()
+        .unwrap();
+        let expected = want.map(|k| vec![vec![Value::Int(k)]]).unwrap_or_default();
+        assert_eq!(rows_of(actual), expected);
+        assert_eq!(s.warnings.len(), 2);
+        let fallback = e
+            .execute_parsed_with_params(&mut s, &sql, source, params, key)
+            .unwrap();
+        assert_eq!(rows_of(fallback), expected);
+        assert_eq!(s.warnings.len(), 2);
+    }
+    for other in [
+        first.replace("%alp%", "a%"),
+        first.replace("%alp%", "%a\\_%"),
+        first.replace("!FIND_IN_SET", "FIND_IN_SET"),
+    ] {
+        assert!(shape.join_binding(&other, bits).is_none());
+    }
+}

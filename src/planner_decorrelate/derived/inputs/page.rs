@@ -8,6 +8,7 @@ use crate::parser::{LimitValue, Literal, TableRef};
 use crate::storage::TxnView;
 use crate::storage::{DataTypeKind, ParamTarget as Domain};
 use crate::types::Value;
+pub(crate) use extreme::{correlated_extreme, ordered_anti};
 
 type Columns = HashMap<String, Domain>;
 type Scope = HashMap<String, Columns>;
@@ -17,10 +18,13 @@ fn ordinary(s: &Select) -> bool {
 }
 
 pub(super) fn ordinary_block(s: &Select) -> bool {
+    !s.no_merge && ordinary_producer(s)
+}
+
+pub(super) fn ordinary_producer(s: &Select) -> bool {
     s.from.len() == 1
         && s.values.is_none()
         && s.json_table.is_none()
-        && !s.no_merge
         && !s.straight_join
         && !s.distinct
         && !s.sql_calc_found_rows
