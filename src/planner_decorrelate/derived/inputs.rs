@@ -73,10 +73,13 @@ fn eligible(inner: &Select) -> bool {
         && !inner.from[0].has_table_function()
         && inner.from[0].system_time.is_none()
         && inner.from[0].sample.is_none()
-        && inner
+        && (matches!(
+            inner.projection.as_slice(),
+            [SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)]
+        ) || inner
             .selection
             .as_ref()
-            .is_none_or(repeatable_aggregate_filter)
+            .is_none_or(repeatable_aggregate_filter))
         && inner.projection.iter().all(|item| match item {
             SelectItem::Expr { expr, .. } => {
                 matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
@@ -256,7 +259,15 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
             .as_ref()
             .unwrap_or(&table.name)
             .to_ascii_lowercase();
-        if safe[idx] && !predicates.is_empty() {
+        // A plain wildcard has no output expressions to evaluate. We can
+        // trim its columns even when an IN subquery or a volatile predicate
+        // prevents moving any filter into the producer.
+        let projection_only = joined.is_none()
+            && inner
+                .selection
+                .as_ref()
+                .is_some_and(|expr| !repeatable_aggregate_filter(expr));
+        if !projection_only && safe[idx] && !predicates.is_empty() {
             let mut moved = Vec::new();
             let mut blocked = false;
             predicates.retain(|expr| {
@@ -287,7 +298,7 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
                 inner.selection = combine_conjuncts(moved);
             }
         }
-        candidates.push((idx, alias, projection));
+        candidates.push((idx, alias, projection, projection_only));
     }
     let pushed = original - predicates.len();
     select.selection = combine_conjuncts(predicates);
@@ -306,7 +317,7 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
     }
     visit::visit_select(&mut required, select);
     let single_input = select.joins.is_empty();
-    for (idx, alias, mut items) in candidates {
+    for (idx, alias, mut items, projection_only) in candidates {
         if required.all.contains(&alias) {
             continue;
         }
@@ -328,7 +339,7 @@ pub(super) fn optimize(db: &Database, select: &mut Select) -> usize {
                 .iter()
                 .any(|item| !matches!(item, SelectItem::Expr { .. }))
             {
-                inner.pruned_join_wildcard = !inner.joins.is_empty();
+                inner.pruned_join_wildcard = projection_only || !inner.joins.is_empty();
                 // Preserve the existing scalar flattening boundary. A join
                 // consumer already rules out scalar substitution.
                 inner.no_merge |= inner.joins.is_empty() || single_input;

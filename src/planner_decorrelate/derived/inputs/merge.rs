@@ -97,6 +97,35 @@ fn count_input(s: &Select) -> Option<&Select> {
     Some(inner)
 }
 
+/// Validate the original count input before dispensing with its payload.
+/// The filter is handled by the correlated-extremum proof; the ordinary
+/// count merger is responsible for the remaining projection and boundary.
+pub(super) fn extremum_count_input<'a>(db: &Database, stmt: &'a Select) -> Option<&'a Select> {
+    let inner = stmt.derived.as_ref()?.as_select()?;
+    if inner.joins.len() != 1
+        || inner.joins[0].join_type != JoinType::Left
+        || inner.joins[0].derived.is_some()
+        || inner.derived.is_some()
+        || !inner
+            .selection
+            .as_ref()
+            .is_some_and(visit::value_expr_contains_subquery)
+        || !ordinary(stmt)
+        || !stmt.from[0].column_aliases.is_empty()
+    {
+        return None;
+    }
+    let mut layout = stmt.clone();
+    layout.derived.as_mut()?.as_select_mut()?.selection = None;
+    count_input(&layout)?;
+    if !disposable(db, inner, &inner.projection) {
+        return None;
+    }
+    planner::validate_select_column_references(db, inner).ok()?;
+    validate_single_base_select_exprs(db, inner).ok()?;
+    Some(inner)
+}
+
 fn qualify(expr: &mut Expr, owner: &str) {
     match expr {
         Expr::Identifier(name) => {
@@ -476,8 +505,37 @@ fn compatible(scope: &HashMap<String, Arc<TableSchema>>, a: &Field, b: &Field) -
         (l.0.is_integer() || matches!(l.0,DataTypeKind::VarChar{..}|DataTypeKind::Char{..})))
 }
 
+// Null checks on direct columns are total even under NOT and OR. Do not
+// extend the generic pushdown whitelist: only an empty join driver uses
+// this proof, and it still binds and validates the skipped producer.
+fn null_checks_only(e: &Expr, schema: &TableSchema) -> bool {
+    match e {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+        } => null_checks_only(left, schema) && null_checks_only(right, schema),
+        Expr::Unary {
+            op: crate::parser::UnaryOp::Not,
+            expr,
+        } => null_checks_only(expr, schema),
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("ISNULL") => {
+            !crate::engine::expr::is_stored_function_name(name)
+                && matches!(args.as_slice(),[arg] if direct_column_name(arg).is_some_and(|c| schema.live_column(&c).is_some()))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn can_skip_producer(db: &Database, s: &Select) -> bool {
-    if !page::ordinary_block(s)
+    // Projecting a wildcard sets no_merge so its filter cannot migrate.
+    // An empty driver need not open a safe leaf, even at that boundary.
+    if !page::ordinary_producer(s)
+        || (s.no_merge && (!s.joins.is_empty() || !s.group_by.is_empty()))
         || s.derived.is_some()
         || s.limit.is_some()
         || s.offset.is_some()
@@ -514,7 +572,10 @@ pub(crate) fn can_skip_producer(db: &Database, s: &Select) -> bool {
             && planner::validate_select_column_references(db, s).is_ok();
     }
     schema.primary_definition_scn == 0
-        && grouped::safe_selection(s, &schema)
+        && (grouped::safe_selection(s, &schema)
+            || s.selection
+                .as_ref()
+                .is_some_and(|e| null_checks_only(e, &schema)))
         && s.projection.iter().all(|p| {
             matches!(p, SelectItem::Wildcard | SelectItem::QualifiedWildcard(_))
                 || grouped::simple_output(p, &schema)

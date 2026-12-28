@@ -44,7 +44,7 @@ pub(crate) use inputs::grouped::optimize as optimize_grouped_inputs;
 pub(crate) use inputs::merge::{
     can_skip_producer, join_merge_candidate, merge_join_inputs, merged_base_join,
 };
-pub(crate) use inputs::page::bound_left_join_driver;
+pub(crate) use inputs::page::{bound_left_join_driver, correlated_extreme, ordered_anti};
 
 /// Apply derived-table predicate pushdown to `select` in place. Returns
 /// the number of conjuncts that were successfully pushed.

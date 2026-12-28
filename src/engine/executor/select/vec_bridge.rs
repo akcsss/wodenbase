@@ -4639,7 +4639,14 @@ pub(super) fn scan_row_goal_pushdown_safe(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::NestedLoopJoin { .. } if super::plan::spatial_join_inputs(plan).is_some() => {
             true
         }
-        PhysicalPlan::IndexNestedLoopJoin { left, .. } => scan_row_goal_pushdown_safe(left),
+        PhysicalPlan::IndexNestedLoopJoin { left, .. } => {
+            // A sorted driver still feeds streaming probes. The sort
+            // consumes the batch hint and scans at normal throughput.
+            matches!(
+                left.as_ref(),
+                PhysicalPlan::Sort { .. } | PhysicalPlan::ParallelSort { .. }
+            ) || scan_row_goal_pushdown_safe(left)
+        }
         _ => false,
     }
 }

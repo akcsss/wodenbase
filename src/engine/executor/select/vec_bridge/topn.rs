@@ -5633,6 +5633,18 @@ pub(super) fn try_build_vec_sort_input<'a>(
     txn: TxnView,
     plan: &'a PhysicalPlan,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
+    // A lookup above a sort can request small output batches. Never
+    // pass that request to the scan, which must produce the full input.
+    let goal = scan_row_goal();
+    with_scan_limit_hint(None, || build_sort_input(db, txn, plan, goal))
+}
+
+fn build_sort_input<'a>(
+    db: &'a Arc<Database>,
+    txn: TxnView,
+    plan: &'a PhysicalPlan,
+    goal: Option<usize>,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let (input, order_by) = match plan {
         PhysicalPlan::Sort {
             input, order_by, ..
@@ -5665,6 +5677,11 @@ pub(super) fn try_build_vec_sort_input<'a>(
     let Some(mut keys) = topn_key_preflight(input, order_by)? else {
         return Ok(None);
     };
+    if let (Some(rows), PhysicalPlan::Sort { .. }) = (goal, plan) {
+        if let Some(late) = super::late_topk::build(db, txn, plan, input, &keys, rows)? {
+            return Ok(Some(late));
+        }
+    }
     let Some(VecBatchInput { stream, template }) = try_native_vec_input_stream(db, txn, input)?
     else {
         return Ok(None);

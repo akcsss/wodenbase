@@ -2687,3 +2687,68 @@ fn decoded_payload_numeric_between_matches_typed_oracle_and_null_logic() {
         }
     }
 }
+
+#[test]
+fn text_rejection_preserves_scope_and_excludes_diagnostics() {
+    let mut schema = decimal_fact_schema();
+    schema.columns = ["name", "members", "status"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| col(name, DataTypeKind::VarChar { len: Some(80) }, i))
+        .collect();
+    schema.build_column_index();
+    let guard = |sql: &str| {
+        let expr = crate::parser::parse_expr_fragment(sql).unwrap();
+        text_rejection_filter(&expr, &schema)
+    };
+    let membership = "(t.members IS NULL OR NOT FIND_IN_SET('b',t.members))";
+    let test = format!("t.status='Y' AND {membership} AND t.name LIKE '%a%'");
+    let pattern = guard(&test).expect("safe conjunct");
+    let projected = projected_schema_view(&schema, &[0]);
+    let decoded = DecodedPredicateProgram::compile(&pattern, &projected).expect("borrowed LIKE");
+    let mut results = vec![None; decoded.leaf_count()];
+    assert!(decoded.put_string(0, b"Cat", &mut results));
+    assert_eq!(decoded.finish(&results), Some(true));
+    results.fill(None);
+    assert!(decoded.put_string(0, b"Dog", &mut results));
+    assert_eq!(decoded.finish(&results), Some(false));
+    for blocked in [
+        format!("t.status=1 AND {membership} AND t.name LIKE '%a%'"),
+        format!("{membership} OR t.name LIKE '%a%'"),
+        format!("{membership} AND (t.name LIKE '%a%' OR t.status='Y')"),
+        format!("{membership} AND t.name LIKE '%a%' AND RAND()>0"),
+        format!("{membership} AND t.name LIKE '%a%' AND 1/0"),
+        format!("{membership} AND t.name LIKE t.status"),
+        "FIND_IN_SET(CONCAT('a',RAND()),members) AND name LIKE 'a%'".into(),
+    ] {
+        assert!(guard(&blocked).is_none(), "{blocked}");
+    }
+}
+
+#[test]
+fn rejection_prefix_like_or_preserves_unknown_and_warning_order() {
+    let mut schema = decimal_fact_schema();
+    schema.columns = ["a", "b", "c"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| col(n, DataTypeKind::VarChar { len: Some(16) }, i))
+        .collect();
+    for column in &mut schema.columns {
+        column.nullable = true;
+    }
+    schema.build_column_index();
+    let prefix = |q: &str| {
+        storage_rejection_prefix(&crate::parser::parse_expr_fragment(q).unwrap(), &schema)
+    };
+    let e = prefix("(a='a' OR b='b') AND c LIKE '%cat%' AND 1/0").unwrap();
+    let p = CompiledPredicate::compile_for_storage(&e, &schema).unwrap();
+    for (v, keep) in [
+        (Value::Null, true),
+        (Value::String("bobcat".into()), true),
+        (Value::String("dog".into()), false),
+    ] {
+        assert_eq!(p.eval(&[Value::Null, Value::Null, v]).unwrap(), keep);
+    }
+    assert!(prefix("(a='a' OR 1/0) AND c LIKE '%cat%'").is_none());
+    assert!(prefix("1/0 AND c LIKE '%cat%'").is_none());
+}

@@ -2523,6 +2523,104 @@ pub(super) fn parse_fixed_u32(bytes: &[u8]) -> Option<u32> {
     parse_fixed_i32(bytes).and_then(|v| u32::try_from(v).ok())
 }
 
+/// A simple text pattern can reject rows before evaluating a boolean
+/// expression containing list searches. Only cross total, side-effect-free
+/// text predicates. In particular, a numeric conversion, a stored function,
+/// or a diagnostic-producing suffix must still see its original input,
+/// including UNKNOWN. The full filter runs on every surviving row.
+pub(in crate::engine::executor::select) fn text_rejection_filter(
+    filter: &Expr,
+    schema: &TableSchema,
+) -> Option<Expr> {
+    if !matches!(
+        filter,
+        Expr::Binary {
+            op: BinaryOp::And,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let text_column = |expr: &Expr| {
+        simple_column_index_of(expr, schema)
+            .and_then(|i| simple_string_predicate_column(schema, i))
+            .filter(|c| c.generated_expr.is_none())
+    };
+    let text = |expr: &Expr| match expr {
+        Expr::Literal(Literal::String(_))
+        | Expr::BoundValue(Value::String(_) | Value::SmallString(_)) => true,
+        Expr::Placeholder(i) => crate::engine::params::with_current_param(*i, |v| {
+            matches!(v, Some(Value::String(_) | Value::SmallString(_)))
+        }),
+        _ => false,
+    };
+    let mut terms = Vec::new();
+    crate::parser::boolean::collect_expr_conjuncts(filter, &mut terms);
+    let pattern = terms
+        .iter()
+        .copied()
+        .find(|term| matches!(term, Expr::Like { negated: false, .. }))?;
+    let mut has_search = false;
+    crate::parser::visit::try_inspect_value_expr(filter, |node| match node {
+        Expr::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        }
+        | Expr::Unary {
+            op: UnaryOp::Not, ..
+        } => Ok(true),
+        Expr::Binary {
+            op: BinaryOp::Eq | BinaryOp::NotEq,
+            left,
+            right,
+        } if text_column(left).is_some() && text(right) => Ok(false),
+        Expr::IsNull(arg) | Expr::IsNotNull(arg) if text_column(arg).is_some() => Ok(false),
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("FIND_IN_SET")
+            && matches!(args.as_slice(), [key, list] if text(key) && text_column(list).is_some()) =>
+        {
+            if !has_search && crate::engine::expr::is_stored_function_name(name) {
+                return Err(());
+            }
+            has_search = true;
+            Ok(false)
+        }
+        Expr::Like {
+            expr, pattern: pat, ..
+        } if std::ptr::eq(node, pattern) && text_column(expr).is_some() && text(pat) => Ok(false),
+        _ => Err(()),
+    })
+    .ok()?;
+    if !has_search {
+        return None;
+    }
+    let Expr::Like {
+        expr,
+        pattern,
+        escape_char,
+        ..
+    } = pattern
+    else {
+        return None;
+    };
+    // The projected storage schema is unaliased. Capture a parameter only
+    // for this open, never in the cached plan or expression template.
+    let value = crate::engine::expr::expr_literal_value(pattern)?;
+    let needle = crate::types::value_str(&value)?;
+    if !needle.bytes().any(|b| b != b'%' && b != b'_') {
+        return None;
+    }
+    Some(Expr::Like {
+        expr: Box::new(Expr::Identifier(text_column(expr)?.name.clone())),
+        pattern: Box::new(Expr::BoundValue(value)),
+        escape_char: *escape_char,
+        negated: false,
+    })
+}
+
 /// A leading, total conjunct can reject wide rows before decoding the payload,
 /// even when the complete predicate needs the batch expression interpreter.
 /// Keep UNKNOWN: SQL may still evaluate a later conjunct (including warnings)
@@ -2560,6 +2658,43 @@ pub(in crate::engine::executor::select) fn storage_rejection_prefix(
                 column(arg)?;
                 Some(term.clone())
             }
+            // For OR both branches must be safe. Each guard preserves
+            // UNKNOWN, so rejection still proves the entire term false.
+            Expr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+            } => Some(Expr::Binary {
+                left: Box::new(guard(left, schema)?),
+                op: BinaryOp::Or,
+                right: Box::new(guard(right, schema)?),
+            }),
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                escape_char,
+            } => {
+                let col = simple_string_predicate_column(schema, column(expr)?)?;
+                let pat = crate::engine::expr::expr_literal_value(pattern)?;
+                crate::types::value_str(&pat)?;
+                let key = Box::new(Expr::Identifier(col.name.clone()));
+                let like = Expr::Like {
+                    expr: key.clone(),
+                    pattern: Box::new(Expr::BoundValue(pat)),
+                    negated: *negated,
+                    escape_char: *escape_char,
+                };
+                Some(if col.nullable {
+                    Expr::Binary {
+                        left: Box::new(like),
+                        op: BinaryOp::Or,
+                        right: Box::new(Expr::IsNull(key)),
+                    }
+                } else {
+                    like
+                })
+            }
             Expr::Function { .. } => null_test(term, false),
             Expr::Unary {
                 op: UnaryOp::Not,
@@ -2582,16 +2717,15 @@ pub(in crate::engine::executor::select) fn storage_rejection_prefix(
                     (right, left)
                 };
                 let col = &schema.columns[column(arg)?];
-                match (&col.data_type, constant.as_ref()) {
+                let binding = crate::engine::expr::expr_literal_value(constant)?;
+                match (&col.data_type, &binding) {
                     (
                         T::Char { .. } | T::VarChar { .. } | T::Text { .. },
-                        Expr::Literal(Literal::String(_))
-                        | Expr::BoundValue(Value::String(_) | Value::SmallString(_)),
+                        Value::String(_) | Value::SmallString(_),
                     ) => {}
                     (
                         T::TinyInt | T::SmallInt | T::MediumInt | T::Int | T::BigInt,
-                        Expr::Literal(Literal::Int(_) | Literal::UInt(_))
-                        | Expr::BoundValue(Value::Int(_) | Value::UInt(_)),
+                        Value::Int(_) | Value::UInt(_),
                     ) => {}
                     _ => return None,
                 }
@@ -2616,6 +2750,16 @@ pub(in crate::engine::executor::select) fn storage_rejection_prefix(
         .collect::<Vec<_>>();
     if guards.len() == terms.len() || guards.is_empty() {
         return None;
+    }
+    // A borrowed LIKE can reject a row using just its text lane.
+    // Evaluate earlier total conjuncts and the complete residual above
+    // storage, retaining NULL patterns/inputs for the ordinary evaluator.
+    if let Some(index) = terms
+        .iter()
+        .take(guards.len())
+        .position(|e| matches!(e, Expr::Like { negated: false, .. }))
+    {
+        return guards.into_iter().nth(index);
     }
     crate::parser::boolean::combine_conjuncts_left(guards)
 }

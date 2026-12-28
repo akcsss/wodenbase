@@ -536,11 +536,14 @@ impl StorageQueryEngine {
                 .as_ref()
                 .is_some_and(|shape| shape.values(sql, mode).is_some())
             {
-                let recent = self
-                    .recent_join_text
-                    .try_lock()
-                    .and_then(|slot| slot.clone());
-                if let Some(shape) = recent.filter(|shape| shape.values(sql, mode).is_some()) {
+                // Match and extract bindings outside the shared lock.
+                let recent = self.recent_join_text.try_lock().map(|slots| slots.clone());
+                if let Some(shape) = recent
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .find(|shape| shape.values(sql, mode).is_some())
+                {
                     session.derived_text = Some(shape);
                 }
             }
@@ -889,9 +892,18 @@ impl StorageQueryEngine {
                         .flatten()
                 }) {
                     if shape.join_shape.is_some() {
-                        if let Some(mut slot) = self.recent_join_text.try_lock() {
-                            let previous = slot.replace(Arc::clone(&shape));
-                            drop(slot);
+                        if let Some(mut slots) = self.recent_join_text.try_lock() {
+                            let index = slots
+                                .iter()
+                                .position(|entry| {
+                                    entry.as_ref().is_none_or(|old| {
+                                        old.mode == shape.mode && old.join_shape == shape.join_shape
+                                    })
+                                })
+                                .unwrap_or(slots.len() - 1);
+                            slots[..=index].rotate_right(1);
+                            let previous = slots[0].replace(Arc::clone(&shape));
+                            drop(slots);
                             drop(previous);
                         }
                     }
@@ -2171,7 +2183,6 @@ impl DerivedText {
         use crate::sql_lex::{segments, SqlLexMode, SqlSegmentKind};
         if sql.len() > TEXT_DML_SHAPE_MAX_BYTES
             || sql.contains(['?', '@', '\\'])
-            || source_syntax_warning_scan_required(sql, mode)
             || !matches!(source, Statement::Select(s) if crate::planner_decorrelate::derived::join_merge_candidate(s))
         {
             return None;
@@ -2281,6 +2292,14 @@ impl DerivedText {
                 bits | (u32::from(sql.as_bytes()[range.start] == b'\'') << i)
             });
         check(block.selection.as_ref()?, strings, &mut seen);
+        // COM_QUERY replays source negation warnings from the actual
+        // SQL on both the compiled and fallback paths for string-only
+        // bindings. Keep other syntax and mixed domains on the dispatcher.
+        if source_syntax_warning_scan_required(sql, mode)
+            && (seen & !strings != 0 || simple_select_negations(sql, mode).is_none())
+        {
+            return None;
+        }
         if seen == 0 {
             return None;
         }

@@ -1292,7 +1292,7 @@ pub(crate) fn function_has_external_effect(name: &str) -> bool {
 /// context. Constant folding runs after stored-function resolution but still
 /// sees the generic `Expr::Function` shape, so it must consult this context
 /// before treating an unknown zero/constant-argument function as pure.
-fn is_stored_function_name(name: &str) -> bool {
+pub(crate) fn is_stored_function_name(name: &str) -> bool {
     if crate::parser::IntrinsicFunction::from_name(name).is_some() {
         return false;
     }
@@ -14190,20 +14190,24 @@ pub(crate) fn find_in_set_text(needle: &str, haystack: &str, collation: Option<u
     if haystack.is_empty() || needle.len() > haystack.len() {
         return 0;
     }
-    haystack
-        .split(',')
-        .position(|part| find_in_set_strings_equal(part, needle, collation))
-        .map_or(0, |i| i + 1)
-}
-
-fn find_in_set_strings_equal(left: &str, right: &str, collation: Option<u16>) -> bool {
     let mut info = *collation
         .and_then(crate::charset::resolve_collation_id)
         .unwrap_or_else(crate::charset::default_collation_info);
     info.pad_space = false;
     info.pad_key = None;
     info.pad_attribute = "NO PAD";
-    crate::charset::compare_strings_for_info(&info, left, right).is_eq()
+    // Decimal ASCII tokens have distinct UCA weights. Do not parse
+    // integers: leading zeros, empty fields and exact positions matter.
+    let digits = info.id == crate::charset::UTF8MB4_0900_AI_CI_ID
+        && needle.bytes().all(|b| b.is_ascii_digit());
+    haystack
+        .split(',')
+        .position(|part| {
+            part == needle
+                || (!(digits && part.bytes().all(|b| b.is_ascii_digit()))
+                    && crate::charset::compare_strings_for_info(&info, part, needle).is_eq())
+        })
+        .map_or(0, |i| i + 1)
 }
 
 pub(crate) fn default_strings_equal(left: &str, right: &str) -> bool {
@@ -25384,6 +25388,87 @@ fn contains_typed_constant(expr: &Expr) -> bool {
         |node| matches!(node, Expr::Function { name, .. } if name.eq_ignore_ascii_case("__TYPED_CONST")),
         |_| true,
     )
+}
+
+/// Resolve a clock-relative range on the execution copy only. NOW and
+/// CURDATE are frozen within one statement, but not across EXECUTEs. Do not
+/// mark either function deterministic or store the result in a plan template.
+pub(crate) fn bind_clock_ranges(predicate: &mut Expr) -> bool {
+    fn bound(expr: &Expr) -> Option<Value> {
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = expr
+        else {
+            return None;
+        };
+        if !(name.eq_ignore_ascii_case("DATE_SUB") || name.eq_ignore_ascii_case("DATE_ADD")) {
+            return None;
+        }
+        let [Expr::Function {
+            name: clock,
+            args: precision,
+            distinct: false,
+        }, Expr::Function {
+            name: interval,
+            args: parts,
+            distinct: false,
+        }] = args.as_slice()
+        else {
+            return None;
+        };
+        if !precision.is_empty()
+            || !(clock.eq_ignore_ascii_case("NOW")
+                || clock.eq_ignore_ascii_case("CURDATE")
+                || clock.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+                || clock.eq_ignore_ascii_case("CURRENT_DATE"))
+            || !interval.eq_ignore_ascii_case("__INTERVAL")
+            || !matches!(
+                parts.as_slice(),
+                [
+                    Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_),
+                    Expr::Literal(Literal::String(_))
+                ]
+            )
+            || is_stored_function_name(name)
+            || is_stored_function_name(clock)
+        {
+            return None;
+        }
+        // A failed or warning-producing conversion belongs to the original
+        // predicate, including its short-circuit and empty-input semantics.
+        let warnings = crate::engine::api::StatementWarningSink::default();
+        let value =
+            crate::engine::api::with_statement_warning_sink(warnings.clone(), || eval_const(expr))
+                .ok()?;
+        let clean = warnings.lock().is_empty();
+        (clean && matches!(value, Value::Date(_) | Value::DateTime(_))).then_some(value)
+    }
+
+    let Expr::Binary { left, op, right } = predicate else {
+        return false;
+    };
+    if *op == BinaryOp::And {
+        let changed = bind_clock_ranges(left);
+        return bind_clock_ranges(right) || changed;
+    }
+    if !matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+    ) {
+        return false;
+    }
+    let operand = match (&**left, &**right) {
+        (Expr::Identifier(_) | Expr::CompoundIdentifier(_), Expr::Function { .. }) => right,
+        (Expr::Function { .. }, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => left,
+        _ => return false,
+    };
+    if let Some(value) = bound(operand) {
+        **operand = Expr::BoundValue(value);
+        return true;
+    }
+    false
 }
 
 /// Fold deterministic temporal arithmetic when it appears as a predicate

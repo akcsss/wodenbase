@@ -484,6 +484,18 @@ fn enumerate_inner_joins_with_operation_budget(
     }
 
     let full: u32 = (1 << n) - 1;
+    // Every mask of size >= 2 consumes at least one operation, even if
+    // disconnected. Partial DP tables are discarded on timeout. Avoid
+    // building them when the deterministic allowance cannot reach the end.
+    // An already exhausted allowance still reports the ordinary first
+    // subset deadline, before any enumeration can begin.
+    if planning_budget
+        .remaining_operations
+        .is_some_and(|left| left > 0 && left < full as usize - n)
+    {
+        trace_timeout(graph, ctx, started, 1, 0, "subset_budget", &incumbent);
+        return Some(complete_plan_result(graph, incumbent));
+    }
     let mut dp: Vec<Vec<DpCell>> = vec![Vec::new(); (full + 1) as usize];
     let mut candidate_count = 0u64;
 
@@ -672,8 +684,9 @@ fn multi_start_greedy(search: &JoinSearch<'_>) -> Option<CompletePlan> {
             0.0,
             vec![graph.scan_names[seed].clone()],
             "relation_seed",
+            best.as_ref().map(|p| p.cost.total),
         ) else {
-            break;
+            continue;
         };
         first_extensions[seed] = first;
         if best
@@ -733,8 +746,9 @@ fn multi_start_greedy(search: &JoinSearch<'_>) -> Option<CompletePlan> {
             rows,
             vec![left_name.clone(), right_name.clone()],
             "edge_seed",
+            best.as_ref().map(|p| p.cost.total),
         ) else {
-            break;
+            continue;
         };
         if best
             .as_ref()
@@ -840,7 +854,14 @@ fn refine_complete_order(search: &JoinSearch<'_>, mut best: CompletePlan) -> Com
                 let Some(state) = start.and_then(|start| {
                     candidate_order[common.max(1)..]
                         .iter()
-                        .try_fold(start, |prefix, &next| append(prefix, next))
+                        .try_fold(start, |prefix, &next| {
+                            if prefix.placed.count_ones() >= 2
+                                && joined_prefix_dominated(&prefix.head, best.cost.total)
+                            {
+                                return None;
+                            }
+                            append(prefix, next)
+                        })
                 }) else {
                     continue;
                 };
@@ -868,6 +889,15 @@ fn refine_complete_order(search: &JoinSearch<'_>, mut best: CompletePlan) -> Com
     best
 }
 
+/// Extending a left-deep join keeps the joined outer subtree's cost.
+/// This bound does not hold for standalone scans (runtime index probes
+/// and parallel scan discounts). Allow for the entire streaming tie bucket
+/// as well as rounding at its boundary.
+fn joined_prefix_dominated(head: &PhysicalPlan, best: f64) -> bool {
+    let cost = plan_cost(head).total;
+    best.is_finite() && best >= 0.0 && cost > best * 1.01 + 0.01
+}
+
 #[allow(clippy::too_many_arguments)]
 fn complete_greedy_walk(
     search: &JoinSearch<'_>,
@@ -877,11 +907,17 @@ fn complete_greedy_walk(
     mut max_intermediate_rows: f64,
     mut signature: Vec<String>,
     source: &'static str,
+    incumbent_cost: Option<f64>,
 ) -> Option<(CompletePlan, Option<usize>)> {
     let graph = search.graph;
     let full = (1u32 << graph.n()) - 1;
     let mut first_extension = None;
     while placed != full {
+        if placed.count_ones() >= 2
+            && incumbent_cost.is_some_and(|cost| joined_prefix_dominated(&head, cost))
+        {
+            return None;
+        }
         let mut connected = Vec::new();
         let mut disconnected = Vec::new();
         for right_idx in 0..graph.n() {
@@ -1529,6 +1565,32 @@ mod tests {
     #[test]
     fn configured_budget_is_stable_and_bounded() {
         assert_eq!(configured_operation_budget(&empty_ctx()), 50);
+    }
+
+    #[test]
+    fn subset_budget_keeps_the_complete_incumbent_and_all_predicates() {
+        let scans = (0..6)
+            .map(|i| named_scan(&format!("t{i}"), 100 + i, &["id"]))
+            .collect();
+        let predicates = (1..6)
+            .map(|i| equi("t0", "id", &format!("t{i}"), "id"))
+            .collect();
+        let graph = JoinGraph::new(scans, predicates);
+        let ctx = empty_ctx();
+        let expected = multi_start_greedy(&JoinSearch::new(&ctx, &graph, &[])).unwrap();
+        let _guard = crate::engine::cbo::trace::activate(91_003, true);
+        crate::engine::cbo::trace::begin("bounded search");
+        let (plan, remaining) =
+            enumerate_inner_joins_with_operation_budget(&ctx, &graph, &[], Some(50)).unwrap();
+        crate::engine::cbo::trace::finish(&plan);
+        assert!(crate::engine::cbo::trace::rows()[0][1]
+            .to_display_string()
+            .contains("subset_budget"));
+        assert!(remaining.is_empty());
+        assert_eq!(collect_physical_plan_tables(&plan).len(), 6);
+        assert_eq!(plan_cost(&plan).total, expected.cost.total);
+        assert!(!joined_prefix_dominated(&plan, expected.cost.total / 1.005));
+        assert!(joined_prefix_dominated(&plan, expected.cost.total / 2.0));
     }
 
     #[test]
