@@ -7679,6 +7679,14 @@ where
         let batch_bytes = stream_offload_batch_bytes();
         let flush_first = cursor.flush_first_row();
 
+        // Replaying already encoded fields does no SQL work per pair.
+        // Amortize pool handoffs for narrow frames, with a separate byte
+        // ceiling and the same explicit user limit.
+        let repeat_limit = if std::env::var_os("WB_STREAM_OFFLOAD_BATCH_ROWS").is_none() {
+            2048
+        } else {
+            batch_rows
+        };
         let mut encoded = EncodedStreamRows::new();
         let mut scratch = Vec::new();
         let mut scratch_charge =
@@ -7754,7 +7762,81 @@ where
                     encoded.clear();
                     let mut err: Option<QueryError> = None;
                     let mut exhausted = false;
-                    while encoded.len() < batch_rows {
+                    if !first_pull
+                        && flush_first
+                        && !external
+                        && zf.is_none()
+                        && pending.rows.len() == 0
+                        && pending.columnar.is_none()
+                    {
+                        if let StreamRowEncoding::Text(charset) = encoding {
+                            // The producer may decline without consuming a row.
+                            // Keep the dictionary local to this result stream.
+                            let result = cursor.visit_repeated(&mut |group| {
+                                let begin = group.start;
+                                let end = begin + group.columns.len();
+                                if pending.repeated.is_none() {
+                                    let mut cache = EncodedStreamRows::new();
+                                    for row in group.dictionary {
+                                        encode_governed_row(
+                                            &row[group.columns.clone()],
+                                            &cols[begin..end],
+                                            None,
+                                            encoding,
+                                            &mut scratch,
+                                            &mut scratch_charge,
+                                        )?;
+                                        cache.push(&scratch)?;
+                                    }
+                                    pending.repeated = Some(cache);
+                                }
+                                let cache = pending.repeated.as_ref().unwrap();
+                                let fixed = group.fixed;
+                                ensure_governed_scratch_capacity(
+                                    &mut scratch,
+                                    &mut scratch_charge,
+                                    crate::mysql::protocol::estimate_text_row_packet_bytes(fixed),
+                                )?;
+                                let capacity = scratch.capacity();
+                                scratch.clear();
+                                crate::mysql::protocol::append_text_cells::<false>(
+                                    &fixed[..begin],
+                                    &mut scratch,
+                                    charset,
+                                    Some(&cols[..begin]),
+                                );
+                                let split = scratch.len();
+                                crate::mysql::protocol::append_text_cells::<false>(
+                                    &fixed[end..],
+                                    &mut scratch,
+                                    charset,
+                                    Some(&cols[end..]),
+                                );
+                                scratch_charge
+                                    .try_grow(scratch.capacity().saturating_sub(capacity))?;
+                                let (before, after) = scratch.split_at(split);
+                                let mut n = 0;
+                                for packet in cache.iter().skip(group.offset) {
+                                    if !encoded.push_frame(sequence_id, before, packet, after)? {
+                                        return Ok((n, false));
+                                    }
+                                    n += 1;
+                                    if encoded.len() >= repeat_limit
+                                        || encoded.data.len() >= batch_bytes.min(128 * 1024)
+                                    {
+                                        return Ok((n, false));
+                                    }
+                                }
+                                Ok((n, true))
+                            });
+                            err = result.err();
+                        }
+                    }
+                    while err.is_none()
+                        && (pending.repeated.is_none() || encoded.len() == 0)
+                        && encoded.len() < batch_rows
+                        && encoded.data.len() < batch_bytes
+                    {
                         match pending.next(cursor.as_mut()) {
                             Ok(Some(row)) => {
                                 if let Err(e) = row.encode(
@@ -7834,6 +7916,19 @@ where
                 (pull_err, exhausted)
             };
 
+            // Only completed, bounded runs without pending socket work may
+            // bypass the ordinary cancellable packet loop.
+            if encoded.framed
+                && self.context.cancelled_error().is_none()
+                && !kill_notify
+                    .as_ref()
+                    .is_some_and(|h| h.kill_flag().load(Ordering::Acquire))
+                && batch.try_buffer_row_frames(&encoded.data, encoded.len())
+            {
+                sequence_id = sequence_id.wrapping_add(encoded.len() as u8);
+                sent_rows = sent_rows.saturating_add(encoded.len() as u64);
+                encoded.clear();
+            }
             for packet in encoded.iter() {
                 if let Some(err) = self.context.cancelled_error() {
                     return finish_failed_stream(batch, sequence_id, &err, &mut self.text_batch)
@@ -11287,6 +11382,7 @@ fn ensure_governed_scratch_capacity(
 
 #[derive(Default)]
 struct PendingStreamRows {
+    repeated: Option<EncodedStreamRows>,
     rows: std::vec::IntoIter<Vec<crate::types::Value>>,
     indices: PendingVisibleRows,
     columnar: Option<crate::engine::api::ResultBatch>,
@@ -11513,6 +11609,7 @@ impl StreamResultRow<'_> {
 struct EncodedStreamRows {
     data: Vec<u8>,
     rows: usize,
+    framed: bool,
     charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
 
@@ -11521,6 +11618,7 @@ impl EncodedStreamRows {
         Self {
             data: Vec::new(),
             rows: 0,
+            framed: false,
             charge: crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
                 crate::engine::executor::mem_budget::ControlledMemoryCategory::ProtocolTransient,
                 0,
@@ -11532,6 +11630,7 @@ impl EncodedStreamRows {
     fn clear(&mut self) {
         self.data.clear();
         self.rows = 0;
+        self.framed = false;
     }
 
     fn len(&self) -> usize {
@@ -11539,11 +11638,48 @@ impl EncodedStreamRows {
     }
 
     fn push(&mut self, packet: &[u8]) -> Result<(), QueryError> {
+        self.push_parts(None, &[], packet, &[])
+    }
+
+    fn push_frame(
+        &mut self,
+        first: u8,
+        before: &[u8],
+        packet: &[u8],
+        after: &[u8],
+    ) -> Result<bool, QueryError> {
+        let size = before
+            .len()
+            .saturating_add(packet.len())
+            .saturating_add(after.len());
+        let short = size < crate::mysql::packet::MAX_PAYLOAD_LEN;
+        // Leave a continuation packet at the cursor for the next pull if
+        // a previous row already selected single-frame representation.
+        if self.rows != 0 && self.framed && !short {
+            return Ok(false);
+        }
+        let seq =
+            (short && (self.rows == 0 || self.framed)).then(|| first.wrapping_add(self.rows as u8));
+        self.push_parts(seq, before, packet, after)?;
+        Ok(true)
+    }
+
+    fn push_parts(
+        &mut self,
+        seq: Option<u8>,
+        before: &[u8],
+        packet: &[u8],
+        after: &[u8],
+    ) -> Result<(), QueryError> {
+        let size = before
+            .len()
+            .saturating_add(packet.len())
+            .saturating_add(after.len());
         let needed = self
             .data
             .len()
             .checked_add(8)
-            .and_then(|n| n.checked_add(packet.len()))
+            .and_then(|n| n.checked_add(size))
             .ok_or_else(|| {
                 error(
                     crate::error::catalog::ER_OUTOFMEMORY,
@@ -11566,9 +11702,19 @@ impl EncodedStreamRows {
                 ensure_governed_scratch_capacity(&mut self.data, &mut self.charge, needed)?;
             }
         }
-        self.data
-            .extend_from_slice(&(packet.len() as u64).to_le_bytes());
+        if let Some(seq) = seq {
+            let mut header = [0u8; 4];
+            crate::mysql::packet::encode_payload_len(size, &mut header);
+            header[3] = seq;
+            self.data.extend_from_slice(&header);
+            self.framed = true;
+        } else {
+            debug_assert!(!self.framed);
+            self.data.extend_from_slice(&(size as u64).to_le_bytes());
+        }
+        self.data.extend_from_slice(before);
         self.data.extend_from_slice(packet);
+        self.data.extend_from_slice(after);
         self.rows += 1;
         Ok(())
     }
@@ -11579,10 +11725,19 @@ impl EncodedStreamRows {
             if remaining.is_empty() {
                 return None;
             }
-            let len =
-                u64::from_le_bytes(remaining[..8].try_into().expect("packet length")) as usize;
-            let packet = &remaining[8..8 + len];
-            remaining = &remaining[8 + len..];
+            let (header, len) = if self.framed {
+                (
+                    4,
+                    (u32::from_le_bytes(remaining[..4].try_into().unwrap()) & 0x00ff_ffff) as usize,
+                )
+            } else {
+                (
+                    8,
+                    u64::from_le_bytes(remaining[..8].try_into().unwrap()) as usize,
+                )
+            };
+            let packet = &remaining[header..header + len];
+            remaining = &remaining[header + len..];
             Some(packet)
         })
     }
@@ -13765,6 +13920,38 @@ mod tests {
             }
             drop(http);
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_projection_frames_match_packet_writer_across_sequence_wrap() {
+        let mut encoded = EncodedStreamRows::new();
+        let mut raw = Vec::new();
+        let mut reference = PacketBatchWriter::new(&mut raw);
+        let mut sequence = 254;
+        for i in 0..300 {
+            let b = i as u8;
+            assert!(encoded.push_frame(254, &[1, b], &[0xfb], &[1, 7]).unwrap());
+            sequence = reference
+                .write_packet_seq(sequence, &[1, b, 0xfb, 1, 7])
+                .await
+                .unwrap();
+        }
+        reference.finish().await.unwrap();
+        assert_eq!(encoded.iter().nth(257).unwrap(), &[1, 1, 0xfb, 1, 7]);
+        let mut wire = Vec::new();
+        let mut batch = PacketBatchWriter::new(&mut wire);
+        assert!(batch.try_buffer_row_frames(&encoded.data, encoded.len()));
+        batch.finish().await.unwrap();
+        assert_eq!(raw, wire);
+        encoded.clear();
+        let wide = vec![0; crate::mysql::packet::MAX_PAYLOAD_LEN];
+        assert!(encoded.push_frame(0, &[], &[], &[]).unwrap());
+        assert!(!encoded.push_frame(0, &[], &wide, &[]).unwrap());
+        assert_eq!(encoded.len(), 1);
+        encoded.clear();
+        assert!(encoded.push_frame(0, &[], &wide, &[]).unwrap());
+        assert!(!encoded.framed);
+        assert_eq!(encoded.iter().next().unwrap().len(), wide.len());
     }
 
     #[test]

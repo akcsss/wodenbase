@@ -1943,6 +1943,21 @@ impl Drop for ScheduledCursor {
 }
 
 impl crate::engine::api::ResultCursor for ScheduledCursor {
+    fn visit_repeated(
+        &mut self,
+        visit: &mut crate::engine::api::RepeatVisitor<'_>,
+    ) -> Result<usize, QueryError> {
+        let _permit = self
+            .ticket
+            .acquire_sync(crate::engine::cancel::check_cancelled)?;
+        let _scope = workload::enter(Some(Arc::clone(&self.ticket)));
+        let result = self.cursor.visit_repeated(visit);
+        if result.is_err() {
+            self.end(true);
+        }
+        result
+    }
+
     fn flush_first_row(&self) -> bool {
         self.cursor.flush_first_row()
     }

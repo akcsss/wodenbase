@@ -881,6 +881,27 @@ where
         Some(sequence_id.wrapping_add(1))
     }
 
+    /// Append an already sequenced block of complete, single-frame rows.
+    /// If it would trigger I/O, the caller retries through write_packet_seq
+    /// so cancellation still finishes the active frame before an error.
+    pub(super) fn try_buffer_row_frames(&mut self, frames: &[u8], rows: usize) -> bool {
+        let required = self.buffer.len().saturating_add(frames.len());
+        if required >= self.flush_threshold
+            || required > self.buffer_cap
+            || required > self.buffer.capacity()
+        {
+            return false;
+        }
+        self.buffer.extend_from_slice(frames);
+        self.pending_status_bytes = self
+            .pending_status_bytes
+            .saturating_add(frames.len() as u64);
+        if self.counting_result_rows {
+            self.pending_result_rows += rows as u64;
+        }
+        true
+    }
+
     /// A short length-encoded field uses a single length byte. Stage its
     /// binary-row header and data directly in the charged packet buffer.
     pub(crate) fn try_buffer_binary_short_string(&mut self, seq: u8, bytes: &[u8]) -> Option<u8> {

@@ -3147,6 +3147,21 @@ impl ObservedStreamCursor {
 }
 
 impl ResultCursor for ObservedStreamCursor {
+    fn visit_repeated(
+        &mut self,
+        visit: &mut crate::engine::api::RepeatVisitor<'_>,
+    ) -> Result<usize, QueryError> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(0);
+        };
+        let result = inner.visit_repeated(visit);
+        match &result {
+            Ok(n) => self.rows_sent = self.rows_sent.saturating_add(*n as u64),
+            Err(error) => self.finish(Some(error.clone())),
+        }
+        result
+    }
+
     fn flush_first_row(&self) -> bool {
         self.inner
             .as_ref()

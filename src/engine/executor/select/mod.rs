@@ -424,8 +424,11 @@ fn execute_select_with_cte_joins_inner(
                 )
             })?;
             let primary_source = if json_lateral::can_stream(&stmt, primary) {
-                let star = join_base_select(primary, scan_filter);
-                let response = execute_select(db, txn, star, registry)?;
+                let mut scan = join_base_select(primary, scan_filter);
+                if let Some(fields) = json_lateral::base_projection(db, &stmt, primary) {
+                    scan.projection = fields;
+                }
+                let response = execute_select(db, txn, scan, registry)?;
                 match json_lateral::open(db, txn, &stmt, primary, response)? {
                     json_lateral::Open::Stream(stream) => {
                         return Ok(QueryResponse::StreamingResultSet(stream))
@@ -837,6 +840,15 @@ fn execute_select_with_cte_joins_inner(
             optional_limit_value(stmt.limit.as_ref())?
                 .map(|limit| limit.saturating_add(output_offset))
         };
+        // A lateral join publishes one fixed schema. Bind scalar expressions
+        // once, after filtering, rather than resolving all CASE branches for
+        // every output row. Keep the join-specific wildcard expansion below.
+        let bind_projection = stmt.joins.iter().any(|join| join.lateral)
+            && stmt.projection.iter().all(|item| {
+                matches!(item, SelectItem::Expr { expr, .. }
+                    if !derived_inner_expr_unsafe(expr) && planner::expr_is_deterministic(expr))
+            });
+        let mut projection = None;
         for row in &current_rows {
             if output_bound.is_some_and(|bound| out_rows.len() >= bound) {
                 break;
@@ -845,6 +857,13 @@ fn execute_select_with_cte_joins_inner(
                 if !self::eval::eval_plan_bool(having, row)? {
                     continue;
                 }
+            }
+            if bind_projection {
+                let program = projection.get_or_insert_with(|| {
+                    PlanProjectionProgram::compile_once(row, &stmt.projection)
+                });
+                out_rows.push(program.project_row_values_with_capacity(row, out_columns.len())?);
+                continue;
             }
             let mut output: Vec<Value> = Vec::new();
             for item in &stmt.projection {
@@ -8092,6 +8111,19 @@ fn execute_derived_select(
             }),
             None => execute_select(db, txn, stmt, registry),
         });
+    }
+    if let QueryResponse::StreamingResultSet(input) = &inner_response {
+        if let Some((projection, columns)) =
+            json_lateral::derived_projection(&stmt, &derived, &alias, &input.columns)?
+        {
+            return Ok(json_lateral::project_derived(
+                db,
+                txn,
+                inner_response,
+                projection,
+                columns,
+            ));
+        }
     }
     let mut result = materialize_response_with_spill(inner_response, db.data_dir().to_path_buf())?;
     if !stmt.joins.is_empty() {

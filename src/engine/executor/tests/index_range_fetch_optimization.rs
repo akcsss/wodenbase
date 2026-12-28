@@ -713,3 +713,53 @@ fn index_range_limit_counts_only_visible_sparse_matches_in_both_directions() {
         .unwrap();
     check();
 }
+
+#[test]
+fn streaming_range_resumes_after_filtered_prefix_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE stream_range (id INT PRIMARY KEY, k INT, payload INT, KEY idx_k(k))")
+        .unwrap();
+    let values = (0..768)
+        .map(|id| {
+            let k = (id * 137) % 768;
+            let payload = if (111..=656).contains(&k) && k % 7 != 0 {
+                id.to_string()
+            } else {
+                "NULL".to_owned()
+            };
+            format!("({id},{k},{payload})")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO stream_range VALUES {values}"))
+        .unwrap();
+    for direction in ["ASC", "DESC"] {
+        let sql = format!(
+            "SELECT k, payload FROM stream_range FORCE INDEX(idx_k)
+            WHERE k BETWEEN 10 AND 758 AND payload IS NOT NULL ORDER BY k {direction}"
+        );
+        let QueryResponse::StreamingResultSet(mut stream) =
+            engine.execute_streaming_for_test(&sql).unwrap()
+        else {
+            panic!("expected a streaming range");
+        };
+        let mut expected = (0..768)
+            .map(|id| ((id * 137) % 768, id))
+            .filter(|(k, _)| (111..=656).contains(k) && k % 7 != 0)
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        if direction == "DESC" {
+            expected.reverse();
+        }
+        for (k, payload) in expected {
+            assert_eq!(
+                stream.cursor.next_row().unwrap(),
+                Some(vec![Value::Int(k), Value::Int(payload)])
+            );
+        }
+        assert_eq!(stream.cursor.next_row().unwrap(), None);
+    }
+}

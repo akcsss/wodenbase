@@ -114,6 +114,20 @@ impl Drop for Cursor {
     }
 }
 impl ResultCursor for Cursor {
+    fn visit_repeated(
+        &mut self,
+        visit: &mut crate::engine::api::RepeatVisitor<'_>,
+    ) -> Result<usize, QueryError> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(0);
+        };
+        let result = inner.visit_repeated(visit);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
     fn flush_first_row(&self) -> bool {
         self.inner
             .as_ref()

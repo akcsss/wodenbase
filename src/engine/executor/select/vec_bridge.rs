@@ -199,7 +199,7 @@ pub(crate) fn batch_route_context() -> (bool, Option<usize>) {
 
 /// Scalar/vector is a kernel choice inside the common BatchOperator graph.
 /// Compatibility is decided by the compiler, never by cardinality or mode.
-fn vectorize_enabled_for_plan(_plan: &PhysicalPlan) -> bool {
+pub(super) fn vectorize_enabled_for_plan(_plan: &PhysicalPlan) -> bool {
     true
 }
 
@@ -517,7 +517,7 @@ fn cached_table_template(
 }
 
 /// Bind metadata-only rows without materializing any input or cloning its AST.
-fn plan_output_template(plan: &PhysicalPlan) -> Vec<PlanField> {
+pub(super) fn plan_output_template(plan: &PhysicalPlan) -> Vec<PlanField> {
     let source = match plan {
         PhysicalPlan::SeqScan {
             table,
@@ -3450,7 +3450,10 @@ pub(in crate::engine::executor) fn try_stream_native_plan_with_group_filter(
             if worker_plan.any(|node| matches!(node, PhysicalPlan::SetOp { .. })) {
                 SETOP_BATCH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            while let Some(batch) = input.stream.next_batch()? {
+            let mut opening = super::stream::can_start_small(&worker_plan);
+            while let Some(batch) =
+                super::stream::pull_batch(input.stream.as_mut(), std::mem::take(&mut opening))?
+            {
                 crate::engine::cancel::check_cancelled()?;
                 if batch.visible_rows() != 0
                     && !send_parallel_scan_message(&tx, &execution_context, Ok(batch))
@@ -4748,7 +4751,9 @@ impl BatchOperator for SparseSelectionCoalesceStream<'_> {
             let visible_rows = batch.visible_rows();
             let sparse =
                 batch.selection().is_some() && visible_rows.saturating_mul(2) <= batch.num_rows();
-            if !sparse {
+            if !sparse
+                || (super::stream::opening_scan() && self.pending_rows == 0 && visible_rows > 0)
+            {
                 if self.pending_rows > 0 {
                     self.deferred = Some(batch);
                     return Ok(self.take_pending());
@@ -6630,7 +6635,7 @@ impl BatchOperator for GenerateSeriesIntBatchStream {
 
 /// Peel non-DISTINCT Projection wrappers to reach the inner plan,
 /// matching the behaviour of `execute_plan_stream`.
-fn peel_projection(plan: &PhysicalPlan) -> &PhysicalPlan {
+pub(super) fn peel_projection(plan: &PhysicalPlan) -> &PhysicalPlan {
     match plan {
         PhysicalPlan::Projection {
             input,

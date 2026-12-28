@@ -7,6 +7,55 @@ use crate::util::thread_spawn as thread;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
+mod product;
+
+thread_local! {
+    // None outside the first pull. The first range consumes the short
+    // read hint even when it contains no matching rows.
+    static OPENING_SCAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn opening_scan() -> bool {
+    OPENING_SCAN.get().is_some()
+}
+
+pub(super) fn can_start_small(plan: &PhysicalPlan) -> bool {
+    matches!(
+        super::vec_bridge::peel_projection(plan),
+        PhysicalPlan::SeqScan { .. }
+            | PhysicalPlan::ZoneMapScan { .. }
+            | PhysicalPlan::IndexRangeScan { .. }
+    )
+}
+
+pub(in crate::engine::executor) fn take_short_read() -> bool {
+    if OPENING_SCAN.get() == Some(true) {
+        OPENING_SCAN.set(Some(false));
+        true
+    } else {
+        false
+    }
+}
+
+// Request a short first range only for non-blocking scan roots. Subsequent
+// pulls regain the normal scan width and sparse-selection coalescing.
+pub(super) fn pull_batch(
+    stream: &mut dyn crate::engine::executor::vec::stream::BatchOperator,
+    first: bool,
+) -> Result<Option<crate::engine::executor::vec::batch::Batch>, QueryError> {
+    if !first {
+        return stream.next_batch();
+    }
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPENING_SCAN.set(self.0);
+        }
+    }
+    let _restore = Restore(OPENING_SCAN.replace(Some(true)));
+    stream.next_batch()
+}
+
 static ACTIVE_STREAM_WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
     static DEFER_PRODUCER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -468,6 +517,7 @@ pub(super) struct PlanStreamCursor {
     row_memory: Option<ScanMemory>,
     columnar: Option<(ResultBatch, std::vec::IntoIter<usize>)>,
     warning_sink: crate::engine::api::StatementWarningSink,
+    flush_first: bool,
     /// Keep a grouping phase active for the complete lazy cursor lifetime.
     /// Creating it on the connection thread avoids a gap before the worker
     /// starts and lets the fixed stage counters compose with protocol writes.
@@ -609,6 +659,10 @@ impl SelectResultNormalizer {
                 }
             }
         }
+        self.apply_domains(row);
+    }
+
+    fn apply_domains(&self, row: &mut [Value]) {
         for adjustment in &self.adjustments {
             let Some(value) = row.get_mut(adjustment.index) else {
                 continue;
@@ -668,6 +722,20 @@ impl PlanStreamCursor {
         // thread affinity, the bounded producer/consumer channel, and the
         // synchronous Drop join while amortizing worker creation across
         // statements.
+        let product = product::candidate(&plan);
+        let computed_join = matches!(
+            super::vec_bridge::peel_projection(&plan),
+            PhysicalPlan::HashJoin { .. }
+        ) && stmt.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Expr {
+                    expr: Expr::Case { .. } | Expr::Function { .. },
+                    ..
+                }
+            )
+        });
+        let flush_first = product || computed_join;
         let produce = move || {
             let _snapshot_guard = snapshot_guard;
             let _active_worker = ActiveStreamWorker::enter();
@@ -688,6 +756,9 @@ impl PlanStreamCursor {
                     normalizer.apply(&mut row);
                     row
                 };
+                if product && product::produce(&db,txn,&stmt,&plan,&normalizer,&tx,batch_rows)? {
+                    return Ok(());
+                }
                 if let Some(mut input) = super::vec_bridge::try_native_result_batch_input(
                     &db,
                     txn,
@@ -701,8 +772,29 @@ impl PlanStreamCursor {
                         && input.projection.iter().enumerate().all(|(i, p)|
                             matches!(p, super::vec_bridge::VecResultProjection::Column(c) if *c == i));
                     let mut output_schema = None;
-                    while let Some(mut batch) = input.stream.next_batch()? {
+                    let mut join_projection = if computed_join {
+                        super::json_lateral::Projection::for_join_batch(&stmt, &input)
+                    } else {
+                        None
+                    };
+                    let mut opening = can_start_small(&plan);
+                    while let Some(mut batch) = pull_batch(input.stream.as_mut(), std::mem::take(&mut opening))? {
                         crate::engine::cancel::check_cancelled()?;
+                        if let Some(projection) = &mut join_projection {
+                            for index in batch.visible_indices() {
+                                if emitted_rows & crate::engine::cancel::SCALAR_ROW_CANCEL_MASK == 0 {
+                                    crate::engine::cancel::check_cancelled()?;
+                                }
+                                let mut row = projection.project(&batch.row(index).as_slice())?;
+                                normalizer.apply_domains(&mut row);
+                                let limit = if emitted_rows == 0 { 1 } else { batch_rows };
+                                emitted_rows = emitted_rows.saturating_add(1);
+                                if output.push(row, limit)? && !output.flush(&tx) {
+                                    return Ok(());
+                                }
+                            }
+                            continue;
+                        }
                         if identity_projection && input.projection.len() == batch.columns().len()
                             && result_columns.iter().zip(batch.schema().fields()).all(|(c, f)| c.column_type == f.column_type)
                         {
@@ -978,18 +1070,31 @@ impl PlanStreamCursor {
             row_memory: None,
             columnar: None,
             warning_sink,
+            flush_first,
             _grouping_stage: grouping_stage,
         }
     }
 }
 
 impl crate::engine::api::ResultCursor for PlanStreamCursor {
+    fn flush_first_row(&self) -> bool {
+        self.flush_first
+    }
+
     fn next_row(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
         loop {
             self.cancellation
                 .check()
                 .map_err(|error| self.budget.terminal_oom().unwrap_or(error))?;
-            if let Some(row) = self.current.next() {
+            if let Some(mut row) = self.current.next() {
+                // As with columnar output, only the owned row API requires
+                // expanding inline string values to heap-backed strings.
+                if self.flush_first {
+                    SelectResultNormalizer {
+                        adjustments: Default::default(),
+                    }
+                    .apply(&mut row);
+                }
                 return Ok(Some(row));
             }
             if let Some((owned, rows)) = self.columnar.as_mut() {
@@ -1587,6 +1692,9 @@ pub(super) fn streaming_result_set_for_select(
     // previous behaviour and clear error handling.
     let columns = empty_result_columns(&stmt, display_plan)
         .or_else(|_| super::describe_select_columns(&db, &stmt))?;
+    if let Some(stream) = product::field_stream(&db, txn, &stmt, display_plan, &columns)? {
+        return Ok(QueryResponse::StreamingResultSet(stream));
+    }
     let plan = Arc::new(display_plan.clone());
     if super::analyze_stats::is_recording() {
         super::plan::bind_plan_stats_keys(&plan, display_plan);
@@ -1737,6 +1845,7 @@ mod cursor_terminal_error_tests {
             row_memory: None,
             columnar: None,
             warning_sink: Default::default(),
+            flush_first: false,
             _grouping_stage: None,
         };
         assert_eq!(
@@ -1799,6 +1908,7 @@ mod cursor_terminal_error_tests {
                     row_memory: None,
                     columnar: None,
                     warning_sink: Default::default(),
+                    flush_first: false,
                     _grouping_stage: None,
                 };
                 cursor.next_row().unwrap_err().code()
@@ -1855,6 +1965,7 @@ mod cursor_terminal_error_tests {
                 row_memory: None,
                 columnar: None,
                 warning_sink: Default::default(),
+                flush_first: false,
                 _grouping_stage: None,
             };
             assert!(cursor.next_row().unwrap().is_some());

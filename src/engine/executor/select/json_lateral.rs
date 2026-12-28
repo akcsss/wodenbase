@@ -4,6 +4,11 @@ use super::*;
 use crate::engine::api::{ResultChunk, ResultCursor, SqlWarnings, StreamingResultSet};
 use crate::parser::JoinType;
 
+mod projection;
+mod replay;
+pub(super) use projection::Projection;
+use replay::Documents;
+
 // Only the parser's column-preserving charset wrappers are eligible. In
 // particular, an arbitrary expression under COLLATE may have side effects.
 fn is_domain_column(item: &SelectItem) -> bool {
@@ -365,7 +370,7 @@ impl TableInput {
 
 pub(super) struct JsonLateral<'a> {
     source: &'a JsonTableSource,
-    document: TableInput,
+    document: Documents,
     projection: Option<(PlanProjectionProgram, PlanRow)>,
     metadata: MaterializedSource,
 }
@@ -418,19 +423,22 @@ impl<'a> JsonLateral<'a> {
         };
         Ok(Some(Self {
             source,
-            document: {
-                let schema = input_schema_for_plan_row(sample);
-                let compile = |expr: &Expr| CompiledPlanExpr::compile_once(expr, &schema);
-                if let Some((op, args)) = source.circle_args() {
-                    TableInput::Circle(op, args.iter().map(compile).collect())
-                } else {
-                    TableInput::Document(compile(
-                        source
-                            .flatgeobuf_args()
-                            .map_or(&source.expr, |(_, data)| data),
-                    ))
-                }
-            },
+            document: Documents::new(
+                {
+                    let schema = input_schema_for_plan_row(sample);
+                    let compile = |expr: &Expr| CompiledPlanExpr::compile_once(expr, &schema);
+                    if let Some((op, args)) = source.circle_args() {
+                        TableInput::Circle(op, args.iter().map(compile).collect())
+                    } else {
+                        TableInput::Document(compile(
+                            source
+                                .flatgeobuf_args()
+                                .map_or(&source.expr, |(_, data)| data),
+                        ))
+                    }
+                },
+                source,
+            ),
             projection,
             metadata,
         }))
@@ -465,12 +473,11 @@ impl<'a> JsonLateral<'a> {
         let mut out = Vec::new();
         for mut left in rows {
             crate::engine::cancel::check_cancelled()?;
-            let mut cursor = self
-                .document
-                .rows(self.source, &left, &self.metadata.columns)?;
+            self.document
+                .start(self.source, &left, &self.metadata.columns)?;
             let mut matched = false;
             let mut consumed = 0;
-            while let Some(mut values) = cursor.next(self.source)? {
+            while let Some(mut values) = self.document.next(self.source)? {
                 consumed += 1;
                 if let Some((program, input)) = &mut self.projection {
                     for (field, value) in input.fields.iter_mut().zip(values) {
@@ -487,7 +494,7 @@ impl<'a> JsonLateral<'a> {
                 // A rejected LEFT JOIN candidate may still need a null-extended
                 // row. Otherwise the final flat match can take the input values.
                 if (condition.is_none() || kind != JoinType::Left || matched)
-                    && matches!(&cursor,JsonTableRows::Document(d) if d.level.parent.is_none() && d.level.matches.len()==0 && d.level.payload.is_empty())
+                    && self.document.last_flat_match()
                 {
                     fields.append(&mut left.fields);
                 } else {
@@ -589,6 +596,86 @@ pub(super) fn can_stream(stmt: &Select, table: &TableRef) -> bool {
         && !stream::on_stream_worker()
 }
 
+/// A qualified field list over a closed document cannot need hidden left
+/// inputs. Keep wildcard binding for mixed scopes, predicates and wrappers.
+pub(super) fn base_projection(
+    db: &Database,
+    stmt: &Select,
+    table: &TableRef,
+) -> Option<Vec<SelectItem>> {
+    let [join] = stmt.joins.as_slice() else {
+        return None;
+    };
+    if !stmt.projection.iter().all(|item| {
+        matches!(
+            item,
+            SelectItem::Expr {
+                expr: Expr::CompoundIdentifier(_),
+                ..
+            }
+        )
+    }) {
+        return None;
+    }
+    let document = source(join.derived.as_ref()?)?;
+    if !replay::closed_source(document)
+        || join.condition.as_ref().is_some_and(|on| {
+            !matches!(
+            crate::engine::expr_program::ExprCompiler::capture_execution_constant(on),
+            Some(Value::Int(n)) if n != 0)
+        })
+    {
+        return None;
+    }
+    let left = table
+        .alias
+        .as_deref()
+        .unwrap_or_else(|| table.name.rsplit('.').next().unwrap_or(&table.name));
+    let right = join.table.alias.as_deref().unwrap_or(&join.table.name);
+    if left.eq_ignore_ascii_case(right) {
+        return None;
+    }
+    let schema = db.table(&table.name).ok()?;
+    let mut required = Vec::new();
+    for item in &stmt.projection {
+        let SelectItem::Expr {
+            expr: Expr::CompoundIdentifier(parts),
+            ..
+        } = item
+        else {
+            return None;
+        };
+        let [qualifier, name] = parts.as_slice() else {
+            return None;
+        };
+        if qualifier.eq_ignore_ascii_case(right) {
+            continue;
+        }
+        if !qualifier.eq_ignore_ascii_case(left) {
+            return None;
+        }
+        let index = schema.column_index(name).ok()?;
+        if schema.columns[index].invisible {
+            return None;
+        }
+        if !required.contains(&index) {
+            required.push(index);
+        }
+    }
+    if required.is_empty() || required.len() >= schema.columns.len() {
+        return None;
+    }
+    Some(
+        required
+            .into_iter()
+            .map(|i| SelectItem::Expr {
+                expr: Expr::Identifier(schema.columns[i].name.clone()),
+                alias: None,
+            })
+            .collect(),
+    )
+}
+
 pub(super) enum Open {
     Stream(StreamingResultSet),
     Materialized(MaterializedSource),
@@ -623,8 +710,16 @@ pub(super) fn open(
     let left = null_plan_row_for_sources(std::slice::from_ref(&primary));
     let json = JsonLateral::prepare(db, &join.table, join.derived.as_ref().unwrap(), &left)?
         .expect("checked JSON_TABLE shape");
-    let fields = json.output_fields(&stmt.projection, &left);
-    let Some(fields) = fields.filter(|_| json.projection.is_none()) else {
+    let projection = if json.projection.is_some() {
+        None
+    } else if let Some(fields) = json.output_fields(&stmt.projection, &left) {
+        Some(Output::Fields(fields))
+    } else {
+        let mut sample = left.clone();
+        sample.fields.extend(null_right_fields(&json.metadata));
+        Projection::bind(stmt, &sample).map(Output::Computed)
+    };
+    let Some(projection) = projection else {
         // The scan was opened for its real result schema. Never run it again
         // when a projection requires the ordinary materializing executor.
         let QueryResponse::ResultSet(rs) = response.materialize()? else {
@@ -645,23 +740,71 @@ pub(super) fn open(
     let context = execution_context::ExecutionContext::capture(txn)
         .fork_worker_cancellation()
         .fork_cursor_warnings();
-    let memory = ScopedCharge::for_budget(Some(context.budget().clone()));
     let state = Expansion {
-        flat_columns,
         input,
-        document: json.document,
-        source: json.source.clone(),
-        condition: join.condition.clone(),
+        document: RightInput::Document {
+            flat_columns,
+            document: json.document,
+            source: json.source.clone(),
+        },
+        // Only a closed, warning-free true constant can skip ON. In
+        // particular a false condition still participates in LEFT matching.
+        condition: join
+            .condition
+            .as_ref()
+            .filter(|on| {
+                !matches!(crate::engine::expr_program::ExprCompiler::capture_execution_constant(on),
+                Some(Value::Int(n)) if n != 0)
+            })
+            .cloned(),
         outer: join.join_type == JoinType::Left,
         left,
         right,
-        fields,
-        active: None,
+        projection,
+        active: false,
         matched: false,
         consumed: 0,
-        left_memory: memory.sibling(),
+        left_memory: ScopedCharge::for_budget(Some(context.budget().clone())),
     };
-    Ok(Open::Stream(StreamingResultSet {
+    Ok(Open::Stream(stream_result(
+        db,
+        context,
+        columns,
+        Producer::Expand(Box::new(state)),
+    )))
+}
+
+pub(super) use projection::derived as derived_projection;
+
+pub(super) fn project_derived(
+    db: &Arc<Database>,
+    txn: TxnView,
+    response: QueryResponse,
+    projection: Projection,
+    columns: Vec<Column>,
+) -> QueryResponse {
+    let QueryResponse::StreamingResultSet(input) = response else {
+        unreachable!()
+    };
+    let context = execution_context::ExecutionContext::capture(txn)
+        .fork_worker_cancellation()
+        .fork_cursor_warnings();
+    QueryResponse::StreamingResultSet(stream_result(
+        db,
+        context,
+        columns,
+        Producer::Project(input.cursor, projection),
+    ))
+}
+
+fn stream_result(
+    db: &Arc<Database>,
+    context: execution_context::ExecutionContext,
+    columns: Vec<Column>,
+    state: Producer,
+) -> StreamingResultSet {
+    let memory = ScopedCharge::for_budget(Some(context.budget().clone()));
+    StreamingResultSet {
         columns,
         found_rows: None,
         cursor: Box::new(LateralCursor {
@@ -675,52 +818,250 @@ pub(super) fn open(
             done: false,
             pending_error: None,
         }),
-    }))
+    }
+}
+
+enum Output {
+    Fields(Vec<OutputField>),
+    Computed(Projection),
+}
+
+enum Producer {
+    Expand(Box<Expansion>),
+    Project(Box<dyn ResultCursor>, Projection),
+}
+
+impl Producer {
+    fn next(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
+        match self {
+            Self::Expand(expansion) => expansion.next(),
+            Self::Project(input, projection) => {
+                crate::engine::cancel::check_cancelled()?;
+                input
+                    .next_row()?
+                    .map(|row| projection.project_owned(row))
+                    .transpose()
+            }
+        }
+    }
+}
+
+// Both a scanned dimension and a constant document can supply the
+// repeating portion of an output row. Keep the original scan snapshot
+// and the build reservation alive until the consumer closes.
+enum RightInput {
+    Document {
+        flat_columns: Vec<Column>,
+        document: Documents,
+        source: JsonTableSource,
+    },
+    Stored {
+        rows: Vec<Vec<Value>>,
+        offset: usize,
+        _memory: ScopedCharge,
+    },
+}
+
+impl RightInput {
+    fn start(&mut self, left: &PlanRow) -> Result<(), QueryError> {
+        match self {
+            Self::Document {
+                document,
+                source,
+                flat_columns,
+            } => document.start(source, left, flat_columns),
+            Self::Stored { offset, .. } => {
+                *offset = 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
+        match self {
+            Self::Document {
+                document, source, ..
+            } => document.next(source),
+            Self::Stored { rows, offset, .. } => {
+                let row = rows.get(*offset);
+                *offset += usize::from(row.is_some());
+                Ok(row.cloned())
+            }
+        }
+    }
+
+    fn repeated(&mut self) -> Option<(&[Vec<Value>], &mut usize)> {
+        match self {
+            Self::Document { document, .. } => document.repeated(),
+            Self::Stored { rows, offset, .. } => Some((rows, offset)),
+        }
+    }
+
+    fn finish(&self, consumed: u64) {
+        if matches!(self, Self::Document { .. }) {
+            generate_series::record_invocation(consumed);
+        }
+    }
+}
+
+pub(super) fn field_product(
+    db: &Arc<Database>,
+    txn: TxnView,
+    columns: Vec<Column>,
+    input: Box<dyn ResultCursor>,
+    left: PlanRow,
+    fields: Vec<usize>,
+    rows: Vec<Vec<Value>>,
+    memory: ScopedCharge,
+) -> StreamingResultSet {
+    let context = execution_context::ExecutionContext::capture(txn)
+        .fork_worker_cancellation()
+        .fork_cursor_warnings();
+    let state = Expansion {
+        input,
+        document: RightInput::Stored {
+            rows,
+            offset: 0,
+            _memory: memory,
+        },
+        condition: None,
+        outer: false,
+        left,
+        right: Vec::new(),
+        projection: Output::Fields(
+            fields
+                .into_iter()
+                .map(|index| OutputField {
+                    index,
+                    if_null: None,
+                })
+                .collect(),
+        ),
+        active: false,
+        matched: false,
+        consumed: 0,
+        left_memory: ScopedCharge::for_budget(Some(context.budget().clone())),
+    };
+    stream_result(db, context, columns, Producer::Expand(Box::new(state)))
 }
 
 struct Expansion {
-    flat_columns: Vec<Column>,
     input: Box<dyn ResultCursor>,
-    document: TableInput,
-    source: JsonTableSource,
+    document: RightInput,
     condition: Option<Expr>,
     outer: bool,
     left: PlanRow,
     right: Vec<PlanField>,
-    fields: Vec<OutputField>,
-    active: Option<JsonTableRows>,
+    projection: Output,
+    active: bool,
     matched: bool,
     consumed: u64,
     left_memory: ScopedCharge,
 }
 
 impl Expansion {
+    fn open_left(&mut self) -> Result<bool, QueryError> {
+        if !self.active {
+            let Some(row) = self.input.next_row()? else {
+                return Ok(false);
+            };
+            self.left_memory
+                .cover(super::super::mem_budget::estimate_row_bytes(&row))?;
+            debug_assert_eq!(row.len(), self.left.fields.len());
+            for (field, value) in self.left.fields.iter_mut().zip(row) {
+                field.value = value;
+            }
+            self.document.start(&self.left)?;
+            self.active = true;
+            self.consumed = 0;
+            self.matched = false;
+        }
+        Ok(true)
+    }
+
+    // A completed, diagnostic-free document can be delivered as runs of
+    // repeated fields. Any residual predicate or conversion needs row order.
+    fn visit_repeated(
+        &mut self,
+        visit: &mut crate::engine::api::RepeatVisitor<'_>,
+        done: &mut bool,
+    ) -> Result<usize, QueryError> {
+        let Output::Fields(fields) = &self.projection else {
+            return Ok(0);
+        };
+        if self.condition.is_some()
+            || self.document.repeated().is_none()
+            || fields.iter().any(|f| f.if_null.is_some())
+        {
+            return Ok(0);
+        }
+        let width = self.left.fields.len();
+        let Some(start) = fields.iter().position(|f| f.index >= width) else {
+            return Ok(0);
+        };
+        let end = fields.iter().rposition(|f| f.index >= width).unwrap() + 1;
+        let source = fields[start].index - width;
+        if fields[start..end]
+            .iter()
+            .enumerate()
+            .any(|(i, f)| f.index != width + source + i)
+        {
+            return Ok(0);
+        }
+        let mut total = 0;
+        loop {
+            crate::engine::cancel::check_cancelled()?;
+            if !self.open_left()? {
+                *done = true;
+                break;
+            }
+            let (dictionary, offset) = self.document.repeated().expect("replay remains open");
+            if *offset == dictionary.len() {
+                self.document.finish(self.consumed);
+                self.active = false;
+                continue;
+            }
+            let Output::Fields(fields) = &self.projection else {
+                unreachable!()
+            };
+            let mut fixed = project_output(fields, &self.left, &dictionary[*offset]);
+            let (count, more) = visit(crate::engine::api::RepeatedProjection {
+                fixed: &mut fixed,
+                start,
+                columns: source..source + (end - start),
+                dictionary,
+                offset: *offset,
+            })?;
+            if count == 0 {
+                break;
+            }
+            if count > dictionary.len() - *offset {
+                return Err(
+                    crate::error::catalog::ER_INTERNAL_ERROR.error("invalid repeated row count")
+                );
+            }
+            *offset += count;
+            self.matched = true;
+            self.consumed += count as u64;
+            total += count;
+            if !more {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     fn next(&mut self) -> Result<Option<Vec<Value>>, QueryError> {
         loop {
             crate::engine::cancel::check_cancelled()?;
-            if self.active.is_none() {
-                let Some(row) = self.input.next_row()? else {
-                    return Ok(None);
-                };
-                self.left_memory
-                    .cover(super::super::mem_budget::estimate_row_bytes(&row))?;
-                debug_assert_eq!(row.len(), self.left.fields.len());
-                for (field, value) in self.left.fields.iter_mut().zip(row) {
-                    field.value = value;
-                }
-                self.active = Some(self.document.rows(
-                    &self.source,
-                    &self.left,
-                    &self.flat_columns,
-                )?);
-                self.consumed = 0;
-                self.matched = false;
+            if !self.open_left()? {
+                return Ok(None);
             }
-            let values = self.active.as_mut().unwrap().next(&self.source)?;
+            let values = self.document.next()?;
             let null_extend = values.is_none();
             if null_extend {
-                self.active = None;
-                generate_series::record_invocation(self.consumed);
+                self.active = false;
+                self.document.finish(self.consumed);
                 if self.matched || !self.outer {
                     continue;
                 }
@@ -728,29 +1069,56 @@ impl Expansion {
                 self.consumed += 1;
             }
             let values = values.unwrap_or_else(|| vec![Value::Null; self.right.len()]);
-            let row = if let Some(on) = &self.condition {
-                // ON sees both inputs. Restore the left-only shape before
-                // evaluating the next document, even after a rejected row.
-                let width = self.left.fields.len();
-                self.left
-                    .fields
-                    .extend(
-                        self.right
-                            .iter()
-                            .zip(values)
-                            .map(|(field, value)| PlanField {
-                                meta: field.meta.clone(),
-                                value,
-                            }),
-                    );
-                let passes = null_extend || eval::eval_plan_bool(on, &self.left)?;
-                let row = passes.then(|| project_output(&self.fields, &self.left, &[]));
-                self.left.fields.truncate(width);
-                let Some(row) = row else { continue };
-                row
-            } else {
-                project_output(&self.fields, &self.left, &values)
-            };
+            let mut row =
+                if self.condition.is_some() || matches!(self.projection, Output::Computed(_)) {
+                    // ON sees both inputs. Restore the left-only shape before
+                    // evaluating the next document, even after a rejected row.
+                    let width = self.left.fields.len();
+                    self.left
+                        .fields
+                        .extend(
+                            self.right
+                                .iter()
+                                .zip(values)
+                                .map(|(field, value)| PlanField {
+                                    meta: field.meta.clone(),
+                                    value,
+                                }),
+                        );
+                    let passes = null_extend
+                        || match &self.condition {
+                            None => true,
+                            Some(on) => eval::eval_plan_bool(on, &self.left)?,
+                        };
+                    let row = if passes {
+                        Some(match &mut self.projection {
+                            Output::Fields(fields) => project_output(fields, &self.left, &[]),
+                            Output::Computed(projection) => {
+                                projection.project(&PlanRowSource(&self.left))?
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    self.left.fields.truncate(width);
+                    let Some(row) = row else { continue };
+                    row
+                } else {
+                    let Output::Fields(fields) = &self.projection else {
+                        unreachable!()
+                    };
+                    project_output(fields, &self.left, &values)
+                };
+            if let Output::Fields(fields) = &self.projection {
+                for (field, value) in fields.iter().zip(&mut row) {
+                    if let Some((_, domain)) = &field.if_null {
+                        *value = crate::engine::expr::coerce_result_to_expr_type(
+                            std::mem::replace(value, Value::Null),
+                            *domain,
+                        )?;
+                    }
+                }
+            }
             self.matched = true;
             return Ok(Some(row));
         }
@@ -760,7 +1128,7 @@ impl Expansion {
 struct LateralCursor {
     db: Arc<Database>,
     context: execution_context::ExecutionContext,
-    state: Expansion,
+    state: Producer,
     rows: std::vec::IntoIter<Vec<Value>>,
     memory: ScopedCharge,
     batch_rows: usize,
@@ -799,29 +1167,40 @@ impl LateralCursor {
         let limit = if self.first { 1 } else { self.batch_rows };
         self.first = false;
         let mut rows = Vec::new();
+        let mut heap = 0usize;
+        let mut reserved = 0usize;
         let result = self.context.run(&self.db, || -> Result<(), QueryError> {
             use crate::engine::executor::memory_footprint::AllocatedBytes;
             loop {
-                let Some(mut row) = self.state.next()? else {
+                let Some(row) = self.state.next()? else {
                     self.done = true;
                     break;
                 };
-                for (field, value) in self.state.fields.iter().zip(&mut row) {
-                    if let Some((_, domain)) = &field.if_null {
-                        *value = crate::engine::expr::coerce_result_to_expr_type(
-                            std::mem::replace(value, Value::Null),
-                            *domain,
-                        )?;
+                // Amortize governor updates across a bounded batch. Spare
+                // credit is optional; a tight budget admits the exact row.
+                heap = heap.saturating_add(row.allocated_bytes());
+                if heap > reserved {
+                    let needed = heap - reserved;
+                    let chunk = needed.max(16 * 1024);
+                    let cap = self
+                        .memory
+                        .charged()
+                        .saturating_add(self.memory.remaining());
+                    if limit > 1 && self.memory.add_within(chunk, cap) {
+                        reserved = reserved.saturating_add(chunk);
+                    } else {
+                        self.memory.add_force(needed)?;
+                        reserved = heap;
                     }
                 }
-                let bytes = row.allocated_bytes();
-                self.memory.push_owned(&mut rows, row, bytes)?;
+                self.memory.push_owned(&mut rows, row, 0)?;
                 if rows.len() >= limit || self.memory.charged() >= stream::STREAM_BATCH_BYTES {
                     break;
                 }
             }
             Ok(())
         });
+        self.memory.release_bytes(reserved.saturating_sub(heap));
         if let Err(err) = result {
             self.done = true;
             let err = self.context.terminal_error(err);
@@ -836,6 +1215,25 @@ impl LateralCursor {
 }
 
 impl ResultCursor for LateralCursor {
+    fn visit_repeated(
+        &mut self,
+        visit: &mut crate::engine::api::RepeatVisitor<'_>,
+    ) -> Result<usize, QueryError> {
+        if self.first || self.done || self.rows.len() != 0 || self.pending_error.is_some() {
+            return Ok(0);
+        }
+        let Producer::Expand(expansion) = &mut self.state else {
+            return Ok(0);
+        };
+        if expansion.document.repeated().is_none() {
+            return Ok(0);
+        }
+        self.memory.release_bytes(self.memory.charged());
+        self.context
+            .run(&self.db, || expansion.visit_repeated(visit, &mut self.done))
+            .map_err(|e| self.context.terminal_error(e))
+    }
+
     fn flush_first_row(&self) -> bool {
         true
     }
@@ -857,7 +1255,10 @@ impl ResultCursor for LateralCursor {
     }
 
     fn take_warnings(&mut self) -> SqlWarnings {
-        let mut warnings = self.state.input.take_warnings();
+        let mut warnings = match &mut self.state {
+            Producer::Expand(expansion) => expansion.input.take_warnings(),
+            Producer::Project(input, _) => input.take_warnings(),
+        };
         warnings.append(&mut self.context.warning_sink().lock());
         warnings
     }

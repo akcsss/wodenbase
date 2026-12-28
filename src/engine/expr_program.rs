@@ -2296,6 +2296,47 @@ impl ExprProgram {
         })
     }
 
+    /// A simple CASE over consecutive integer constants can select a
+    /// source slot directly. Resolve parameters only for this execution.
+    /// Gaps, duplicates, casts and computed branches use the normal tree.
+    pub(crate) fn integer_case_slots(&self) -> Option<(usize, i64, Vec<usize>)> {
+        let ExprNode::Case {
+            operand: Some(operand),
+            conditions,
+            results,
+            ..
+        } = &self.root
+        else {
+            return None;
+        };
+        let ExprNode::Column(index) = **operand else {
+            return None;
+        };
+        if conditions.len() < 4 || conditions.len() > 1024 {
+            return None;
+        }
+        let integer = |node: &ExprNode| match node {
+            ExprNode::Const(Value::Int(n)) => Some(*n),
+            ExprNode::Placeholder(index) => match crate::engine::params::current_param(*index)? {
+                Value::Int(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        };
+        let base = integer(&conditions[0])?;
+        let mut slots = Vec::with_capacity(conditions.len());
+        for (i, (condition, result)) in conditions.iter().zip(results).enumerate() {
+            if integer(condition)? != base.checked_add(i as i64)? {
+                return None;
+            }
+            let ExprNode::Column(slot) = *result else {
+                return None;
+            };
+            slots.push(slot);
+        }
+        Some((index, base, slots))
+    }
+
     pub(crate) fn eval_source(
         &self,
         row: &dyn RowSource,
@@ -9089,6 +9130,11 @@ impl FunctionRegistry {
                 "duplicate expression builtin registration: {name}"
             );
         }
+    }
+
+    pub(crate) fn deterministic_call(&self, name: &str, arity: usize) -> bool {
+        self.resolve(name)
+            .is_some_and(|kernel| kernel.is_deterministic_call(arity))
     }
 
     fn resolve(&self, name: &str) -> Option<FunctionKernel> {
