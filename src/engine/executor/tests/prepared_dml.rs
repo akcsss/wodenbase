@@ -3662,3 +3662,161 @@ fn prepared_unique_delete_limits_recheck_bound_values() {
     );
     engine.db_for_tests().check_consistency().unwrap();
 }
+
+#[test]
+fn unique_write_probe_beats_longer_index_and_rechecks_residuals() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let examined = || status.snapshot().value(SessionCounter::RowsRead);
+    engine.execute("CREATE TABLE work_log(id BIGINT PRIMARY KEY, tenant BIGINT, org VARCHAR(20), state VARCHAR(10), n INT, KEY scope(tenant,org))").unwrap();
+    let values = (1..=256)
+        .map(|i| format!("({i},7,'org','running',0)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO work_log VALUES {values}"))
+        .unwrap();
+    let text =
+        "UPDATE work_log SET n=n+1 WHERE id=17 AND tenant=7 AND org='org' AND state='running'";
+    let plan = result_rows(engine.execute(&format!("EXPLAIN {text}")).unwrap());
+    assert_eq!(plan[0][6].to_display_string(), "PRIMARY", "{plan:?}");
+    let before = examined();
+    assert_eq!(
+        affected(engine.execute_with_session(&mut session, text).unwrap()),
+        1
+    );
+    assert_eq!(examined() - before, 1);
+    let sql = "UPDATE work_log SET n=n+1 WHERE id=? AND tenant=? AND org=? AND state=?";
+    let parsed = engine.prepare_cached(&mut session, sql, 4).unwrap();
+    let mut memo = PreparedDmlState::default();
+    for (id, tenant, org, state, changed) in [
+        (17, 7, "org", "running", 1),
+        (17, 8, "org", "running", 0),
+        (17, 7, "other", "running", 0),
+        (17, 7, "org", "done", 0),
+        (999, 7, "org", "running", 0),
+        (18, 7, "org", "running", 1),
+    ] {
+        let before = examined();
+        let result = fast(
+            &engine,
+            &mut session,
+            &mut memo,
+            &parsed,
+            sql,
+            &[
+                Value::Int(id),
+                Value::Int(tenant),
+                Value::String(org.into()),
+                Value::String(state.into()),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(affected(result), changed);
+        assert!(
+            examined() - before <= 1,
+            "examined {} rows",
+            examined() - before
+        );
+    }
+    assert_eq!(
+        result_rows(
+            engine
+                .execute("SELECT id,n FROM work_log WHERE n>0 ORDER BY id")
+                .unwrap()
+        ),
+        vec![
+            vec![Value::Int(17), Value::Int(2)],
+            vec![Value::Int(18), Value::Int(1)]
+        ]
+    );
+}
+
+#[test]
+fn unique_write_probe_requires_full_nonnull_lossless_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE scope_keys(id INT PRIMARY KEY, code VARCHAR(12), rev INT, a INT,b INT,c INT,n INT, UNIQUE KEY pair_key(code,rev),KEY owner_key(a,b,c))").unwrap();
+    engine.execute("INSERT INTO scope_keys VALUES(1,'1',1,1,2,3,0),(2,'01',1,1,2,3,0),(3,'1',NULL,1,2,3,0),(4,'1',NULL,1,2,3,0)").unwrap();
+    for (cond, key, count) in [
+        ("code='1' AND rev=1", "pair_key", 1),
+        ("code='1' AND rev IS NULL", "owner_key", 2),
+        ("code=1 AND rev=1", "owner_key", 2),
+        ("code='1'", "owner_key", 3),
+        ("id=2 AND code='01' AND rev=1", "PRIMARY", 1),
+    ] {
+        let sql = format!("UPDATE scope_keys SET n=n+1 WHERE a=1 AND b=2 AND c=3 AND {cond}");
+        let plan = result_rows(engine.execute(&format!("EXPLAIN {sql}")).unwrap());
+        assert_eq!(plan[0][6].to_display_string(), key, "{cond}: {plan:?}");
+        assert_eq!(affected(engine.execute(&sql).unwrap()), count, "{cond}");
+    }
+    engine.execute("CREATE TABLE prefix_keys(v VARCHAR(20) NOT NULL,a INT,b INT,n INT, UNIQUE KEY short_key(v(3)),KEY owner_key(a,b))").unwrap();
+    let plan = result_rows(
+        engine
+            .execute("EXPLAIN UPDATE prefix_keys SET n=1 WHERE v='abc' AND a=1 AND b=2")
+            .unwrap(),
+    );
+    assert_eq!(plan[0][6].to_display_string(), "owner_key", "{plan:?}");
+}
+
+#[test]
+fn unique_write_probe_waits_and_rechecks_current_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(engine_with_lock_wait_ms(dir.path(), 5000));
+    engine.execute("CREATE TABLE tasks_wait(id INT PRIMARY KEY, tenant VARCHAR(8), org VARCHAR(8), state INT, KEY scope(tenant,org))").unwrap();
+    engine
+        .execute("INSERT INTO tasks_wait VALUES(1,'a','b',0),(2,'a','b',0)")
+        .unwrap();
+    let mut owner = SessionContext::default();
+    engine.execute_with_session(&mut owner, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut owner, "UPDATE tasks_wait SET state=1 WHERE id=1")
+        .unwrap();
+    let worker = Arc::clone(&engine);
+    let waiter = std::thread::spawn(move || {
+        let mut session = SessionContext::default();
+        let sql = "UPDATE tasks_wait SET state=2 WHERE id=? AND tenant=? AND org=? AND state=0";
+        let parsed = worker.prepare_cached(&mut session, sql, 3).unwrap();
+        affected(
+            fast(
+                &worker,
+                &mut session,
+                &mut PreparedDmlState::default(),
+                &parsed,
+                sql,
+                &[
+                    Value::Int(1),
+                    Value::String("a".into()),
+                    Value::String("b".into()),
+                ],
+            )
+            .unwrap()
+            .unwrap(),
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while engine.db_for_tests().storage_status().active_lock_waits == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let waited = engine.db_for_tests().storage_status().active_lock_waits > 0;
+    engine.execute_with_session(&mut owner, "COMMIT").unwrap();
+    assert_eq!(waiter.join().unwrap(), 0);
+    assert!(waited);
+    assert_eq!(
+        result_rows(
+            engine
+                .execute("SELECT state FROM tasks_wait ORDER BY id")
+                .unwrap()
+        ),
+        vec![vec![Value::Int(1)], vec![Value::Int(0)]]
+    );
+}
