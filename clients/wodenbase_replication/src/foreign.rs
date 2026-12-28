@@ -158,17 +158,22 @@ pub fn internal(keys: &Keys, db: &str) -> Vec<String> {
 
 struct Parent {
     types: BTreeMap<String, String>,
+    collations: BTreeMap<String, String>,
     indexes: BTreeMap<String, Vec<Option<String>>>,
 }
 
 fn parent_info(c: &mut Conn, db: &str, table: &str) -> Result<Parent> {
     let filter = format!("TABLE_SCHEMA={} AND TABLE_NAME={}", lit(db), lit(table));
-    let types: BTreeMap<String, String> = c
-        .query::<(String, String), _>(format!(
-            "SELECT COLUMN_NAME,COLUMN_TYPE FROM information_schema.columns WHERE {filter}"
-        ))?
-        .into_iter()
-        .collect();
+    let mut types = BTreeMap::new();
+    let mut collations = BTreeMap::new();
+    for (name, ty, collation) in c.query::<(String, String, Option<String>), _>(format!(
+        "SELECT COLUMN_NAME,COLUMN_TYPE,COLLATION_NAME FROM information_schema.columns WHERE {filter}"
+    ))? {
+        if let Some(value) = collation {
+            collations.insert(name.clone(), value);
+        }
+        types.insert(name, ty);
+    }
     ensure!(
         !types.is_empty(),
         "missing external parent {db}.{table} or insufficient metadata access"
@@ -185,7 +190,11 @@ fn parent_info(c: &mut Conn, db: &str, table: &str) -> Result<Parent> {
             .or_default()
             .push(if prefix.is_none() { col } else { None });
     }
-    Ok(Parent { types, indexes })
+    Ok(Parent {
+        types,
+        indexes,
+        collations,
+    })
 }
 
 fn compatible(child: &str, parent: &str) -> bool {
@@ -210,17 +219,35 @@ fn compatible(child: &str, parent: &str) -> bool {
     }
 }
 
-fn validate_parent(t: &Table, key: &ForeignKey, parent: &Parent) -> Result<()> {
+fn validate_parent(
+    t: &Table,
+    key: &ForeignKey,
+    parent: &Parent,
+    child: &BTreeMap<String, String>,
+) -> Result<()> {
     for (col, target) in &key.columns {
         let ty = parent
             .types
             .get(target)
             .with_context(|| format!("missing external column {target}"))?;
-        if let Some(c) = t.read_columns().find(|c| c.name == *col) {
-            ensure!(
-                compatible(&c.sql_type, ty),
-                "incompatible key columns {col} and {target}"
-            );
+        let c = t
+            .read_columns()
+            .find(|c| c.name.eq_ignore_ascii_case(col))
+            .with_context(|| format!("missing child column {col}"))?;
+        ensure!(
+            compatible(&c.sql_type, ty),
+            "incompatible key columns {col} and {target}"
+        );
+        // A collation uniquely identifies its character set. COLUMN_TYPE
+        // alone cannot distinguish two VARCHAR columns with different rules.
+        if let Some(expected) = child.get(&c.name) {
+            let actual = parent
+                .collations
+                .get(target)
+                .with_context(|| format!("missing collation for parent column {target}"))?;
+            ensure!(actual == expected,
+                "foreign key collation mismatch: {}.{col} uses {expected}, {}.{}.{target} uses {actual}",
+                t.name, key.database, key.parent);
         }
     }
     ensure!(
@@ -237,9 +264,9 @@ fn validate_parent(t: &Table, key: &ForeignKey, parent: &Parent) -> Result<()> {
     Ok(())
 }
 
-pub type Members<'a> = BTreeMap<(&'a str, &'a str), &'a Table>;
+pub type Members<'a> = BTreeMap<(&'a str, &'a str), (&'a Table, &'a Manifest, &'a Config)>;
 
-fn planned_parent(t: &Table) -> Parent {
+fn planned_parent(t: &Table, collations: BTreeMap<String, String>) -> Parent {
     let types = t
         .read_columns()
         .map(|c| (c.name.clone(), c.sql_type.clone()))
@@ -248,7 +275,25 @@ fn planned_parent(t: &Table) -> Parent {
     for (name, _, col, _) in &t.indexes {
         indexes.entry(name.clone()).or_default().push(col.clone());
     }
-    Parent { types, indexes }
+    Parent {
+        types,
+        indexes,
+        collations,
+    }
+}
+
+fn effective_collations(
+    info: &collation::Collations,
+    m: &Manifest,
+    cfg: &Config,
+    ddl: &str,
+) -> Result<BTreeMap<String, String>> {
+    let raw = tokens(ddl, true)?;
+    let default = match info.table_default(&raw)? {
+        Some(v) => v,
+        None => info.database_default(&m.create_db.statement(&cfg.dir)?)?,
+    };
+    info.column_collations(&raw, default)
 }
 
 pub fn preflight(
@@ -261,6 +306,8 @@ pub fn preflight(
 ) -> Result<HashSet<usize>> {
     let mut external = HashSet::new();
     let mut cache = BTreeMap::new();
+    let mut defaults = None;
+    let retained: HashSet<_> = skip.iter().map(|&i| &m.tables[i].name).collect();
     let mut live = if !existing.is_empty()
         && matches!(
             cfg.existing,
@@ -276,7 +323,8 @@ pub fn preflight(
         .enumerate()
         .filter(|(i, _)| !skip.contains(i))
     {
-        let expected = bound(m, &t.ddl.statement(&cfg.dir)?)?;
+        let ddl = t.ddl.statement(&cfg.dir)?;
+        let expected = bound(m, &ddl)?;
         let mut declared = t.parents.clone();
         declared.sort();
         declared.dedup();
@@ -297,28 +345,58 @@ pub fn preflight(
                 t.name
             );
         }
-        for (name, key) in expected
+        let mut references = expected
             .iter()
-            .filter(|(_, key)| key.database != m.database)
-        {
-            if let Some(table) = members.get(&(key.database.as_str(), key.parent.as_str())) {
-                if cfg.existing != config::Existing::Skip || c.query_first::<u8,_>(format!(
-                    "SELECT 1 FROM information_schema.tables WHERE TABLE_SCHEMA={} AND TABLE_NAME={}",
-                    lit(&key.database),lit(&key.parent)))?.is_none(){
-                    validate_parent(t,key,&planned_parent(table))
-                        .with_context(||format!("checking grouped reference {}.{name} to {}.{}",t.name,key.database,key.parent))?;
-                    continue;
-                }
-            }
-            external.insert(i);
+            .filter(|(_, key)| key.database != m.database || retained.contains(&key.parent))
+            .peekable();
+        if references.peek().is_none() {
+            continue;
+        }
+        if defaults.is_none() && m.target != names::Target::Wodenbase {
+            defaults = Some(collation::Collations::defaults(c)?);
+        }
+        let child = if let Some(info) = &defaults {
+            effective_collations(info, m, cfg, &ddl)?
+        } else {
+            BTreeMap::new()
+        };
+        for (name, key) in references {
+            let id = (key.database.as_str(), key.parent.as_str());
             let entry = cache.entry((key.database.clone(), key.parent.clone()));
-            let parent = match entry {
+            let (parent, planned) = match entry {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(parent_info(c, &key.database, &key.parent)?)
+                    let mut member = members.get(&id).copied();
+                    if member.is_some() && cfg.existing == config::Existing::Skip
+                        && c.query_first::<u8, _>(format!(
+                            "SELECT 1 FROM information_schema.tables WHERE TABLE_SCHEMA={} AND TABLE_NAME={}",
+                            lit(&key.database), lit(&key.parent)
+                        ))?.is_some()
+                    {
+                        member = None;
+                    }
+                    let parent = if let Some((table, manifest, config)) = member {
+                        let collations = if let Some(info) = &defaults {
+                            effective_collations(
+                                info,
+                                manifest,
+                                config,
+                                &table.ddl.statement(&config.dir)?,
+                            )?
+                        } else {
+                            BTreeMap::new()
+                        };
+                        planned_parent(table, collations)
+                    } else {
+                        parent_info(c, &key.database, &key.parent)?
+                    };
+                    e.insert((parent, member.is_some()))
                 }
             };
-            validate_parent(t, key, parent).with_context(|| {
+            if !*planned {
+                external.insert(i);
+            }
+            validate_parent(t, key, parent, &child).with_context(|| {
                 format!(
                     "checking {}.{name} against {}.{}",
                     t.name, key.database, key.parent

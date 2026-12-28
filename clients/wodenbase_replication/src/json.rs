@@ -140,6 +140,19 @@ impl Candidates {
 }
 
 pub fn discover(c: &mut Conn, t: &Table) -> Result<Paths> {
+    discover_paths(t, [(c, t.name.as_str())])
+}
+
+// Live comparisons use one bounded candidate set across both catalogs.
+// A target-only path can distinguish otherwise identical JSON text.
+pub fn discover_live(a: &mut Conn, b: &mut Conn, t: &Table, target: &str) -> Result<Paths> {
+    discover_paths(t, [(a, t.name.as_str()), (b, target)])
+}
+
+fn discover_paths<'a>(
+    t: &Table,
+    endpoints: impl IntoIterator<Item = (&'a mut Conn, &'a str)>,
+) -> Result<Paths> {
     let cols: Vec<_> = t.read_columns().filter(|c| c.json()).collect();
     if cols.is_empty() {
         return Ok(Paths::new());
@@ -151,18 +164,23 @@ pub fn discover(c: &mut Conn, t: &Table) -> Result<Paths> {
         .join(",");
     let mut paths: Vec<_> = cols.iter().map(|_| Candidates::default()).collect();
     let mut size = 0;
-    for row in c.query_iter(format!("SELECT {fields} FROM {}", ident(&t.name)))? {
-        let row = row?;
-        for (i, set) in paths.iter_mut().enumerate() {
-            let bytes = match row.as_ref(i) {
-                Some(mysql::Value::NULL) => continue,
-                Some(mysql::Value::Bytes(b)) => b,
-                _ => bail!("expected JSON text"),
-            };
-            set.observe(bytes, &mut size)?;
+    for (c, table) in endpoints {
+        if paths.iter().all(|p| p.per_row) {
+            break;
         }
+        for row in c.query_iter(format!("SELECT {fields} FROM {}", ident(table)))? {
+            let row = row?;
+            for (i, set) in paths.iter_mut().enumerate() {
+                let bytes = match row.as_ref(i) {
+                    Some(mysql::Value::NULL) => continue,
+                    Some(mysql::Value::Bytes(b)) => b,
+                    _ => bail!("expected JSON text"),
+                };
+                set.observe(bytes, &mut size)?;
+            }
+        }
+        ensure!(c.warnings() == 0, "warnings inspecting JSON in {table}");
     }
-    ensure!(c.warnings() == 0, "warnings inspecting JSON in {}", t.name);
     Ok(cols
         .into_iter()
         .zip(paths)
@@ -277,6 +295,7 @@ fn code(ty: &str) -> Result<Option<&'static str>> {
 pub fn encode<'a>(
     raw: Option<&[u8]>,
     plan: Option<&Projection>,
+    live: bool,
     mut next: impl FnMut() -> Result<Option<&'a [u8]>>,
 ) -> Result<Option<Vec<u8>>> {
     let mut types = BTreeMap::new();
@@ -316,6 +335,10 @@ pub fn encode<'a>(
     let mut tags = Vec::new();
     let text = canonical(raw, |path, _| {
         if !row && !types.contains_key(path) {
+            ensure!(
+                !live,
+                "unplanned JSON scalar path during live comparison; stop writes and retry"
+            );
             // An append may encounter destination-only keys. The static
             // projection only covers paths represented in the dump.
             if let Some(Projection::Fixed(paths)) = plan {
@@ -632,26 +655,44 @@ mod tests {
     #[test]
     fn metadata_distinguishes_temporals_unsigned_and_missing_paths() -> Result<()> {
         let paths = Some(&Projection::Fixed(vec!["$".to_owned(), "$[0]".to_owned()]));
-        let typed = encode(Some(b"7"), paths, || {
+        let typed = encode(Some(b"7"), paths, false, || {
             Ok(Some(br#"["UNSIGNED INTEGER","UNSIGNED INTEGER"]"#))
         })?
         .unwrap();
         assert_eq!(typed, b"![[\"$\",\"u\"]]\n7");
-        let regular = encode(Some(b"7"), paths, || Ok(Some(br#"["INTEGER","INTEGER"]"#)))?.unwrap();
+        let regular = encode(Some(b"7"), paths, false, || {
+            Ok(Some(br#"["INTEGER","INTEGER"]"#))
+        })?
+        .unwrap();
         assert_eq!(regular, b"7");
-        assert_eq!(encode(None, paths, || Ok(Some(b"[null,null]")))?, None);
         assert_eq!(
-            encode(Some(b"null"), paths, || Ok(Some(b"[\"NULL\",null]")))?.unwrap(),
+            encode(None, paths, false, || Ok(Some(b"[null,null]")))?,
+            None
+        );
+        assert_eq!(
+            encode(Some(b"null"), paths, false, || Ok(Some(b"[\"NULL\",null]")))?.unwrap(),
             b"null"
         );
         let text = br#""2004-01-01""#;
         for ty in ["DATE", "STRING"] {
             let tags = format!("[\"{ty}\",null]");
-            let encoded = encode(Some(text), paths, || Ok(Some(tags.as_bytes())))?.unwrap();
+            let encoded = encode(Some(text), paths, false, || Ok(Some(tags.as_bytes())))?.unwrap();
             assert_eq!(encoded == text, ty == "STRING");
         }
-        assert!(encode(Some(b"7"), paths, || Ok(Some(b"[]"))).is_err());
-        assert!(encode(Some(b"7"), paths, || Ok(Some(b"[null,null]"))).is_err());
+        assert!(encode(Some(b"7"), paths, false, || Ok(Some(b"[]"))).is_err());
+        assert!(encode(Some(b"7"), paths, false, || Ok(Some(b"[null,null]"))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unexpected_live_paths_fail_without_breaking_file_append() -> Result<()> {
+        let paths = Projection::Fixed(vec![]);
+        let raw = br#"{"only_on_target":"2021-09-15"}"#;
+        assert!(encode(Some(raw), Some(&paths), true, || unreachable!()).is_err());
+        assert_eq!(
+            encode(Some(raw), Some(&paths), false, || unreachable!())?.unwrap(),
+            raw
+        );
         Ok(())
     }
 
@@ -688,12 +729,12 @@ mod tests {
             "$[2]".into(),
             "$[4]".into(),
         ]);
-        let value = encode(Some(raw), row, || {
+        let value = encode(Some(raw), row, true, || {
             Ok(Some(br#"[["$[2]","DATE"],["$[4]","INTEGER"],["$[3]","STRING"],["$[0]","UNSIGNED INTEGER"],["$[1]","DECIMAL"]]"#))
         })?;
         assert_eq!(
             value,
-            encode(Some(raw), Some(&fixed), || Ok(Some(
+            encode(Some(raw), Some(&fixed), true, || Ok(Some(
                 br#"["UNSIGNED INTEGER","DECIMAL","DATE","INTEGER"]"#
             )))?
         );
@@ -702,11 +743,14 @@ mod tests {
             r#"[["$","INTEGER"],["$","INTEGER"]]"#,
             r#"[["$","DECIMAL"],["$.x","INTEGER"]]"#,
         ] {
-            assert!(encode(Some(b"7"), row, || Ok(Some(bad.as_bytes()))).is_err());
+            assert!(encode(Some(b"7"), row, true, || Ok(Some(bad.as_bytes()))).is_err());
         }
-        assert!(encode(Some(b"7"), row, || Ok(None)).is_err());
-        assert_eq!(encode(None, row, || Ok(None))?, None);
-        assert_eq!(encode(Some(b"null"), row, || Ok(None))?.unwrap(), b"null");
+        assert!(encode(Some(b"7"), row, true, || Ok(None)).is_err());
+        assert_eq!(encode(None, row, true, || Ok(None))?, None);
+        assert_eq!(
+            encode(Some(b"null"), row, true, || Ok(None))?.unwrap(),
+            b"null"
+        );
         Ok(())
     }
 

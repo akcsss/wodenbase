@@ -127,10 +127,18 @@ impl Collations {
         self.explicit(&raw[end..])
     }
     pub fn text_collations(&self, raw: &[&str]) -> Result<BTreeMap<String, String>> {
-        let mut result = BTreeMap::new();
         let Some(default) = self.table_default(raw)? else {
-            return Ok(result);
+            return Ok(BTreeMap::new());
         };
+        self.column_collations(raw, default)
+    }
+
+    pub fn column_collations(
+        &self,
+        raw: &[&str],
+        default: String,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut result = BTreeMap::new();
         for column in clauses(raw)? {
             let [name, ty, ..] = column.as_slice() else {
                 continue;
@@ -175,6 +183,26 @@ impl Collations {
         }
         Ok(())
     }
+}
+
+#[test]
+fn inherited_and_explicit_foreign_key_collations() -> Result<()> {
+    let mut info = Collations::default();
+    info.defaults
+        .insert("latin1".into(), "latin1_swedish_ci".into());
+    let raw = tokens(
+        "CREATE TABLE `c` (
+        `k` varchar(10), `v` char(4) CHARACTER SET latin1,
+        `m` varchar(10) COLLATE utf8mb4_bin, `b` varbinary(10)
+    )",
+        true,
+    )?;
+    let found = info.column_collations(&raw, "utf8mb4_0900_ai_ci".into())?;
+    assert_eq!(found["k"], "utf8mb4_0900_ai_ci");
+    assert_eq!(found["v"], "latin1_swedish_ci");
+    assert_eq!(found["m"], "utf8mb4_bin");
+    assert!(!found.contains_key("b"));
+    Ok(())
 }
 
 #[test]

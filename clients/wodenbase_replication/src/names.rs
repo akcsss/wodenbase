@@ -8,13 +8,14 @@ use storage::Manifest;
 pub enum Target {
     #[default]
     Exact,
+    Preserve,
     Lower,
     Wodenbase,
 }
 
 impl Target {
     pub fn folds(self) -> bool {
-        self != Self::Exact
+        matches!(self, Self::Lower | Self::Wodenbase)
     }
 
     pub fn relation(self, s: &mut str) {
@@ -30,6 +31,42 @@ impl Target {
             self.relation(name);
         }
     }
+}
+
+// Mode 2 preserves the spelling in the catalog but resolves lookups without
+// case. An alias must never bypass a conflict or authorize a destructive DDL.
+pub fn check_spelling<'a>(
+    m: &Manifest,
+    database: &str,
+    relations: impl Iterator<Item = &'a String>,
+) -> Result<()> {
+    if m.target != Target::Preserve {
+        return Ok(());
+    }
+    ensure!(
+        m.database == database,
+        "database names collide on target: {} and {database}",
+        m.database
+    );
+    let existing: BTreeMap<_, _> = relations.map(|n| (n.to_lowercase(), n)).collect();
+    for name in relation_names(m) {
+        if let Some(actual) = existing.get(&name.to_lowercase()) {
+            ensure!(
+                name == *actual,
+                "table/view names collide on target in {database}: {name} and {actual}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn relation_names(m: &Manifest) -> impl Iterator<Item = &String> {
+    m.tables.iter().map(|t| &t.name).chain(
+        m.objects
+            .iter()
+            .filter(|o| o.kind == "VIEW")
+            .map(|o| &o.name),
+    )
 }
 
 #[derive(Default)]
@@ -117,12 +154,7 @@ fn check(group: &[Manifest], configs: &[Config], target: Target) -> Result<()> {
     };
     for m in group {
         record(m, &m.database, None, false)?;
-        for name in m.tables.iter().map(|t| &t.name).chain(
-            m.objects
-                .iter()
-                .filter(|o| o.kind == "VIEW")
-                .map(|o| &o.name),
-        ) {
+        for name in relation_names(m) {
             record(m, &m.database, Some(name), false)?;
         }
     }
@@ -147,13 +179,13 @@ pub fn bind(c: &mut Conn, group: &mut [Manifest], configs: &[Config]) -> Result<
         "0" => return Ok(Target::Exact),
         "1" if version.to_ascii_lowercase().contains("wodenbase") => Target::Wodenbase,
         "1" => Target::Lower,
-        "2" => Target::Exact,
+        "2" => Target::Preserve,
         _ => bail!("invalid lower_case_table_names value {case}"),
     };
     check(group, configs, target)?;
-    if target.folds() {
-        for m in group {
-            m.target = target;
+    for m in group {
+        m.target = target;
+        if target.folds() {
             m.source_database = Some(m.database.clone());
             target.relation(&mut m.database);
             for t in &mut m.tables {
@@ -177,6 +209,19 @@ pub fn bind(c: &mut Conn, group: &mut [Manifest], configs: &[Config]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mode_two_preserves_spelling_but_rejects_collisions() -> Result<()> {
+        let target = Target::Preserve;
+        let mut name = String::from("Item");
+        target.relation(&mut name);
+        assert_eq!(name, "Item");
+        let mut ns = Namespace::default();
+        ns.record(target, "App", Some(&name), false)?;
+        assert!(ns.record(target, "App", Some("item"), false).is_err());
+        assert!(ns.record(target, "app", Some("other"), false).is_err());
+        Ok(())
+    }
+
     #[test]
     fn namespace_matches_wodenbase_ascii_folding() -> Result<()> {
         let mut seen = Namespace::default();

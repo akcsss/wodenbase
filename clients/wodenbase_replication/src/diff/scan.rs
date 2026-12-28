@@ -128,7 +128,7 @@ impl Plan {
         range: Range<usize>,
     ) -> Result<Vec<Contents>> {
         let mut bins = vec![(0u64, 0u128); range.len()];
-        let mut decoder = data::Decoder::new(&self.table);
+        let mut decoder = data::Decoder::live(&self.table);
         let mut result = c.query_iter(self.query(source, range.clone()))?;
         while let Some(row) = result.next_text_packet(|packet| -> Result<()> {
             let i = match &self.ranges {

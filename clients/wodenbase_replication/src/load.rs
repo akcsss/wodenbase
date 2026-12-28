@@ -244,19 +244,28 @@ fn preflight<'a>(
 ) -> Result<Preflight<'a>> {
     let db = &m.database;
     let quoted = ident(db);
-    let existing_db = c
-        .query_first::<String, _>(format!(
-            "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME={}",
-            lit(db)
-        ))?
-        .is_some();
+    let catalog_db = c.query_first::<String, _>(format!(
+        "SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME={}",
+        lit(db)
+    ))?;
+    let existing_db = catalog_db.is_some();
     let mut tables = BTreeSet::new();
     let mut objects = BTreeSet::new();
     let mut aliases = triggers::Aliases::new();
-    if existing_db {
+    if let Some(actual) = catalog_db {
         c.query_drop(format!("USE {quoted}"))?;
         tables.extend(schema::table_names(c, db)?);
         let mut inventory = schema::inventory(c, db)?;
+        names::check_spelling(
+            m,
+            &actual,
+            tables.iter().chain(
+                inventory
+                    .iter()
+                    .filter(|(k, _, _)| k == "VIEW")
+                    .map(|(_, n, _)| n),
+            ),
+        )?;
         aliases = triggers::resolve(c, m, &mut inventory)?;
         for (k, n, _) in inventory {
             objects.insert((k, n));
@@ -607,9 +616,9 @@ pub fn run(configs: &[Config]) -> Result<u64> {
     ensure!(!direct || is_wb, "copy requires a Wodenbase destination");
     let mut members = foreign::Members::new();
     if group.len() > 1 {
-        for m in &group {
+        for (m, cfg) in group.iter().zip(configs) {
             for t in &m.tables {
-                members.insert((&m.database, &t.name), t);
+                members.insert((&m.database, &t.name), (t, m, cfg));
             }
         }
     }

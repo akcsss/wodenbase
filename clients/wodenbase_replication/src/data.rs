@@ -79,6 +79,7 @@ fn alias_value(cs: &str, field: &[u8]) -> Result<Value> {
 // modulo 2^128 is order independent but retains duplicate multiplicity.
 pub struct Decoder {
     json: bool,
+    live: bool,
     encoded_text: bool,
     pub unicode_source: bool,
     pub text_aliases: bool,
@@ -90,6 +91,7 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(t: &Table) -> Self {
         Self {
+            live: false,
             quoted: false,
             spatial: if t.read_columns().any(schema::Column::spatial) {
                 t.read_columns().map(schema::Column::spatial).collect()
@@ -104,6 +106,12 @@ impl Decoder {
                 .read_columns()
                 .any(|c| c.sql_type.eq_ignore_ascii_case("json")),
             canonical: vec![],
+        }
+    }
+    pub fn live(t: &Table) -> Self {
+        Self {
+            live: true,
+            ..Self::new(t)
         }
     }
     // This is the exact payload used by consume for the row digest. JSON
@@ -166,7 +174,7 @@ impl Decoder {
                 let encoded;
                 let value = if col.json() {
                     let paths = t.json_paths.get(&col.name);
-                    encoded = json::encode(raw, paths, &mut next)
+                    encoded = json::encode(raw, paths, self.live, &mut next)
                         .with_context(|| format!("reading JSON {}.{}", t.name, col.name))?;
                     encoded.as_deref()
                 } else {
@@ -710,6 +718,92 @@ impl Writer {
     }
 }
 
+// The v3 writer escapes LF in values but keeps quoted identifiers verbatim.
+// Match the exact generated header, including embedded ";\n" and doubled
+// backticks, before looking for the end of the single-line VALUES payload.
+fn read_sql(
+    t: &Table,
+    source: &str,
+    mut reader: impl BufRead,
+    mut emit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let columns = t.names();
+    let header = format!("INSERT INTO {} ({columns}) VALUES ", ident(source));
+    let ignore = t
+        .has_domains()
+        .then(|| format!("INSERT IGNORE INTO {} ({columns}) VALUES ", ident(source)));
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        if !t.json_paths.is_empty()
+            && line
+                .strip_suffix(";\n")
+                .is_some_and(|s| json::helper_sql(s).is_some())
+        {
+            emit(&line[..line.len() - 2])?;
+            line.clear();
+            continue;
+        }
+        let (op, prefix) = if line.starts_with("INSERT IGNORE ") {
+            (
+                "INSERT IGNORE",
+                ignore.as_deref().context("unexpected INSERT IGNORE")?,
+            )
+        } else {
+            ("INSERT", header.as_str())
+        };
+        let mut checked = 0;
+        while line.len() < prefix.len()
+            && prefix.as_bytes()[checked..].starts_with(&line.as_bytes()[checked..])
+        {
+            checked = line.len();
+            ensure!(
+                reader.read_line(&mut line)? > 0,
+                "unterminated INSERT header"
+            );
+        }
+        let sql = line.strip_suffix(";\n").context("unterminated INSERT")?;
+        let values = sql
+            .strip_prefix(prefix)
+            .with_context(|| format!("invalid SQL header for {source}"))?;
+        ensure!(
+            values.starts_with('(') && values.ends_with(')'),
+            "invalid SQL values for {source}"
+        );
+        if source == t.name {
+            emit(sql)?;
+        } else {
+            emit(&format!(
+                "{op} INTO {} ({columns}) VALUES {values}",
+                ident(&t.name)
+            ))?;
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+// Check the same statement boundaries and helper ordering before any DDL.
+pub fn check_sql(t: &Table, file: impl std::io::Read) -> Result<()> {
+    let mut helpers = json::Helpers::default();
+    let mut has_insert = false;
+    read_sql(
+        t,
+        &t.name,
+        BufReader::with_capacity(MAX_BATCH, file),
+        |sql| {
+            if let Some((id, action)) = json::helper_sql(sql) {
+                helpers.step(id, action)?;
+            } else {
+                has_insert = true;
+            }
+            Ok(())
+        },
+    )?;
+    helpers.finish()?;
+    ensure!(has_insert, "SQL part contains no data statements");
+    Ok(())
+}
+
 pub fn insert_file(c: &mut Conn, t: &Table, format: Format, file: File) -> Result<u64> {
     insert_file_named(c, t, format, file, t.file_name())
 }
@@ -724,6 +818,9 @@ pub fn insert_file_named(
     source: &str,
 ) -> Result<u64> {
     with_inserts(c, t, |mut insert| {
+        if format == Format::Sql {
+            return read_sql(t, source, BufReader::with_capacity(MAX_BATCH, file), insert);
+        }
         let mut batch = Inserts::new(t);
         if format == Format::Parquet {
             let reader = SerializedFileReader::new(file)?;
@@ -743,45 +840,7 @@ pub fn insert_file_named(
             let mut reader = BufReader::with_capacity(MAX_BATCH, file);
             let mut line = vec![];
             while reader.read_until(b'\n', &mut line)? > 0 {
-                if format == Format::Sql {
-                    let sql = std::str::from_utf8(&line)?
-                        .strip_suffix(";\n")
-                        .context("unterminated INSERT")?;
-                    if !t.json_paths.is_empty() && json::helper_sql(sql).is_some() {
-                        insert(sql)?;
-                        line.clear();
-                        continue;
-                    }
-                    let rewritten;
-                    let sql = if source == t.name {
-                        sql
-                    } else {
-                        let op = if sql.starts_with("INSERT IGNORE ") {
-                            "INSERT IGNORE"
-                        } else {
-                            "INSERT"
-                        };
-                        let prefix = format!("{op} INTO {} ({}) VALUES ", ident(source), t.names());
-                        let values = sql
-                            .strip_prefix(&prefix)
-                            .context("unexpected SQL header during preflight")?;
-                        rewritten = format!(
-                            "{op} INTO {} ({}) VALUES {values}",
-                            ident(&t.name),
-                            t.names()
-                        );
-                        &rewritten
-                    };
-                    ensure!(
-                        sql.starts_with(&batch.prefix)
-                            || (batch.domains && sql.starts_with("INSERT IGNORE ")),
-                        "invalid SQL file for {}",
-                        t.name
-                    );
-                    insert(sql)?;
-                } else {
-                    batch.file_row(t, &csv_parse(&line)?, &mut insert)?;
-                }
+                batch.file_row(t, &csv_parse(&line)?, &mut insert)?;
                 line.clear();
             }
         }
@@ -948,6 +1007,44 @@ mod generated_tests {
             rows: 0,
             indexes: vec![],
         }
+    }
+
+    #[test]
+    fn sql_headers_follow_the_writer_across_identifier_newlines() -> Result<()> {
+        let mut t = fixture(true);
+        t.columns[0].name = "a`;\nb".into();
+        t.columns[0].sql_type = "enum('x','y')".into();
+        let source = "Old\nTable";
+        let input = "INSERT INTO `Old\nTable` (`a``;\nb`) VALUES (1);\nINSERT IGNORE INTO `Old\nTable` (`a``;\nb`) VALUES (0);\n";
+        let mut statements = Vec::new();
+        read_sql(
+            &t,
+            source,
+            BufReader::with_capacity(3, input.as_bytes()),
+            |sql| {
+                statements.push(sql.to_owned());
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            statements,
+            [
+                "INSERT INTO `t` (`a``;\nb`) VALUES (1)",
+                "INSERT IGNORE INTO `t` (`a``;\nb`) VALUES (0)",
+            ]
+        );
+        for bad in [
+            "INSERT INTO `Old\n",
+            "INSERT INTO `Old\nTable` (`a``;\nc`) VALUES (1);\n",
+            "INSERT IGNORE INTO `wrong` (`a``;\nb`) VALUES (0);\n",
+            "INSERT INTO `Old\nTable` (`a``;\nb`) VALUES (1)",
+        ] {
+            assert!(read_sql(&t, source, bad.as_bytes(), |_| panic!(
+                "unexpected statement"
+            ))
+            .is_err());
+        }
+        Ok(())
     }
 
     #[test]

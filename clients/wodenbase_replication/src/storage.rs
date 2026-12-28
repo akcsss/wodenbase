@@ -139,12 +139,18 @@ impl Manifest {
         std::thread::scope(|s| {
             for _ in 0..cfg.threads.min(m.parts.len()) {
                 s.spawn(|| {
-                    let mut buffer = vec![0; 1024 * 1024];
+                    let mut buffer = if m.format == Format::Sql {
+                        vec![]
+                    } else {
+                        vec![0; 1024 * 1024]
+                    };
                     loop {
                         let Some(p) = parts.lock().unwrap().next() else {
                             break;
                         };
-                        if let Err(e) = p.file.verify_with_buffer(&cfg.dir, &mut buffer) {
+                        let sql_table = (m.format == Format::Sql).then(|| &m.tables[p.table]);
+                        if let Err(e) = p.file.verify_with_buffer(&cfg.dir, &mut buffer, sql_table)
+                        {
                             *failed.lock().unwrap() = Some(e);
                             break;
                         }
@@ -156,6 +162,19 @@ impl Manifest {
             return Err(e);
         }
         Ok(m)
+    }
+}
+
+struct HashedFile {
+    file: File,
+    hash: blake3::Hasher,
+}
+
+impl Read for HashedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
     }
 }
 
@@ -201,24 +220,36 @@ impl Artifact {
         Ok(s.trim_end().trim_end_matches(';').to_owned())
     }
     pub(crate) fn verify(&self, root: &Path) -> Result<()> {
-        self.verify_with_buffer(root, &mut [0; 8192])
+        self.verify_with_buffer(root, &mut [0; 8192], None)
     }
-    fn verify_with_buffer(&self, root: &Path, buf: &mut [u8]) -> Result<()> {
-        let mut h = blake3::Hasher::new();
-        let mut file = self.open(root)?;
-        loop {
-            let n = file.read(buf)?;
-            if n == 0 {
-                break;
+    fn verify_with_buffer(
+        &self,
+        root: &Path,
+        buf: &mut [u8],
+        sql_table: Option<&Table>,
+    ) -> Result<()> {
+        let mut input = HashedFile {
+            file: self.open(root)?,
+            hash: blake3::Hasher::new(),
+        };
+        let parsed = if let Some(t) = sql_table {
+            let result = data::check_sql(t, &mut input);
+            // Corruption must still report the checksum failure even if the
+            // SQL reader rejected a truncated statement before reaching EOF.
+            if result.is_err() {
+                io::copy(&mut input, &mut io::sink())?;
             }
-            h.update(&buf[..n]);
-        }
+            result
+        } else {
+            while input.read(buf)? != 0 {}
+            Ok(())
+        };
         ensure!(
-            h.finalize().to_hex().as_str() == self.blake3,
+            input.hash.finalize().to_hex().as_str() == self.blake3,
             "checksum mismatch: {}",
             self.path
         );
-        Ok(())
+        parsed.with_context(|| format!("checking SQL part {}", self.path))
     }
 }
 

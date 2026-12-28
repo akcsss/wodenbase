@@ -23,6 +23,8 @@ Choose a transfer method based on how long the source can pause writes.
   the plan rereads MySQL and can delete target-only rows. The default is one
   transaction. [Parallel repair](../clients/wodenbase_replication/README.md#parallel-repair-and-large-reports)
   uses separate commits and may require a new comparison after interruption.
+  Live checks discover JSON scalar paths on both endpoints. Regenerate older
+  reports before repairing JSON tables so target-only values carry their types.
   Keep both endpoints
   quiescent and repeat the full diff before cutover. To retain a reusable
   export, use `dump` and `load` with CSV, Parquet or SQL files. Spatial columns
@@ -33,6 +35,10 @@ Choose a transfer method based on how long the source can pause writes.
   For cross-database foreign keys, restore external
   parents first or transfer the related databases together. A grouped
   restore can bootstrap cyclic relationships in an empty destination.
+  When restoring to MySQL, the loader checks effective text collations
+  against external or retained parent keys before replacing child tables.
+  On MySQL with `lower_case_table_names=2`, match the spelling of existing
+  databases, tables and views exactly, even with `drop` or `skip`.
   Check [identifier case and collisions](../clients/wodenbase_replication/README.md#identifier-case-and-collisions)
   before transferring schemas between servers with different name rules.
   See [transferring related databases](../clients/wodenbase_replication/README.md#transferring-related-databases-together). Wodenbase native vectors and sequences
@@ -50,6 +56,10 @@ the default isolation level. REPEATABLE READ uses snapshot isolation, with
 the concurrency rules described in [MVCC and locking](mvcc-and-locking.md).
 
 ## Preflight
+
+SQL exports can contain line breaks inside quoted identifiers. Use the
+client to read complete statements. It checks generated INSERT headers,
+statement boundaries and JSON helper ordering during file verification.
 
 Inventory tables, partitions, generated columns, character sets, collations,
 constraints, routines, triggers, events, accounts and grants. Reject or adapt

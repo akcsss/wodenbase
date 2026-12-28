@@ -177,6 +177,10 @@ SQL NULL is JSON null. Numeric and temporal values are strings to preserve
 precision. Binary values use `hex`, non-UTF-8 text includes its native hex
 and decoded text, ENUM/SET use ordinals or masks, geometry uses SRID/WKB,
 and JSON uses the transfer codec's canonical text and scalar type tags.
+Live comparison and repair discover candidate JSON paths on both endpoints.
+This can add a target read of the JSON columns. Target-only dates, decimals
+and unsigned values retain their type tags even when MySQL has no rows.
+Regenerate older difference reports before repairing tables with JSON.
 
 #### Range comparison
 
@@ -449,7 +453,11 @@ declaration carries the dimension and storage type. For CSV tables containing
 spatial, vector or JSON values the client uses INSERT with constructors.
 Parquet stores nullable BYTE_ARRAY columns with Snappy
 compression, using the same lossless text or hex representation and the SQL
-types in the manifest. Readers should use the manifest to reconstruct SQL types. SQL data files contain complete INSERT statements.
+types in the manifest. Readers should use the manifest to reconstruct SQL types.
+SQL data files contain complete INSERT statements. Quoted table and column
+names can span physical lines. Load and verify check the generated headers,
+statement boundaries and JSON helper order while checksumming each SQL part.
+These checks do not execute the SQL or validate arbitrary SQL syntax.
 
 Each database worker owns a connection. The first primary key column in
 index order can split reads into disjoint integer ranges, including for a
@@ -842,8 +850,10 @@ Cross-database foreign keys retain their schema qualifiers in the table SQL.
 Include the parent in the same command or restore it first. A dump
 never copies tables from another database implicitly. The loader checks for
 the external parent, compatible key types and a matching leading index before
-replacing the child. The target engine validates actual data and remaining
-engine-specific rules, including collation compatibility. Keep the external
+replacing the child. On MySQL it also compares the effective collations of
+text key columns, including inherited defaults. A parent retained by
+`skip` is checked against the live catalog. The target engine validates
+actual data and remaining engine-specific rules. Keep the external
 parents unchanged through verification. Incoming references from unrelated
 tables block destructive replacement. To bootstrap a cycle, pass every
 participating directory together. Append cannot break a cycle when keeping
@@ -888,6 +898,10 @@ before changing any database. For example, a MySQL schema containing both
 `Item` and `item` cannot be restored into one folded namespace, even with
 `drop` or `skip`. Rename conflicting source objects and update references
 before exporting again. MySQL with `lower_case_table_names=0` can keep both.
+MySQL with `lower_case_table_names=2` preserves catalog spelling but resolves
+case variants to the same object. If a selected database, table or view
+differs from an existing name only by case, load stops before any changes
+under every conflict policy. Align the spellings before retrying.
 The current v3 manifest records whether the source folds names and, when
 needed, a second view dependency signature for folded identifiers. Re-export
 development dumps missing these details if case-dependent verification fails.
@@ -1053,6 +1067,7 @@ definitions in the server-wide MySQL catalog. The benchmark also requires mydump
 
 ```sh
 python3 tests/direct_copy.py --mysql 3306 --wb 8738
+python3 tests/transfer_guards.py --mysql 3306 --wb 8738
 python3 tests/server_digest.py --mysql 3306 --wb 8738
 python3 tests/live_diff.py --mysql 3306 --wb 8738
 python3 tests/repair.py --mysql 3306 --wb 8738

@@ -116,16 +116,20 @@ def run(mysql, wb, root):
                         f"USE {db};UPDATE docs SET j=JSON_QUOTE('2020-02-29') WHERE id=1",
                     )
                     cmd(dst, "verify", path, error="content mismatch")
+                    # MySQL may elide an update between numerically equal
+                    # signed and unsigned JSON values. Force a real change.
                     q(
                         dst,
-                        f"USE {db};UPDATE docs SET j=CAST(DATE '2020-02-29' AS JSON) WHERE id=1;UPDATE docs SET k='7' WHERE id=1",
+                        f"USE {db};UPDATE docs SET j=CAST(DATE '2020-02-29' AS JSON),k=NULL WHERE id=1;UPDATE docs SET k='7' WHERE id=1",
                     )
+                    assert q(dst, f"SELECT JSON_TYPE(k) FROM {db}.docs WHERE id=1") == "INTEGER"
                     cmd(dst, "verify", path, error="content mismatch")
                     # Changing a nested DATE to the same text must also be detected.
                     q(
                         dst,
-                        f"USE {db};UPDATE docs SET k=CAST(CAST(7 AS UNSIGNED) AS JSON) WHERE id=1;UPDATE docs SET j=JSON_REPLACE(j,'$.day','2020-02-29') WHERE id=4",
+                        f"USE {db};UPDATE docs SET k=NULL WHERE id=1;UPDATE docs SET k=CAST(CAST(7 AS UNSIGNED) AS JSON) WHERE id=1;UPDATE docs SET j=JSON_REPLACE(j,'$.day','2020-02-29') WHERE id=4",
                     )
+                    assert q(dst, f"SELECT JSON_TYPE(k) FROM {db}.docs WHERE id=1") == "UNSIGNED INTEGER"
                     cmd(dst, "verify", path, error="content mismatch")
                     manifest_path = path / "manifest.json"
                     original = manifest_path.read_bytes()

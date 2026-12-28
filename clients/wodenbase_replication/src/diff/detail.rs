@@ -280,7 +280,7 @@ pub(super) fn compare(
         };
         let mut key = Vec::new();
         for (side, conn) in [&mut *a, &mut *b].into_iter().enumerate() {
-            let mut decoder = data::Decoder::new(&p.table);
+            let mut decoder = data::Decoder::live(&p.table);
             let mut rs = conn.query_iter(p.query(side == 0, index..index + 1))?;
             while let Some(next) = rs.next_text_packet(|packet| -> Result<()> {
                 let hash = decoder.consume(packet, &p.table, None)?;

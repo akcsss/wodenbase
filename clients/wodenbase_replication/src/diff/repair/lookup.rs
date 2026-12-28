@@ -18,6 +18,22 @@ struct State {
     addresses: Vec<u64>,
 }
 
+// A keyless row is its own identity. If its type tags changed, the reported
+// identity can disappear from both sides while the same text is still extra.
+// This secondary comparison may only reject a stale report, never select DML.
+fn without_json_tags(t: &Table, mut id: Value) -> Value {
+    for name in t.json_paths.keys() {
+        if let Some(Value::String(s)) = id.get_mut(name) {
+            if s.starts_with('!') {
+                if let Some(end) = s.find('\n') {
+                    s.drain(..=end);
+                }
+            }
+        }
+    }
+    id
+}
+
 pub(super) struct Batch {
     pub plan: Arc<Plan>,
     events: Vec<Value>,
@@ -184,7 +200,13 @@ impl Batch {
         Ok(!rows.is_empty())
     }
 
-    fn read(&self, c: &mut Conn, source: bool, lock: bool) -> Result<Vec<State>> {
+    fn read(
+        &self,
+        c: &mut Conn,
+        source: bool,
+        lock: bool,
+        mut aliases: Option<&mut HashMap<Value, i64>>,
+    ) -> Result<Vec<State>> {
         let mut states: Vec<State> = (0..self.events.len()).map(|_| State::default()).collect();
         let keyed = !self.plan.key.is_empty();
         let addresses =
@@ -199,7 +221,7 @@ impl Batch {
                 self.lock(c, predicate)?;
             }
         }
-        let mut decoder = data::Decoder::new(&self.plan.table);
+        let mut decoder = data::Decoder::live(&self.plan.table);
         let mut bytes = 0;
         let mut scan = |sql: String, sets: usize| -> Result<()> {
             let mut result = c.query_iter(sql)?;
@@ -225,6 +247,15 @@ impl Batch {
                             !keyed,
                             "key matched a different value under database collation"
                         );
+                        if let Some(counts) = aliases.as_deref_mut() {
+                            if let Some(delta) =
+                                counts.get_mut(&without_json_tags(&self.plan.table, id))
+                            {
+                                *delta = delta
+                                    .checked_add(if source { -1 } else { 1 })
+                                    .context("multiplicity overflow")?;
+                            }
+                        }
                         return Ok(());
                     };
                     let state = &mut states[idx];
@@ -297,10 +328,32 @@ impl Batch {
         b: &mut Conn,
         equal: &mut u64,
     ) -> Result<()> {
-        self.source = self.read(a, true, false)?;
-        let target = self.read(b, false, !cfg.dry_run)?;
+        let table = &self.plan.table;
+        let mut aliases = (cfg.input.is_some()
+            && self.plan.key.is_empty()
+            && !table.json_paths.is_empty())
+        .then(|| {
+            self.events
+                .iter()
+                .filter(|event| event["kind"] == "EXTRA")
+                .map(|event| (without_json_tags(table, event["target"].clone()), 0))
+                .collect::<HashMap<_, _>>()
+        });
+        self.source = self.read(a, true, false, aliases.as_mut())?;
+        let target = self.read(b, false, !cfg.dry_run, aliases.as_mut())?;
         for (i, (s, t)) in self.source.iter().zip(target).enumerate() {
             if s.count == t.count && s.row == t.row {
+                if let Some(counts) = &aliases {
+                    if s.count == 0 && self.events[i]["kind"] == "EXTRA" {
+                        let text = without_json_tags(table, self.events[i]["target"].clone());
+                        ensure!(
+                            counts[&text] <= 0,
+                            "stale JSON type for {} (entry {}); rerun diff",
+                            table.name,
+                            i + 1
+                        );
+                    }
+                }
                 *equal += 1;
                 continue;
             }
@@ -385,7 +438,7 @@ impl Batch {
         let predicate = format!("ROWID={address}");
         ensure!(self.lock(c, &predicate)?, "keyless row disappeared");
         let sql = format!("{} WHERE {predicate}", self.plan.select(false));
-        let mut decoder = data::Decoder::new(&self.plan.table);
+        let mut decoder = data::Decoder::live(&self.plan.table);
         let mut result = c.query_iter(sql)?;
         result
             .next_text_packet(|packet| -> Result<()> {
@@ -476,7 +529,7 @@ impl Batch {
     }
 
     pub fn verify(&self, target: &mut Conn) -> Result<()> {
-        let after = self.read(target, false, false)?;
+        let after = self.read(target, false, false, None)?;
         ensure!(
             self.source
                 .iter()
