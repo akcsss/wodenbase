@@ -6,7 +6,9 @@ use self::{
     codec::SqlItem,
     failure::{Failure, Result},
 };
+use crate::engine::sysvar::builtin::admission::Limit;
 use crate::rest::RestConfig;
+use crate::util::admission::{Gate, Permit, SessionFull, SessionPermit};
 use crate::{
     engine::{
         api::{self, QueryEngine, QueryResponse, ResultCursor, SessionContext, VecResultCursor},
@@ -29,7 +31,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::mpsc;
 use tokio_stream::Stream;
 
 pub fn now() -> u64 {
@@ -73,7 +75,7 @@ impl Memory {
 /// awaiting. An optional adapter admission lease also covers detached workers.
 pub struct ExecutionResources {
     _memory: Memory,
-    _admission: Option<Arc<OwnedSemaphorePermit>>,
+    _admission: Option<Arc<Permit>>,
 }
 impl From<Memory> for ExecutionResources {
     fn from(memory: Memory) -> Self {
@@ -84,7 +86,7 @@ impl From<Memory> for ExecutionResources {
     }
 }
 impl ExecutionResources {
-    pub fn with_admission(memory: Memory, admission: Arc<OwnedSemaphorePermit>) -> Self {
+    pub fn with_admission(memory: Memory, admission: Arc<Permit>) -> Self {
         Self {
             _memory: memory,
             _admission: Some(admission),
@@ -100,9 +102,9 @@ pub struct State<E: QueryEngine> {
     pub sessions: Mutex<HashMap<String, Arc<Session<E>>>>,
     pub requests: Mutex<HashMap<String, Arc<RequestState<E>>>>,
     completed_requests: Arc<Mutex<VecDeque<Weak<RequestState<E>>>>>,
-    pub inflight: Arc<Semaphore>,
-    pub slots: Arc<Semaphore>,
-    key_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
+    pub connections: Arc<Gate>,
+    pub inflight: Arc<Gate>,
+    pub slots: Arc<Gate>,
     pub used: Arc<AtomicUsize>,
     pub executed: AtomicU64,
     pub failed: AtomicU64,
@@ -118,9 +120,9 @@ impl<E: QueryEngine> State<E> {
         Arc::new(Self {
             #[cfg(test)]
             classification_delay_ms: AtomicU64::new(0),
-            inflight: Arc::new(Semaphore::new(config.max_inflight)),
-            slots: Arc::new(Semaphore::new(config.max_sessions)),
-            key_slots: Mutex::new(HashMap::new()),
+            connections: Gate::new(Limit::Connections, config.max_connections),
+            inflight: Gate::new(Limit::Execution, config.max_inflight),
+            slots: Gate::sessions(config.max_sessions, config.max_sessions_per_key),
             config,
             engine,
             registry,
@@ -331,7 +333,7 @@ impl<E: QueryEngine> State<E> {
         // Failed contexts remain owned until a later sweep can clean them.
     }
     pub fn summary(&self) -> J {
-        json!({"connections_limit":self.config.max_connections,"sessions":self.sessions.lock().len(),"inflight":self.config.max_inflight-self.inflight.available_permits(),"requests":self.requests.lock().len(),"memory_bytes":self.used.load(Ordering::Acquire),"executed":self.executed.load(Ordering::Acquire),"failed":self.failed.load(Ordering::Acquire),"cancelled":self.cancelled.load(Ordering::Acquire),"received_bytes":self.received_bytes.load(Ordering::Relaxed),"sent_bytes":self.sent_bytes.load(Ordering::Relaxed),"request_elapsed_us":self.elapsed_us.load(Ordering::Relaxed)})
+        json!({"connections_limit":self.connections.limit(),"sessions":self.sessions.lock().len(),"inflight":self.inflight.used(),"requests":self.requests.lock().len(),"memory_bytes":self.used.load(Ordering::Acquire),"executed":self.executed.load(Ordering::Acquire),"failed":self.failed.load(Ordering::Acquire),"cancelled":self.cancelled.load(Ordering::Acquire),"received_bytes":self.received_bytes.load(Ordering::Relaxed),"sent_bytes":self.sent_bytes.load(Ordering::Relaxed),"request_elapsed_us":self.elapsed_us.load(Ordering::Relaxed)})
     }
 }
 #[derive(Clone)]
@@ -444,8 +446,7 @@ pub struct Session<E: QueryEngine> {
     pub transaction: AtomicBool,
     pub transaction_touched: AtomicU64,
     pub info: Mutex<J>,
-    _permit: Mutex<Option<OwnedSemaphorePermit>>,
-    _key_permit: Mutex<Option<OwnedSemaphorePermit>>,
+    _permit: Mutex<Option<SessionPermit>>,
     owner_state: Weak<State<E>>,
     _memory: Memory,
 }
@@ -455,7 +456,6 @@ impl<E: QueryEngine> Session<E> {
         self.slot.lock().take();
         self.txn_admission.lock().take();
         self._permit.lock().take();
-        self._key_permit.lock().take();
         if let Some(state) = self.owner_state.upgrade() {
             state.sessions.lock().remove(&self.id);
         }
@@ -543,7 +543,6 @@ impl<E: QueryEngine> Drop for Session<E> {
         let slot = self.slot.get_mut().take();
         let admission = self.txn_admission.get_mut().take();
         let rest_permit = self._permit.get_mut().take();
-        let key_permit = self._key_permit.get_mut().take();
         let engine = self.engine.clone();
         let registry = self.registry.clone();
         if let Some(mut ctx) = ctx {
@@ -553,12 +552,10 @@ impl<E: QueryEngine> Drop for Session<E> {
                     drop(slot);
                     drop(admission);
                     drop(rest_permit);
-                    drop(key_permit);
                 } else {
                     std::mem::forget(slot);
                     std::mem::forget(admission);
                     std::mem::forget(rest_permit);
-                    std::mem::forget(key_permit);
                     crate::util::logging::log_message(
                         "REST session cleanup failed; retaining connection charge",
                     );
@@ -598,37 +595,19 @@ pub async fn create_session<E: QueryEngine>(
     state.ensure_open()?;
     let admission = state
         .inflight
-        .clone()
-        .try_acquire_owned()
+        .try_acquire()
         .map_err(|_| Failure::unavailable("REST session admission limit exceeded"))?;
-    let key_slots = {
-        let mut keys = state.key_slots.lock();
-        if let Some(slots) = keys.get(&identity.key_id).and_then(Weak::upgrade) {
-            slots
-        } else {
-            keys.retain(|_, slots| slots.strong_count() != 0);
-            // Every live entry owns a global session slot, except bounded
-            // admission races that still hold this key's semaphore locally.
-            if keys.len() >= state.config.max_sessions {
-                return Err(Failure::unavailable("REST session limit exceeded"));
-            }
-            let slots = Arc::new(Semaphore::new(state.config.max_sessions_per_key));
-            keys.insert(identity.key_id.clone(), Arc::downgrade(&slots));
-            slots
-        }
-    };
-    let key_permit = key_slots.try_acquire_owned().map_err(|_| {
-        Failure::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "SESSION_QUOTA_EXCEEDED",
-            "API key session limit exceeded",
-        )
-    })?;
     let permit = state
         .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Failure::unavailable("REST session limit exceeded"))?;
+        .try_session(&identity.key_id)
+        .map_err(|failure| match failure {
+            SessionFull::Key => Failure::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "SESSION_QUOTA_EXCEEDED",
+                "API key session limit exceeded",
+            ),
+            SessionFull::Global => Failure::unavailable("REST session limit exceeded"),
+        })?;
     let memory = state.memory(std::mem::size_of::<Session<E>>() + 16384)?;
     let creation = Arc::new(SessionCreation {
         session: Mutex::new(None),
@@ -688,7 +667,7 @@ pub async fn create_session<E: QueryEngine>(
             closed: AtomicBool::new(false), busy: AtomicBool::new(true),
             touched: AtomicU64::new(now()), transaction: AtomicBool::new(false),
             transaction_touched: AtomicU64::new(now()), info: Mutex::new(info),
-            _permit: Mutex::new(Some(permit)), _key_permit: Mutex::new(Some(key_permit)), owner_state:Arc::downgrade(&state), _memory: memory,
+            _permit: Mutex::new(Some(permit)), owner_state:Arc::downgrade(&state), _memory: memory,
         });
         *worker_creation.session.lock() = Some(session.clone());
         let admitted = {
@@ -811,7 +790,7 @@ pub struct Chunk {
     pub payload: Payload,
     pub terminal: bool,
     pub status: StatusCode,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
 }
 pub struct ExecutionStream<E: QueryEngine> {
     first: Option<Chunk>,
@@ -819,7 +798,7 @@ pub struct ExecutionStream<E: QueryEngine> {
     session: Arc<Session<E>>,
     terminal: bool,
     temporary: bool,
-    _permit: Option<OwnedSemaphorePermit>,
+    _permit: Option<Permit>,
     deadline: Pin<Box<tokio::time::Sleep>>,
     timed_out: bool,
 }
@@ -943,7 +922,7 @@ pub struct Output<E: QueryEngine> {
     deadline: Instant,
     cancel: crate::engine::cancel::QueryCancelToken,
     status: StatusCode,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<Permit>,
 }
 impl<E: QueryEngine> Output<E> {
     fn send(&mut self, value: J, terminal: bool) -> Result<()> {
@@ -1322,8 +1301,7 @@ pub async fn start<E: QueryEngine>(
     let absolute_deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let permit = state
         .inflight
-        .clone()
-        .try_acquire_owned()
+        .try_acquire()
         .map_err(|_| Failure::unavailable("REST execution limit exceeded"))?;
     if session
         .busy
