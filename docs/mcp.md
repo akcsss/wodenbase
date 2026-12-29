@@ -197,6 +197,10 @@ and `--mcp-*` command-line arguments.
 | `mcp_max_result_bytes` | `1048576`; complete SQL tool response budget; minimum 8192 |
 | `mcp_allowed_origins` | `[]`; JSON array of exact HTTP(S) origins |
 
+The [REST request and idle limits](rest-api.md) also govern MCP.
+An increased body limit applies on the next call without rebuilding the
+route. The shared memory budget is checked again on allocation or growth.
+
 Change `wb_mcp_max_inflight` online to limit new `open_session` and SQL
 tool calls. Shared SQL initialization and execution must also have room
 under `wb_rest_max_inflight`. A lower limit leaves existing calls and

@@ -275,6 +275,34 @@ Timeouts and intervals take milliseconds.
 | `wb_http_max_header_bytes` | 65536 | 1–1048576 | New outbound HTTP calls |
 | `wb_http_max_request_bytes` | 4194304 | 1–67108864 | New outbound HTTP calls |
 | `wb_http_max_response_bytes` | 4194304 | 1–67108864 | New outbound HTTP calls |
+| `wb_rest_session_idle_timeout_ms` | 300000 | 1–1073741824 | New sessions or next ordinary activity |
+| `wb_rest_transaction_idle_timeout_ms` | 60000 | 1–1073741824 | Transaction start or next transaction activity |
+| `wb_rest_max_header_bytes` | 16384 | 1–1073741824 | New requests and newly negotiated transport limits |
+| `wb_rest_max_request_bytes` | 8388608 | 1–1073741824 | Start of the next REST or MCP request |
+| `wb_rest_memory_limit_mb` | 128 | 1–1073741824 | Next REST/MCP protocol allocation or growth |
+| `wb_http_memory_limit_mb` | 128 | 1–65536 | Next outbound HTTP allocation or growth |
+| `wb_ai_memory_limit_mb` | 128 | 1–65536 | Next AI allocation or growth |
+| `wb_http_max_inflight` | 32 | 1–256 | Next outbound HTTP grant, including queued calls |
+| `wb_http_max_queue` | 128 | 1–4096 | Next HTTP queue reservation |
+| `wb_ai_max_inflight` | 32 | 1–256 | Next AI grant, including queued calls |
+| `wb_ai_max_queue` | 128 | 1–4096 | Next AI queue reservation |
+| `wb_backup_open_files` | 64 | 16–4096 | New tasks and shared copy permit calculations |
+| `wb_backup_copy_threads` | AUTO | SQL `'AUTO'` or 1–64 | New tasks and subsequent shared permits |
+| `wb_backup_chunk_memory_bytes` | 134217728 | 8388608–1073741824 | Start of a backup task |
+| `wb_backup_spool_limit_bytes` | 17179869184 | 4194304–18446744073709551615 | Start of a backup or restore task |
+| `wb_backup_bandwidth_bytes_per_sec` | 0 | 0 or positive | Next bulk chunk or rate-limit retry, 0 removes throttling |
+| `wb_backup_foreground_commit_target_us` | 0 | 0–60000000 | Subsequent commit samples and feedback, 0 disables sampling |
+| `wb_repl_apply_batch_txns` | 16 | 1–1000000 | Next logical replication apply batch |
+| `wb_repl_apply_batch_bytes` | 4194304 | 1–1099511627776 | Next logical replication apply batch |
+| `wb_repl_progress_sync_txns` | 64 | 1–1000000 | Next metadata group after saving outstanding progress |
+| `wb_repl_progress_sync_interval_ms` | 100 | 1–60000 | Next metadata group |
+| `wb_repl_relay_sync_txns` | 32 | 1–1000000 | Next group after syncing complete relay transactions |
+| `wb_repl_relay_sync_interval_ms` | 100 | 1–60000 | Next relay group, with local deadline enforcement |
+| `wb_parallel_threshold_rows` | 100000 | 0 or positive | Next plan or execution |
+| `wb_parallel_min_pages` | 64 | 0 or positive | Next plan or execution |
+| `wb_hash_join_parallelism` | AUTO | SQL `'AUTO'` or 1–64 | Next join plan and its execution |
+| `wb_vectorized` | auto | off, on, auto | Next execution, including worker kernels |
+| `wb_plan_cache` | ON | ON, OFF | Next compiled-plan lookup or publication |
 | `wb_rest_max_connections` | 512 | 1–1073741824 | Next connection on either REST/MCP listener, subject to file descriptor capacity |
 | `wb_rest_max_sessions` | 256 | 1–1073741824 | New temporary or persistent API session |
 | `wb_rest_max_sessions_per_key` | AUTO | SQL `'AUTO'` or 1–1073741824 | Next session for any API key, including keys with open sessions |
@@ -333,6 +361,30 @@ SET GLOBAL hash_join_mem_limit_mb = 64, GLOBAL hash_join_grace_partitions = 32;
 SELECT @@GLOBAL.wb_workload_high_cost_limit, @@GLOBAL.wb_hash_join_mem_limit_mb;
 SET GLOBAL hash_join_mem_limit_mb = DEFAULT;
 ```
+
+### Changing runtime policies
+
+Use a grouped assignment when updating related settings. For example,
+this changes the next logical replication batch without splitting an
+already accepted source transaction.
+
+```sql
+SET GLOBAL wb_repl_apply_batch_txns = 8, GLOBAL wb_repl_apply_batch_bytes = 2097152;
+SET PERSIST wb_parallel_min_pages = 32, wb_parallel_threshold_rows = 50000;
+SET GLOBAL wb_hash_join_parallelism = 'AUTO';
+SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS
+WHERE METRIC_NAME IN ('tuning_version', 'planning_policy_version')
+   OR METRIC_NAME LIKE 'repl_channel%';
+```
+
+Related values publish together. Already running tasks may continue using
+an earlier version. Inspect the [replication group state](configuration-resources.md#mysql-replication-and-relay-logs)
+before relying on new sync limits. The tuning version advances for a changed
+runtime policy. The planning version advances only for the five planning
+and execution settings at the end of the policy group. Changes to resource
+budgets do not enable disabled services. Use raw unsigned integer sizes.
+For automatic copy or join parallelism, omit the startup option or use
+SQL `DEFAULT` or `'AUTO'`. Explicit values and automatic mode persist distinctly.
 
 ### Online admission limits
 
