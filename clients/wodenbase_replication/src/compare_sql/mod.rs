@@ -14,8 +14,6 @@ mod policy;
 mod runner;
 mod session;
 mod stats;
-#[cfg(windows)]
-mod windows;
 use session::Watch;
 fn seeded(seed: u64, b: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -34,7 +32,7 @@ fn publish(path: &Path, contents: &[u8]) -> Result<()> {
         .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     #[cfg(windows)]
-    windows::restrict(temp.path())?;
+    crate::windows::restrict(temp.path())?;
     temp.write_all(contents)?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;

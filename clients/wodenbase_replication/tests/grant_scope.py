@@ -113,15 +113,17 @@ def run(mysql, wb, root):
         for u in selected:
             q(e, f"ALTER USER {account(u)} IDENTIFIED BY '{pw}' ACCOUNT UNLOCK")
 
+    active = ("combo", "single", "some")
+
     def scoped(e, source):
         selected = users[:-1]
         for u in selected:
             assert (
                 q(e, f"SELECT ACCOUNT_LOCKED FROM mysql.user WHERE User='{tag}{u}'")
-                == "Y"
+                == ("N" if u in active else "Y")
             )
         assert not q(e, f"SELECT User FROM mysql.user WHERE User='{tag}other'")
-        unlock(e, selected)
+        unlock(e, [u for u in selected if u not in active])
         for u in selected:
             allowed = u != "combo" or source == "wb"
             result = use(e, u, f"SELECT id FROM {db}.t", allowed)
@@ -150,7 +152,7 @@ def run(mysql, wb, root):
         for src in ports:
             seed(src)
             # Establish effective input permissions independently of SHOW.
-            unlock(src, ["combo", "single", "some"])
+            unlock(src, active)
             use(src, "combo", f"SELECT id FROM {db}.t", src == "wb")
             use(src, "combo", f"INSERT INTO {db}.t VALUES(2)")
             q(src, f"DELETE FROM {db}.t WHERE id=2")
@@ -162,7 +164,7 @@ def run(mysql, wb, root):
             assert m["auth"]["policy"] == {
                 "related": True,
                 "wodenbase": src == "wb",
-                "fold_identifiers": src == "wb",
+                "fold_identifiers": q(src, "SELECT @@lower_case_table_names") != "0",
                 "partial_revokes": False,
             }
             assert pw not in (folder / "manifest.json").read_text()
@@ -215,7 +217,7 @@ def run(mysql, wb, root):
                 extras(dst)
                 cmd(dst, "load", listed)
                 cmd(dst, "verify", listed)
-                unlock(dst, ["single"])
+                assert q(dst, f"SELECT ACCOUNT_LOCKED FROM mysql.user WHERE User='{tag}single'") == "N"
                 assert use(dst, "single", f"SELECT id FROM {sibling}.t") == "9"
                 assert use(dst, "single", f"SELECT id FROM {db}.t") == "1"
                 use(dst, "single", f"SELECT id FROM {second}.t", False)

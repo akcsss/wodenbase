@@ -264,8 +264,13 @@ impl Output {
         let target = root.join(&path);
         let parent = target.parent().unwrap();
         fs::create_dir_all(parent)?;
+        let file = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(windows)]
+        if path.starts_with("auth/") {
+            crate::windows::restrict(file.path())?;
+        }
         Ok(Self {
-            file: tempfile::NamedTempFile::new_in(parent)?,
+            file,
             hash: blake3::Hasher::new(),
             path,
             target,

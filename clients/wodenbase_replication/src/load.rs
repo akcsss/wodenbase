@@ -832,6 +832,7 @@ pub fn run(configs: &[Config]) -> Result<u64> {
     for p in &plans {
         verify_objects(&mut c, p.m, p.cfg)?;
     }
+    auth.activate(&mut c)?;
     Ok(total)
 }
 
