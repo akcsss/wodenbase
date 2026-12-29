@@ -149,12 +149,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         OptionKind::Enum(&["summary", "debug"])
     ),
     spec!(cli, "mcp_enabled", "WB_MCP_ENABLED", OptionKind::Bool),
-    spec!(
-        cli,
-        "mcp_max_inflight",
-        "WB_MCP_MAX_INFLIGHT",
-        OptionKind::U64Range(1, 1073741824)
-    ),
+    OptionSpec {
+        name: "mcp_max_inflight",
+        env: "WB_MCP_MAX_INFLIGHT",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_mcp_max_inflight"],
+        cli: true,
+        sensitive: false,
+    },
     OptionSpec {
         name: "mcp_max_result_rows",
         env: "WB_MCP_MAX_RESULT_ROWS",
@@ -205,30 +207,38 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_REST_PREVIOUS_KEYS_FILE",
         OptionKind::NonEmpty
     ),
-    spec!(
-        cli,
-        "rest_max_connections",
-        "WB_REST_MAX_CONNECTIONS",
-        OptionKind::U64Range(1, 1073741824)
-    ),
-    spec!(
-        cli,
-        "rest_max_sessions",
-        "WB_REST_MAX_SESSIONS",
-        OptionKind::U64Range(1, 1073741824)
-    ),
-    spec!(
-        cli,
-        "rest_max_sessions_per_key",
-        "WB_REST_MAX_SESSIONS_PER_KEY",
-        OptionKind::U64Range(1, 1073741824)
-    ),
-    spec!(
-        cli,
-        "rest_max_inflight",
-        "WB_REST_MAX_INFLIGHT",
-        OptionKind::U64Range(1, 1073741824)
-    ),
+    OptionSpec {
+        name: "rest_max_connections",
+        env: "WB_REST_MAX_CONNECTIONS",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_max_connections"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "rest_max_sessions",
+        env: "WB_REST_MAX_SESSIONS",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_max_sessions"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "rest_max_sessions_per_key",
+        env: "WB_REST_MAX_SESSIONS_PER_KEY",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_max_sessions_per_key"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "rest_max_inflight",
+        env: "WB_REST_MAX_INFLIGHT",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_max_inflight"],
+        cli: true,
+        sensitive: false,
+    },
     spec!(
         cli,
         "rest_max_request_bytes",
@@ -1185,16 +1195,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_REPL_TLS_SERVER_NAME",
         OptionKind::NonEmpty
     ),
-    spec!(
-        "repl_max_connections",
-        "WB_REPL_MAX_CONNECTIONS",
-        OptionKind::U64
-    ),
-    spec!(
-        "repl_max_base_backups",
-        "WB_REPL_MAX_BASE_BACKUPS",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "repl_max_connections",
+        env: "WB_REPL_MAX_CONNECTIONS",
+        kind: OptionKind::U64,
+        aliases: &["wb_repl_max_connections"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_max_base_backups",
+        env: "WB_REPL_MAX_BASE_BACKUPS",
+        kind: OptionKind::U64,
+        aliases: &["wb_repl_max_base_backups"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_apply_queue_bytes",
         "WB_REPL_APPLY_QUEUE_BYTES",
@@ -2103,6 +2119,10 @@ mod tests {
             "http_max_header_bytes",
             "http_max_request_bytes",
             "http_max_response_bytes",
+            "rest_max_connections",
+            "rest_max_sessions",
+            "rest_max_inflight",
+            "mcp_max_inflight",
             "rest_default_timeout_ms",
             "rest_max_timeout_ms",
             "rest_max_json_response_bytes",

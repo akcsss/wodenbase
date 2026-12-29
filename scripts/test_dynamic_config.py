@@ -230,6 +230,24 @@ def services(cluster):
             value = json.loads(body)
             return value["result"]["structuredContent"] if mcp else value
 
+    # Block a real execution to test both admission layers and their lifetime.
+    cluster.query(1, "SET GLOBAL mcp_max_inflight=1, GLOBAL rest_max_inflight=4")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(call, "SELECT SLEEP(3)", True)
+        cluster.until(lambda: int(admission_metrics(cluster)["rest_max_inflight_used"]) == 1, timeout=3)
+        assert call("SELECT 1", True)["error"]
+        assert call("SELECT 1")["results"]
+        cluster.query(1, "SET GLOBAL mcp_max_inflight=2, GLOBAL rest_max_inflight=1")
+        assert call("SELECT 1")["error"]["code"] == "CAPACITY_EXCEEDED"
+        assert int(admission_metrics(cluster)["mcp_max_inflight_used"]) == 1
+        cluster.query(1, "SET GLOBAL rest_max_inflight=4")
+        assert call("SELECT 1", True)["results"]
+        assert running.result()["results"]
+    cluster.until(lambda: int(admission_metrics(cluster)["mcp_max_inflight_used"]) == 0)
+    snapshot = admission_metrics(cluster)
+    assert int(snapshot["rest_max_inflight_used"]) == 0
+    assert int(snapshot["rest_max_inflight_rejected"]) > 0
+    assert int(snapshot["mcp_max_inflight_rejected"]) > 0
     cluster.query(1, "SET GLOBAL wb_rest_default_timeout_ms=100")
     cluster.query(1, "SET GLOBAL wb_rest_max_timeout_ms=500")
     for mcp in [False, True]:
@@ -305,21 +323,24 @@ def native_backup(cluster):
         assert cluster.query(2, "SELECT id FROM drain_t") == [{"id": 1}]
 
 
-def file_cache(cluster):
-    # Check the option-file overlay without an environment variable. Use
-    # the Cluster port and data directory so the same client helpers apply.
+def start_with_file(cluster, contents, *args, **settings):
     import os
     import subprocess
-    path = cluster.root / "file-cache.cnf"
-    path.write_text("[wodenbase]\nbuffer_pool_file_cache_max=7\n")
+    path = cluster.root / "limits.cnf"
+    path.write_text("[wodenbase]\n" + contents)
     path.chmod(0o600)
     env = {k: v for k, v in os.environ.items() if not k.startswith("WB_")}
     with (cluster.root / "node-1.log").open("ab") as log:
         cluster.nodes[1] = subprocess.Popen([
             cluster.binary, "--config", str(path), "--host", "127.0.0.1",
-            "--port", str(cluster.ports[1][0]), "--data-dir", str(cluster.root / "1"),
-        ], env=dict(env, WB_TOKIO_WORKERS="2", WB_MEMORY_TARGET="768M"), stdout=log, stderr=log)
+            "--port", str(cluster.ports[1][0]), "--data-dir", str(cluster.root / "1"), *args,
+        ], env=dict(env, WB_TOKIO_WORKERS="2", WB_MEMORY_TARGET="768M", **settings),
+            stdout=log, stderr=log)
     cluster.until(lambda: cluster.query(1, "SELECT 1"))
+
+
+def file_cache(cluster):
+    start_with_file(cluster, "buffer_pool_file_cache_max=7\n")
 
     def metrics():
         return {r["METRIC_NAME"]: int(r["METRIC_VALUE"]) for r in cluster.query(
@@ -452,7 +473,9 @@ def policy_concurrency(cluster):
         prefix = "GLOBAL " if scope == "GLOBAL" else ""
         return (f"SET {scope} workload_high_cost_limit={high}, "
                 f"{prefix}workload_normal_cost_limit={normal}, "
-                f"{prefix}hash_join_grace_partitions={partitions}")
+                f"{prefix}hash_join_grace_partitions={partitions}, "
+                f"{prefix}rest_max_sessions={partitions * 4}, "
+                f"{prefix}rest_max_sessions_per_key={partitions}")
 
     cluster.query(1, update("PERSIST", *pairs[0]))
     # Cause a real atomic-rename failure in this disposable data directory.
@@ -466,8 +489,9 @@ def policy_concurrency(cluster):
         file.rmdir()
         old.rename(file)
     names = ["wb_workload_high_cost_limit", "wb_workload_normal_cost_limit",
-             "wb_hash_join_grace_partitions"]
-    check_values(cluster, dict(zip(names, pairs[0])))
+             "wb_hash_join_grace_partitions", "wb_rest_max_sessions", "wb_rest_max_sessions_per_key"]
+    expected = [(*pair, pair[2] * 4, pair[2]) for pair in pairs]
+    check_values(cluster, dict(zip(names, expected[0])))
     ready = threading.Barrier(3)
 
     def exercise(index):
@@ -480,12 +504,218 @@ def policy_concurrency(cluster):
                     cur.execute("SHOW GLOBAL VARIABLES")
                     values = {r["Variable_name"]: r["Value"] for r in cur.fetchall()}
                     observed = tuple(int(values[k]) for k in names)
-                    assert observed in pairs, observed
+                    assert observed[:3] in pairs and observed[3:] in [row[3:] for row in expected], observed
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(exercise, range(3)))
     restart(cluster)
-    check_values(cluster, dict(zip(names, pairs[0])))
+    check_values(cluster, dict(zip(names, expected[0])))
+
+
+def admission_metrics(cluster, node=1):
+    return {row["METRIC_NAME"]: row["METRIC_VALUE"] for row in cluster.query(
+        node, "SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS "
+        "WHERE METRIC_NAME LIKE 'rest_max_%' OR METRIC_NAME LIKE 'mcp_max_%' "
+        "OR METRIC_NAME LIKE 'repl_max_%' OR METRIC_NAME='admission_policy_version'")}
+
+
+def admission_startup(cluster):
+    port = available_port()
+    config = """wb_rest_max_connections=10
+wb_rest_max_sessions=32
+wb_rest_max_sessions_per_key=5
+wb_rest_max_inflight=25
+wb_mcp_max_inflight=6
+wb_repl_max_connections=2048
+wb_repl_max_base_backups=0
+"""
+    start_with_file(cluster, config, "--rest-max-inflight", "8",
+                    WB_REST_MAX_INFLIGHT="15", WB_REST_MAX_CONNECTIONS="23",
+                    WB_REST_ENABLED="ON", WB_REST_TLS_MODE="disabled", WB_REST_PORT=str(port))
+    check_values(cluster, dict(wb_rest_max_connections=23, wb_rest_max_sessions=32,
+                               wb_rest_max_sessions_per_key=5, wb_rest_max_inflight=8,
+                               wb_mcp_max_inflight=6, wb_repl_max_connections=1024,
+                               wb_repl_max_base_backups=1))
+    metrics = admission_metrics(cluster)
+    assert int(metrics["rest_max_sessions_per_key_effective"]) == 5
+    assert int(metrics["rest_max_inflight_effective"]) == 8
+    cluster.query(1, "SET GLOBAL rest_max_connections=1073741824")
+    metrics = admission_metrics(cluster)
+    assert int(metrics["rest_max_connections_requested"]) == 1 << 30
+    assert 1 <= int(metrics["rest_max_connections_effective"]) <= 1 << 30
+
+
+def admission_settings(cluster):
+    names = ["rest_max_connections", "rest_max_sessions", "rest_max_sessions_per_key",
+             "rest_max_inflight", "mcp_max_inflight", "repl_max_connections", "repl_max_base_backups"]
+    values = [11, 8, 3, 4, 2, 10, 5]
+
+    def check(expected):
+        check_values(cluster, {"wb_" + k: v for k, v in zip(names, expected)})
+
+    start(cluster)
+    defaults = [512, 256, "AUTO", 64, 16, 16, 1]
+    check(defaults)
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        for name, maximum in zip(names, [1 << 30] * 5 + [1024, 16]):
+            rejected(cur.execute, f"SET SESSION wb_{name}=1", 1229)
+            for invalid in [-1, 0, maximum + 1]:
+                rejected(cur.execute, f"SET PERSIST_ONLY {name}={invalid}", 1231)
+            cur.execute(f"SET GLOBAL {name}={maximum}")
+        rejected(cur.execute, "SET GLOBAL rest_max_sessions_per_key='1.5'", 1232)
+        cur.execute("CREATE USER 'limited'@'%' IDENTIFIED BY 'pw'")
+        before = int(admission_metrics(cluster)["admission_policy_version"])
+        cur.execute("SET PERSIST " + ", ".join(f"{k}={v}" for k, v in zip(names, values)))
+        assert int(admission_metrics(cluster)["admission_policy_version"]) == before + 1
+        check(values)
+        cur.execute("SET PERSIST_ONLY rest_max_sessions_per_key='auto', rest_max_sessions=12")
+        check(values)
+    with cluster.connect(1, user="limited", password="pw", database=None) as conn, conn.cursor() as cur:
+        for name in names:
+            rejected(cur.execute, f"SET GLOBAL {name}=1", 1227)
+    cluster.stop(1, crash=True)
+    start(cluster, WB_REST_MAX_SESSIONS_PER_KEY=32)
+    check([11, 12, "AUTO", 4, 2, 10, 5])
+    assert int(admission_metrics(cluster)["admission_policy_version"]) == 1
+    assert int(admission_metrics(cluster)["rest_max_sessions_per_key_effective"]) == 3
+    for table in ["variables_info", "persisted_variables"]:
+        where = "WHERE VARIABLE_SOURCE='PERSISTED'" if table == "variables_info" else ""
+        rows = cluster.query(1, f"SELECT VARIABLE_NAME FROM performance_schema.{table} {where}")
+        assert {row["VARIABLE_NAME"] for row in rows} == {"wb_" + k for k in names}
+    for name in names:
+        cluster.query(1, f"SET GLOBAL wb_{name}=DEFAULT")
+        cluster.query(1, f"RESET PERSIST {name}")
+    check(defaults)
+    restart(cluster, WB_REPL_MODE="semi_sync", WB_REPL_SEMI_SYNC_WAIT_COUNT=2,
+            WB_REST_MAX_SESSIONS_PER_KEY=32)
+    check([512, 256, 32, 64, 16, 16, 1])
+    for scope in ["GLOBAL", "PERSIST", "PERSIST_ONLY"]:
+        rejected(lambda q: cluster.query(1, q), f"SET {scope} repl_max_connections=1", 1231)
+    cluster.query(1, "SET PERSIST wb_repl_max_connections=2, rest_max_sessions=20")
+    restart(cluster, WB_REPL_MODE="semi_sync", WB_REPL_SEMI_SYNC_WAIT_COUNT=3)
+    # Skip only the now-infeasible replication cap, retaining valid overrides.
+    check([512, 20, "AUTO", 64, 16, 16, 1])
+
+
+def admission_sessions(cluster):
+    port = available_port()
+    options = dict(WB_REST_ENABLED="ON", WB_REST_PORT=port, WB_REST_TLS_MODE="disabled",
+                   WB_REST_MAX_SESSIONS_PER_KEY=64)
+    start(cluster, **options)
+    keys = []
+    with cluster.connect(1, ssl={"check_hostname": False}) as conn, conn.cursor() as cur:
+        for i in range(3):
+            cur.execute(f"CREATE API KEY 'quota{i}'")
+            keys.append(list(cur.fetchone().values())[6])
+
+    def request(key, method="POST", path="/api/v1/sessions"):
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            client.request(method, path, "{}" if method == "POST" else None,
+                           {"Authorization": "Bearer " + keys[key], "Content-Type": "application/json"})
+            response = client.getresponse()
+            return response.status, response.getheader("location"), json.loads(response.read() or "{}")
+
+    def create(key):
+        status, location, _ = request(key)
+        assert status == 201
+        return location
+
+    def close_session(key, path):
+        assert request(key, "DELETE", path)[0] == 204
+
+    # Explicit 64 is distinct from AUTO even though both initially allow 64.
+    cluster.query(1, "SET GLOBAL rest_max_sessions=8")
+    a, b, c = create(0), create(0), create(0)
+    cluster.query(1, "SET PERSIST rest_max_sessions=2, rest_max_sessions_per_key=DEFAULT")
+    snapshot = admission_metrics(cluster)
+    assert int(snapshot["rest_max_sessions_excess"]) == 1
+    assert int(snapshot["rest_max_sessions_per_key_excess"]) == 2
+    assert request(0)[0] == 429
+    assert request(1)[0] == 503
+    assert request(0, "GET", a)[0] == 200
+    close_session(0, c)
+    assert request(1)[0] == 503
+    close_session(0, b)
+    d = create(1)
+    assert request(2)[0] == 503
+    cluster.query(1, "SET GLOBAL wb_rest_max_sessions=8")
+    e = create(0)
+    for key, path in [(0, a), (1, d), (0, e)]:
+        close_session(key, path)
+    restart(cluster, **options)
+    a = create(0)
+    assert request(0)[0] == 429
+    close_session(0, a)
+
+    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as held:
+        held.request("GET", "/health/live")
+        response = held.getresponse()
+        response.read()
+        assert response.status == 200
+        cluster.query(1, "SET GLOBAL rest_max_connections=1")
+        cluster.until(lambda: int(admission_metrics(cluster)["rest_max_connections_used"]) == 1)
+        try:
+            request(1)
+        except (ConnectionError, OSError):
+            pass
+        else:
+            raise AssertionError("a new connection bypassed the shared cap")
+        assert int(admission_metrics(cluster)["rest_max_connections_rejected"]) > 0
+        held.request("GET", "/api/v1/status", headers={"Authorization": "Bearer " + keys[0]})
+        assert json.loads(held.getresponse().read())["connections_limit"] == 1
+        cluster.query(1, "SET GLOBAL rest_max_connections=2")
+        close_session(1, create(1))
+
+
+def admission_sequence(cluster):
+    import uuid
+    replicas = ",".join(str(uuid.uuid4()) for _ in range(2))
+    start(cluster, WB_ROLE="master", WB_SEQUENCE_SYNC_POLICY="remote_apply",
+          WB_SEQUENCE_SYNC_REPLICAS=replicas)
+    for scope in ["GLOBAL", "PERSIST", "PERSIST_ONLY"]:
+        rejected(lambda q: cluster.query(1, q), f"SET {scope} repl_max_connections=1", 1231)
+    cluster.query(1, "SET PERSIST wb_repl_max_connections=2")
+    restart(cluster, WB_ROLE="auto")
+    check_values(cluster, dict(wb_repl_max_connections=2))
+    rejected(lambda q: cluster.query(1, q), "SET GLOBAL repl_max_connections=1", 1231)
+
+
+def admission_replication(cluster):
+    import socket
+    start(cluster, WB_ROLE="master", WB_REPL_MODE="semi_sync", WB_REPL_SEMI_SYNC_TIMEOUT_MS=3000)
+    cluster.query(1, "CREATE TABLE admission_data(id INT PRIMARY KEY)")
+    cluster.query(1, "SET PERSIST repl_max_connections=2, repl_max_base_backups=2")
+    cluster.launch(2, WB_ROLE="replica", WB_REPL_MASTER_HOST="127.0.0.1",
+                   WB_REPL_MASTER_PORT=cluster.ports[1][1], WB_MEMORY_TARGET="768M", WB_TOKIO_WORKERS=2)
+    cluster.caught_up(1, 2)
+    cluster.until(lambda: cluster.master(1)["Connected_Senders"] == 1)
+    cluster.query(1, "SET GLOBAL repl_max_connections=1")
+    with socket.create_connection(("127.0.0.1", cluster.ports[1][1]), timeout=5) as extra:
+        try:
+            assert not extra.recv(1)
+        except ConnectionResetError:
+            pass
+    assert int(admission_metrics(cluster)["repl_max_connections_rejected"]) > 0
+    before = cluster.master(1)
+    cluster.query(1, "INSERT INTO admission_data VALUES (1)")
+    cluster.caught_up(1, 2)
+    assert cluster.master(1)["Semi_Sync_Acked_Commits"] > before["Semi_Sync_Acked_Commits"]
+    cluster.query(2, "STOP WB REPLICATION")
+    cluster.until(lambda: int(admission_metrics(cluster)["repl_max_connections_used"]) == 0)
+    cluster.query(2, "START WB REPLICATION")
+    cluster.caught_up(1, 2)
+    cluster.query(2, "SET GLOBAL repl_max_connections=3, GLOBAL repl_max_base_backups=2")
+    fence = cluster.query(1, "STOP MASTER WRITES WAIT 30")[0]
+    cluster.query(2, f"PROMOTE TO MASTER AT LSN {fence['Fence_LSN']} "
+                     f"FENCE_TOKEN='{fence['Fence_Token']}' WAIT 30")
+    cluster.query(1, f"DEMOTE TO REPLICA WITH MASTER='127.0.0.1:{cluster.ports[2][1]}'")
+    cluster.query(2, "INSERT INTO admission_data VALUES (2)")
+    cluster.caught_up(2, 1)
+    snapshot = admission_metrics(cluster, 2)
+    assert int(snapshot["repl_max_connections_effective"]) == 3
+    assert int(snapshot["repl_max_connections_used"]) == 1
+    assert int(snapshot["repl_max_base_backups_effective"]) == 2
+    assert cluster.query(1, "SELECT COUNT(*) AS n FROM admission_data")[0]["n"] == 2
 
 
 def hnsw(cluster):
@@ -601,7 +831,9 @@ def main():
     args = parser.parse_args()
     for test in [
         binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup,
-        diagnostics, file_cache, workload, phase_two_settings, policy_concurrency, hnsw, hash_join_row, hash_join_vector,
+        diagnostics, file_cache, workload, phase_two_settings, policy_concurrency, hnsw,
+        hash_join_row, hash_join_vector, admission_startup, admission_settings, admission_sessions,
+        admission_sequence, admission_replication,
     ]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))

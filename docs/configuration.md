@@ -275,6 +275,13 @@ Timeouts and intervals take milliseconds.
 | `wb_http_max_header_bytes` | 65536 | 1–1048576 | New outbound HTTP calls |
 | `wb_http_max_request_bytes` | 4194304 | 1–67108864 | New outbound HTTP calls |
 | `wb_http_max_response_bytes` | 4194304 | 1–67108864 | New outbound HTTP calls |
+| `wb_rest_max_connections` | 512 | 1–1073741824 | Next connection on either REST/MCP listener, subject to file descriptor capacity |
+| `wb_rest_max_sessions` | 256 | 1–1073741824 | New temporary or persistent API session |
+| `wb_rest_max_sessions_per_key` | AUTO | SQL `'AUTO'` or 1–1073741824 | Next session for any API key, including keys with open sessions |
+| `wb_rest_max_inflight` | 64 | 1–1073741824 | Next shared session initialization or SQL execution |
+| `wb_mcp_max_inflight` | 16 | 1–1073741824 | Next MCP session creation or SQL tool call |
+| `wb_repl_max_connections` | 16 | 1–1024 | Next native replication connection on the source |
+| `wb_repl_max_base_backups` | 1 | 1–16 | Next native base backup transfer |
 | `wb_rest_default_timeout_ms` | 30000 | 1–1073741824 | New REST and MCP SQL requests |
 | `wb_rest_max_timeout_ms` | 300000 | 1–1073741824 | New REST and MCP SQL requests |
 | `wb_rest_max_json_response_bytes` | 16777216 | 1024–1073741824 | New REST SQL results, including the single-row limit for NDJSON |
@@ -326,6 +333,36 @@ SET GLOBAL hash_join_mem_limit_mb = 64, GLOBAL hash_join_grace_partitions = 32;
 SELECT @@GLOBAL.wb_workload_high_cost_limit, @@GLOBAL.wb_hash_join_mem_limit_mb;
 SET GLOBAL hash_join_mem_limit_mb = DEFAULT;
 ```
+
+### Online admission limits
+
+Raising a limit makes new capacity available immediately. Lowering it
+preserves existing connections, transactions, transfers and running work.
+A request needs a free slot in every applicable pool. At or above the
+new ceiling the server refuses new reservations until usage falls below
+the ceiling. Changing a limit does not enable a disabled service.
+
+Use a single SET for related limits. Each admission sees one version of
+the group. A grouped PERSIST writes the changes together before publishing
+them. An unsuccessful write leaves the live limits unchanged.
+
+```sql
+SET GLOBAL wb_rest_max_sessions = 128,
+    GLOBAL wb_rest_max_sessions_per_key = 'AUTO';
+SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS
+WHERE METRIC_NAME LIKE 'rest_max_sessions%';
+SET PERSIST wb_rest_max_sessions = 128,
+    wb_rest_max_sessions_per_key = 'AUTO';
+```
+
+For each of the seven short names above, `WB_ENGINE_STATUS` appends
+`_requested`, `_effective`, `_used`, `_excess` and `_rejected`.
+Excess is the positive difference between usage and effective capacity.
+For the per-key quota, usage is the largest current count for any single
+key. No key names are exposed. Rejections count failed reservations over
+the lifetime of the corresponding pool. `admission_policy_version` changes
+when a new runtime policy is published. The limits of a disabled service
+can be inspected even when there are no active reservations.
 
 For a rollback, first restore the prior runtime values. Then restore the
 prior persisted overrides with `SET PERSIST_ONLY`, or use `RESET PERSIST`

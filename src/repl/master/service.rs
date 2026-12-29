@@ -101,8 +101,19 @@ pub fn start_bound(
     let tracker = Arc::new(SenderTracker::default());
     let shutdown = Arc::new(Notify::new());
     let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let base_backup_slots = Arc::new(tokio::sync::Semaphore::new(init.config.max_base_backups));
-    let connection_slots = Arc::new(tokio::sync::Semaphore::new(init.config.max_connections));
+    use crate::engine::sysvar::builtin::admission::Limit;
+    use crate::util::admission::Gate;
+    let (connection_slots, base_backup_slots) = init
+        .slots
+        .lock()
+        .admission
+        .get_or_insert_with(|| {
+            (
+                Gate::new(Limit::Replicas, init.config.max_connections),
+                Gate::new(Limit::Backups, init.config.max_base_backups),
+            )
+        })
+        .clone();
 
     let slots = init.slots;
     let env = SenderEnv {
@@ -150,8 +161,7 @@ pub fn start_bound(
                 accept = listener.accept() => {
                     match accept {
                         Ok((stream, peer)) => {
-                            let connection_permit = match Arc::clone(&connection_slots_for_accept)
-                                .try_acquire_owned()
+                            let connection_permit = match connection_slots_for_accept.try_acquire()
                             {
                                 Ok(permit) => permit,
                                 Err(_) => {
@@ -390,6 +400,59 @@ mod tests {
             other => panic!("expected HandshakeAck, got {other:?}"),
         };
         (reader, writer, ack)
+    }
+
+    #[tokio::test]
+    async fn dynamic_replica_connections_account_for_pending_handshakes() {
+        use tokio::io::AsyncReadExt;
+        let dir = TempDir::new().unwrap();
+        let (service, _log) = build_service(&dir).await;
+        let gate = service.slots.lock().admission.as_ref().unwrap().0.clone();
+        let resize = |n| {
+            crate::engine::sysvar::write_var(
+                "wb_repl_max_connections",
+                crate::engine::sysvar::SetScope::Global,
+                &mut crate::engine::SessionContext::system_default(),
+                None,
+                crate::engine::sysvar::SysVarValue::UInt(n),
+            )
+            .unwrap()
+        };
+        let wait_for = |used| {
+            let gate = gate.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while gate.used() != used {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        resize(2);
+        let addr = service.bind_addr();
+        let a = TcpStream::connect(addr).await.unwrap();
+        let b = TcpStream::connect(addr).await.unwrap();
+        wait_for(2).await;
+        resize(1);
+        let mut rejected = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), rejected.read_u8())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(gate.used(), 2);
+        drop(a);
+        wait_for(1).await;
+        resize(2);
+        let c = TcpStream::connect(addr).await.unwrap();
+        wait_for(2).await;
+        drop((b, c));
+        wait_for(0).await;
+        resize(16);
+        service.shutdown().await;
     }
 
     #[tokio::test]

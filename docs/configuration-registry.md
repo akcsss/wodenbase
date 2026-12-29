@@ -102,7 +102,7 @@ See [interface stability](configuration.md#interface-stability).
 | `max_connections` | `WB_MAX_CONNECTIONS` | `Integer 1..1000000` | — | No |
 | `mcp_allowed_origins` | `WB_MCP_ALLOWED_ORIGINS` | `String` | — | Yes |
 | `mcp_enabled` | `WB_MCP_ENABLED` | `ON/OFF` | — | Yes |
-| `mcp_max_inflight` | `WB_MCP_MAX_INFLIGHT` | `Integer 1..1073741824` | — | Yes |
+| `mcp_max_inflight` | `WB_MCP_MAX_INFLIGHT` | `Integer 1..1073741824` | wb_mcp_max_inflight | Yes |
 | `mcp_max_result_bytes` | `WB_MCP_MAX_RESULT_BYTES` | `Integer 8192..1073741824` | wb_mcp_max_result_bytes | Yes |
 | `mcp_max_result_rows` | `WB_MCP_MAX_RESULT_ROWS` | `Integer 1..1073741824` | wb_mcp_max_result_rows | Yes |
 | `memory_limit` | `WB_MEMORY_LIMIT` | `MiB (bare number)` | — | No |
@@ -144,8 +144,8 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_ignore_db` | `WB_REPL_IGNORE_DB` | `String` | — | No |
 | `repl_master_host` | `WB_REPL_MASTER_HOST` | `Nonempty string` | — | No |
 | `repl_master_port` | `WB_REPL_MASTER_PORT` | `Integer 0..65535` | — | No |
-| `repl_max_base_backups` | `WB_REPL_MAX_BASE_BACKUPS` | `Unsigned 64-bit integer` | — | No |
-| `repl_max_connections` | `WB_REPL_MAX_CONNECTIONS` | `Unsigned 64-bit integer` | — | No |
+| `repl_max_base_backups` | `WB_REPL_MAX_BASE_BACKUPS` | `Unsigned 64-bit integer` | wb_repl_max_base_backups | No |
+| `repl_max_connections` | `WB_REPL_MAX_CONNECTIONS` | `Unsigned 64-bit integer` | wb_repl_max_connections | No |
 | `repl_max_inflight_bytes` | `WB_REPL_MAX_INFLIGHT_BYTES` | `Byte size` | — | No |
 | `repl_max_retained_bytes` | `WB_REPL_MAX_RETAINED_BYTES` | `Byte size` | — | No |
 | `repl_mode` | `WB_REPL_MODE` | `One of: async, asynchronous, semi_sync, semisync, semi-sync` | — | No |
@@ -181,13 +181,13 @@ See [interface stability](configuration.md#interface-stability).
 | `rest_enabled` | `WB_REST_ENABLED` | `ON/OFF` | — | Yes |
 | `rest_host` | `WB_REST_HOST` | `IPv4 or IPv6 address` | — | Yes |
 | `rest_loopback_http_addr` | `WB_REST_LOOPBACK_HTTP_ADDR` | `IPv4:port or [IPv6]:port` | — | Yes |
-| `rest_max_connections` | `WB_REST_MAX_CONNECTIONS` | `Integer 1..1073741824` | — | Yes |
+| `rest_max_connections` | `WB_REST_MAX_CONNECTIONS` | `Integer 1..1073741824` | wb_rest_max_connections | Yes |
 | `rest_max_header_bytes` | `WB_REST_MAX_HEADER_BYTES` | `Integer 1..1073741824` | — | Yes |
-| `rest_max_inflight` | `WB_REST_MAX_INFLIGHT` | `Integer 1..1073741824` | — | Yes |
+| `rest_max_inflight` | `WB_REST_MAX_INFLIGHT` | `Integer 1..1073741824` | wb_rest_max_inflight | Yes |
 | `rest_max_json_response_bytes` | `WB_REST_MAX_JSON_RESPONSE_BYTES` | `Integer 1024..1073741824` | wb_rest_max_json_response_bytes | Yes |
 | `rest_max_request_bytes` | `WB_REST_MAX_REQUEST_BYTES` | `Integer 1..1073741824` | — | Yes |
-| `rest_max_sessions` | `WB_REST_MAX_SESSIONS` | `Integer 1..1073741824` | — | Yes |
-| `rest_max_sessions_per_key` | `WB_REST_MAX_SESSIONS_PER_KEY` | `Integer 1..1073741824` | — | Yes |
+| `rest_max_sessions` | `WB_REST_MAX_SESSIONS` | `Integer 1..1073741824` | wb_rest_max_sessions | Yes |
+| `rest_max_sessions_per_key` | `WB_REST_MAX_SESSIONS_PER_KEY` | `Integer 1..1073741824` | wb_rest_max_sessions_per_key | Yes |
 | `rest_max_timeout_ms` | `WB_REST_MAX_TIMEOUT_MS` | `Integer 1..1073741824` | wb_rest_max_timeout_ms | Yes |
 | `rest_memory_limit_mb` | `WB_REST_MEMORY_LIMIT_MB` | `Integer 1..1073741824` | — | Yes |
 | `rest_port` | `WB_REST_PORT` | `Integer 0..65535` | — | Yes |

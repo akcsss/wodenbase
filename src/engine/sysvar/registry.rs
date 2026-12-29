@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use super::backend::SysVar;
 use super::builtin::binlog::config_name;
-use super::builtin::execution;
+use super::builtin::{admission, execution};
 use super::ctx::{ReadCtx, WriteCtx};
 use super::errors::{access_denied, unknown_system_variable};
 use super::meta::{Access, Scope, SetScope};
@@ -196,6 +196,8 @@ impl Registry {
         ctx.binlog = Some(&binlog);
         let execution = execution::current();
         ctx.execution = Some(&execution);
+        let admission = *admission::read();
+        ctx.admission = Some(&admission);
         let names = match name {
             None => self.sorted_names.as_slice(),
             Some(name) => {
@@ -508,9 +510,9 @@ impl Registry {
         );
     }
 
-    /// Publish all related execution settings from a single SET together.
+    /// Publish related execution and admission settings from a single SET together.
     /// Scope, privileges and type conversion are checked before any write.
-    pub(crate) fn write_execution_group(
+    pub(crate) fn write_policy_group(
         &self,
         changes: &[(&str, SetScope, &SysVarValue)],
         session: &SessionContext,
@@ -522,8 +524,7 @@ impl Registry {
             let var = self
                 .get(name)
                 .ok_or_else(|| unknown_system_variable(name))?;
-            Self::writable_scope(&var, scope, session, Some(db))?;
-            let value = var.def.data_type.coerce(var.def.name, value.clone())?;
+            let value = Self::validate_entry_value(&var, scope, session, Some(db), value.clone())?;
             if scope.is_persist() {
                 persisted.push((var.def.name, value.clone()));
             }
@@ -531,13 +532,21 @@ impl Registry {
                 runtime.push((var.def.name, value));
             }
         }
-        let runtime: Vec<_> = runtime.iter().map(|(k, v)| (*k, v)).collect();
-        if !runtime.is_empty() {
-            execution::candidate(&runtime)?;
+        let (limits, execution): (Vec<_>, Vec<_>) = runtime
+            .iter()
+            .map(|(k, v)| (*k, v))
+            .partition(|(name, _)| admission::is_setting(name));
+        if !execution.is_empty() {
+            execution::candidate(&execution)?;
         }
         let apply = || {
             if !runtime.is_empty() {
-                execution::apply(&runtime)?;
+                if !execution.is_empty() {
+                    execution::apply(&execution)?;
+                }
+                if !limits.is_empty() {
+                    admission::apply(&limits);
+                }
                 for &(name, _) in &runtime {
                     self.record_global_write(name, session);
                 }
@@ -722,7 +731,7 @@ pub fn apply_persisted_on_startup(db: &Database) {
             .iter()
             .map(|(k, v)| (*k, SetScope::Global, v))
             .collect();
-        if let Err(err) = registry().write_execution_group(&changes, &sys, db) {
+        if let Err(err) = registry().write_policy_group(&changes, &sys, db) {
             let message = format!(
                 "failed to apply persisted workload thresholds: error {} ({})",
                 err.code(),
@@ -740,12 +749,22 @@ pub fn apply_persisted_on_startup(db: &Database) {
             }
         }
     }
-    for entry in entries {
+    // Service creation comes after this pass. Validate stale overrides
+    // independently, then publish all valid admission settings together.
+    let mut restored_admission = Vec::new();
+    for entry in &entries {
         if execution::is_cost(&entry.name) {
             continue;
         }
         let raw = SysVarValue::String(entry.value.clone());
-        if let Err(err) = registry().write(&entry.name, SetScope::Global, &mut sys, Some(db), raw) {
+        let result = if admission::is_setting(&entry.name) {
+            registry()
+                .validate(&entry.name, SetScope::Global, &sys, Some(db), raw)
+                .map(|value| restored_admission.push((entry.name.as_str(), value)))
+        } else {
+            registry().write(&entry.name, SetScope::Global, &mut sys, Some(db), raw)
+        };
+        if let Err(err) = result {
             // Values and coercion diagnostics may contain credentials. Keep
             // startup failures observable without copying them into logs.
             let message = format!(
@@ -763,6 +782,11 @@ pub fn apply_persisted_on_startup(db: &Database) {
                 Some(store.file_path().display().to_string()),
             );
         }
+    }
+    if !restored_admission.is_empty() {
+        let updates: Vec<_> = restored_admission.iter().map(|(k, v)| (*k, v)).collect();
+        admission::apply(&updates);
+        super::bump_pfs_global_variable_epoch();
     }
 }
 

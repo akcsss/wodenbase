@@ -1,6 +1,8 @@
 //! MCP Streamable HTTP adapter over the shared API-key SQL service.
 mod config;
 mod tools;
+use crate::engine::sysvar::builtin::admission::Limit;
+use crate::util::admission::{Gate, Permit};
 use crate::{
     engine::api::QueryEngine,
     sql_service::{
@@ -39,7 +41,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::oneshot;
 use tokio_stream::{Stream, StreamExt};
 use tools::*;
 
@@ -52,7 +54,7 @@ struct ResultLimits {
 struct McpState<E: QueryEngine> {
     sql: Arc<sql::State<E>>,
     config: McpConfig,
-    inflight: Arc<Semaphore>,
+    inflight: Arc<Gate>,
 }
 /// Own request and SDK result buffers until HTTP delivery finishes. SQL sessions
 /// remain busy through serialization and slow-client backpressure.
@@ -62,7 +64,7 @@ struct Lease<E: QueryEngine> {
     execution: Mutex<Option<sql::ExecutionStream<E>>>,
     created: Mutex<Option<Arc<sql::Session<E>>>>,
     memory: Mutex<Vec<Memory>>,
-    permit: Mutex<Option<Arc<OwnedSemaphorePermit>>>,
+    permit: Mutex<Option<Arc<Permit>>>,
     delivery: AtomicU8,
     delivery_frames: AtomicUsize,
     supervisor: Mutex<Option<oneshot::Sender<()>>>,
@@ -262,7 +264,7 @@ impl<E: QueryEngine> Stream for Delivery<E> {
 
 pub(crate) fn router<E: QueryEngine>(sql: Arc<sql::State<E>>, config: McpConfig) -> Router {
     let state = Arc::new(McpState {
-        inflight: Arc::new(Semaphore::new(config.max_inflight)),
+        inflight: Gate::new(Limit::Mcp, config.max_inflight),
         sql,
         config,
     });
@@ -597,15 +599,10 @@ impl<E: QueryEngine> Handler<E> {
             }
             "open_session" => {
                 let a: OpenArgs = decode(raw)?;
-                let admission = Arc::new(
-                    self.state
-                        .inflight
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| {
-                            Failure::unavailable("MCP session admission limit exceeded")
-                        })?,
-                );
+                let admission =
+                    Arc::new(self.state.inflight.try_acquire().map_err(|_| {
+                        Failure::unavailable("MCP session admission limit exceeded")
+                    })?);
                 *lease.permit.lock() = Some(admission);
                 let session =
                     sql::create_session(self.state.sql.clone(), lease.identity.clone(), a.database)
@@ -665,8 +662,7 @@ impl<E: QueryEngine> Handler<E> {
         let admission = Arc::new(
             self.state
                 .inflight
-                .clone()
-                .try_acquire_owned()
+                .try_acquire()
                 .map_err(|_| Failure::unavailable("MCP SQL execution limit exceeded"))?,
         );
         *lease.permit.lock() = Some(admission.clone());

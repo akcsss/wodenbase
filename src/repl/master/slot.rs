@@ -178,6 +178,11 @@ impl std::fmt::Debug for SlotHandle {
 /// In-memory registry of per-replica slots, backed by `<data-dir>/replication/slots/`.
 #[derive(Debug)]
 pub struct SlotRegistry {
+    // Keep accounting through demotion/promotion and old sender teardown.
+    pub(super) admission: Option<(
+        Arc<crate::util::admission::Gate>,
+        Arc<crate::util::admission::Gate>,
+    )>,
     dir: PathBuf,
     slots: HashMap<String, SlotHandle>,
     ack_signal: Arc<(StdMutex<u64>, Condvar)>,
@@ -404,6 +409,7 @@ impl SlotRegistry {
             })
             .collect();
         Ok(Self {
+            admission: None,
             dir,
             slots,
             ack_signal,

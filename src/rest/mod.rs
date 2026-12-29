@@ -5,6 +5,7 @@ use crate::engine::{
     session_registry::SessionRegistry,
 };
 use crate::sql_service::{self as runtime, codec, failure};
+use crate::util::admission::Gate;
 #[cfg(test)]
 use axum::body::to_bytes;
 use axum::{
@@ -22,7 +23,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{future, io, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio_stream::StreamExt;
 pub struct RestServer<E: QueryEngine> {
     state: Arc<runtime::State<E>>,
@@ -128,7 +128,7 @@ impl<E: QueryEngine> RestServer<E> {
             }
         }
 
-        let sockets = Arc::new(Semaphore::new(config.max_connections));
+        let sockets = self.state.connections.clone();
         let router = self.router();
         // HTTP/2 admission must leave room for cancellation/status requests even
         // when SQL occupies every execution slot on the client's connection.
@@ -207,7 +207,7 @@ impl<E: QueryEngine> RestServer<E> {
         listener: &TcpListener,
         tls: Option<&tokio_rustls::TlsAcceptor>,
         router: &Router,
-        sockets: &Arc<Semaphore>,
+        sockets: &Arc<Gate>,
         control_streams: usize,
     ) -> io::Result<()> {
         use crate::mysql::server::{is_fd_pressure_error, is_transient_accept_error};
@@ -255,7 +255,7 @@ impl<E: QueryEngine> RestServer<E> {
                     ));
                 }
             };
-            let Ok(permit) = sockets.clone().try_acquire_owned() else {
+            let Ok(permit) = sockets.try_acquire() else {
                 continue;
             };
             let tls = tls.cloned();
@@ -367,8 +367,9 @@ async fn serve<I, E: QueryEngine>(
         .keep_alive_interval(Duration::from_secs(5))
         .keep_alive_timeout(Duration::from_secs(5))
         .max_concurrent_streams(
-            config
-                .max_inflight
+            state
+                .inflight
+                .limit()
                 .saturating_add(control_streams)
                 .min(u32::MAX as usize) as u32,
         )

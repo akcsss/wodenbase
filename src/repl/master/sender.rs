@@ -52,7 +52,7 @@ pub struct SenderEnv {
     pub shutdown: Arc<tokio::sync::Notify>,
     pub shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
     pub role_state: Option<Arc<std::sync::Mutex<crate::repl::role::RoleState>>>,
-    pub base_backup_slots: Arc<tokio::sync::Semaphore>,
+    pub base_backup_slots: Arc<crate::util::admission::Gate>,
 }
 
 /// Tracks running senders for graceful shutdown. Each running sender
@@ -210,7 +210,7 @@ pub async fn run_sender(
     // receiver that doesn't handle them; that case now answers with a
     // Resync so the replica re-seeds through its bootstrap path.
     let backup_permit = if req.request_base_backup && !check_only {
-        Arc::clone(&env.base_backup_slots).try_acquire_owned().ok()
+        env.base_backup_slots.try_acquire().ok()
     } else {
         None
     };

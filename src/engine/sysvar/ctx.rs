@@ -20,6 +20,7 @@ pub struct ReadCtx<'a> {
     pub scope: Scope,
     /// Shared only by the readers of a single registry enumeration.
     pub(super) binlog: Option<&'a super::builtin::binlog::Snapshot>,
+    pub(super) admission: Option<&'a super::builtin::admission::Policy>,
     pub(super) execution: Option<&'a super::builtin::execution::Policy>,
 }
 
@@ -35,6 +36,7 @@ impl<'a> ReadCtx<'a> {
             scope,
             binlog: None,
             execution: None,
+            admission: None,
         }
     }
 
@@ -46,6 +48,7 @@ impl<'a> ReadCtx<'a> {
             scope: Scope::Global,
             binlog: None,
             execution: None,
+            admission: None,
         }
     }
 
@@ -56,6 +59,7 @@ impl<'a> ReadCtx<'a> {
             scope: Scope::Session,
             binlog: None,
             execution: None,
+            admission: None,
         }
     }
 }

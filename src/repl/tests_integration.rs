@@ -4135,6 +4135,57 @@ mod base_backup_tests {
         };
         assert!(!ack.accepted);
         assert!(ack.reason.contains("concurrency limit"));
+        // A source check does not occupy a transfer slot, even at capacity.
+        let Message::Handshake(request) = handshake() else {
+            unreachable!()
+        };
+        let mut check = tokio::net::TcpStream::connect(service.bind_addr())
+            .await
+            .unwrap();
+        protocol::write_frame_async(&mut check, &Message::BaseBackupCheck(request))
+            .await
+            .unwrap();
+        let Message::HandshakeAck(reply) = protocol::read_frame_async(&mut check).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(reply.accepted, "{}", reply.reason);
+        drop(check);
+        let resize = |limit| {
+            crate::engine::sysvar::write_var(
+                "repl_max_base_backups",
+                crate::engine::sysvar::SetScope::Global,
+                &mut crate::engine::SessionContext::system_default(),
+                None,
+                crate::engine::sysvar::SysVarValue::UInt(limit),
+            )
+            .unwrap()
+        };
+        resize(2);
+        let mut extra = tokio::net::TcpStream::connect(service.bind_addr())
+            .await
+            .unwrap();
+        protocol::write_frame_async(&mut extra, &handshake())
+            .await
+            .unwrap();
+        let Message::HandshakeAck(reply) = protocol::read_frame_async(&mut extra).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(reply.accepted, "{}", reply.reason);
+        resize(1);
+        let mut full = tokio::net::TcpStream::connect(service.bind_addr())
+            .await
+            .unwrap();
+        protocol::write_frame_async(&mut full, &handshake())
+            .await
+            .unwrap();
+        let Message::HandshakeAck(reply) = protocol::read_frame_async(&mut full).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(!reply.accepted && reply.reason.contains("concurrency limit"));
+        drop((extra, full));
         drop(first);
         drop(second);
         // Cancellation releases the permit: a later backup can start.

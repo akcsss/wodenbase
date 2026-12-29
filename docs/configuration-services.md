@@ -83,6 +83,18 @@ for the `/mcp` endpoint, authentication and `mcp_*` limits.
 | `rest_transaction_idle_timeout_ms` | `60000` |
 | `rest_previous_keys_file` | Unset; old master-key keyring for rotation |
 
+The [dynamic admission limits](configuration.md#online-admission-limits)
+apply to the shared REST and MCP listeners and SQL execution service.
+The option file takes positive integer quotas. Omit
+`rest_max_sessions_per_key` to derive the quota from the total using
+integer division. In SQL, `'AUTO'` and `DEFAULT` restore that behavior.
+An explicit numeric quota stays fixed as the total changes, even if it
+initially equals the derived value. The global ceiling still applies.
+For example, a total of 128 gives an automatic quota of 32.
+`SET PERSIST ... = 'AUTO'` keeps the formula across restarts and overrides
+an explicit option-file value. `RESET PERSIST` removes that override for
+the next start.
+
 API keys default to no expiration and have a fixed limit of 1024 records per
 account. Complete keys can be retrieved through TLS MySQL `SHOW API KEY`.
 The master key is environment-only `WB_REST_ENCRYPT_KEY` or the independently
