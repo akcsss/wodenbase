@@ -44,6 +44,7 @@ pub(in crate::engine::executor) struct ExecutionContext {
     stats_collector: Option<CollectorHandle>,
     env_snapshot: crate::util::env::OverrideSnapshot,
     tuning: crate::engine::executor::tuning::ExecutorTuningSnapshot,
+    planning: crate::engine::sysvar::builtin::tuning::Planning,
     kernel_mode: crate::engine::executor::vec::config::VecMode,
     rollup_window_topk_hint: Option<super::plan::RollupWindowTopKHint>,
     group_concat_max_len: usize,
@@ -282,6 +283,7 @@ impl ExecutionContext {
             stats_collector: super::analyze_stats::current_collector_handle(),
             env_snapshot: crate::util::env::override_snapshot(),
             tuning: crate::engine::executor::tuning::current_or_capture(),
+            planning: crate::engine::sysvar::builtin::tuning::planning(),
             kernel_mode: crate::engine::executor::vec::config::effective_mode(),
             rollup_window_topk_hint: super::plan::current_rollup_window_topk_hint(),
             group_concat_max_len: super::aggregate::group_concat_max_len(),
@@ -396,6 +398,7 @@ impl ExecutionContext {
         db: &Arc<Database>,
         f: impl FnOnce() -> R,
     ) -> R {
+        let _planning = self.planning.enter();
         let txn = self.txn;
         let _workload = crate::util::workload::enter(self.workload.clone());
         let permit = self.workload.as_ref().and_then(|ticket| {

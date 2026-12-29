@@ -520,7 +520,7 @@ pub(crate) fn execute(
                         );
                         put(
                             "Backup_Resources",
-                            serde_json::to_string(super::resources::limits()?)
+                            serde_json::to_string(&super::resources::limits()?)
                                 .map_err(|e| backup_err(e.to_string()))?,
                         );
                     } else {

@@ -399,7 +399,8 @@ pub(super) fn finish(
     mut progress: impl FnMut(&str),
 ) -> Result<BackupManifest, QueryError> {
     let freeze_budget_ms = manifest.capture_stats.get("freeze_budget_ms").copied();
-    let target = super::resources::limits()?.foreground_commit_target_us;
+    let budgets = super::resources::limits()?;
+    let target = budgets.foreground_commit_target_us;
     let pressured = target > 0
         && manifest
             .capture_stats
@@ -445,11 +446,6 @@ pub(super) fn finish(
         "WB_TEMP_DISK_RESERVE_PCT",
         "WB_BACKUP_WORKERS",
         "WB_BACKUP_QUEUE_CAPACITY",
-        "WB_BACKUP_OPEN_FILES",
-        "WB_BACKUP_CHUNK_MEMORY_BYTES",
-        "WB_BACKUP_SPOOL_LIMIT_BYTES",
-        "WB_BACKUP_BANDWIDTH_BYTES_PER_SEC",
-        "WB_BACKUP_FOREGROUND_COMMIT_TARGET_US",
     ] {
         if let Some(value) = crate::startup_config::var_os(key) {
             command.env(key, value);
@@ -458,7 +454,24 @@ pub(super) fn finish(
     if let Some(ms) = freeze_budget_ms {
         command.env("WB_BACKUP_FREEZE_BUDGET_MS", ms.to_string());
     }
-    command.env("WB_BACKUP_COPY_THREADS", grants.len().to_string());
+    // A worker has its own process environment. Pass the parent task's
+    // resource snapshot plus the permits actually acquired by the parent.
+    command
+        .env("WB_BACKUP_OPEN_FILES", budgets.open_files.to_string())
+        .env(
+            "WB_BACKUP_CHUNK_MEMORY_BYTES",
+            budgets.chunk_memory_bytes.to_string(),
+        )
+        .env(
+            "WB_BACKUP_SPOOL_LIMIT_BYTES",
+            budgets.spool_limit_bytes.to_string(),
+        )
+        .env(
+            "WB_BACKUP_BANDWIDTH_BYTES_PER_SEC",
+            budgets.bandwidth_bytes_per_sec.to_string(),
+        )
+        .env("WB_BACKUP_FOREGROUND_COMMIT_TARGET_US", target.to_string())
+        .env("WB_BACKUP_COPY_THREADS", grants.len().to_string());
     #[cfg(not(test))]
     command
         .arg("--seal-worker")

@@ -1,5 +1,6 @@
 //! Atomic, work-conserving admission across connection, model and account limits.
 use super::*;
+use crate::engine::sysvar::builtin::tuning::{self, Key};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -122,6 +123,9 @@ struct State {
 fn state() -> &'static Mutex<State> {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(State::default()))
+}
+pub(crate) fn notify_change() {
+    changed().notify_waiters();
 }
 fn changed() -> &'static tokio::sync::Notify {
     static CHANGED: OnceLock<tokio::sync::Notify> = OnceLock::new();
@@ -343,8 +347,13 @@ pub(crate) async fn acquire(
         let notification = changed().notified();
         tokio::pin!(notification);
         notification.as_mut().enable();
-        let scopes = current()?;
+        let mut scopes = current()?;
         let decision = {
+            let policy = tuning::read();
+            if let Some(instance) = scopes.iter_mut().find(|s| s.key == "instance") {
+                instance.generation = policy.ai_version;
+                instance.capacity = policy.get(Key::AiInflight, instance.capacity as u64) as usize;
+            }
             let mut state = state()
                 .lock()
                 .map_err(|_| error("ER_AI_DISABLED", "admission state poisoned"))?;
@@ -405,12 +414,15 @@ impl Memory {
     }
 
     pub(crate) fn grow(&mut self, bytes: usize) -> Result<(), QueryError> {
-        let cap = env_limit("WB_AI_MEMORY_LIMIT_MB", 128).saturating_mul(1024 * 1024);
+        let initial = env_limit("WB_AI_MEMORY_LIMIT_MB", 128).saturating_mul(1024 * 1024);
+        let policy = tuning::read();
+        let cap = policy.bytes(Key::AiMemory, initial);
         MEMORY
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|v| *v <= cap)
+                used.checked_add(bytes).filter(|v| bytes == 0 || *v <= cap)
             })
             .map_err(|_| error("ER_AI_BUDGET_EXCEEDED", "AI input memory budget exceeded"))?;
+        drop(policy);
         if let Err(e) = self._charge.add_force(bytes) {
             MEMORY.fetch_sub(bytes, Ordering::AcqRel);
             return Err(e);
@@ -430,10 +442,13 @@ impl Memory {
         bytes: usize,
         mut charge: crate::engine::executor::mem_budget::ScopedCharge,
     ) -> Result<Arc<Self>, QueryError> {
-        let cap = env_limit("WB_AI_MEMORY_LIMIT_MB", 128).saturating_mul(1024 * 1024);
+        let initial = env_limit("WB_AI_MEMORY_LIMIT_MB", 128).saturating_mul(1024 * 1024);
+        let policy = tuning::read();
+        let cap = policy.bytes(Key::AiMemory, initial);
         MEMORY
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|next| *next <= cap)
+                used.checked_add(bytes)
+                    .filter(|next| bytes == 0 || *next <= cap)
             })
             .map_err(|_| {
                 error(
@@ -441,6 +456,7 @@ impl Memory {
                     "instance AI memory budget exceeded",
                 )
             })?;
+        drop(policy);
         match charge.add_force(bytes) {
             Ok(()) => Ok(Arc::new(Self {
                 bytes,
@@ -676,6 +692,41 @@ mod tests {
             capacity,
             rpm,
         }
+    }
+    #[tokio::test]
+    async fn phase4_ai_refreshes_warm_instance_and_waiting_calls() {
+        let request = || Ok(vec![spec("instance", 0, 32, None)]);
+        tuning::set_test(Key::AiInflight, 1);
+        let held = acquire(request).await.unwrap();
+        let waiting = acquire(request);
+        tokio::pin!(waiting);
+        tokio::select! {
+           _=&mut waiting=>panic!("overload admitted"),
+           _=tokio::time::sleep(Duration::from_millis(10))=>{}
+        }
+        tuning::set_test(Key::AiInflight, 2);
+        let other = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        tuning::set_test(Key::AiInflight, 1);
+        drop(other);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), acquire(request))
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert!(acquire(request).await.is_ok());
+    }
+    #[test]
+    fn phase4_ai_memory_rechecks_growth() {
+        let mut held = Memory::reserve(2 << 20).unwrap();
+        tuning::set_test(Key::AiMemory, 1);
+        assert!(Arc::get_mut(&mut held).unwrap().grow(1).is_err());
+        assert!(Memory::reserve(0).is_ok());
+        drop(held);
+        assert!(Memory::reserve(1 << 20).is_ok());
     }
     #[test]
     fn ai_existing_quota_scopes_remain_usable_when_metadata_registry_is_full() {

@@ -21,6 +21,7 @@ pub mod query;
 pub mod replication;
 pub mod server;
 pub mod transaction;
+pub(crate) mod tuning;
 pub mod tz;
 pub mod wb_storage;
 
@@ -35,6 +36,7 @@ pub(crate) fn register_all(reg: &mut Registry) {
     replication::register(reg);
     execution::register(reg);
     admission::register(reg);
+    tuning::register(reg);
     limits::register(reg);
     logging::register(reg);
     binlog::register(reg);

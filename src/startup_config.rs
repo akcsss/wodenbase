@@ -239,18 +239,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: true,
         sensitive: false,
     },
-    spec!(
-        cli,
-        "rest_max_request_bytes",
-        "WB_REST_MAX_REQUEST_BYTES",
-        OptionKind::U64Range(1, 1073741824)
-    ),
-    spec!(
-        cli,
-        "rest_max_header_bytes",
-        "WB_REST_MAX_HEADER_BYTES",
-        OptionKind::U64Range(1, 1073741824)
-    ),
+    OptionSpec {
+        name: "rest_max_request_bytes",
+        env: "WB_REST_MAX_REQUEST_BYTES",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_max_request_bytes"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "rest_max_header_bytes",
+        env: "WB_REST_MAX_HEADER_BYTES",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_max_header_bytes"],
+        cli: true,
+        sensitive: false,
+    },
     OptionSpec {
         name: "rest_max_json_response_bytes",
         env: "WB_REST_MAX_JSON_RESPONSE_BYTES",
@@ -259,12 +263,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: true,
         sensitive: false,
     },
-    spec!(
-        cli,
-        "rest_memory_limit_mb",
-        "WB_REST_MEMORY_LIMIT_MB",
-        OptionKind::U64Range(1, 1073741824)
-    ),
+    OptionSpec {
+        name: "rest_memory_limit_mb",
+        env: "WB_REST_MEMORY_LIMIT_MB",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_memory_limit_mb"],
+        cli: true,
+        sensitive: false,
+    },
     OptionSpec {
         name: "rest_default_timeout_ms",
         env: "WB_REST_DEFAULT_TIMEOUT_MS",
@@ -281,18 +287,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: true,
         sensitive: false,
     },
-    spec!(
-        cli,
-        "rest_session_idle_timeout_ms",
-        "WB_REST_SESSION_IDLE_TIMEOUT_MS",
-        OptionKind::U64Range(1, 1073741824)
-    ),
-    spec!(
-        cli,
-        "rest_transaction_idle_timeout_ms",
-        "WB_REST_TRANSACTION_IDLE_TIMEOUT_MS",
-        OptionKind::U64Range(1, 1073741824)
-    ),
+    OptionSpec {
+        name: "rest_session_idle_timeout_ms",
+        env: "WB_REST_SESSION_IDLE_TIMEOUT_MS",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_session_idle_timeout_ms"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "rest_transaction_idle_timeout_ms",
+        env: "WB_REST_TRANSACTION_IDLE_TIMEOUT_MS",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_transaction_idle_timeout_ms"],
+        cli: true,
+        sensitive: false,
+    },
     spec!(cli, "http_enabled", "WB_HTTP_ENABLED", OptionKind::Bool),
     spec!(
         cli,
@@ -300,24 +310,30 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_HTTP_LOCAL_CONFIG",
         OptionKind::String
     ),
-    spec!(
-        cli,
-        "http_max_inflight",
-        "WB_HTTP_MAX_INFLIGHT",
-        OptionKind::U64Range(1, 256)
-    ),
-    spec!(
-        cli,
-        "http_max_queue",
-        "WB_HTTP_MAX_QUEUE",
-        OptionKind::U64Range(1, 4096)
-    ),
-    spec!(
-        cli,
-        "http_memory_limit_mb",
-        "WB_HTTP_MEMORY_LIMIT_MB",
-        OptionKind::U64Range(1, 65536)
-    ),
+    OptionSpec {
+        name: "http_max_inflight",
+        env: "WB_HTTP_MAX_INFLIGHT",
+        kind: OptionKind::U64Range(1, 256),
+        aliases: &["wb_http_max_inflight"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "http_max_queue",
+        env: "WB_HTTP_MAX_QUEUE",
+        kind: OptionKind::U64Range(1, 4096),
+        aliases: &["wb_http_max_queue"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "http_memory_limit_mb",
+        env: "WB_HTTP_MEMORY_LIMIT_MB",
+        kind: OptionKind::U64Range(1, 65536),
+        aliases: &["wb_http_memory_limit_mb"],
+        cli: true,
+        sensitive: false,
+    },
     OptionSpec {
         name: "http_max_request_bytes",
         env: "WB_HTTP_MAX_REQUEST_BYTES",
@@ -352,21 +368,30 @@ static OPTION_SPECS: &[OptionSpec] = &[
     },
     spec!("ai_enabled", "WB_AI_ENABLED", OptionKind::Bool),
     spec!("ai_local_config", "WB_AI_LOCAL_CONFIG", OptionKind::String),
-    spec!(
-        "ai_max_inflight",
-        "WB_AI_MAX_INFLIGHT",
-        OptionKind::U64Range(1, 256)
-    ),
-    spec!(
-        "ai_max_queue",
-        "WB_AI_MAX_QUEUE",
-        OptionKind::U64Range(1, 4096)
-    ),
-    spec!(
-        "ai_memory_limit_mb",
-        "WB_AI_MEMORY_LIMIT_MB",
-        OptionKind::U64Range(1, 65536)
-    ),
+    OptionSpec {
+        name: "ai_max_inflight",
+        env: "WB_AI_MAX_INFLIGHT",
+        kind: OptionKind::U64Range(1, 256),
+        aliases: &["wb_ai_max_inflight"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "ai_max_queue",
+        env: "WB_AI_MAX_QUEUE",
+        kind: OptionKind::U64Range(1, 4096),
+        aliases: &["wb_ai_max_queue"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "ai_memory_limit_mb",
+        env: "WB_AI_MEMORY_LIMIT_MB",
+        kind: OptionKind::U64Range(1, 65536),
+        aliases: &["wb_ai_memory_limit_mb"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(cli, "init_connect", "WB_INIT_CONNECT", OptionKind::String),
     OptionSpec {
         name: "host",
@@ -802,28 +827,44 @@ static OPTION_SPECS: &[OptionSpec] = &[
         sensitive: false,
     },
     spec!("parallel_degree", "WB_PARALLEL_DEGREE", OptionKind::U64),
-    spec!(
-        "parallel_threshold_rows",
-        "WB_PARALLEL_THRESHOLD_ROWS",
-        OptionKind::U64
-    ),
-    spec!(
-        "parallel_min_pages",
-        "WB_PARALLEL_MIN_PAGES",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "parallel_threshold_rows",
+        env: "WB_PARALLEL_THRESHOLD_ROWS",
+        kind: OptionKind::U64,
+        aliases: &["wb_parallel_threshold_rows"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "parallel_min_pages",
+        env: "WB_PARALLEL_MIN_PAGES",
+        kind: OptionKind::U64,
+        aliases: &["wb_parallel_min_pages"],
+        cli: false,
+        sensitive: false,
+    },
     spec!("parallel_disable", "WB_PARALLEL_DISABLE", OptionKind::Bool),
-    spec!(
-        "vectorized",
-        "WB_VECTORIZED",
-        OptionKind::Enum(&["off", "on", "auto"])
-    ),
+    OptionSpec {
+        name: "vectorized",
+        env: "WB_VECTORIZED",
+        kind: OptionKind::Enum(&["off", "on", "auto"]),
+        aliases: &["wb_vectorized"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "mysql80_expression_compat",
         "WB_MYSQL80_EXPRESSION_COMPAT",
         OptionKind::Bool
     ),
-    spec!("plan_cache", "WB_PLAN_CACHE", OptionKind::Bool),
+    OptionSpec {
+        name: "plan_cache",
+        env: "WB_PLAN_CACHE",
+        kind: OptionKind::Bool,
+        aliases: &["wb_plan_cache"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "hnsw_query_memo",
         env: "WB_HNSW_QUERY_MEMO",
@@ -937,11 +978,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "hash_join_parallelism",
-        "WB_HASH_JOIN_PARALLELISM",
-        OptionKind::U64Range(1, 64)
-    ),
+    OptionSpec {
+        name: "hash_join_parallelism",
+        env: "WB_HASH_JOIN_PARALLELISM",
+        kind: OptionKind::U64Range(1, 64),
+        aliases: &["wb_hash_join_parallelism"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "hash_join_work_area",
         env: "WB_HASH_JOIN_WORK_AREA",
@@ -1034,41 +1078,59 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_REPL_RELAY_SEGMENT_BYTES",
         OptionKind::BytesRange(4096, 1_099_511_627_776)
     ),
-    spec!(
-        "repl_relay_sync_txns",
-        "WB_REPL_RELAY_SYNC_TXNS",
-        OptionKind::U64Range(1, 1_000_000)
-    ),
-    spec!(
-        "repl_relay_sync_interval_ms",
-        "WB_REPL_RELAY_SYNC_INTERVAL_MS",
-        OptionKind::U64Range(1, 60_000)
-    ),
-    spec!(
-        "repl_progress_sync_txns",
-        "WB_REPL_PROGRESS_SYNC_TXNS",
-        OptionKind::U64Range(1, 1_000_000)
-    ),
-    spec!(
-        "repl_progress_sync_interval_ms",
-        "WB_REPL_PROGRESS_SYNC_INTERVAL_MS",
-        OptionKind::U64Range(1, 60_000)
-    ),
+    OptionSpec {
+        name: "repl_relay_sync_txns",
+        env: "WB_REPL_RELAY_SYNC_TXNS",
+        kind: OptionKind::U64Range(1, 1_000_000),
+        aliases: &["wb_repl_relay_sync_txns"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_relay_sync_interval_ms",
+        env: "WB_REPL_RELAY_SYNC_INTERVAL_MS",
+        kind: OptionKind::U64Range(1, 60_000),
+        aliases: &["wb_repl_relay_sync_interval_ms"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_progress_sync_txns",
+        env: "WB_REPL_PROGRESS_SYNC_TXNS",
+        kind: OptionKind::U64Range(1, 1_000_000),
+        aliases: &["wb_repl_progress_sync_txns"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_progress_sync_interval_ms",
+        env: "WB_REPL_PROGRESS_SYNC_INTERVAL_MS",
+        kind: OptionKind::U64Range(1, 60_000),
+        aliases: &["wb_repl_progress_sync_interval_ms"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_apply_workers",
         "WB_REPL_APPLY_WORKERS",
         OptionKind::U64Range(1, 16)
     ),
-    spec!(
-        "repl_apply_batch_txns",
-        "WB_REPL_APPLY_BATCH_TXNS",
-        OptionKind::U64Range(1, 1_000_000)
-    ),
-    spec!(
-        "repl_apply_batch_bytes",
-        "WB_REPL_APPLY_BATCH_BYTES",
-        OptionKind::BytesRange(1, 1_099_511_627_776)
-    ),
+    OptionSpec {
+        name: "repl_apply_batch_txns",
+        env: "WB_REPL_APPLY_BATCH_TXNS",
+        kind: OptionKind::U64Range(1, 1_000_000),
+        aliases: &["wb_repl_apply_batch_txns"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_apply_batch_bytes",
+        env: "WB_REPL_APPLY_BATCH_BYTES",
+        kind: OptionKind::BytesRange(1, 1_099_511_627_776),
+        aliases: &["wb_repl_apply_batch_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     spec!("repl_do_db", "WB_REPL_DO_DB", OptionKind::String),
     spec!("repl_ignore_db", "WB_REPL_IGNORE_DB", OptionKind::String),
     spec!("repl_channel", "WB_REPL_CHANNEL", OptionKind::String),
@@ -1257,36 +1319,54 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_BACKUP_QUEUE_CAPACITY",
         OptionKind::U64Range(1, 256)
     ),
-    spec!(
-        "backup_copy_threads",
-        "WB_BACKUP_COPY_THREADS",
-        OptionKind::U64Range(1, 64)
-    ),
-    spec!(
-        "backup_open_files",
-        "WB_BACKUP_OPEN_FILES",
-        OptionKind::U64Range(16, 4096)
-    ),
-    spec!(
-        "backup_bandwidth_bytes_per_sec",
-        "WB_BACKUP_BANDWIDTH_BYTES_PER_SEC",
-        OptionKind::U64
-    ),
-    spec!(
-        "backup_chunk_memory_bytes",
-        "WB_BACKUP_CHUNK_MEMORY_BYTES",
-        OptionKind::U64Range(8 << 20, 1 << 30)
-    ),
-    spec!(
-        "backup_spool_limit_bytes",
-        "WB_BACKUP_SPOOL_LIMIT_BYTES",
-        OptionKind::U64Range(4 << 20, u64::MAX)
-    ),
-    spec!(
-        "backup_foreground_commit_target_us",
-        "WB_BACKUP_FOREGROUND_COMMIT_TARGET_US",
-        OptionKind::U64Range(0, 60_000_000)
-    ),
+    OptionSpec {
+        name: "backup_copy_threads",
+        env: "WB_BACKUP_COPY_THREADS",
+        kind: OptionKind::U64Range(1, 64),
+        aliases: &["wb_backup_copy_threads"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "backup_open_files",
+        env: "WB_BACKUP_OPEN_FILES",
+        kind: OptionKind::U64Range(16, 4096),
+        aliases: &["wb_backup_open_files"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "backup_bandwidth_bytes_per_sec",
+        env: "WB_BACKUP_BANDWIDTH_BYTES_PER_SEC",
+        kind: OptionKind::U64,
+        aliases: &["wb_backup_bandwidth_bytes_per_sec"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "backup_chunk_memory_bytes",
+        env: "WB_BACKUP_CHUNK_MEMORY_BYTES",
+        kind: OptionKind::U64Range(8 << 20, 1 << 30),
+        aliases: &["wb_backup_chunk_memory_bytes"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "backup_spool_limit_bytes",
+        env: "WB_BACKUP_SPOOL_LIMIT_BYTES",
+        kind: OptionKind::U64Range(4 << 20, u64::MAX),
+        aliases: &["wb_backup_spool_limit_bytes"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "backup_foreground_commit_target_us",
+        env: "WB_BACKUP_FOREGROUND_COMMIT_TARGET_US",
+        kind: OptionKind::U64Range(0, 60_000_000),
+        aliases: &["wb_backup_foreground_commit_target_us"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "backup_freeze_budget_ms",
         env: "WB_BACKUP_FREEZE_BUDGET_MS",

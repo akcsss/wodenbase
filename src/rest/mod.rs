@@ -1,5 +1,6 @@
 //! HTTP SQL transport sharing the database engine and SQL session lifecycle.
 pub mod config;
+use crate::engine::sysvar::builtin::tuning::{self, Key};
 use crate::engine::{
     api::{QueryEngine, SessionContext},
     session_registry::SessionRegistry,
@@ -354,13 +355,14 @@ async fn serve<I, E: QueryEngine>(
     let abort = ConnectionAbort::default();
     let service =
         hyper_util::service::TowerToHyperService::new(app.layer(Extension(abort.clone())));
+    let header_limit = Key::Header.get(config.max_header_bytes as u64) as usize;
     let mut builder =
         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
     builder
         .http1()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(Duration::from_secs(5))
-        .max_buf_size(config.max_header_bytes.max(8192));
+        .max_buf_size(header_limit.max(8192));
     builder
         .http2()
         .timer(hyper_util::rt::TokioTimer::new())
@@ -373,7 +375,7 @@ async fn serve<I, E: QueryEngine>(
                 .saturating_add(control_streams)
                 .min(u32::MAX as usize) as u32,
         )
-        .max_header_list_size(config.max_header_bytes.min(u32::MAX as usize) as u32);
+        .max_header_list_size(header_limit.min(u32::MAX as usize) as u32);
     let connection = builder.serve_connection_with_upgrades(io, service);
     tokio::pin!(connection);
     tokio::select! {
@@ -420,7 +422,8 @@ async fn endpoint<E: QueryEngine>(
         .iter()
         .map(|(k, v)| k.as_str().len() + v.len() + 4)
         .sum();
-    if header_bytes > state.config.max_header_bytes {
+    let (header_limit, body_limit) = request_limits(&state.config);
+    if header_bytes > header_limit {
         return Err(Failure::bad("HTTP header limit exceeded"));
     }
     if request.headers().contains_key("origin") {
@@ -468,12 +471,10 @@ async fn endpoint<E: QueryEngine>(
             return Ok(Json(session_info(&session, &state.config)).into_response());
         }
         if parts[4] == "touch" {
-            session
-                .touched
-                .store(runtime::now(), std::sync::atomic::Ordering::Release);
+            session.touch(&state.config);
             return Ok(Json(session_info(&session, &state.config)).into_response());
         }
-        return sql(state, request, identity, Some(session)).await;
+        return sql(state, request, identity, Some(session), body_limit).await;
     }
     if path == "/api/v1/sessions" {
         #[derive(Deserialize)]
@@ -481,8 +482,8 @@ async fn endpoint<E: QueryEngine>(
         struct Create {
             database: Option<String>,
         }
-        let (bytes, _memory) = body(&state, request).await?;
-        strict(&bytes, state.config.max_request_bytes)?;
+        let (bytes, _memory) = read_body(&state, request, body_limit).await?;
+        strict(&bytes, body_limit)?;
         let create: Create = serde_json::from_slice(&bytes)
             .map_err(|_| Failure::bad("Invalid session creation request"))?;
         let session = runtime::create_session(state.clone(), identity, create.database).await?;
@@ -497,25 +498,15 @@ async fn endpoint<E: QueryEngine>(
         );
         return Ok(response);
     }
-    sql(state, request, identity, None).await
+    sql(state, request, identity, None, body_limit).await
 }
 pub(crate) fn session_info<E: QueryEngine>(
     session: &runtime::Session<E>,
-    config: &RestConfig,
+    _config: &RestConfig,
 ) -> serde_json::Value {
     let mut info = session.info.lock().clone();
     info["busy"] = json!(session.busy.load(std::sync::atomic::Ordering::Acquire));
-    let transaction = session
-        .transaction
-        .load(std::sync::atomic::Ordering::Acquire);
-    let (clock, limit) = if transaction {
-        (&session.transaction_touched, config.transaction_idle)
-    } else {
-        (&session.touched, config.session_idle)
-    };
-    info["expires_at_ms"] = json!(clock
-        .load(std::sync::atomic::Ordering::Acquire)
-        .saturating_add(limit.as_millis() as u64));
+    info["expires_at_ms"] = json!(session.expires_at());
     info
 }
 pub(crate) fn strict(bytes: &[u8], max: usize) -> Result<()> {
@@ -525,9 +516,26 @@ pub(crate) fn strict(bytes: &[u8], max: usize) -> Result<()> {
         .map_err(|_| Failure::bad("Invalid JSON, duplicate fields or excessive nesting"))?;
     Ok(())
 }
-pub(crate) async fn body<E: QueryEngine>(
+pub(crate) fn request_limits(config: &RestConfig) -> (usize, usize) {
+    let p = tuning::read();
+    (
+        p.get(Key::Header, config.max_header_bytes as u64) as usize,
+        p.get(Key::Request, config.max_request_bytes as u64) as usize,
+    )
+}
+
+#[cfg(test)]
+async fn body<E: QueryEngine>(
     state: &runtime::State<E>,
     request: Request<Body>,
+) -> Result<(axum::body::Bytes, runtime::Memory)> {
+    read_body(state, request, request_limits(&state.config).1).await
+}
+
+pub(crate) async fn read_body<E: QueryEngine>(
+    state: &runtime::State<E>,
+    request: Request<Body>,
+    body_limit: usize,
 ) -> Result<(axum::body::Bytes, runtime::Memory)> {
     if !request
         .headers()
@@ -560,7 +568,7 @@ pub(crate) async fn body<E: QueryEngine>(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    if len > state.config.max_request_bytes {
+    if len > body_limit {
         return Err(Failure::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "REQUEST_TOO_LARGE",
@@ -575,7 +583,7 @@ pub(crate) async fn body<E: QueryEngine>(
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| Failure::bad("Invalid request body"))?;
             let required = bytes.len().saturating_add(chunk.len());
-            if required > state.config.max_request_bytes {
+            if required > body_limit {
                 return Err(Failure::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "REQUEST_TOO_LARGE",
@@ -583,9 +591,7 @@ pub(crate) async fn body<E: QueryEngine>(
                 ));
             }
             if required > charged_capacity {
-                let capacity = required
-                    .next_power_of_two()
-                    .min(state.config.max_request_bytes);
+                let capacity = required.next_power_of_two().min(body_limit);
                 state.grow_memory(&mut memory, (capacity - charged_capacity).saturating_mul(4))?;
                 bytes.reserve_exact(capacity - bytes.len());
                 charged_capacity = capacity;
@@ -665,6 +671,7 @@ async fn sql<E: QueryEngine>(
     request: Request<Body>,
     identity: Identity,
     session: Option<Arc<runtime::Session<E>>>,
+    body_limit: usize,
 ) -> Result<Response> {
     let stream = negotiate_format(request.headers())?;
     if request.headers().get_all("x-request-id").iter().count() > 1 {
@@ -686,8 +693,8 @@ async fn sql<E: QueryEngine>(
         format!("rq_{}", crate::engine::access_keys::random_id()?)
     };
     let connection = request.extensions().get::<ConnectionAbort>().cloned();
-    let (bytes, memory) = body(&state, request).await?;
-    strict(&bytes, state.config.max_request_bytes)?;
+    let (bytes, memory) = read_body(&state, request, body_limit).await?;
+    strict(&bytes, body_limit)?;
     let parsed: codec::SqlRequest =
         serde_json::from_slice(&bytes).map_err(|_| Failure::bad("Invalid SQL request fields"))?;
     let (database, items, atomic, timeout) = parsed.items()?;

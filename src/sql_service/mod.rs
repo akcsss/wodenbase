@@ -7,6 +7,7 @@ use self::{
     failure::{Failure, Result},
 };
 use crate::engine::sysvar::builtin::admission::Limit;
+use crate::engine::sysvar::builtin::tuning::{self, Key};
 use crate::rest::RestConfig;
 use crate::util::admission::{Gate, Permit, SessionFull, SessionPermit};
 use crate::{
@@ -58,11 +59,14 @@ impl Memory {
         }
     }
     fn grow(&mut self, bytes: usize, limit: usize) -> Result<()> {
+        let policy = tuning::read();
+        let limit = policy.bytes(Key::RestMemory, limit);
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                n.checked_add(bytes).filter(|n| *n <= limit)
+                n.checked_add(bytes).filter(|n| bytes == 0 || *n <= limit)
             })
             .map_err(|_| Failure::unavailable("REST memory limit exceeded"))?;
+        drop(policy);
         if let Err(error) = self._charge.try_grow(bytes) {
             self.used.fetch_sub(bytes, Ordering::AcqRel);
             return Err(error.into());
@@ -167,13 +171,16 @@ impl<E: QueryEngine> State<E> {
         }
     }
     fn try_memory(&self, bytes: usize) -> Result<Memory> {
+        let policy = tuning::read();
+        let limit = policy.bytes(Key::RestMemory, self.config.memory_limit);
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 value
                     .checked_add(bytes)
-                    .filter(|value| *value <= self.config.memory_limit)
+                    .filter(|value| bytes == 0 || *value <= limit)
             })
             .map_err(|_| Failure::unavailable("REST memory limit exceeded"))?;
+        drop(policy);
         match ControlledMemoryCharge::try_new(ControlledMemoryCategory::ProtocolTransient, bytes) {
             Ok(charge) => Ok(Memory {
                 used: self.used.clone(),
@@ -187,7 +194,7 @@ impl<E: QueryEngine> State<E> {
         }
     }
     pub fn memory(&self, bytes: usize) -> Result<Memory> {
-        if bytes > self.config.memory_limit {
+        if bytes > Key::RestMemory.bytes(self.config.memory_limit) {
             return Err(Failure::unavailable("REST memory limit exceeded"));
         }
         loop {
@@ -198,7 +205,9 @@ impl<E: QueryEngine> State<E> {
         }
     }
     pub(super) fn grow_memory(&self, memory: &mut Memory, extra: usize) -> Result<()> {
-        if memory.bytes.saturating_add(extra) > self.config.memory_limit {
+        if extra != 0
+            && memory.bytes.saturating_add(extra) > Key::RestMemory.bytes(self.config.memory_limit)
+        {
             return Err(Failure::unavailable("REST memory limit exceeded"));
         }
         loop {
@@ -296,22 +305,13 @@ impl<E: QueryEngine> State<E> {
     pub async fn sweep(self: &Arc<Self>) {
         let sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
         for s in sessions {
-            let limit = if s.transaction.load(Ordering::Acquire) {
-                self.config.transaction_idle
-            } else {
-                self.config.session_idle
-            };
             if crate::mysql::shutdown::is_shutting_down()
                 || s.handle.kill_flag().load(Ordering::Acquire)
                 || !self.engine.api_key_is_valid(&s.key_id, &s.owner)
-                || (!s.busy.load(Ordering::Acquire)
-                    && now().saturating_sub(if s.transaction.load(Ordering::Acquire) {
-                        s.transaction_touched.load(Ordering::Acquire)
-                    } else {
-                        s.touched.load(Ordering::Acquire)
-                    }) > limit.as_millis() as u64)
             {
                 s.begin_close();
+            } else {
+                s.expire_idle();
             }
             if s.closed.load(Ordering::Acquire) {
                 s.cleanup_idle().await;
@@ -445,12 +445,64 @@ pub struct Session<E: QueryEngine> {
     pub touched: AtomicU64,
     pub transaction: AtomicBool,
     pub transaction_touched: AtomicU64,
+    idle: Mutex<IdlePeriods>,
     pub info: Mutex<J>,
     _permit: Mutex<Option<SessionPermit>>,
     owner_state: Weak<State<E>>,
     _memory: Memory,
 }
+struct IdlePeriods {
+    normal: u64,
+    transaction: u64,
+}
+impl IdlePeriods {
+    fn capture(config: &RestConfig) -> Self {
+        let p = tuning::read();
+        Self {
+            normal: p.get(Key::IdleSession, config.session_idle.as_millis() as u64),
+            transaction: p.get(Key::IdleTxn, config.transaction_idle.as_millis() as u64),
+        }
+    }
+}
+
 impl<E: QueryEngine> Session<E> {
+    fn deadline(&self, period: &IdlePeriods) -> u64 {
+        if self.transaction.load(Ordering::Acquire) {
+            self.transaction_touched
+                .load(Ordering::Acquire)
+                .saturating_add(period.transaction)
+        } else {
+            self.touched
+                .load(Ordering::Acquire)
+                .saturating_add(period.normal)
+        }
+    }
+    pub(crate) fn expires_at(&self) -> u64 {
+        self.deadline(&self.idle.lock())
+    }
+
+    pub(crate) fn touch(&self, config: &RestConfig) {
+        let mut idle = self.idle.lock();
+        idle.normal = Key::IdleSession.get(config.session_idle.as_millis() as u64);
+        self.touched.store(now(), Ordering::Release);
+    }
+
+    fn expire_idle(&self) {
+        let idle = self.idle.lock();
+        if now() <= self.deadline(&idle)
+            || self
+                .busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        // Reserve the idle session before closing it. A racing execution
+        // either owns busy already or will observe the closed handle.
+        self.begin_close();
+        self.busy.store(false, Ordering::Release);
+    }
+
     fn finish_cleanup(&self, connection_id: u32) {
         self.registry.unregister(connection_id);
         self.slot.lock().take();
@@ -526,9 +578,16 @@ impl<E: QueryEngine> Session<E> {
         if !delivered {
             self.begin_close();
         }
-        self.busy.store(false, Ordering::Release);
-        self.touched.store(now(), Ordering::Release);
-        self.transaction_touched.store(now(), Ordering::Release);
+        {
+            let mut idle = self.idle.lock();
+            if let Some(state) = self.owner_state.upgrade() {
+                *idle = IdlePeriods::capture(&state.config);
+            }
+            let at = now();
+            self.touched.store(at, Ordering::Release);
+            self.transaction_touched.store(at, Ordering::Release);
+            self.busy.store(false, Ordering::Release);
+        }
         if self.closed.load(Ordering::Acquire) && self.slot.lock().is_some() {
             let s = self.clone();
             tokio::spawn(async move {
@@ -666,7 +725,7 @@ pub async fn create_session<E: QueryEngine>(
             txn_admission: Mutex::new(None),
             closed: AtomicBool::new(false), busy: AtomicBool::new(true),
             touched: AtomicU64::new(now()), transaction: AtomicBool::new(false),
-            transaction_touched: AtomicU64::new(now()), info: Mutex::new(info),
+            transaction_touched: AtomicU64::new(now()), idle: Mutex::new(IdlePeriods::capture(&state.config)), info: Mutex::new(info),
             _permit: Mutex::new(Some(permit)), owner_state:Arc::downgrade(&state), _memory: memory,
         });
         *worker_creation.session.lock() = Some(session.clone());

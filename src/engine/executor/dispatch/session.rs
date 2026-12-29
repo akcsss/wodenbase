@@ -582,7 +582,8 @@ fn execute_set_statement_validated(
                     set_scope,
                     coerced,
                 } if sysvar::builtin::execution::is_setting(name)
-                    || sysvar::builtin::admission::is_setting(name) =>
+                    || sysvar::builtin::admission::is_setting(name)
+                    || sysvar::builtin::tuning::is_setting(name) =>
                 {
                     Some((name.as_str(), *set_scope, coerced))
                 }
@@ -598,6 +599,7 @@ fn execute_set_statement_validated(
                 PreparedSet::SystemDefault { name, .. } | PreparedSet::SystemValue { name, .. } => {
                     !sysvar::builtin::execution::is_setting(name)
                         && !sysvar::builtin::admission::is_setting(name)
+                        && !sysvar::builtin::tuning::is_setting(name)
                 }
                 _ => true,
             });

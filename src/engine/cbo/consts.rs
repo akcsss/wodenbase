@@ -253,6 +253,12 @@ pub fn epoch() -> u64 {
     CBO_EPOCH.load(Ordering::Acquire)
 }
 
+// Preserve the coefficient seqlock parity even if a policy change
+// coincides with a coefficient writer.
+pub(crate) fn invalidate_plans() {
+    CBO_EPOCH.fetch_add(2, Ordering::AcqRel);
+}
+
 fn bump_epoch() {
     CBO_EPOCH.fetch_add(1, Ordering::AcqRel);
 }

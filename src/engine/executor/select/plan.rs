@@ -6368,7 +6368,8 @@ pub(super) fn hash_join_limits() -> HashJoinLimits {
         bloom_small_build_probe_ratio: config.bloom_small_build_probe_ratio,
         grace_partitions: policy.partitions,
         grace_max_depth: policy.depth,
-        parallelism: config.parallelism,
+        parallelism: crate::engine::sysvar::builtin::tuning::planning()
+            .parallelism(config.parallelism),
         parallelism_threshold: config.parallelism_threshold,
     }
 }

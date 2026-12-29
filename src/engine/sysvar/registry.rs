@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use super::backend::SysVar;
 use super::builtin::binlog::config_name;
-use super::builtin::{admission, execution};
+use super::builtin::{admission, execution, tuning};
 use super::ctx::{ReadCtx, WriteCtx};
 use super::errors::{access_denied, unknown_system_variable};
 use super::meta::{Access, Scope, SetScope};
@@ -198,6 +198,8 @@ impl Registry {
         ctx.execution = Some(&execution);
         let admission = *admission::read();
         ctx.admission = Some(&admission);
+        let tuning = *tuning::read();
+        ctx.tuning = Some(&tuning);
         let names = match name {
             None => self.sorted_names.as_slice(),
             Some(name) => {
@@ -535,7 +537,7 @@ impl Registry {
         let (limits, execution): (Vec<_>, Vec<_>) = runtime
             .iter()
             .map(|(k, v)| (*k, v))
-            .partition(|(name, _)| admission::is_setting(name));
+            .partition(|(name, _)| admission::is_setting(name) || tuning::is_setting(name));
         if !execution.is_empty() {
             execution::candidate(&execution)?;
         }
@@ -545,7 +547,7 @@ impl Registry {
                     execution::apply(&execution)?;
                 }
                 if !limits.is_empty() {
-                    admission::apply(&limits);
+                    publish_settings(&limits, db);
                 }
                 for &(name, _) in &runtime {
                     self.record_global_write(name, session);
@@ -702,6 +704,19 @@ impl Registry {
     }
 }
 
+fn publish_settings(changes: &[(&str, &SysVarValue)], db: &Database) {
+    let (service, tuning): (Vec<_>, Vec<_>) = changes
+        .iter()
+        .copied()
+        .partition(|(name, _)| admission::is_setting(name));
+    if !service.is_empty() {
+        admission::apply(&service);
+    }
+    if !tuning.is_empty() {
+        tuning::apply(&tuning, Some(db));
+    }
+}
+
 /// Re-apply the contents of `mysqld-auto.cnf` to the live registry as
 /// GLOBAL values. Called once during server startup, after the auth
 /// catalog is loaded so SuperReadWrite gating still works (the system
@@ -757,7 +772,7 @@ pub fn apply_persisted_on_startup(db: &Database) {
             continue;
         }
         let raw = SysVarValue::String(entry.value.clone());
-        let result = if admission::is_setting(&entry.name) {
+        let result = if admission::is_setting(&entry.name) || tuning::is_setting(&entry.name) {
             registry()
                 .validate(&entry.name, SetScope::Global, &sys, Some(db), raw)
                 .map(|value| restored_admission.push((entry.name.as_str(), value)))
@@ -785,7 +800,7 @@ pub fn apply_persisted_on_startup(db: &Database) {
     }
     if !restored_admission.is_empty() {
         let updates: Vec<_> = restored_admission.iter().map(|(k, v)| (*k, v)).collect();
-        admission::apply(&updates);
+        publish_settings(&updates, db);
         super::bump_pfs_global_variable_epoch();
     }
 }

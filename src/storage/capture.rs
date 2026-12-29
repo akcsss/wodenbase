@@ -485,16 +485,34 @@ impl Drop for Admission<'_> {
 
 #[derive(Debug, Default)]
 pub(crate) struct CommitPressure {
+    // Reset and a finishing sample must not interleave after the generation check.
+    samples: parking_lot::RwLock<()>,
+    generation: AtomicU64,
     pub enabled: AtomicBool,
     pub ewma_us: AtomicU64,
     pub last_unix_ms: AtomicU64,
 }
+impl CommitPressure {
+    pub(crate) fn set_target(&self, target: u64) {
+        let _reset = self.samples.write();
+        self.enabled.store(false, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.ewma_us.store(0, Ordering::Relaxed);
+        self.last_unix_ms.store(0, Ordering::Relaxed);
+        self.enabled.store(target != 0, Ordering::Release);
+    }
+}
 pub(crate) struct CommitSample {
+    generation: u64,
     pressure: Arc<CommitPressure>,
     started: Instant,
 }
 impl Drop for CommitSample {
     fn drop(&mut self) {
+        let _sample = self.pressure.samples.read();
+        if self.pressure.generation.load(Ordering::Acquire) != self.generation {
+            return;
+        }
         let sample = self.started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         let _ = self
             .pressure
@@ -517,8 +535,9 @@ impl CaptureState {
     pub(crate) fn commit_sample(&self) -> Option<CommitSample> {
         self.commit_pressure
             .enabled
-            .load(Ordering::Relaxed)
+            .load(Ordering::Acquire)
             .then(|| CommitSample {
+                generation: self.commit_pressure.generation.load(Ordering::Acquire),
                 pressure: self.commit_pressure.clone(),
                 started: Instant::now(),
             })

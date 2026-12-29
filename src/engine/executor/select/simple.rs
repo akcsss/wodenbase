@@ -685,10 +685,14 @@ fn execute_fused_single_table_from_source(
         // aggregates (IndexLookup feeding a SUM) also keep this path:
         // their scan is already bounded, the row-fast-path is fine.
         if ids.is_none() {
-            let threshold = crate::util::env::var("WB_PARALLEL_THRESHOLD_ROWS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(100_000) as f64;
+            let threshold = crate::engine::sysvar::builtin::tuning::planning()
+                .rows
+                .unwrap_or_else(|| {
+                    crate::util::env::var("WB_PARALLEL_THRESHOLD_ROWS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(100_000)
+                }) as f64;
             if estimated_access_rows_for_scan(plan) >= threshold {
                 return Ok(None);
             }

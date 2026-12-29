@@ -34,7 +34,7 @@ pub mod native;
 mod plan;
 mod remote;
 mod repository;
-mod resources;
+pub(crate) mod resources;
 mod restore;
 mod safety;
 pub(crate) mod sql;
