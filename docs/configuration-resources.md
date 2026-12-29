@@ -145,7 +145,12 @@ environment variables `WB_SLOW_QUERY_LOG` / `WB_LOG_OUTPUT` /
 `WB_LONG_QUERY_TIME`, or `SET GLOBAL`; `log_output` controls the output
 destination of both the general log and the slow log, and the general log remains
 disabled by default. When `long_query_time` is not set, the threshold falls back
-to `slow_sql_ms` (default 1000 milliseconds).
+to the startup `slow_sql_ms` (default 1000 milliseconds). Later changes
+and persisted replay of `wb_slow_sql_ms` affect only the server's
+`[slow-sql]` diagnostics. The decision and printed threshold use the same
+value at statement completion. A duration strictly above zero qualifies
+when the threshold is zero, which can produce substantial log volume.
+Use `long_query_time` in seconds for the SQL slow query log.
 
 Slow-log FILE records use RFC3339 timestamps with microseconds and an explicit
 time-zone offset. `Query_time` and `Lock_time` are numeric seconds, suitable
@@ -181,9 +186,16 @@ event requires serialization.
 `plan_cache` / `WB_PLAN_CACHE` controls the execution plan cache, default `ON`.
 When set to `OFF`, shared SELECT physical plans, prepared SELECT/DML memos, text
 DML plans, and in-statement subquery plans are no longer produced or reused; the
-parsed statement cache remains enabled. The parameter is read at process startup,
-which suits differential verification or serves as a temporary escape hatch for
-plan cache failures; it does not affect SQL semantics.
+parsed statement cache remains enabled. Use `SET GLOBAL wb_plan_cache=OFF` to bypass
+compiled plans. Switching back to ON starts a new generation. Plans from an
+older generation cannot be reused by new requests. Parsing remains cached.
+
+`wb_parallel_threshold_rows` and `wb_parallel_min_pages` govern new plans.
+The page check uses an estimate of 100 rows per page. Cost, access path and
+available workers can still favor serial execution. `wb_vectorized` accepts
+`'off'`, `'on'` and `'auto'`. It selects kernels where supported, with scalar
+fallback. An execution retains its policy across workers and deferred
+results. Re-executing a prepared handle checks the current generation.
 
 Parsed-statement and shared SELECT plan caches also have independent byte
 admission ceilings: each is sized at 1% of the startup working-set target,
@@ -222,6 +234,16 @@ the active WAL crash-atomically once truly quiescent. A physical replica perform
 restartpoints whose trim point is always
 `min(replica_applied_lsn, wal_durable_lsn)`, and all applied data files are
 synced first.
+
+During an orderly shutdown a sharp checkpoint can itself produce catalog WAL
+when it persists sequence or auto-increment state. With clean pages and no
+retention pins, shutdown allows one additional sharp pass for this WAL within
+the existing eight-pass limit. Each pass checks durability and retention
+independently. A retained history still uses normal recovery. For local storage
+in automatic validation mode, only a single checkpoint end record with no
+redo or undo qualifies for `clean_fast`. Explicit full validation still scans
+heap pages. Inspect `last_recovery_summary` in
+`information_schema.WB_ENGINE_STATUS` to see the path and page counts.
 
 `redo_enabled` / `WB_REDO_ENABLED` / `wb_redo_enabled` defaults to `ON`. It
 is a safe reduction switch aimed at bulk imports and offline index builds, not an
@@ -311,9 +333,8 @@ default pool is 488 MiB, without a discontinuity at the 1 GiB boundary.
 explicitly.
 
 `open_files_limit` / `WB_OPEN_FILES_LIMIT` defaults to `65535` and is the
-process file descriptor soft limit requested at startup. The writable
-`open_files_limit` SQL compatibility variable is advisory: changing it at runtime
-does not change the OS limit. The effective OS value is
+process file descriptor soft limit requested at startup. The read-only SQL variable
+`open_files_limit` reports the effective operating system limit. The effective OS value is
 constrained by the operating system hard limit and the outcome of the request; a
 higher inherited soft limit is never lowered. A positive integer can be set
 explicitly to override the default. This value does not open files in advance and
@@ -327,7 +348,18 @@ second chance before opening another file; under strict/relaxed durability,
 pressure syncs pending writes in bounded batches before releasing descriptors,
 without depending on checkpoint progress. Active handles can temporarily exceed
 the limit; `0` explicitly disables the limit. Object handle caches also reserve
-descriptor headroom. Checkpoints in both modes
+descriptor headroom.
+
+`SET GLOBAL wb_buffer_pool_file_cache_max` changes the requested capacity.
+Each miss takes one snapshot for pressure recovery and eviction. Reductions
+converge on future misses as handles become idle. Cached reads alone do not
+force a sweep. Compare `buffer_pool_file_cache_max`,
+`buffer_pool_file_cache_effective_max`, `buffer_pool_file_cache_entries` and
+`buffer_pool_file_cache_excess` in `information_schema.WB_ENGINE_STATUS`.
+The startup value now honors the option-file overlay. Check previously
+ignored file settings before upgrading, especially small values.
+
+Checkpoints in both modes
 sync written-back data files before releasing WAL; when history retention is
 enabled, undo history is synced as well, and replica restartpoints always sync
 undo. Outside of checkpoints, relaxed mode keeps its original weaker durability
@@ -720,6 +752,13 @@ construction graph is admitted; only compressed payloads survive publication. Th
   to measure graph searches without candidate-memo hits or publication. Index
   mappings, navigation payloads, exact row norms, and heap caching remain enabled.
   This diagnostic switch does not change search effort or the rerank pool.
+  `SET GLOBAL wb_hnsw_query_memo=OFF` also applies to already open native,
+  paged and mapped indexes. Each transition invalidates earlier candidates
+  without freeing the entire arena. A search crossing a transition cannot
+  publish into the new generation. Session `wb_vector_query_cache` must
+  also allow caching. IVF retains its own invalidation epoch.
+  Compare `hnsw_query_memo_hits` and `hnsw_query_memo_inserts` in
+  `information_schema.WB_ENGINE_STATUS` across repeated searches.
 - INSERT, UPDATE and DELETE revoke the mapping before changing index pages and
   drain in-flight mapped readers. Subsequent queries use the live WAL/buffer-pool
   path and see incremental maintenance immediately; no navigation rebuild is
@@ -801,19 +840,35 @@ growth become significant. PQ remains `PENDING_TRAINING` and queries use exact
 scans until at least `2^pq_bits` committed rows are available for training.
 See [quantization](vector-indexes.md#quantization) for model and payload behavior.
 
-Stable startup options for Hash Join include:
+Hash Join options are [dynamic GLOBAL settings](configuration.md#dynamic-storage-and-service-limits). Each query retains its policy through
+parallel work, recursive partitions and deferred result consumption.
+A prepared statement takes the latest policy on its next execution.
+Available query memory and work-area grants continue to vary during execution.
+
+Supported options include the following.
 
 - `hash_join_mem_limit_mb`: uses the query's remaining grant when unset, `0`
-  forces spill, and a positive value is the per-operator spill watermark;
+  forces spill for a nonempty hash build, and a positive value is the
+  per-operator spill watermark. SQL accepts whole MiB and `'AUTO'`.
+  Both `DEFAULT` and `'AUTO'` restore automatic sizing. SQL and persistence
+  represent the value as canonical decimal text or `AUTO`. Omit the
+  startup option for automatic sizing;
 - `hash_join_grace_partitions`: `2..=256`;
 - `hash_join_grace_max_depth`: `1..=8`, default `4`;
-- `hash_join_parallelism`: `1..=64`;
+- `hash_join_parallelism` accepts `1..=64` or SQL `'AUTO'` (the default parallel degree capped at eight). Both costing and execution use this policy.
 - `hash_join_work_area`: enabled by default, can be set explicitly to `OFF` as a
   compatibility escape switch;
 - `hash_join_fallback`: `chunked` (default) or `error`. When a hot partition can
   no longer be reduced, `chunked` rescans the probe side with grant-bounded build
-  blocks instead of using a generic NLJ.
+  blocks instead of using a generic NLJ. With `error`, an overflowing
+  build that would enter Grace returns an error in both row and vector
+  execution. The forced-spill setting still allows a bounded 64 KiB
+  vector replay window under the query and global memory governors.
+  This policy does not prevent the optimizer or adaptive
+  execution from selecting another algorithm before the hash build.
 
+`vec_hash_join_stream_hits` counts vector streaming join operators.
+`vec_hash_join_hits` counts the materialized vector path.
 Hash Join grant, peak charge, spill bytes read/written, Grace
 depth/repartitioning, hot partition chunking, and memory rejection sources can be
 inspected with `information_schema.WB_ENGINE_STATUS`. After a query completes, fails,
@@ -898,9 +953,11 @@ caps above. Setting `0` disables it only as a diagnostic escape switch.
 
 A nonlocking read can run on a blocking worker without taking a transaction
 permit. This lets monitoring queries observe lock waits even when all transaction
-permits are in use. Workload priority and its execution limits still apply.
-Locking reads and reads inside a SERIALIZABLE transaction retain transaction
-admission.
+permits are in use. With cost-based priority enabled, this also covers
+standalone autocommit reads using window functions, `SLEEP()` or `BENCHMARK()`
+when the statement contains no locking clauses or potentially lock-taking
+calls. These expressions still run on a worker. Locking reads and reads
+inside a SERIALIZABLE transaction retain transaction admission.
 
 ### Cost-based workload priority
 
@@ -916,10 +973,16 @@ optimizer coefficients, physical plans, transaction isolation, or durability.
 
 Use these options in the `[wodenbase]` section of the explicit startup option file.
 The thresholds must be finite, non-negative, and strictly increasing. Invalid
-values fail startup. They are startup settings, not SESSION or dynamic GLOBAL
-system variables. Cost at or below the first threshold is `HIGH`; cost above
-it and at or below the second threshold is `NORMAL`; larger or unavailable
-complete cost is `LOW`. Cost units are optimizer units, not milliseconds.
+values fail startup. `SET GLOBAL wb_workload_priority_enabled` changes scheduling for new work while old queues drain.
+The two `wb_workload_*_cost_limit` variables are dynamic GLOBAL defaults.
+New admissions use a single pair, including executions reusing a cached
+cost. Queued and running tickets retain their assigned class. The progress
+bypass is unchanged. If priority scheduling is disabled, the thresholds
+are stored but do not activate it. See [dynamic limits](configuration.md#dynamic-storage-and-service-limits). Cost at or below the first threshold is `HIGH`; cost above
+it and at or below the second threshold is `NORMAL`. Larger costs are `LOW`.
+Statements without a complete cost estimate use `HIGH`. This fallback
+does not itself bypass admission or enable inline execution. Cost units
+are optimizer units, not milliseconds.
 
 Eligible SELECTs reuse their executable compiled artifact, including a binary
 prepared handle's current plan when its catalog and parameter domains still
@@ -931,46 +994,63 @@ point-access proof to estimate the lookup and post-lock recheck.
 INSERT VALUES scales with its row count; eligible INSERT SELECT adds source
 plan and mutation cost. Special statements without a complete reusable cost,
 including unsupported whole-graph envelopes, stored-function bodies, triggers,
-and blocking scalar calls, use an explicit LOW fallback. No user rows or
+and blocking scalar calls, use the HIGH fallback. No user rows or
 routine bodies are evaluated to classify a request.
 Short, simple session SET statements that qualify for inline execution use HIGH.
+Bare `SHOW DATABASES` and `SHOW SCHEMAS`, including their `LIKE` forms, use
+the number of catalog schemas plus one as their estimated cost. A `WHERE`
+expression keeps the HIGH fallback. Schema visibility still depends on grants.
 Simple identity projections of `information_schema.COLUMNS` can use the known
 width of an exact system relation, or a bounded column-name filter on the
-MySQL catalog, to estimate work. Unbounded metadata scans keep the fallback.
+MySQL catalog, to estimate work. Uncosted metadata scans use HIGH.
 The original filters and privilege checks still apply.
 
-The blocking execution queues use weighted HIGH:NORMAL:LOW dispatch of 8:3:1,
-with FIFO order within each class. Empty queues lend their opportunities to
-other classes. This is a dispatch ratio, not a CPU-time guarantee. NORMAL
-admission defaults to the available CPU count; LOW defaults to
-`ceil(CPUs / startup parallel degree)`, using 2 when the startup degree is
-unset. Their combined admission leaves one funded blocking worker for
-preparation and HIGH work; a one-worker process serializes ordinary work.
-HIGH retains the existing connection, worker, and transaction safety bounds.
-Short HIGH requests retain their eligible connection-reactor shortcuts;
-NORMAL/LOW execution runs on independent workers. Fresh parallel query helper
-threads inherit the class and receive best-effort OS scheduling hints. Reused
-blocking workers and connection reactors are never permanently demoted.
-Under competing higher-class demand, reused workers apply a reversible OS
-scheduling hint for the duration of the task. With idle capacity, lower classes
-borrow ordinary CPU priority. These hints are best effort and do not preempt a
-running statement. Network AI/HTTP calls retain their LOW fallback identity
-and use the existing provider/coordinator concurrency budgets independently of
-the CPU execution gate.
+All three classes share the funded blocking-worker capacity. Under normal
+memory conditions, neither CPU count nor global parallel degree limits the
+number of NORMAL or LOW statements. A later LOW statement can start while
+earlier LOW statements are still running. NORMAL and LOW together may use
+up to the worker ceiling minus one, reserving capacity for HIGH work and
+transaction progress. An active HIGH statement counts toward that reservation.
+A one-worker process serializes ordinary execution.
 
-On macOS, query hints use `USER_INITIATED` QoS for HIGH and `DEFAULT` for
-NORMAL/LOW. Under higher-class demand, LOW uses a negative relative CPU
-priority within `DEFAULT`, retaining ordinary I/O eligibility. Fresh native
-helpers reset inherited background QoS before executing query work. Reused
-workers restore both the previous QoS class and relative priority when the
-task completes or unwinds. Cost classes, admission limits and dispatch weights
-are independent of these best-effort operating-system hints.
+When capacity is contested, admission and blocking-worker queues use weighted
+HIGH:NORMAL:LOW dispatch of 8:3:1 and FIFO within each class. Empty queues
+lend their turns to other classes. These weights govern dispatch frequency.
+They do not guarantee CPU shares or a maximum wait. Short HIGH requests
+retain their eligible connection-reactor shortcuts. NORMAL and LOW execution
+uses independent workers. Network AI/HTTP calls without a cost estimate use
+HIGH and retain their separate provider and coordinator budgets.
+
+The parallel-read gate separately limits how many independent eligible
+statements can run multi-worker scans to `ceil(CPUs / global parallel degree)`
+(default degree 2 for this calculation). When the gate is full, a new scan
+runs its ranges with one worker instead of waiting for another statement
+to finish. Nested scans can share an existing statement's grant. The
+planned degree in EXPLAIN remains unchanged. `Wb_parallel_read_serial_fallbacks`
+counts scan admissions that took this fallback. The corresponding
+`information_schema.WB_ENGINE_STATUS` metric is `parallel_read_serial_fallbacks`.
+
+LOW tasks receive a best-effort OS scheduling hint from the start, including
+when HIGH requests arrive later. Dedicated compute threads apply their
+statement's hint once at startup, including when the scan and projection
+share one thread. Each reusable worker retains its last successful OS policy
+across tasks and idle periods. It switches only when the next task requires
+a different policy and restores the baseline on panic or worker exit.
+
+On macOS, HIGH and NORMAL pool tasks share the `DEFAULT` QoS baseline. LOW
+uses a negative CPU priority offset within that class to retain ordinary I/O
+eligibility. On Linux, workers switch between `SCHED_OTHER` and `SCHED_BATCH`
+without changing their nice value. Windows workers at normal priority can
+use `THREAD_PRIORITY_BELOW_NORMAL` or `THREAD_PRIORITY_LOWEST`. On Linux
+and Windows, the policy for NORMAL tasks depends on current and recent
+HIGH demand, so consecutive NORMAL tasks can require a policy change.
 
 When physical headroom drops to 5% or less of the sampled ordinary
-admission budget, `memory_pressure_backoff` becomes 1. New LOW work uses
-half its normal class limit rounded up and speculative scan prefetch pauses.
-Existing work keeps its leases. Normal limits resume above 12.5% headroom.
-This policy leaves transaction progress and hard memory checks in force.
+admission budget, `memory_pressure_backoff` becomes 1. New LOW admissions
+are then capped at `ceil(CPUs / (2 × global parallel degree))` with a
+minimum of one, and speculative scan prefetch pauses. Existing work keeps
+its leases. Queued LOW work rechecks eligibility after headroom recovers
+above 12.5%. Transaction progress and hard memory checks remain in force.
 
 Parallel operators and nested execution share their statement's identity.
 Multi-statement packets normally admit each child separately. Eligible
@@ -1009,10 +1089,10 @@ physical CPU, memory or disk isolation. Validate throughput and tail latency
 with the intended mixed workload.
 
 Setting `workload_priority_enabled=OFF` restores legacy admission and execution
-routing. In legacy mode eligible read-only parallel scans declare cross-session
-read pressure; new lock-taking transactions pass a CPU-scaled start gate and a
-2 ms delay. Its idle grace grows with the preceding parallel busy period, up
-to 2 seconds. Read-write connections' own scans do not renew that pressure;
+routing. In legacy mode eligible parallel scans wait for a parallel-read
+slot and declare cross-session read pressure when admitted. New lock-taking
+transactions then pass a CPU-scaled start gate and a 2 ms delay. The idle
+grace grows with the preceding parallel busy period, up to 2 seconds. Read-write connections' own scans do not renew that pressure;
 explicit read-only transactions remain eligible. Legacy
 `Wb_txn_admission_*`, `Wb_mixed_admission_*`, and
 `Wb_parallel_read_pressure_*` counters remain available. The transaction
@@ -1371,6 +1451,33 @@ event; the on-disk metadata publishes only IO positions already covered by a rel
 fsync, and crash recovery replays idempotently from an earlier safe position
 without skipping transactions.
 
+All four sync settings and both apply batch settings accept
+[GLOBAL changes](configuration.md#changing-runtime-policies). Each channel
+uses the new count and byte targets on the next batch, including parallel
+apply waves. Current batches finish in commit order. One transaction may
+exceed the byte target. Worker count and segment sizing remain startup
+options. A lower batch limit does not force the existing worker pool to exit.
+
+Changing either sync threshold requests an early flush of the outstanding
+group. Pending boundaries and progress stay with their original group until
+the associated write succeeds. A local deadline worker shared by the IO
+and SQL threads can flush a complete boundary while the source connection
+is idle. An existing connection retains its negotiated heartbeat. New
+connections include the updated relay interval in heartbeat negotiation.
+Sync intervals are scheduling targets and can be exceeded during blocking IO.
+
+Inspect `repl_batch_target_version`, `repl_progress_target_version` and
+`repl_relay_target_version` in `information_schema.WB_ENGINE_STATUS`.
+Each `repl_channel[default]_` prefix (substitute the channel name) exposes
+`last_batch_version` and the transaction, byte and width limits for the
+last completed batch. `last_batch_transactions` and `last_batch_bytes`
+report actual commits and encoded input. `last_batch_flush` distinguishes
+binlog publication, byte, count, worker width and other boundaries.
+The `relay_` and `progress_` metrics show the active
+version, limits, pending count and sync failure flag. A successful SET
+publishes a target. Check channel state separately before assuming an
+outstanding group has completed.
+
 The local relay persists length-delimited binary frames. The reader validates the version and header CRC before reserving memory and checks the payload CRC before use. Raw row images, format descriptions and table maps are stored as bytes. Consecutive rows within a transaction can reuse matching metadata of up to 64 KiB. The first frame after each commit carries its own metadata. The `.relay.jsonl` name identifies a logical stream spanning one or more files. [Storage format versions](storage-format-versions.md) lists the required channel, relay and manifest versions. Incompatible channel or relay formats require reinitialization from a consistent snapshot.
 
 Set `repl_relay_segment_bytes` / `WB_REPL_RELAY_SEGMENT_BYTES` to control rotation (default 32 MiB, range 4 KiB to 1 TiB). Rotation waits for a synchronized transaction boundary. A single large transaction can exceed the threshold. The first segment uses `.relay.jsonl` and later segments use `.relay.seg-<hex start>`. The channel records the ordered segment starts and the applied cursor together. Readers pin the retained range. Once SQL passes an entire segment and readers release it, the server durably advances that range before unlinking the consumed files. At 16,384 retained segments the active segment grows until reclamation makes room. Provision disk for the total backlog. A missing or truncated sealed segment stops recovery. Only an incomplete active tail can be repaired automatically.
@@ -1428,7 +1535,14 @@ When a transaction also needs local binlog publication, the SQL applier finishes
 
 Source row encoding takes place before the ordered commit section. For in-memory row events of at least 32 KiB the server also copies the payload and computes its CRC outside the gate. The ordered section assigns positions and combines the header and body checksums. `SHOW GLOBAL STATUS LIKE 'Wb_binlog_%'` exposes `Wb_binlog_preframed_bytes` and cumulative `Wb_binlog_prepare_ns`, `Wb_binlog_commit_gate_wait_ns` and `Wb_binlog_commit_gate_hold_ns` for successful staging. Each corresponding `_buckets` variable contains 24 comma-separated counts in microsecond ranges [0,1), [1,2), [2,4) and successive powers of two, with the last bucket open-ended. Use differences over the same workload interval. Durability waits occur after gate release.
 
-On Unix the server can reuse validated binlog history once between pre-checkpoint recovery and source initialization during a single exclusive open. A changed directory generation or configuration requires a new validation. A changed WAL generation requires a strict reference scan and any surviving binlog references force a full reopen. Enable `WB_STARTUP_LOG_DETAIL=debug` to observe the pre-checkpoint time and reuse decision.
+On Unix the server can reuse validated binlog history once between
+pre-checkpoint recovery and source initialization during a single exclusive
+open. Each directory digest covers at most 8 MiB. Larger binlog directories
+use the normal open and validation path. A changed directory generation or
+configuration also requires a new validation. An unavailable or changed WAL
+digest requires a strict reference scan and any surviving binlog references
+force a full reopen. Enable `WB_STARTUP_LOG_DETAIL=debug` to observe the
+pre-checkpoint time, reuse or reopen, and full heap and index validation times.
 
 Row-only pending transactions with at least 8 MiB of accounted memory use quota-controlled temporary storage for the encoded body. The original row images remain available until staging succeeds. A single large event still requires memory for encoding and can fail admission.
 

@@ -6187,7 +6187,7 @@ pub(super) fn apply_plain_limit(
     Ok(rows[offset..end].to_vec())
 }
 
-/// Runtime thresholds for hash join, read once from environment variables and cached.
+/// Query policy with a freshly computed live memory allowance.
 #[derive(Clone, Copy)]
 pub(super) struct HashJoinLimits {
     pub(super) mem_limit_bytes: u64,
@@ -6196,6 +6196,7 @@ pub(super) struct HashJoinLimits {
     /// when the WorkAreaManager grants the resident bytes; explicit caps must
     /// always remain authoritative.
     pub(super) mem_limit_explicit: bool,
+    pub(super) work_area: bool,
     pub(super) max_build_rows: u64,
     fallback_error: bool,
     bloom_max_build_rows: u64,
@@ -6208,6 +6209,27 @@ pub(super) struct HashJoinLimits {
 }
 
 impl HashJoinLimits {
+    pub(super) fn allow_spill(&self) -> Result<(), QueryError> {
+        if self.fallback_error {
+            return Err(crate::storage::error(
+                crate::error::catalog::ER_UNKNOWN_ERROR,
+                "hash join build side exceeds WB_HASH_JOIN_MEM_LIMIT_MB / WB_HASH_JOIN_MAX_BUILD_ROWS",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Forced spill applies to the initial build. Give Grace replay the
+    /// same bounded progress window as the row path; using the initial
+    /// sentinel here would make even a one-row partition impossible.
+    pub(super) fn vector_replay_bytes(&self) -> u64 {
+        if self.mem_limit_explicit && self.mem_limit_bytes == 0 {
+            64 * 1024
+        } else {
+            self.mem_limit_bytes
+        }
+    }
+
     /// Whether a probe-side bloom filter is worth building for a hash
     /// join with `build_len` build rows.
     ///
@@ -6260,24 +6282,16 @@ impl HashJoinLimits {
 
 #[derive(Clone, Copy)]
 struct HashJoinStaticConfig {
-    mem_limit_bytes: Option<u64>,
     max_build_rows: u64,
-    fallback_error: bool,
     bloom_max_build_rows: u64,
     bloom_min_build_rows: u64,
     bloom_small_build_probe_ratio: f64,
-    grace_partitions: u32,
-    grace_max_depth: u32,
     parallelism: u32,
     parallelism_threshold: u64,
 }
 
 fn load_hash_join_static_config() -> HashJoinStaticConfig {
     HashJoinStaticConfig {
-        mem_limit_bytes: crate::util::env::var("WB_HASH_JOIN_MEM_LIMIT_MB")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .map(|mb| mb.saturating_mul(1024 * 1024)),
         max_build_rows: crate::util::env::var("WB_HASH_JOIN_MAX_BUILD_ROWS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -6289,9 +6303,6 @@ fn load_hash_join_static_config() -> HashJoinStaticConfig {
             // default only protects the u32 row handles used by hash buckets.
             .map(|rows| rows.min(u64::from(u32::MAX - 1)))
             .unwrap_or(u64::from(u32::MAX - 1)),
-        fallback_error: crate::util::env::var("WB_HASH_JOIN_FALLBACK")
-            .map(|v| v.eq_ignore_ascii_case("error"))
-            .unwrap_or(false),
         bloom_max_build_rows: crate::util::env::var("WB_HASH_JOIN_BLOOM_MAX_BUILD_ROWS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -6307,16 +6318,6 @@ fn load_hash_join_static_config() -> HashJoinStaticConfig {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|&v| v >= 1.0)
         .unwrap_or(100.0),
-        grace_partitions: crate::util::env::var("WB_HASH_JOIN_GRACE_PARTITIONS")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&v| (2..=256).contains(&v))
-            .unwrap_or(128),
-        grace_max_depth: crate::util::env::var("WB_HASH_JOIN_GRACE_MAX_DEPTH")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&v| (1..=8).contains(&v))
-            .unwrap_or(4),
         parallelism: crate::util::env::var("WB_HASH_JOIN_PARALLELISM")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
@@ -6345,7 +6346,11 @@ fn hash_join_static_config() -> HashJoinStaticConfig {
 pub(super) fn hash_join_limits() -> HashJoinLimits {
     let config = hash_join_static_config();
     let current_budget = crate::engine::executor::mem_budget::current_budget();
-    let mem_limit_bytes = config.mem_limit_bytes.unwrap_or_else(|| {
+    let policy = current_budget.as_ref().map_or_else(
+        || crate::engine::sysvar::builtin::execution::current().hash_join,
+        |budget| budget.hash_join,
+    );
+    let mem_limit_bytes = policy.mem_limit_bytes.unwrap_or_else(|| {
         current_budget
             .as_ref()
             .map(|budget| budget.remaining() as u64)
@@ -6353,18 +6358,65 @@ pub(super) fn hash_join_limits() -> HashJoinLimits {
     });
     HashJoinLimits {
         mem_limit_bytes,
-        mem_limit_explicit: config.mem_limit_bytes.is_some()
+        work_area: policy.work_area,
+        mem_limit_explicit: policy.mem_limit_bytes.is_some()
             || current_budget.is_some_and(|budget| !budget.tracks_process()),
         max_build_rows: config.max_build_rows,
-        fallback_error: config.fallback_error,
+        fallback_error: policy.fallback_error,
         bloom_max_build_rows: config.bloom_max_build_rows,
         bloom_min_build_rows: config.bloom_min_build_rows,
         bloom_small_build_probe_ratio: config.bloom_small_build_probe_ratio,
-        grace_partitions: config.grace_partitions,
-        grace_max_depth: config.grace_max_depth,
-        parallelism: config.parallelism,
+        grace_partitions: policy.partitions,
+        grace_max_depth: policy.depth,
+        parallelism: crate::engine::sysvar::builtin::tuning::planning()
+            .parallelism(config.parallelism),
         parallelism_threshold: config.parallelism_threshold,
     }
+}
+
+#[test]
+fn hash_join_policy_pins_overrides_but_keeps_auto_grants_live() {
+    use crate::engine::executor::mem_budget::{self, MemBudget};
+    use crate::engine::sysvar::{write_var, SetScope, SysVarValue};
+    let mut admin = crate::engine::SessionContext::system_default();
+    let mut set = |name, value| {
+        write_var(name, SetScope::Global, &mut admin, None, value).unwrap();
+    };
+    set("hash_join_mem_limit_mb", SysVarValue::String("AUTO".into()));
+    set("hash_join_fallback", SysVarValue::String("chunked".into()));
+    set("hash_join_work_area", SysVarValue::Bool(true));
+    let budget = Arc::new(MemBudget::new(65536));
+    mem_budget::with_query_budget(budget.clone(), || {
+        let initial = hash_join_limits();
+        assert_eq!(initial.mem_limit_bytes, 65536);
+        set("hash_join_mem_limit_mb", SysVarValue::UInt(0));
+        set("hash_join_fallback", SysVarValue::String("error".into()));
+        set("hash_join_work_area", SysVarValue::Bool(false));
+        let _charge = mem_budget::force_charge_scoped(1024).unwrap();
+        let same = hash_join_limits();
+        assert_eq!(same.mem_limit_bytes, 65536 - 1024);
+        assert!(same.work_area && !same.fallback_error);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                mem_budget::with_query_budget(budget.clone(), || {
+                    assert_eq!(hash_join_limits().mem_limit_bytes, 65536 - 1024);
+                })
+            })
+            .join()
+            .unwrap();
+        });
+    });
+    assert_eq!(budget.used(), 0);
+    mem_budget::with_query_budget(Arc::new(MemBudget::new(65536)), || {
+        let next = hash_join_limits();
+        assert_eq!(next.mem_limit_bytes, 0);
+        assert!(next.mem_limit_explicit && !next.work_area && next.fallback_error);
+        assert!(next.allow_spill().is_err());
+        assert_eq!(next.vector_replay_bytes(), 64 * 1024);
+    });
+    set("hash_join_mem_limit_mb", SysVarValue::String("AUTO".into()));
+    set("hash_join_fallback", SysVarValue::String("chunked".into()));
+    set("hash_join_work_area", SysVarValue::Bool(true));
 }
 
 pub(super) fn estimate_row_bytes(row: &PlanRow) -> u64 {

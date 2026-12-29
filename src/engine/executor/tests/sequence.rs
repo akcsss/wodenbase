@@ -571,3 +571,24 @@ fn invalid_options_rejected() {
     let err = exec(&engine, &mut s, "CREATE SEQUENCE s2 MINVALUE 10 MAXVALUE 1").unwrap_err();
     assert_eq!(err.code(), 50014);
 }
+
+#[test]
+fn shutdown_folds_sequence_reservation_without_reusing_values() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open_strict_test_engine(dir.path());
+        let mut s = SessionContext::default();
+        exec(&engine, &mut s, "CREATE SEQUENCE s CACHE 10").unwrap();
+        for expected in 1..=13 {
+            assert_eq!(nextval(&engine, &mut s, "s"), expected);
+        }
+        engine.shutdown().unwrap();
+    }
+    let engine = open_strict_test_engine(dir.path());
+    let summary = engine.database().storage_status().last_recovery_summary;
+    assert!(
+        summary.contains("startup_validation_path=clean_fast"),
+        "{summary}"
+    );
+    assert!(nextval(&engine, &mut SessionContext::default(), "s") > 13);
+}

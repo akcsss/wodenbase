@@ -26,7 +26,7 @@ origins, IP policies, private CAs, node-local account quotas, and historical
 encryption keys. An omitted `egress` leaves the network unrestricted;
 an explicit `egress` enables an allowlist. Invalid explicit files
 return errors rather than falling back to defaults.
-The startup capacity controls are `ai_max_inflight` (32), `ai_max_queue` (128),
+The dynamic GLOBAL capacity controls are `ai_max_inflight` (32), `ai_max_queue` (128),
 and `ai_memory_limit_mb` (128), with corresponding `WB_AI_*` environment names.
 `wb_ai_enabled` is the privileged GLOBAL node switch. Set `ai_enabled=OFF`
 at startup or `SET GLOBAL wb_ai_enabled=OFF` to disable calls. AI_ADMIN and
@@ -82,6 +82,24 @@ for the `/mcp` endpoint, authentication and `mcp_*` limits.
 | `rest_session_idle_timeout_ms` | `300000` |
 | `rest_transaction_idle_timeout_ms` | `60000` |
 | `rest_previous_keys_file` | Unset; old master-key keyring for rotation |
+
+REST and MCP take a request-size snapshot before buffering. New memory
+reservations and buffer growth use the current protocol budget even for an
+older request. A reduction preserves existing charges, but a later allocation
+can fail. Cleanup and zero-byte operations remain possible. Check transaction
+outcome before retrying work whose result delivery failed.
+
+The [dynamic admission limits](configuration.md#online-admission-limits)
+apply to the shared REST and MCP listeners and SQL execution service.
+The option file takes positive integer quotas. Omit
+`rest_max_sessions_per_key` to derive the quota from the total using
+integer division. In SQL, `'AUTO'` and `DEFAULT` restore that behavior.
+An explicit numeric quota stays fixed as the total changes, even if it
+initially equals the derived value. The global ceiling still applies.
+For example, a total of 128 gives an automatic quota of 32.
+`SET PERSIST ... = 'AUTO'` keeps the formula across restarts and overrides
+an explicit option-file value. `RESET PERSIST` removes that override for
+the next start.
 
 API keys default to no expiration and have a fixed limit of 1024 records per
 account. Complete keys can be retrieved through TLS MySQL `SHOW API KEY`.

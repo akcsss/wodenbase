@@ -1454,7 +1454,7 @@ STRICT apply errors remain errors after STOP/START or restart. Recovery skips a 
 
 Connection failures use the configured retry interval and retry limit. See [source options](statement/replication/change-replication-source.md#source-options). Deterministic source binlog errors stop the IO thread.
 
-A forwarding replica preserves the upstream GTID across row transactions and supported DDL, including atomic CTAS. The applier samples `log_replica_updates` once per transaction. A pending local binlog publication ends the apply batch. An automatic-position request that requires unavailable history fails with error 1236 and lists missing intervals. A receiver with filtered changes still needs a snapshot consistent with its intended downstream data. GTID equality alone cannot validate a filter or a preexisting data set.
+A forwarding replica preserves the upstream GTID across row transactions and supported DDL, including atomic CTAS. The applier samples `log_replica_updates` (alias `log_slave_updates`) once per transaction. See [MySQL variable aliases](configuration.md#mysql-variable-aliases) for shared settings, persistence and compatibility-only values. A pending local binlog publication ends the apply batch. An automatic-position request that requires unavailable history fails with error 1236 and lists missing intervals. A receiver with filtered changes still needs a snapshot consistent with its intended downstream data. GTID equality alone cannot validate a filter or a preexisting data set.
 
 ### wodenbase → MySQL (as a Binlog Source)
 

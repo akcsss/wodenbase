@@ -340,7 +340,7 @@ pub(super) fn compact_topwindow_parallel_degree() -> usize {
     if configured <= 1 {
         return 1;
     }
-    crate::util::env::var("WB_PARALLEL_DEGREE")
+    crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n >= 1)

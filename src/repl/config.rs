@@ -108,7 +108,7 @@ pub enum ReplTlsMode {
 }
 
 impl ReplTlsMode {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "disabled" | "off" => Some(Self::Disabled),
@@ -171,6 +171,19 @@ impl Default for ReplConfig {
 }
 
 impl ReplConfig {
+    pub(crate) fn requested_chunk() -> usize {
+        parse_env_u64("WB_REPL_CHUNK_BYTES")
+            .ok()
+            .flatten()
+            .unwrap_or(1024 * 1024)
+            .clamp(
+                4096,
+                crate::repl::protocol::MAX_PAYLOAD_BYTES.saturating_sub(1024) as u64,
+            ) as usize
+    }
+    pub(crate) fn effective(&self) -> Self {
+        crate::engine::sysvar::builtin::systems::current().replica(self)
+    }
     #[cfg(test)]
     pub(crate) fn test_defaults() -> Self {
         Self {
@@ -265,12 +278,7 @@ impl ReplConfig {
         if let Ok(Some(v)) = parse_env_u64("WB_REPL_RECONNECT_MS") {
             cfg.reconnect_backoff = Duration::from_millis(v.max(1));
         }
-        if let Ok(Some(v)) = parse_env_u64("WB_REPL_CHUNK_BYTES") {
-            cfg.chunk_bytes = (v as usize).clamp(
-                4096,
-                crate::repl::protocol::MAX_PAYLOAD_BYTES.saturating_sub(1024),
-            );
-        }
+        cfg.chunk_bytes = Self::requested_chunk();
         if let Ok(Some(v)) = parse_env_u64("WB_REPL_MAX_INFLIGHT_BYTES") {
             cfg.max_inflight_bytes = v.max(4096);
         }

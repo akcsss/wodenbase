@@ -28,10 +28,10 @@ logs keep their own settings and destinations.
 ## Backup Resource Budgets
 
 The following startup options also accept the corresponding `WB_` environment
-variable (uppercase option name, for example `WB_BACKUP_COPY_THREADS`). Values
-are fixed for the process lifetime; restart after changing them. These nine
-options accept unsigned decimal integers; use raw byte counts for byte-valued
-limits rather than `M`/`G` suffixes.
+variable (uppercase option name, for example `WB_BACKUP_COPY_THREADS`). All accept [online GLOBAL changes](configuration.md#dynamic-storage-and-service-limits). Use `SET GLOBAL wb_backup_freeze_budget_ms`
+to change the final barrier budget, including for backups still in pre-copy.
+A barrier already in progress retains its budget through handoff. The initial
+drain and native replication drain use separate timeouts. Startup options accept unsigned decimal integers. Use raw byte counts for byte limits.
 
 | Config option | Default | Accepted values / scope |
 | --- | --- | --- |
@@ -44,6 +44,22 @@ limits rather than `M`/`G` suffixes.
 | `backup_spool_limit_bytes` | 17179869184 | At least 4194304; operation temporary-space admission, including restore plan/cache estimates |
 | `backup_freeze_budget_ms` | 1000 | 1–30000; final capture gate budget, checked again after durable handoff |
 | `backup_foreground_commit_target_us` | 0 | 0 disables feedback; 1–60000000 enables bounded bulk delays when recent commit EWMA exceeds the target |
+
+Queued work captures its file, thread, scratch and spool settings when
+the worker starts. Existing tasks retain their budgets. Subsequent shared
+copy reservations must also fit the current process ceiling. Reducing it
+does not revoke existing permits. `wb_backup_copy_threads` reports the
+requested value or `AUTO`. The latter derives half the available CPUs,
+rounded up and capped at 64. `SHOW WB BACKUP STATUS` reports effective
+`copy_threads` in `Backup_Resources` after the file cap. Actual grants can
+be smaller because of contention, scratch limits or foreground pressure.
+
+Bulk transfers recheck bandwidth at chunk and retry boundaries. A whole
+file already being copied without throttling can finish first. Each
+running seal subprocess keeps the settings supplied at launch. A new
+child receives the parent task's effective budgets and granted thread
+count. Independent command-line tools read their own configuration.
+Changing the foreground target starts a fresh sampling period.
 
 The seal child receives effective memory/cache/temp configuration, including
 config-file overlays, and only the copy slots reserved by its parent. The parent

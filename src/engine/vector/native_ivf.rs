@@ -211,7 +211,7 @@ impl State {
                 ControlledMemoryCategory::DerivedCache,
                 bytes,
             )?;
-            let cache = QueryNavCache::with_policy(QUERY_CACHE_MAX_K, slots, true);
+            let cache = QueryNavCache::for_ivf(QUERY_CACHE_MAX_K, slots);
             let _ = self.candidate_memo.set((cache, charge));
         }
         self.candidate_memo.get().map(|(cache, _)| cache)

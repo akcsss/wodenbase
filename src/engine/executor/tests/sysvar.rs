@@ -2329,3 +2329,199 @@ fn wb_wal_write_buffer_sql_round_trip() {
     );
     assert_eq!(row[0], Value::UInt(1048576));
 }
+
+#[test]
+fn mysql_visible_alias_reads_writes_and_metadata() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for (legacy, current, first, last) in [
+        ("log_slave_updates", "log_replica_updates", "OFF", "ON"),
+        (
+            "master_verify_checksum",
+            "source_verify_checksum",
+            "ON",
+            "OFF",
+        ),
+        ("sync_master_info", "sync_source_info", "123", "456"),
+        ("slave_net_timeout", "replica_net_timeout", "75", "87"),
+        (
+            "rpl_stop_slave_timeout",
+            "rpl_stop_replica_timeout",
+            "111",
+            "121",
+        ),
+        (
+            "slave_transaction_retries",
+            "replica_transaction_retries",
+            "17",
+            "18",
+        ),
+        (
+            "max_insert_delayed_threads",
+            "max_delayed_threads",
+            "19",
+            "20",
+        ),
+    ] {
+        for (writer, other, value) in [(legacy, current, first), (current, legacy, last)] {
+            engine
+                .execute_with_session(&mut session, &format!("SET GLOBAL {writer}={value}"))
+                .unwrap();
+            let sql = format!("SELECT @@GLOBAL.{writer}, @@GLOBAL.{other}");
+            let cols = engine
+                .describe_prepared_statement(&mut session, &sql)
+                .unwrap();
+            assert_eq!(cols[0].column_type, cols[1].column_type, "{sql}");
+            let row = one_row(&engine, &mut session, &sql);
+            let expected = match value {
+                "ON" => Value::Int(1),
+                "OFF" => Value::Int(0),
+                n => Value::UInt(n.parse().unwrap()),
+            };
+            assert_eq!(row, vec![expected; 2], "{sql}");
+            assert_eq!(
+                one_row(
+                    &engine,
+                    &mut session,
+                    &format!("SHOW GLOBAL VARIABLES LIKE '{other}'")
+                ),
+                vec![Value::String(other.into()), Value::String(value.into())]
+            );
+            for (column, table, expected) in [
+                ("VARIABLE_VALUE", "global_variables", value),
+                ("VARIABLE_SOURCE", "variables_info", "DYNAMIC"),
+            ] {
+                let query = format!(
+                    "SELECT {column} FROM performance_schema.{table} WHERE VARIABLE_NAME='{other}'"
+                );
+                assert_eq!(
+                    one_row(&engine, &mut session, &query),
+                    vec![Value::String(expected.into())],
+                    "{query}"
+                );
+            }
+        }
+    }
+    engine
+        .execute_with_session(&mut session, "SET SESSION max_insert_delayed_threads=0")
+        .unwrap();
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT @@max_delayed_threads, @@max_insert_delayed_threads"
+        ),
+        vec![Value::UInt(0); 2]
+    );
+    for name in ["slave_load_tmpdir", "replica_load_tmpdir"] {
+        assert_eq!(
+            engine
+                .execute_with_session(&mut session, &format!("SET GLOBAL {name}='/tmp'"))
+                .unwrap_err()
+                .code(),
+            1238
+        );
+    }
+}
+
+#[test]
+fn mysql_visible_alias_persist_last_write_and_reset() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "SET PERSIST slave_exec_mode='IDEMPOTENT'",
+        "SET PERSIST replica_exec_mode='STRICT'",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    let db = engine.database();
+    crate::engine::sysvar::registry::apply_persisted_on_startup(db);
+    assert_eq!(
+        one_row(
+            &engine,
+            &mut session,
+            "SELECT @@slave_exec_mode, @@replica_exec_mode"
+        ),
+        vec![Value::String("STRICT".into()); 2]
+    );
+    let entries = db.persisted_variables().snapshot();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "replica_exec_mode");
+    engine
+        .execute_with_session(&mut session, "RESET PERSIST slave_exec_mode")
+        .unwrap();
+    assert!(db.persisted_variables().snapshot().is_empty());
+}
+
+#[test]
+fn mysql_visible_alias_scope_bounds_and_atomic_validation() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for name in [
+        "sync_master_info",
+        "sync_source_info",
+        "sync_relay_log",
+        "sync_relay_log_info",
+    ] {
+        let q = format!("SELECT @@GLOBAL.{name}");
+        assert_eq!(
+            one_row(&engine, &mut session, &q),
+            vec![Value::UInt(10_000)]
+        );
+        for (input, expected) in [
+            ("0", 0),
+            ("123", 123),
+            ("4294967296", u32::MAX as u64),
+            ("DEFAULT", 10_000),
+        ] {
+            engine
+                .execute_with_session(&mut session, &format!("SET GLOBAL {name}={input}"))
+                .unwrap();
+            assert_eq!(
+                one_row(&engine, &mut session, &q),
+                vec![Value::UInt(expected)]
+            );
+        }
+    }
+    for (sql, code) in [
+        ("SET SESSION log_slave_updates=OFF", 1229),
+        ("SELECT @@SESSION.master_verify_checksum", 1238),
+        ("SET GLOBAL skip_slave_start=ON", 1238),
+        ("SET PERSIST_ONLY skip_replica_start=OFF", 1238),
+        (
+            "SET GLOBAL sync_master_info=12, GLOBAL master_verify_checksum=2",
+            1231,
+        ),
+        ("SET GLOBAL sync_source_info=NULL", 1231),
+    ] {
+        assert_eq!(
+            engine
+                .execute_with_session(&mut session, sql)
+                .unwrap_err()
+                .code(),
+            code,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        one_row(&engine, &mut session, "SELECT @@GLOBAL.SYNC_MASTER_INFO"),
+        vec![Value::UInt(10_000)]
+    );
+    for name in ["max_insert_delayed_threads", "slave_transaction_retries"] {
+        let shown = one_row(
+            &engine,
+            &mut session,
+            &format!("SHOW SESSION VARIABLES LIKE '{name}'"),
+        );
+        let query = format!(
+            "SELECT VARIABLE_VALUE FROM performance_schema.session_variables WHERE VARIABLE_NAME='{name}'"
+        );
+        assert_eq!(
+            one_row(&engine, &mut session, &query),
+            vec![shown[1].clone()]
+        );
+    }
+}

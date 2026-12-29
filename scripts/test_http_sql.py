@@ -18,6 +18,8 @@ import json
 from pathlib import Path
 import socket
 import socketserver
+import struct
+import sys
 import ssl
 import threading
 import time
@@ -247,6 +249,13 @@ def run(binary, root, results):
         expired_url = f"https://localhost:{expired.port}"
         policy_path = root / "policy.json"
         policy = {"version": 1, "ca_bindings": {tls_url: str(ca), tls.url: str(ca), expired_url: str(ca),h2.url:str(ca)}}
+        # Only the loopback fixtures created by this test are eligible.
+        plaintext = [endpoint.url, ipv6.url]
+        policy["egress"] = {
+            "allowed_origins": plaintext + list(policy["ca_bindings"]),
+            "allow_plaintext_origins": plaintext,
+            "private_destinations": ["127.0.0.1/32", "::1/128"],
+        }
         policy_path.write_text(json.dumps(policy))
         port = free_port()
         process, admin = servers.start("primary", port, {"WB_HTTP_LOCAL_CONFIG": str(policy_path)})
@@ -445,15 +454,17 @@ def run(binary, root, results):
         # Disconnect is observed while the SQL worker is waiting for HTTP.
         disconnected=servers.connect(port)
         before=endpoint.count()
-        future=pool.submit(lambda: response(disconnected, endpoint.url+"/hold"))
+        # FIN is a valid write half-close. Match the server disconnect
+        # tests by resetting the client socket while the query is active.
+        # Send without starting a buffered reader that would keep it alive.
+        with disconnected.cursor() as cur:
+            statement = cur.mogrify("SELECT HTTP_GET(%s)", (endpoint.url + "/hold",))
+        disconnected._execute_command(pymysql.constants.COMMAND.COM_QUERY, statement)
         wait_for(lambda: endpoint.count()==before+1)
         started=time.monotonic()
-        disconnected._sock.shutdown(socket.SHUT_RDWR)
-        disconnected.close()
-        try:
-            future.result(2)
-        except (pymysql.MySQLError, AttributeError, OSError):
-            pass
+        linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+        disconnected._sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        disconnected._force_close()
         wait_for(lambda: metrics(admin)["inflight"]==0,2)
         results["disconnect_release_ms"]=(time.monotonic()-started)*1000
 
@@ -491,6 +502,16 @@ def run(binary, root, results):
             assert response(other,endpoint.url+"/echo")["status"]==200
             results["independent_account_latency_ms"]=(time.monotonic()-started)*1000
             assert results["independent_account_latency_ms"]<1000
+            # Shrink below live usage. The old four calls survive, and
+            # a waiter from the independent account wakes on expansion.
+            q(admin, "SET GLOBAL http_max_inflight=2")
+            blocked = pool.submit(response, other, endpoint.url + "/echo")
+            wait_for(lambda: metrics(admin)["waiting"] > 0)
+            assert metrics(admin)["inflight"] == 4 and not blocked.done()
+            q(admin, "SET GLOBAL wb_http_max_inflight=5")
+            assert blocked.result(2)["status"] == 200
+            q(admin, "SET GLOBAL wb_http_max_inflight=DEFAULT")
+            results["dynamic_http_shrink_and_wake"] = True
         finally:
             other.close()
         for identifier,job in held:
@@ -533,7 +554,7 @@ def run(binary, root, results):
 
         # A separate native primary/replica pair verifies row replay isolation.
         source_port, replica_port, repl_port, repl_target = [free_port() for _ in range(4)]
-        _, source = servers.start("source", source_port, {"WB_ROLE":"master","WB_REPL_PORT":str(repl_port)})
+        _, source = servers.start("source", source_port, {"WB_ROLE":"master","WB_REPL_PORT":str(repl_port), "WB_HTTP_LOCAL_CONFIG":str(policy_path)})
         q(source, "CREATE TABLE replicated(id INT PRIMARY KEY,r JSON)")
         q(source, "CREATE TRIGGER replicated_http BEFORE INSERT ON replicated FOR EACH ROW SET NEW.r=HTTP_GET(%s)", (endpoint.url+"/echo",))
         _, replica = servers.start("replica", replica_port, {"WB_ROLE":"replica","WB_REPL_PORT":str(repl_target),"WB_REPL_MASTER_HOST":"127.0.0.1","WB_REPL_MASTER_PORT":str(repl_port)})
@@ -545,7 +566,7 @@ def run(binary, root, results):
 
         # CTAS binlog must contain concrete DDL and rows, never the HTTP query.
         binlog_port = free_port()
-        _, logging = servers.start("binlog", binlog_port, {"WB_LOG_BIN":"1"})
+        _, logging = servers.start("binlog", binlog_port, {"WB_LOG_BIN":"1", "WB_HTTP_LOCAL_CONFIG":str(policy_path)})
         before=endpoint.count();q(logging,"CREATE TABLE binlogged AS SELECT HTTP_GET(%s) AS r",(endpoint.url+"/echo",))
         events=q(logging,"SHOW BINLOG EVENTS")
         assert not any("HTTP_GET" in str(row) for row in events), events

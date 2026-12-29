@@ -361,7 +361,17 @@ fn snapshot_returns_a_value_for_every_variable() {
     let rows = registry()
         .snapshot_for_show(Scope::Session, Some(&s), None)
         .unwrap();
-    assert_eq!(rows.len(), registry().len());
+    assert_eq!(
+        rows.len(),
+        registry().len() + super::builtin::VISIBLE_ALIASES.len()
+    );
+    assert_eq!(registry().iter().count(), registry().len());
+    assert!(rows.windows(2).all(|pair| pair[0].name < pair[1].name));
+    for &(legacy, current) in super::builtin::VISIBLE_ALIASES {
+        let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(row(legacy).value, row(current).value, "{legacy}");
+    }
+    assert!(!rows.iter().any(|row| row.name == "tx_isolation"));
     for row in &rows {
         // VALUEs may legitimately be empty (`init_connect`), but must be
         // string-rendered without panic.

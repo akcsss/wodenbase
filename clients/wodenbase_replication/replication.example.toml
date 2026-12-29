@@ -12,7 +12,10 @@ port = 3306
 user = "migrator"
 database = "app"
 # format = "csv"
+# copy and dump include related accounts and password hashes by default.
+# Protect auth/*.sql. Set users = "none" to skip account selection.
 # users = "related"
+# include-password-hashes = false
 # chunk-rows = 250000
 # ssl-ca = "/path/to/source-ca.pem"
 

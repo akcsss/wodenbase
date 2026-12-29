@@ -1087,7 +1087,7 @@ pub(in crate::engine::executor::select) fn execute_hash_join_from_rows(
     // path as a mem_budget failure (grace then does its own independent accounting).
     // Every non-empty build enters the shared pool; many small joins aggregated together likewise cannot bypass
     // the executor target.
-    let work_area_enabled = !hash_join_work_area_disabled() && build_charge > 0;
+    let work_area_enabled = limits.work_area && build_charge > 0;
     let mut work_area_handle = if work_area_enabled {
         Some(crate::engine::executor::work_area::WorkAreaHandle::register())
     } else {
@@ -3326,17 +3326,6 @@ pub(super) fn parallel_probe_build_preserved_disabled() -> bool {
             .as_str(),
         "1" | "on" | "true" | "yes"
     )
-}
-
-/// Hash join integrates with the `WorkAreaManager` PGA arbiter by default, sharing the query-level
-/// executor memory pool with sort/hash_agg/distinct. `WB_HASH_JOIN_WORK_AREA=off` is only a compatibility escape hatch;
-/// even when disabled, the query-level `mem_budget` hard quota still applies.
-#[inline]
-pub(in crate::engine::executor::select) fn hash_join_work_area_disabled() -> bool {
-    let v = crate::util::env::var("WB_HASH_JOIN_WORK_AREA")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(v.as_str(), "0" | "off" | "false" | "no")
 }
 
 /// Typed integer-key acceleration is default-on. Disabling it keeps the

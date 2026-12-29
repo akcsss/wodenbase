@@ -58,6 +58,19 @@ pub fn set_global_redo_enabled(enabled: bool) {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
+    reg.register(
+        SysVar::settable(
+            SysVarDef::new("wb_hnsw_query_memo", Scope::Global, DataType::Bool)
+                .with_aliases(&["hnsw_query_memo"])
+                .with_doc("Allow HNSW candidate caching when the session permits it."),
+            |_| SysVarValue::Bool(crate::engine::vector::hnsw_paged::memo_enabled()),
+            |_, value| {
+                crate::engine::vector::hnsw_paged::set_memo_enabled(value.as_bool().unwrap());
+                Ok(())
+            },
+        )
+        .with_default(SysVarValue::Bool(true)),
+    );
     reg.register(SysVar::settable(
         SysVarDef::new("wb_skip_corrupt_pages", Scope::Session, DataType::Bool)
             .without_persistence()
@@ -158,27 +171,6 @@ pub(crate) fn register(reg: &mut Registry) {
                 "AI_ADMIN",
             )?;
             crate::engine::ai::set_enabled(value.as_bool().unwrap_or(false))
-        },
-    ));
-
-    reg.register(SysVar::settable(
-        SysVarDef::new(
-            "wb_parallel_degree",
-            Scope::Session,
-            DataType::UInt { min: 1, max: 256 },
-        )
-        .without_persistence()
-        .with_doc("Maximum executor workers available to this session."),
-        |ctx| {
-            SysVarValue::UInt(
-                ctx.session
-                    .map(|session| session.sysvars.wb_parallel_degree)
-                    .unwrap_or_else(|| u64::from(crate::planner::default_parallel_degree())),
-            )
-        },
-        |ctx: &mut WriteCtx<'_>, value: SysVarValue| -> Result<(), QueryError> {
-            ctx.session.sysvars.wb_parallel_degree = value.as_u64().unwrap_or(1);
-            Ok(())
         },
     ));
 
@@ -511,6 +503,10 @@ pub(crate) fn register(reg: &mut Registry) {
             )
         },
         |ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
+            if v.as_str() == Some("AUTO") {
+                crate::engine::executor::mem_budget::derive_executor_target();
+                return Ok(());
+            }
             let n = memory_mebibytes(v)?;
             if let Some(db) = ctx.db {
                 crate::engine::executor::mem_budget::validate_executor_target_mb_with_buffer(
@@ -541,6 +537,10 @@ pub(crate) fn register(reg: &mut Registry) {
             )
         },
         |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
+            if v.as_str() == Some("AUTO") {
+                crate::engine::executor::mem_budget::derive_query_limit();
+                return Ok(());
+            }
             let n = memory_mebibytes(v)?;
             crate::engine::executor::mem_budget::set_query_mem_limit_mb(n)?;
             Ok(())
@@ -1029,6 +1029,9 @@ fn register_storage_uint(
         move |ctx| SysVarValue::UInt(ctx.db.map(getter).unwrap_or(read_default)),
         move |ctx: &mut WriteCtx<'_>, value: SysVarValue| -> Result<(), QueryError> {
             if let Some(db) = ctx.db {
+                if name == "wb_buffer_pool_pages" && value.as_str() == Some("AUTO") {
+                    return super::systems::derive_pool(db);
+                }
                 db.set_storage_variable(name, value.as_u64().unwrap_or(write_default))?;
             }
             Ok(())

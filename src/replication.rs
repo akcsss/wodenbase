@@ -46,6 +46,8 @@ use crate::types::{QueryError, Value};
 use crate::util::logging::log_message;
 
 pub mod columns;
+pub(crate) mod timing;
+use timing::{BatchLimits, Threshold};
 mod private_metadata;
 pub(crate) mod sql;
 mod types;
@@ -136,7 +138,8 @@ impl ReplicationChannelConfig {
         // Idle heartbeats also drive bounded-latency group fsync. Never
         // negotiate an interval beyond that barrier or the read timeout.
         let cap = policy
-            .relay_sync_interval
+            .relay()
+            .interval
             .min(SOURCE_RECEIVE_TIMEOUT / 2)
             .as_nanos() as u64;
         self.heartbeat_ns.unwrap_or(cap).min(cap).max(1)
@@ -585,6 +588,7 @@ struct TxnBuffer {
 }
 
 struct PendingRelayCommit {
+    encoded_bytes: u64,
     _claim: Option<GtidClaim>,
     commit: Option<DeferredCommit>,
     relay_offset: u64,
@@ -595,6 +599,15 @@ struct PendingRelayCommit {
     commit_ts: u64,
 }
 
+impl ChannelRuntime {
+    fn workers(&self) -> usize {
+        crate::engine::sysvar::builtin::systems::Key::ApplyWorkers
+            .get(self.flush_policy.workers as u64) as usize
+    }
+    fn segment_bytes(&self) -> u64 {
+        crate::engine::sysvar::builtin::systems::Key::Segment.get(self.flush_policy.segment_bytes)
+    }
+}
 struct ChannelRuntime {
     config: Mutex<ReplicationChannelConfig>,
     status: Arc<Mutex<ReplicationStatus>>,
@@ -615,6 +628,7 @@ struct ChannelRuntime {
     /// (DDL or XID) and stops itself when the condition fires.
     until: Mutex<Option<UntilCondition>>,
     until_completed: AtomicBool,
+    timing: timing::Timing,
     flush_policy: ReplicationFlushPolicy,
     /// Cached relay-log writer. We keep the file open across events to
     /// avoid the open/close syscall pair per record (TPC-C TM = ~32k
@@ -732,6 +746,7 @@ impl ReplicationFlushPolicy {
 struct RelaySyncState {
     last_sync: Instant,
     pending_boundaries: u64,
+    policy: Option<Threshold>,
     latest_source_file: String,
     latest_source_pos: u64,
     /// Byte offset of the last complete transaction, excluding any following rows.
@@ -744,6 +759,7 @@ impl Default for RelaySyncState {
         Self {
             last_sync: Instant::now(),
             pending_boundaries: 0,
+            policy: None,
             latest_source_file: String::new(),
             latest_source_pos: 4,
             latest_boundary_offset: 0,
@@ -773,6 +789,8 @@ impl DurableIoProgress {
 struct ProgressPersistState {
     last_sync: Instant,
     pending_updates: u64,
+    policy: Option<Threshold>,
+    failed: bool,
 }
 
 impl Default for ProgressPersistState {
@@ -780,6 +798,8 @@ impl Default for ProgressPersistState {
         Self {
             last_sync: Instant::now(),
             pending_updates: 0,
+            policy: None,
+            failed: false,
         }
     }
 }
@@ -910,7 +930,7 @@ pub fn maybe_start_from_env(manager: &Arc<ReplicationManager>) -> Result<(), Que
 /// Startup-only equivalent of MySQL `skip_replica_start`: when set, persisted
 /// channels are loaded into memory (so they report in SHOW REPLICA STATUS) but
 /// not auto-started. Default OFF (auto-resume), matching MySQL.
-fn skip_replica_start() -> bool {
+pub(crate) fn skip_replica_start() -> bool {
     env_bool("WB_SKIP_REPLICA_START") || env_bool("WB_REPL_NO_AUTOSTART")
 }
 
@@ -1164,6 +1184,7 @@ impl ReplicationManager {
                         flush_policy: ReplicationFlushPolicy::from_env(),
                         relay_writer: Mutex::new(None),
                         relay_readers: Default::default(),
+                        timing: Default::default(),
                         relay_sync: Mutex::new(RelaySyncState::default()),
                         relay_gate: Mutex::new(RelayGate::default()),
                         relay_cond: Condvar::new(),
@@ -1915,6 +1936,7 @@ impl ReplicationManager {
             flush_policy: ReplicationFlushPolicy::from_env(),
             relay_writer: Mutex::new(None),
             relay_readers: Default::default(),
+            timing: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),
@@ -2074,6 +2096,14 @@ impl ChannelRunner {
     /// relay log. On error it retries (keeps the channel pulling), so a
     /// downstream apply failure does not stop replication ingest.
     fn run_io(mut self) {
+        let _timer = match self.runtime.timing.start(&self) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_io_error(&e);
+                self.mark_io_stopped("deadline worker unavailable");
+                return;
+            }
+        };
         let process = self.engine.session_registry().register_background(
             "system user".to_string(),
             "localhost".to_string(),
@@ -2231,6 +2261,14 @@ impl ChannelRunner {
     /// to advance the durable offset. An apply error self-stops only the SQL
     /// thread (`sql_stop`), leaving the IO thread buffering — matching MySQL.
     fn run_sql(mut self) {
+        let _timer = match self.runtime.timing.start(&self) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_sql_error(&e);
+                self.mark_sql_stopped("deadline worker unavailable");
+                return;
+            }
+        };
         let process = self.engine.session_registry().register_background(
             "system user".to_string(),
             "localhost".to_string(),
@@ -2257,7 +2295,7 @@ impl ChannelRunner {
         // before tailing live IO writes. An error here stops the SQL thread.
         if let Err(err) = self
             .replay_relay_tail()
-            .and_then(|_| self.reclaim_applied_relay(self.runtime.flush_policy.segment_bytes))
+            .and_then(|_| self.reclaim_applied_relay(self.runtime.segment_bytes()))
         {
             self.set_sql_error(&err);
             self.runtime.sql_stop.store(true, Ordering::Release);
@@ -2292,9 +2330,7 @@ impl ChannelRunner {
                     self.mark_sql_stopped("stopped on error");
                     return;
                 }
-                if let Err(err) =
-                    self.reclaim_applied_relay(self.runtime.flush_policy.segment_bytes)
-                {
+                if let Err(err) = self.reclaim_applied_relay(self.runtime.segment_bytes()) {
                     self.runtime.stop.store(true, Ordering::Release);
                     self.set_sql_error(&err);
                     self.mark_sql_stopped("relay reclaim failed; restart required");
@@ -2418,10 +2454,10 @@ impl ChannelRunner {
             0,
         )?;
         let mut pending_commits: Vec<PendingRelayCommit> = Vec::new();
+        let mut batch_limits = BatchLimits::default();
         let mut pending_bytes = 0u64;
         let mut txn_bytes = 0u64;
-        let allow_parallel = self.runtime.flush_policy.workers > 1
-            && !self.source_delay_enabled()
+        let allow_parallel = !self.source_delay_enabled()
             && self
                 .runtime
                 .until
@@ -2441,6 +2477,8 @@ impl ChannelRunner {
                 txn_bytes = txn_bytes.saturating_add(read);
                 let boundary = record.boundary();
                 if allow_parallel
+                    && pending_commits.is_empty()
+                    && (batch.active() || self.runtime.workers() > 1)
                     && matches!(record.op, RelayOp::TxnCommit { .. })
                     && !txn_records
                         .iter()
@@ -2471,6 +2509,7 @@ impl ChannelRunner {
                         &mut txn_records,
                         &mut pending_commits,
                         &mut pending_bytes,
+                        &mut batch_limits,
                         txn_bytes,
                     )?;
                 }
@@ -2514,6 +2553,7 @@ impl ChannelRunner {
         txn_records: &mut Vec<RelayRecord>,
         pending_commits: &mut Vec<PendingRelayCommit>,
         pending_bytes: &mut u64,
+        batch_limits: &mut BatchLimits,
         txn_bytes: u64,
     ) -> Result<(), ApplyFailure> {
         match &record.op {
@@ -2698,7 +2738,11 @@ impl ChannelRunner {
                     let publish_now = commit
                         .as_ref()
                         .is_some_and(DeferredCommit::needs_binlog_publication);
+                    if pending_commits.is_empty() {
+                        *batch_limits = BatchLimits::capture(&self.runtime, 1);
+                    }
                     pending_commits.push(PendingRelayCommit {
+                        encoded_bytes: txn_bytes,
                         _claim: claim,
                         commit,
                         relay_offset: next_offset,
@@ -2710,9 +2754,8 @@ impl ChannelRunner {
                     });
                     *pending_bytes = pending_bytes.saturating_add(txn_bytes);
                     if publish_now
-                        || pending_commits.len() as u64
-                            >= self.runtime.flush_policy.apply_batch_txns
-                        || *pending_bytes >= self.runtime.flush_policy.apply_batch_bytes
+                        || pending_commits.len() as u64 >= batch_limits.count
+                        || *pending_bytes >= batch_limits.bytes
                         || self.runtime.until.lock().ok().is_some_and(|until| {
                             matches!(*until, Some(UntilCondition::SqlAfterGtids(_)))
                         })
@@ -2842,6 +2885,17 @@ impl ChannelRunner {
             *pending_bytes = 0;
             return Ok(());
         }
+        // Parallel apply hands off only the successfully committed prefix.
+        // Account for its encoded input rather than the entire scheduled wave.
+        let count = pending.len() as u64;
+        let bytes = pending
+            .iter()
+            .fold(0u64, |n, item| n.saturating_add(item.encoded_bytes));
+        let publication = pending.iter().any(|p| {
+            p.commit
+                .as_ref()
+                .is_some_and(DeferredCommit::needs_binlog_publication)
+        });
         let mut commits = pending
             .iter_mut()
             .filter_map(|item| item.commit.as_mut())
@@ -2866,6 +2920,7 @@ impl ChannelRunner {
             )?;
             self.observe_worker_commit(item.gtid.as_deref());
         }
+        self.runtime.timing.completed(count, bytes, publication);
         *pending_bytes = 0;
         Ok(())
     }
@@ -2990,15 +3045,15 @@ impl ChannelRunner {
         let Ok(mut progress) = self.runtime.progress_persist.lock() else {
             return;
         };
+        let target = self.runtime.flush_policy.progress();
         if changed {
+            if progress.pending_updates == 0 {
+                progress.policy = Some(target);
+                self.runtime.timing.notify();
+            }
             progress.pending_updates = progress.pending_updates.saturating_add(1);
         }
-        if progress.pending_updates == 0 {
-            return;
-        }
-        if progress.pending_updates < self.runtime.flush_policy.progress_sync_txns
-            && progress.last_sync.elapsed() < self.runtime.flush_policy.progress_sync_interval
-        {
+        if progress.remaining(target) != Some(Duration::ZERO) {
             return;
         }
         let manager = ReplicationManager {
@@ -3008,8 +3063,12 @@ impl ChannelRunner {
             retired_gtids: Mutex::new(None),
         };
         if manager.persist_runtime(&self.runtime).is_ok() {
+            progress.policy = None;
+            progress.failed = false;
             progress.pending_updates = 0;
             progress.last_sync = Instant::now();
+        } else {
+            progress.failed = true;
         }
     }
 
@@ -3025,7 +3084,12 @@ impl ChannelRunner {
             channels: Mutex::new(HashMap::new()),
             retired_gtids: Mutex::new(None),
         };
-        manager.persist_runtime(&self.runtime)?;
+        if let Err(err) = manager.persist_runtime(&self.runtime) {
+            progress.failed = true;
+            return Err(err);
+        }
+        progress.failed = false;
+        progress.policy = None;
         progress.pending_updates = 0;
         progress.last_sync = Instant::now();
         Ok(())
@@ -3092,6 +3156,12 @@ impl ChannelRunner {
             )
         })?;
 
+        // Recheck a concurrent tightening before starting the dump.
+        if !cfg.ssl_mode.requires_tls() && require_secure_transport_for_replication() {
+            mark_io_error_fatal();
+            return Err(crate::error::catalog::ER_SECURE_TRANSPORT_REQUIRED
+                .error("replication requires secure transport"));
+        }
         let algorithm = conn.negotiated_compression();
         if !allowed(algorithm) {
             mark_io_error_fatal();
@@ -4279,6 +4349,7 @@ impl ChannelRunner {
         }
         let (writer, context) = slot.as_mut().unwrap();
         context.write(&mut *writer, &record)?;
+        let segment_bytes = self.runtime.segment_bytes();
         let mut durable_batch = None;
         if durable_boundary {
             let mut sync = self
@@ -4286,6 +4357,11 @@ impl ChannelRunner {
                 .relay_sync
                 .lock()
                 .map_err(|_| poisoned_lock("relay sync state lock poisoned"))?;
+            let target = self.runtime.flush_policy.relay();
+            if sync.pending_boundaries == 0 {
+                sync.policy = Some(target);
+                self.runtime.timing.notify();
+            }
             sync.pending_boundaries = sync.pending_boundaries.saturating_add(1);
             sync.latest_source_file = record.source_file.to_owned();
             sync.latest_source_pos = record.source_pos;
@@ -4299,11 +4375,9 @@ impl ChannelRunner {
             if let Some(gtid) = record.gtid {
                 sync.pending_gtids.push(gtid.to_owned());
             }
-            let sync_now = sync.latest_boundary_offset - prefix
-                >= self.runtime.flush_policy.segment_bytes
+            let sync_now = sync.latest_boundary_offset - prefix >= segment_bytes
                 || ddl_barrier
-                || sync.pending_boundaries >= self.runtime.flush_policy.relay_sync_txns
-                || sync.last_sync.elapsed() >= self.runtime.flush_policy.relay_sync_interval;
+                || sync.remaining(target) == Some(Duration::ZERO);
             if sync_now {
                 writer
                     .flush()
@@ -4319,6 +4393,8 @@ impl ChannelRunner {
                     std::mem::take(&mut sync.pending_gtids),
                 ));
                 sync.pending_boundaries = 0;
+                sync.policy = None;
+                self.runtime.timing.failed.store(false, Ordering::Release);
                 sync.last_sync = Instant::now();
             }
         }
@@ -4327,7 +4403,7 @@ impl ChannelRunner {
         });
         if let Some((relay_pos, source_file, source_pos, gtids)) = durable_batch {
             self.publish_relay_durable(relay_pos, source_file, source_pos, gtids);
-            if relay_pos - prefix >= self.runtime.flush_policy.segment_bytes {
+            if relay_pos - prefix >= segment_bytes {
                 self.seal_relay(&mut slot, relay_pos)?;
             }
         }
@@ -4353,7 +4429,7 @@ impl ChannelRunner {
             .lock()
             .map_err(|_| poisoned_lock("relay sync state lock poisoned"))?;
         if sync.pending_boundaries == 0
-            || (!force && sync.last_sync.elapsed() < self.runtime.flush_policy.relay_sync_interval)
+            || (!force && sync.remaining(self.runtime.flush_policy.relay()) != Some(Duration::ZERO))
         {
             return Ok(false);
         }
@@ -4368,6 +4444,8 @@ impl ChannelRunner {
         let source_pos = sync.latest_source_pos;
         let gtids = std::mem::take(&mut sync.pending_gtids);
         sync.pending_boundaries = 0;
+        sync.policy = None;
+        self.runtime.timing.failed.store(false, Ordering::Release);
         sync.last_sync = Instant::now();
         drop(sync);
         self.publish_relay_durable(relay_pos, source_file, source_pos, gtids);
@@ -7384,7 +7462,23 @@ pub(crate) fn like_match(pattern: &str, input: &str) -> bool {
     crate::engine::expr::match_like_pattern(input, pattern, Some('\\'))
 }
 
+pub(crate) fn validate_secure_channels() -> Result<(), QueryError> {
+    if let Some(manager) = global_manager() {
+        if manager
+            .snapshot_all_channels()
+            .iter()
+            .any(|(cfg, state)| state.running && !cfg.ssl_mode.requires_tls())
+        {
+            return Err(crate::error::catalog::ER_SECURE_TRANSPORT_REQUIRED
+                .error("stop or secure active plaintext replication channels first"));
+        }
+    }
+    Ok(())
+}
 fn require_secure_transport_for_replication() -> bool {
+    if let Some(secure) = crate::engine::sysvar::builtin::systems::secure_transport() {
+        return secure;
+    }
     matches!(
         crate::util::env::var("WB_REPL_REQUIRE_SECURE_TRANSPORT")
             .ok()
@@ -11399,6 +11493,7 @@ mod tests {
             },
             relay_writer: Mutex::new(None),
             relay_readers: Default::default(),
+            timing: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),
@@ -12111,6 +12206,7 @@ mod tests {
             flush_policy,
             relay_writer: Mutex::new(None),
             relay_readers: Default::default(),
+            timing: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),
@@ -12780,6 +12876,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             pending.push(PendingRelayCommit {
+                encoded_bytes: 100,
                 _claim: None,
                 commit: Some(commit),
                 relay_offset: id as u64 * 100,
@@ -12826,6 +12923,62 @@ mod tests {
             panic!("expected result set");
         };
         assert_eq!(result.rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+    }
+
+    #[test]
+    fn phase4_sync_transition_flushes_only_complete_boundaries_without_heartbeat() {
+        use crate::engine::sysvar::builtin::tuning::{set_test, Key};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+        let (runtime, runner) = make_split_runner_with_policy(
+            dir.path(),
+            engine.clone(),
+            ReplicationFlushPolicy {
+                relay_sync_txns: 100,
+                relay_sync_interval: Duration::from_secs(3600),
+                progress_sync_txns: 100,
+                progress_sync_interval: Duration::from_secs(3600),
+                ..ReplicationFlushPolicy::default()
+            },
+        );
+        let _timer = runtime.timing.start(&runner).unwrap();
+        runner
+            .io_commit_txn("bin.000001", 180, &mut TxnBuffer::default())
+            .unwrap();
+        assert_eq!(runtime.relay_gate.lock().unwrap().durable_offset, 0);
+        set_test(Key::RelayMs, 20);
+        let wait = |check: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !check() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&|| runtime.durable_io_progress.lock().unwrap().source_pos == 180);
+        let first = runtime.relay_gate.lock().unwrap().durable_offset;
+        assert!(first > 0);
+        runner
+            .io_commit_txn("bin.000001", 290, &mut TxnBuffer::default())
+            .unwrap();
+        wait(&|| runtime.durable_io_progress.lock().unwrap().source_pos == 290);
+        set_test(Key::ProgressMs, 20);
+        let manager = ReplicationManager {
+            data_dir: dir.path().to_owned(),
+            engine,
+            channels: Mutex::new(HashMap::new()),
+            retired_gtids: Mutex::new(None),
+        };
+        wait(&|| {
+            manager
+                .load_channel(DEFAULT_CHANNEL)
+                .is_ok_and(|state| state.status.source_log_pos == 290)
+        });
+        set_test(Key::BatchBytes, 2048);
+        set_test(Key::BatchCount, 2);
+        let old = BatchLimits::capture(&runtime, 8);
+        set_test(Key::BatchCount, 6);
+        let next = BatchLimits::capture(&runtime, 8);
+        assert_eq!((old.width, old.bytes, next.width), (2, 2048, 6));
     }
 
     #[test]
@@ -13532,6 +13685,7 @@ mod tests {
             },
             relay_writer: Mutex::new(None),
             relay_readers: Default::default(),
+            timing: Default::default(),
             relay_sync: Mutex::new(RelaySyncState::default()),
             relay_gate: Mutex::new(RelayGate::default()),
             relay_cond: Condvar::new(),

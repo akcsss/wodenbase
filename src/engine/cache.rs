@@ -406,6 +406,7 @@ impl CacheEpoch {
 /// same exhaustive set instead of growing ad-hoc fingerprint fields.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct PlanSemantics {
+    pub(crate) planning_version: u64,
     /// Physical plans must not cross statement execution budgets.
     pub execution_parallelism: u64,
     pub rls_authorization: Option<Arc<crate::engine::rls::PlanIdentity>>,
@@ -430,6 +431,7 @@ pub struct PlanSemantics {
 impl Default for PlanSemantics {
     fn default() -> Self {
         Self {
+            planning_version: crate::engine::sysvar::builtin::tuning::planning().version,
             execution_parallelism: u64::from(crate::planner::configured_parallel_degree()),
             rls_authorization: None,
             sql_mode_fingerprint: 0,
@@ -452,6 +454,7 @@ impl Default for PlanSemantics {
 /// precision. Store the remaining settings beside that single snapshot.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedPlanSemantics {
+    planning_version: u64,
     execution_parallelism: u64,
     identity: Arc<crate::engine::rls::PlanIdentity>,
     optimizer_switch: Arc<str>,
@@ -465,6 +468,7 @@ pub(crate) struct PreparedPlanSemantics {
 impl PreparedPlanSemantics {
     pub(crate) fn capture(db: &Database, session: &SessionContext) -> Self {
         Self {
+            planning_version: crate::engine::sysvar::builtin::tuning::planning().version,
             execution_parallelism: session.sysvars.wb_parallel_degree,
             div_precision_increment: session.expression_div_precision_increment(),
             prepared_numeric_parameter_types: session.prepared_numeric_parameter_types.clone(),
@@ -477,7 +481,8 @@ impl PreparedPlanSemantics {
     }
 
     pub(crate) fn matches_session(&self, db: &Database, session: &SessionContext) -> bool {
-        self.execution_parallelism == session.sysvars.wb_parallel_degree
+        self.planning_version == crate::engine::sysvar::builtin::tuning::planning().version
+            && self.execution_parallelism == session.sysvars.wb_parallel_degree
             && self.div_precision_increment == session.expression_div_precision_increment()
             && self.prepared_numeric_parameter_types == session.prepared_numeric_parameter_types
             && self.identity.matches_session(db, session)
@@ -1983,7 +1988,10 @@ impl PlanCache {
         );
         // Eligibility can depend on concrete parameter values. Keep semantic
         // prepared templates, but never share a value-dependent physical proof.
-        if entry.replan_partial_indexes {
+        if entry.replan_partial_indexes
+            || key.semantics.planning_version
+                != crate::engine::sysvar::builtin::tuning::live_plan_version()
+        {
             return Arc::new(entry);
         }
         let mut estimate = AstBytes::default();
@@ -2367,6 +2375,11 @@ impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
     }
 
     fn insert_entry(&self, key: StatementKey, plan: Arc<T>) -> Arc<T> {
+        if key.semantics.planning_version
+            != crate::engine::sysvar::builtin::tuning::live_plan_version()
+        {
+            return plan;
+        }
         let Some(payload) = plan.payload_bytes() else {
             self.quota.denied.fetch_add(1, Ordering::Relaxed);
             return plan;

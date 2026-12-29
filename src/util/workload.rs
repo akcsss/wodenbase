@@ -50,13 +50,18 @@ pub const DISPATCH_ORDER: [Priority; 12] = [
     Priority::Low,
 ];
 
+// macOS uses the same DEFAULT policy for HIGH and NORMAL pool work.
+// Only the other platforms consult recent demand when choosing NORMAL.
+#[cfg(any(test, not(target_os = "macos")))]
 static HIGH_DEMAND_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, not(target_os = "macos")))]
 fn record_high_demand() {
     let until = crate::util::coarse_clock::coarse_elapsed_ms().saturating_add(200);
     if HIGH_DEMAND_UNTIL_MS.load(Ordering::Relaxed) < until {
         HIGH_DEMAND_UNTIL_MS.fetch_max(until, Ordering::Relaxed);
     }
 }
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn higher_priority_demand(priority: Priority) -> bool {
     if priority == Priority::High {
         return false;
@@ -97,7 +102,9 @@ impl Config {
     }
 
     pub fn classify(self, cost: Option<f64>) -> Priority {
-        match cost.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+        match cost {
+            None => Priority::High,
+            Some(cost) if !cost.is_finite() || cost < 0.0 => Priority::Low,
             Some(cost) if cost <= self.high_limit => Priority::High,
             Some(cost) if cost <= self.normal_limit => Priority::Normal,
             _ => Priority::Low,
@@ -106,6 +113,16 @@ impl Config {
 }
 
 pub fn config() -> Config {
+    let mut cfg = crate::engine::sysvar::builtin::execution::current().workload;
+    cfg.enabled = enabled();
+    cfg
+}
+
+pub(crate) fn enabled() -> bool {
+    crate::engine::sysvar::builtin::systems::Key::Priority.flag(startup_config().enabled)
+}
+
+pub(crate) fn startup_config() -> Config {
     #[cfg(not(test))]
     {
         static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -155,7 +172,11 @@ pub struct Scheduler {
     active: AtomicUsize,
     queued: AtomicUsize,
     total_limit: usize,
-    limits: [usize; 3],
+    cpus: usize,
+    startup_degree: usize,
+    retry_after_pressure: AtomicBool,
+    #[cfg(test)]
+    force_pressure: AtomicBool,
     counters: [Counters; 3],
     bypasses: StripedCounter,
 }
@@ -169,27 +190,69 @@ impl Scheduler {
             active: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             total_limit: workers,
-            limits: [workers, cpus.max(1), cpus.max(1).div_ceil(degree.max(1))],
+            cpus: cpus.max(1),
+            startup_degree: degree.max(1),
+            retry_after_pressure: AtomicBool::new(false),
+            #[cfg(test)]
+            force_pressure: AtomicBool::new(false),
             counters: std::array::from_fn(|_| Counters::default()),
             bypasses: StripedCounter::new(),
         })
     }
 
+    fn under_pressure(&self) -> bool {
+        #[cfg(test)]
+        if self.force_pressure.load(Ordering::Relaxed) {
+            return true;
+        }
+        crate::engine::memory_reclaimer::pressure_backoff()
+    }
+
+    // Pressure may clear without a release. Elect one waiter to drain the
+    // queues on a cancellation tick, avoiding a lock per async waiter.
+    fn claim_pressure_retry(&self) -> bool {
+        self.retry_after_pressure.load(Ordering::Acquire)
+            && (!self.under_pressure()
+                || self.counters[Priority::Low as usize]
+                    .active
+                    .load(Ordering::Acquire)
+                    < self.low_pressure_limit())
+            && self.retry_after_pressure.swap(false, Ordering::AcqRel)
+    }
+
+    fn low_pressure_limit(&self) -> usize {
+        use crate::engine::sysvar::builtin::systems::{current, Key};
+        let policy = current();
+        let degree = match (policy.raw(Key::Disable), policy.raw(Key::Degree)) {
+            (Some(1), _) => 1,
+            (_, Some(0)) => 2,
+            (_, Some(n)) => n as usize,
+            (_, None) => self.startup_degree,
+        };
+        self.cpus.div_ceil(degree).div_ceil(2)
+    }
+
     fn try_reserve(&self, priority: Priority) -> bool {
         let index = priority as usize;
-        // Only restrict new LOW admissions. Never revoke running work or
-        // remove the last slot, including the single-worker configuration.
-        let mut class_limit = self.limits[index];
-        if priority == Priority::Low && crate::engine::memory_reclaimer::pressure_backoff() {
-            class_limit = class_limit.div_ceil(2);
-        }
-        if self.counters[index].active.load(Ordering::Acquire) >= class_limit {
+        // CPU count and parallel degree are not statement concurrency limits.
+        // Keep the existing LOW memory safeguard only during physical pressure.
+        if priority == Priority::Low
+            && self.under_pressure()
+            && self.counters[index].active.load(Ordering::Acquire) >= self.low_pressure_limit()
+        {
+            self.retry_after_pressure.store(true, Ordering::Release);
             return false;
         }
-        // Non-HIGH work never consumes the final worker needed to prepare a
-        // new request or release a transaction's locks. A one-worker process
-        // serializes all ordinary work instead.
-        let limit = if priority == Priority::High {
+        // Reserve one worker for HIGH, including any existing HIGH owner.
+        // Reserving an *additional* slot while HIGH runs would let continuous
+        // HIGH turnover defeat weighted dispatch at a full pool. Non-HIGH
+        // reservations are serialized by state, including parked owners.
+        let limit = if priority == Priority::High
+            || self.counters[Priority::High as usize]
+                .active
+                .load(Ordering::Acquire)
+                != 0
+        {
             self.total_limit
         } else {
             self.total_limit.saturating_sub(1).max(1)
@@ -464,6 +527,7 @@ impl Ticket {
         self.cancellation = cancellation;
         *self.active.get_mut() = Weak::new();
         self.terminal.store(false, Ordering::Release);
+        #[cfg(any(test, not(target_os = "macos")))]
         if priority == Priority::High {
             record_high_demand();
         }
@@ -479,6 +543,7 @@ impl Ticket {
     }
 
     fn with_scheduler(scheduler: Arc<Scheduler>, priority: Priority, bypass: bool) -> Arc<Self> {
+        #[cfg(any(test, not(target_os = "macos")))]
         if priority == Priority::High {
             record_high_demand();
         }
@@ -564,7 +629,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !config().enabled {
+        if self.bypass || self.external_io || !enabled() {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {
@@ -585,6 +650,9 @@ impl Ticket {
                 return Ok(Some(permit));
             }
             let mut state = self.scheduler.state.lock();
+            if self.scheduler.claim_pressure_retry() {
+                self.scheduler.drain(&mut state);
+            }
             if !request.ready() {
                 self.scheduler
                     .changed
@@ -600,7 +668,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !config().enabled {
+        if self.bypass || self.external_io || !enabled() {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {
@@ -616,7 +684,11 @@ impl Ticket {
             let waiter = request.waiter.as_ref().expect("pending request");
             tokio::select! {
                 _ = waiter.notify.notified() => {},
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {},
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if self.scheduler.claim_pressure_retry() {
+                        self.scheduler.drain(&mut self.scheduler.state.lock());
+                    }
+                },
             }
         }
         check()?;
@@ -671,7 +743,7 @@ mod tests {
     use std::future::Future;
 
     #[test]
-    fn thresholds_include_boundaries_and_reject_unknown_costs() {
+    fn thresholds_include_boundaries_and_distinguish_missing_from_invalid_costs() {
         let config = Config {
             enabled: true,
             high_limit: 100.0,
@@ -683,7 +755,7 @@ mod tests {
             (Some(100.01), Priority::Normal),
             (Some(10_000.0), Priority::Normal),
             (Some(10_000.01), Priority::Low),
-            (None, Priority::Low),
+            (None, Priority::High),
             (Some(f64::NAN), Priority::Low),
             (Some(f64::INFINITY), Priority::Low),
             (Some(-1.0), Priority::Low),
@@ -725,25 +797,50 @@ mod tests {
     }
 
     #[test]
-    fn analytical_limits_preserve_progress_and_cancelled_waits_release_ownership() {
-        let scheduler = Scheduler::new(2, 2, 4);
-        let low = scheduler.request(Priority::Low).unwrap().take();
-        let waiting = scheduler.request(Priority::Low).unwrap();
-        assert!(!waiting.ready());
-        let normal1 = scheduler.request(Priority::Normal).unwrap().take();
-        let normal2 = scheduler.request(Priority::Normal).unwrap().take();
-        let normal3 = scheduler.request(Priority::Normal).unwrap();
-        assert!(!normal3.ready());
+    fn cost_does_not_strand_workers_and_high_retains_a_progress_slot() {
+        for class in [Priority::Low, Priority::Normal] {
+            let scheduler = Scheduler::new(1, 64, 4);
+            let owners: Vec<_> = (0..3)
+                .map(|_| {
+                    scheduler
+                        .try_request(class)
+                        .expect("available worker")
+                        .take()
+                })
+                .collect();
+            let waiting = scheduler.request(class).unwrap();
+            assert!(!waiting.ready());
+            let high = scheduler.request(Priority::High).unwrap();
+            assert!(high.ready(), "analytical work must leave a progress worker");
+            drop(waiting);
+            assert_eq!(scheduler.status(class).queued, 0);
+            drop((owners, high));
+            assert_eq!(scheduler.active.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn weighted_turns_survive_continuous_high_turnover_at_capacity() {
+        let scheduler = Scheduler::new(1, 64, 2);
+        let pinned = scheduler.request(Priority::High).unwrap().take();
+        let mut rotating = scheduler.request(Priority::High).unwrap().take();
+        let low = scheduler.request(Priority::Low).unwrap();
+        let normal = scheduler.request(Priority::Normal).unwrap();
+        for _ in 0..8 {
+            let high = scheduler.request(Priority::High).unwrap();
+            drop(rotating);
+            assert!(high.ready());
+            rotating = high.take();
+        }
         let high = scheduler.request(Priority::High).unwrap();
-        assert!(
-            high.ready(),
-            "analytical work must leave a worker for progress"
-        );
-        drop(waiting);
-        assert_eq!(scheduler.status(Priority::Low).queued, 0);
-        drop((low, normal1, normal2, normal3, high));
+        drop(rotating);
+        assert!(normal.ready() && !high.ready());
+        drop(normal);
+        assert!(low.ready() && !high.ready());
+        drop(low);
+        assert!(high.ready());
+        drop((high, pinned));
         assert_eq!(scheduler.active.load(Ordering::Acquire), 0);
-        assert_eq!(scheduler.queued.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test]
@@ -769,7 +866,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_waiter_adopts_its_query_lease_published_after_enqueue() {
-        let scheduler = Scheduler::new(2, 2, 4);
+        let scheduler = Scheduler::new(2, 2, 2);
         let ticket = Ticket::with_scheduler(Arc::clone(&scheduler), Priority::Low, false);
         // Pause a sibling between its reservation and publishing the shared
         // lease. Another helper must not require a second statement slot.
@@ -814,9 +911,32 @@ mod tests {
         drop(next);
     }
 
+    #[tokio::test]
+    async fn low_rechecks_memory_recovery_while_the_first_query_is_still_running() {
+        let scheduler = Scheduler::new(2, 2, 4);
+        scheduler.force_pressure.store(true, Ordering::Relaxed);
+        let owner = scheduler.request(Priority::Low).unwrap().take();
+        let ticket = Ticket::with_scheduler(Arc::clone(&scheduler), Priority::Low, false);
+        let mut pending = std::pin::pin!(ticket.acquire(|| Ok(())));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(pending.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        scheduler.force_pressure.store(false, Ordering::Relaxed);
+        let second = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scheduler.status(Priority::Low).active, 2);
+        drop((second, owner));
+        assert_eq!(scheduler.status(Priority::Low).active, 0);
+    }
+
     #[test]
     fn parked_lock_wait_lends_only_the_class_slot_and_resumes_without_queueing() {
         let scheduler = Scheduler::new(1, 1, 3);
+        scheduler.force_pressure.store(true, Ordering::Relaxed);
         let ticket = Ticket::with_scheduler(Arc::clone(&scheduler), Priority::Low, false);
         let owner = ticket.acquire_sync(|| Ok(())).unwrap().unwrap();
         let queued = scheduler.request(Priority::Low).unwrap();
@@ -951,7 +1071,7 @@ pub fn enter(ticket: Option<Arc<Ticket>>) -> Scope {
 /// Storage I/O, WAL and reusable pool threads must use their own policies.
 pub fn enter_native(ticket: Option<Arc<Ticket>>) -> Scope {
     if let Some(ticket) = &ticket {
-        crate::util::thread_priority::set_native_query_priority(ticket.priority);
+        crate::util::thread_priority::initialize_native_query_priority(ticket.priority);
     }
     enter(ticket)
 }

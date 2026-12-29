@@ -53,8 +53,7 @@ impl VolumeSpace {
 pub(crate) struct DiskPressure {
     root: PathBuf,
     reserve: u64,
-    low: u64,
-    resume: u64,
+    low: AtomicU64,
     wal_segment: u64,
     started: AtomicBool,
     armed: AtomicBool,
@@ -135,7 +134,6 @@ impl DiskPressure {
             return Err(ER_WRONG_VALUE
                 .error("disk_write_min_free_bytes must cover one WAL segment plus 32 MiB"));
         }
-        let resume = low.saturating_add((low / 8).max(4 * MIB));
         // A known inode shortage must release the startup reserve just like
         // a block shortage. An unsuccessful statvfs must leave it intact.
         let sampled_free = sample.map(|space| match space {
@@ -153,8 +151,7 @@ impl DiskPressure {
         Ok(Some(Self {
             root: root.to_owned(),
             reserve,
-            low,
-            resume,
+            low: AtomicU64::new(low),
             wal_segment,
             started: AtomicBool::new(false),
             armed: AtomicBool::new(armed),
@@ -176,6 +173,34 @@ impl DiskPressure {
         }
     }
 
+    pub(crate) fn floor(&self) -> u64 {
+        self.low.load(Ordering::Acquire)
+    }
+    pub(crate) fn validate_floor(&self, n: u64, dirty: u64) -> Result<u64, QueryError> {
+        let n = if n == 0 {
+            self.wal_segment.saturating_mul(2).saturating_add(32 * MIB)
+        } else {
+            n
+        };
+        if n < self.wal_segment.saturating_add(32 * MIB) {
+            return Err(ER_WRONG_VALUE.error("disk floor must cover one WAL segment plus 32 MiB"));
+        }
+        let resume = n
+            .checked_add((n / 8).max(4 * MIB))
+            .and_then(|n| n.checked_add(dirty))
+            .ok_or_else(|| ER_WRONG_VALUE.error("disk floor overflow"))?;
+        if n > self.floor() && !volume_available(&self.root).is_some_and(|free| free >= resume) {
+            return Err(ER_WRONG_VALUE.error("insufficient free space for disk floor"));
+        }
+        Ok(n)
+    }
+    pub(crate) fn set_floor(&self, floor: u64) {
+        // Serialize against refresh so an earlier sample cannot mark the
+        // old threshold fresh after this invalidation.
+        let _sample = self.sampler.lock();
+        self.low.store(floor, Ordering::Release);
+        self.sampled_until.store(0, Ordering::Release);
+    }
     pub(crate) fn available(&self) -> u64 {
         self.available.load(Ordering::Relaxed)
     }
@@ -211,7 +236,7 @@ impl DiskPressure {
         if matches!((data_dev, spill_dev), (Ok(a), Ok(b)) if a != b) {
             0
         } else {
-            self.low.saturating_add(dirty_bytes)
+            self.low.load(Ordering::Acquire).saturating_add(dirty_bytes)
         }
     }
 
@@ -219,7 +244,7 @@ impl DiskPressure {
         if self.limited(dirty_bytes) {
             return Err(limited_error(format!(
                 "ordinary writes are paused ({} bytes available, minimum {} bytes plus pending data pages)",
-                self.available(), self.low,
+                self.available(), self.low.load(Ordering::Acquire),
             )));
         }
         Ok(())
@@ -230,6 +255,7 @@ impl DiskPressure {
             && self.available()
                 >= self
                     .low
+                    .load(Ordering::Acquire)
                     .saturating_add(dirty_bytes)
                     .saturating_add(self.wal_segment)
     }
@@ -305,7 +331,7 @@ impl DiskPressure {
         let now = self.clock.elapsed().as_millis() as u64;
         let free = self.available();
         // Account for unmaterialized dirty pages even between samples.
-        if free < self.low.saturating_add(dirty_bytes) {
+        if free < self.low.load(Ordering::Acquire).saturating_add(dirty_bytes) {
             self.limited.store(true, Ordering::Release);
         }
         if !force && now < self.sampled_until.load(Ordering::Acquire) {
@@ -338,7 +364,10 @@ impl DiskPressure {
         {
             self.armed.store(false, Ordering::Release);
         }
-        let resume = self.resume.saturating_add(dirty_bytes);
+        let low = self.low.load(Ordering::Acquire);
+        let resume = low
+            .saturating_add((low / 8).max(4 * MIB))
+            .saturating_add(dirty_bytes);
         if !force && (!self.is_armed() || reserve.is_none()) {
             let mut needed = resume;
             if !self.is_armed() {
@@ -368,7 +397,7 @@ impl DiskPressure {
         let threshold = if self.limited.load(Ordering::Acquire) {
             resume
         } else {
-            self.low.saturating_add(dirty_bytes)
+            low.saturating_add(dirty_bytes)
         };
         let limited = !self.is_armed() || reserve.is_none() || free < threshold;
         let prior = self.limited.swap(limited, Ordering::Release);

@@ -286,12 +286,24 @@ impl Database {
                 }
             }
             StartupValidationPath::Full => {
+                let heap_started = Instant::now();
                 let heap = self.validate_heap_files()?;
+                crate::util::logging::log_startup_debug(format_args!(
+                    "startup validation: heap_us={} pages={}",
+                    heap_started.elapsed().as_micros(),
+                    heap.checked_pages
+                ));
                 recovery.checked_heap_files += heap.checked_files;
                 recovery.checked_heap_pages += heap.checked_pages;
                 if self.config.startup_validate_indexes || force_index_rebuild {
+                    let index_started = Instant::now();
                     let index_validation = self
                         .validate_or_rebuild_indexes_with_heap_state(IndexValidation::Full, true)?;
+                    crate::util::logging::log_startup_debug(format_args!(
+                        "startup validation: index_us={} files={}",
+                        index_started.elapsed().as_micros(),
+                        index_validation.checked_index_files
+                    ));
                     recovery.repaired_indexes += index_validation.repaired_indexes;
                     recovery.checked_index_files += index_validation.checked_index_files;
                     recovery.quick_checked_index_files +=

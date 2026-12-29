@@ -423,6 +423,7 @@ fn execute_select_with_cte_joins_inner(
         Some(joined) => joined,
         None => {
             let scan_filter = json_lateral::take_scan_filter(db, &mut stmt);
+            let keyed_joins = scan_filter.is_some();
             let primary = stmt.from.first().ok_or_else(|| {
                 error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -524,14 +525,36 @@ fn execute_select_with_cte_joins_inner(
                     all_sources.push(right_source);
                     continue;
                 }
-                let right_source = materialize_join_source_with_derived(
-                    db,
-                    txn,
-                    &join.table,
-                    join.derived.as_ref(),
-                    None,
-                    registry,
-                )?;
+                let right_filter = if keyed_joins {
+                    json_lateral::keyed_input_filter(db, primary, join, &current_rows)
+                } else {
+                    None
+                };
+                // A proven empty lookup (empty prefix or NULL equality keys)
+                // still supplies metadata for projection and NULL extension.
+                // Scanning a physical table with WHERE FALSE may visit every row.
+                let right_source = if matches!(
+                    right_filter,
+                    Some(Expr::Literal(crate::parser::Literal::Bool(false)))
+                ) {
+                    let target = &join.table;
+                    let columns = describe_select_columns(db, &join_base_select(target, None))?;
+                    MaterializedSource {
+                        alias: join_source_alias(target),
+                        table_name: target.name.clone(),
+                        columns,
+                        rows: SourceRows::Owned(Vec::new()),
+                    }
+                } else {
+                    materialize_join_source_with_derived(
+                        db,
+                        txn,
+                        &join.table,
+                        join.derived.as_ref(),
+                        right_filter,
+                        registry,
+                    )?
+                };
                 current_rows = nested_loop_join(
                     &mut join_charge,
                     current_rows,
@@ -1248,6 +1271,22 @@ struct MaterializedSource {
     rows: SourceRows,
 }
 
+fn join_source_alias(table_ref: &TableRef) -> String {
+    // The `table_ref.name` carries the `database.table` qualifier that
+    // `qualify_select_tables` stamped on (e.g. `test.t`). Use only the
+    // bare table portion as the default alias when the user did not write
+    // an explicit `AS x`, so `t.col` in user SQL resolves through the
+    // alias-shadows-name match (a qualified `test.t` would otherwise fail
+    // to match the bare `t` qualifier the user typed).
+    table_ref.alias.clone().unwrap_or_else(|| {
+        table_ref
+            .name
+            .rsplit_once('.')
+            .map(|(_, t)| t.to_string())
+            .unwrap_or_else(|| table_ref.name.clone())
+    })
+}
+
 fn materialize_join_source_with_derived(
     db: &Arc<Database>,
     txn: TxnView,
@@ -1256,19 +1295,7 @@ fn materialize_join_source_with_derived(
     scan_filter: Option<Expr>,
     registry: &SessionRegistry,
 ) -> Result<MaterializedSource, QueryError> {
-    // The `table_ref.name` carries the `database.table` qualifier that
-    // `qualify_select_tables` stamped on (e.g. `test.t`). Use only the
-    // bare table portion as the default alias when the user did not write
-    // an explicit `AS x`, so `t.col` in user SQL resolves through the
-    // alias-shadows-name match (a qualified `test.t` would otherwise fail
-    // to match the bare `t` qualifier the user typed).
-    let alias = table_ref.alias.clone().unwrap_or_else(|| {
-        table_ref
-            .name
-            .rsplit_once('.')
-            .map(|(_, t)| t.to_string())
-            .unwrap_or_else(|| table_ref.name.clone())
-    });
+    let alias = join_source_alias(table_ref);
     // 1) JOIN (SELECT ...) AS sub  /  JOIN (SELECT ... UNION ...) AS sub
     if let Some(sub) = derived {
         let mut rs = crate::engine::executor::dispatch::execute_subquery(db, txn, sub, registry)?;
@@ -9675,7 +9702,7 @@ fn estimate_system_rows_capacity_bytes(
             let vars = if request.equalities.iter().any(|(k, _)| k == "variable_name") {
                 1
             } else {
-                crate::engine::sysvar::registry().iter().count()
+                crate::engine::sysvar::registry().visible_names().len()
             };
             return estimate(threads.saturating_mul(vars));
         }

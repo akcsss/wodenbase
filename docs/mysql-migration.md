@@ -128,6 +128,14 @@ unavailable. Restore the referenced schemas together, or install the external
 tables, views and routines first. Check dynamically constructed SQL with the
 application, and test event bodies before enabling schedules.
 
+By default, `copy` and `dump` include [related accounts, grants and password hashes](../clients/wodenbase_replication/README.md#users-and-privileges).
+Stop account changes during migration. Protect `auth/*.sql` as credential
+material and use verified TLS. For grants with locked new users, pass
+`--skip-password-hashes`. For data and objects only, pass `--users none`.
+Missing definers are still created locked. Existing accounts retain their
+target credentials. Test original application passwords, TLS requirements
+and login restrictions before switching traffic.
+
 Review [database grant patterns](../clients/wodenbase_replication/README.md#database-grant-patterns)
 and default roles before restoring identities. The default `related`
 scope narrows database grants to the selected schema. Full grants can
@@ -228,8 +236,10 @@ SET GLOBAL wb_replica_read_only = OFF;
 transactions before resuming replication.
 
 Preserve the final status. Before allowing independent destination writes,
-configure `skip_replica_start=ON` for subsequent starts if retaining the channel,
-or remove the channel after recording recovery coordinates. This keeps a
+set `skip_replica_start=ON` in the wodenbase option file if retaining the
+channel, or remove the channel after recording recovery coordinates. Leave
+`WB_REPL_START` unset. On older releases without this option, use
+`WB_SKIP_REPLICA_START=1` in the service environment. This keeps a
 restart from replaying source changes over local writes. Switch application
 connections only after validation.
 

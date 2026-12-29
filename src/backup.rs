@@ -34,7 +34,7 @@ pub mod native;
 mod plan;
 mod remote;
 mod repository;
-mod resources;
+pub(crate) mod resources;
 mod restore;
 mod safety;
 pub(crate) mod sql;
@@ -329,7 +329,11 @@ fn capture_database(
     check_cancelled(cancelled)?;
     progress("FINAL_BARRIER", bytes_done, files_done, None);
     let final_barrier_started = Instant::now();
-    let freeze_budget = Duration::from_millis(resources::limits()?.freeze_budget_ms);
+    // A concurrent SET must not move a deadline after the final barrier starts.
+    let freeze_budget_ms = crate::engine::sysvar::builtin::limits::BACKUP_FREEZE
+        .get_or(resources::limits()?.freeze_budget_ms);
+    let freeze_budget = Duration::from_millis(freeze_budget_ms);
+    capture_stats.insert("freeze_budget_ms".into(), freeze_budget_ms);
     let final_freeze = db.capture.freeze();
     let drain_started = Instant::now();
     drain_backup_conflicts(db, freeze_budget, cancelled)?;
@@ -2056,4 +2060,31 @@ fn wal_pin_target(root: &Path) -> Result<PathBuf, QueryError> {
 
 fn micros(duration: Duration) -> u64 {
     duration.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+static SPOOL: parking_lot::RwLock<Option<Option<PathBuf>>> = parking_lot::RwLock::new(None);
+fn spool_directory() -> Option<PathBuf> {
+    SPOOL.read().clone().unwrap_or_else(|| {
+        crate::startup_config::var_os("WB_BACKUP_REMOTE_SPOOL_DIR").map(PathBuf::from)
+    })
+}
+pub(crate) fn switch_spool(path: Option<PathBuf>) -> Result<(), QueryError> {
+    let checked = if let Some(path) = path {
+        if !path.is_absolute() {
+            return Err(backup_err("remote spool requires an absolute path"));
+        }
+        let dest = safety::resolved_destination(&path)?;
+        let data = crate::startup_config::var_os("WB_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./data"));
+        safety::reject_overlap(&data, &dest)?;
+        safety::create_directory_durable(&dest)?;
+        let probe = DirectoryOperation::new(&dest.join("probe"), "spool-check")?;
+        drop(probe);
+        Some(dest)
+    } else {
+        None
+    };
+    *SPOOL.write() = Some(checked);
+    Ok(())
 }

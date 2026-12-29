@@ -265,6 +265,37 @@ struct QueryCacheEntry {
     result: Arc<[(RowId, f64)]>,
 }
 
+// The low bit controls access. Every transition also changes the generation
+// so a search that straddles OFF/ON cannot publish into the new generation.
+// IVF shares the storage implementation but supplies its own cursor epoch.
+fn memo_policy() -> &'static AtomicU64 {
+    static POLICY: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        AtomicU64::new(u64::from(crate::util::env::flag(
+            "WB_HNSW_QUERY_MEMO",
+            true,
+        )))
+    })
+}
+
+pub(crate) fn memo_enabled() -> bool {
+    memo_policy().load(Ordering::Acquire) & 1 != 0
+}
+
+pub(crate) fn set_memo_enabled(enabled: bool) {
+    let _ = memo_policy().fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+        (epoch & 1 != u64::from(enabled)).then(|| epoch.wrapping_add(1))
+    });
+}
+
+use crate::util::striped_counter::StripedCounter;
+static MEMO_HITS: StripedCounter = StripedCounter::new();
+static MEMO_INSERTS: StripedCounter = StripedCounter::new();
+
+pub(crate) fn memo_counts() -> (u64, u64) {
+    (MEMO_HITS.sum(), MEMO_INSERTS.sum())
+}
+
 /// Small eight-way set-associative memo for exact repeated vector searches. It
 /// is owned by the immutable navigation arena. Graph mutations invalidate
 /// its epoch; vector overwrites also drop the arena and its immutable codes.
@@ -273,7 +304,7 @@ struct QueryCacheEntry {
 /// publishing a miss does not block hits in unrelated sets.
 #[derive(Debug)]
 pub(crate) struct QueryNavCache {
-    enabled: bool,
+    hnsw: bool,
     max_k: usize,
     sets: Vec<parking_lot::RwLock<[Option<QueryCacheEntry>; QUERY_CACHE_WAYS]>>,
 }
@@ -305,28 +336,34 @@ impl QueryNavCache {
     }
 
     pub(crate) fn with_capacity(max_k: usize, entries: usize) -> Self {
-        let enabled = crate::startup_config::var("WB_HNSW_QUERY_MEMO")
-            .ok()
-            .and_then(|value| crate::util::env::parse_bool(&value))
-            .unwrap_or(true);
-        Self::with_policy(max_k, entries, enabled)
+        Self::allocate(max_k, entries, true)
     }
 
-    pub(crate) fn with_policy(max_k: usize, entries: usize, enabled: bool) -> Self {
+    pub(crate) fn for_ivf(max_k: usize, entries: usize) -> Self {
+        Self::allocate(max_k, entries, false)
+    }
+
+    fn allocate(max_k: usize, entries: usize, hnsw: bool) -> Self {
         let mut sets: Vec<parking_lot::RwLock<[Option<QueryCacheEntry>; QUERY_CACHE_WAYS]>> =
             std::iter::repeat_with(|| parking_lot::RwLock::new(std::array::from_fn(|_| None)))
                 .take((entries / QUERY_CACHE_WAYS).max(1))
                 .collect();
         sets.shrink_to_fit();
-        Self {
-            enabled,
-            max_k,
-            sets,
-        }
+        Self { hnsw, max_k, sets }
     }
 
-    pub(crate) fn enabled(&self) -> bool {
-        self.enabled && super::session::current_config().query_cache
+    pub(crate) fn hnsw_epoch(&self) -> Option<u64> {
+        debug_assert!(self.hnsw);
+        let epoch = memo_policy().load(Ordering::Acquire);
+        (epoch & 1 != 0 && super::session::current_config().query_cache).then_some(epoch)
+    }
+
+    fn accepts(&self, epoch: u64) -> bool {
+        if self.hnsw {
+            self.hnsw_epoch() == Some(epoch)
+        } else {
+            super::session::current_config().query_cache
+        }
     }
 
     #[inline]
@@ -346,19 +383,28 @@ impl QueryNavCache {
         hash ^ (hash >> 32)
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, query: &[f32], k: usize, ef: usize) -> Option<Vec<(RowId, f64)>> {
-        if !self.enabled() {
-            return None;
-        }
+        self.get_at(query, k, ef, self.hnsw_epoch()?)
+    }
+
+    pub(crate) fn get_at(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        epoch: u64,
+    ) -> Option<Vec<(RowId, f64)>> {
         // SAFETY: every f32 bit pattern may be borrowed as initialized bytes.
         let bytes = unsafe {
             std::slice::from_raw_parts(query.as_ptr().cast::<u8>(), std::mem::size_of_val(query))
         };
-        self.get_key(bytes, k, ef, Self::hash(query, k, ef), 0)
+        self.get_key(bytes, k, ef, Self::hash(query, k, ef), epoch)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_bytes(&self, query: &[u8], k: usize, ef: usize) -> Option<Vec<(RowId, f64)>> {
-        self.get_bytes_at(query, k, ef, 0)
+        self.get_bytes_at(query, k, ef, self.hnsw_epoch()?)
     }
 
     pub(crate) fn get_bytes_at(
@@ -368,9 +414,6 @@ impl QueryNavCache {
         effort: usize,
         epoch: u64,
     ) -> Option<Vec<(RowId, f64)>> {
-        if !self.enabled() {
-            return None;
-        }
         self.get_key(query, k, effort, Self::hash_bytes(query, k, effort), epoch)
     }
 
@@ -399,6 +442,9 @@ impl QueryNavCache {
             return None;
         }
         let set = self.sets[(hash as usize) % self.sets.len()].read();
+        if !self.accepts(epoch) {
+            return None;
+        }
         for entry in set.iter().flatten() {
             if entry.epoch == epoch
                 && entry.hash == hash
@@ -406,25 +452,42 @@ impl QueryNavCache {
                 && entry.ef == ef
                 && entry.query_bytes.as_ref() == query
             {
+                if self.hnsw {
+                    MEMO_HITS.add(1);
+                }
                 return Some(entry.result.to_vec());
             }
         }
         None
     }
 
+    #[cfg(test)]
     pub(crate) fn insert(&self, query: &[f32], k: usize, ef: usize, result: &[(RowId, f64)]) {
-        if !self.enabled() {
-            return;
+        if let Some(epoch) = self.hnsw_epoch() {
+            self.insert_at(query, k, ef, result, epoch);
         }
+    }
+
+    pub(crate) fn insert_at(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        result: &[(RowId, f64)],
+        epoch: u64,
+    ) {
         // SAFETY: the byte view is bounded by the initialized f32 slice.
         let bytes = unsafe {
             std::slice::from_raw_parts(query.as_ptr().cast::<u8>(), std::mem::size_of_val(query))
         };
-        self.insert_key(bytes, k, ef, result, Self::hash(query, k, ef), 0);
+        self.insert_key(bytes, k, ef, result, Self::hash(query, k, ef), epoch);
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_bytes(&self, query: &[u8], k: usize, ef: usize, result: &[(RowId, f64)]) {
-        self.insert_bytes_at(query, k, ef, result, 0);
+        if let Some(epoch) = self.hnsw_epoch() {
+            self.insert_bytes_at(query, k, ef, result, epoch);
+        }
     }
 
     pub(crate) fn insert_bytes_at(
@@ -435,9 +498,6 @@ impl QueryNavCache {
         result: &[(RowId, f64)],
         epoch: u64,
     ) {
-        if !self.enabled() {
-            return;
-        }
         self.insert_key(
             query,
             k,
@@ -462,6 +522,12 @@ impl QueryNavCache {
         }
         let index = (hash as usize) % self.sets.len();
         let mut set = self.sets[index].write();
+        if !self.accepts(epoch) {
+            return;
+        }
+        if self.hnsw {
+            MEMO_INSERTS.add(1);
+        }
         let slot = set
             .iter()
             .position(|current| {
@@ -5479,9 +5545,11 @@ impl PagedHnsw {
         });
         // Check the full exact-query key before allocating traversal scratch or
         // quantizing 768+ dimensions. A cache hit needs neither operation.
+        let memo_epoch = arena.as_ref().and_then(|a| a.query_cache.hnsw_epoch());
         if let Some(cached) = arena
-            .as_deref()
-            .and_then(|arena| arena.query_cache.get(query, k, ef))
+            .as_ref()
+            .zip(memo_epoch)
+            .and_then(|(arena, epoch)| arena.query_cache.get_at(query, k, ef, epoch))
         {
             return Ok(cached);
         }
@@ -5541,7 +5609,9 @@ impl PagedHnsw {
                 out.truncate(k);
             }
             out.sort_unstable_by(cmp);
-            arena.query_cache.insert(query, k, ef, &out);
+            if let Some(epoch) = memo_epoch {
+                arena.query_cache.insert_at(query, k, ef, &out, epoch);
+            }
             return Ok(out);
         }
         let cand: Vec<VecId> = self
@@ -6025,7 +6095,7 @@ mod query_nav_allocation_tests {
 
     #[test]
     fn disabled_query_memo_neither_reuses_nor_publishes_candidates() {
-        let mut cache = QueryNavCache::new();
+        let cache = QueryNavCache::new();
         let values = [(
             RowId {
                 page_id: 1,
@@ -6035,13 +6105,31 @@ mod query_nav_allocation_tests {
         )];
         cache.insert(&[1.0, 2.0], 1, 64, &values);
         cache.insert_bytes(&[1, 2], 1, 64, &values);
-        cache.enabled = false;
-        assert!(!cache.enabled());
+        let stale = cache.hnsw_epoch().unwrap();
+        let ivf = QueryNavCache::for_ivf(64, 8);
+        ivf.insert_bytes_at(&[9], 1, 64, &values, 42);
+        super::set_memo_enabled(false);
+        assert_eq!(ivf.get_bytes_at(&[9], 1, 64, 42).unwrap(), values);
+        assert!(cache.hnsw_epoch().is_none());
         assert!(cache.get(&[1.0, 2.0], 1, 64).is_none());
         assert!(cache.get_bytes(&[1, 2], 1, 64).is_none());
         cache.insert(&[3.0, 4.0], 1, 64, &values);
         cache.insert_bytes(&[3, 4], 1, 64, &values);
-        cache.enabled = true;
+        super::set_memo_enabled(true);
+        assert_ne!(cache.hnsw_epoch(), Some(stale));
+        assert!(cache.get(&[1.0, 2.0], 1, 64).is_none());
+        let before = super::memo_counts();
+        cache.insert_bytes_at(&[3, 4], 1, 64, &values, stale);
+        assert_eq!(super::memo_counts(), before);
+        cache.insert_bytes(&[1, 2], 1, 64, &values);
+        assert_eq!(cache.get_bytes(&[1, 2], 1, 64).unwrap(), values);
+        let mut session = crate::engine::SessionContext::default();
+        session.sysvars.wb_vector_query_cache = false;
+        crate::engine::expr::with_session_expr_info(&session, || {
+            assert!(cache.hnsw_epoch().is_none());
+            assert!(cache.get_bytes(&[1, 2], 1, 64).is_none());
+            assert!(ivf.get_bytes_at(&[9], 1, 64, 42).is_none());
+        });
         assert!(cache.get(&[3.0, 4.0], 1, 64).is_none());
         assert!(cache.get_bytes(&[3, 4], 1, 64).is_none());
     }

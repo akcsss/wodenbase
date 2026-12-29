@@ -1811,14 +1811,14 @@ fn load_data_parallel_degree(hints: &[crate::parser::QueryHint]) -> usize {
 fn default_load_data_parallel_degree() -> u32 {
     // Global parallel kill switch (matches the planner's parser at
     // `src/planner.rs:3651`). Accepts `1` / `true` / `on` case-insensitive.
-    if crate::util::env::var("WB_PARALLEL_DISABLE")
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
         .ok()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
         .unwrap_or(false)
     {
         return 1;
     }
-    crate::util::env::var("WB_PARALLEL_DEGREE")
+    crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&n| n >= 1)

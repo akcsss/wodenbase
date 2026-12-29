@@ -165,7 +165,8 @@ impl Database {
     ) -> Result<SeqAlloc, QueryError> {
         self.ensure_writable()?;
         let rt = self.ensure_sequence_runtime(def)?;
-        let batch = self.sequence_wal_batch;
+        let batch = crate::engine::sysvar::builtin::systems::Key::Sequence
+            .get(self.sequence_wal_batch as u64) as i64;
         rt.alloc(want, batch, |durable, is_called| {
             self.persist_sequence_value(&rt, durable, is_called)
         })

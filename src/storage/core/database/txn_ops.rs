@@ -1058,6 +1058,13 @@ impl Database {
         self.visible_frontier.load(Ordering::Acquire)
     }
 
+    /// A released row lock can precede publication of the contiguous SCN
+    /// frontier. Only use this predicate to decide whether a locking read
+    /// needs the current-read sentinel. The allocator is never a read view.
+    pub(crate) fn commit_may_exceed_snapshot(&self, snapshot: u64) -> bool {
+        self.next_scn_atomic.load(Ordering::Acquire).saturating_sub(1) > snapshot
+    }
+
     fn publish_visible_frontier(&self, frontier: u64) {
         // SeqCst pairs with waiter registration and its predicate recheck:
         // either the waiter observes publication or the publisher observes
@@ -1697,7 +1704,7 @@ impl Database {
     pub fn lock_wait_timeout(&self) -> Duration {
         // A per-statement session override (`innodb_lock_wait_timeout`) wins
         // over the database-level default when the executor installed one.
-        crate::storage::txn::lock_wait_timeout_override().unwrap_or(self.config.lock_wait)
+        crate::storage::txn::lock_wait_timeout_override().unwrap_or(crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait))
     }
 
     pub fn wait_for_lock_signal(&self, started: Instant) -> Result<(), QueryError> {
@@ -2615,7 +2622,7 @@ impl Database {
     }
 
     pub fn buffer_pool_io_thread_count(&self) -> u64 {
-        self.config.buffer_pool_io_threads as u64
+        self.buffer_pool.thread_count() as u64
     }
 
     pub fn buffer_pool_pages(&self) -> u64 {
@@ -2855,7 +2862,58 @@ impl Database {
         self.runtime_config_read().undo_retention_guarantee
     }
 
+    pub(crate) fn disk_floor(&self) -> u64 {
+        self.disk_pressure.as_ref().map_or(0, |p| p.floor())
+    }
+
+    pub(crate) fn validate_disk_floor(&self, n: u64) -> Result<u64, QueryError> {
+        let pressure = self.disk_pressure.as_ref().ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+                "disk pressure protection is disabled",
+            )
+        })?;
+        pressure.validate_floor(n, self.disk_pending_page_bytes())
+    }
+    pub(crate) fn adjust_resources(
+        &self,
+        io: Option<u64>,
+        pct: Option<u64>,
+        disk: Option<u64>,
+    ) -> Result<(), QueryError> {
+        let floor = disk.map(|n| self.validate_disk_floor(n)).transpose()?;
+        let resize = || pct.map_or(Ok(()), |n| self.set_buffer_percentage(n, false));
+        match io {
+            Some(n) => self.buffer_pool.resize_workers(n as usize, resize)?,
+            None => resize()?,
+        }
+        if let Some(n) = floor {
+            self.disk_pressure.as_ref().expect("validated").set_floor(n);
+        }
+        Ok(())
+    }
+    pub(crate) fn pages_explicit(&self) -> bool {
+        self.buffer_pool.pages_explicit.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_buffer_percentage(&self, pct: u64, reset: bool) -> Result<(), QueryError> {
+        if !reset && self.pages_explicit() {
+            return Ok(());
+        }
+        let target = crate::engine::executor::mem_budget::memory_target_bytes()
+            .min(crate::engine::executor::mem_budget::stable_operational_limit_bytes())
+            as u64;
+        let bytes = if pct == 0 {
+            default_buffer_pool_bytes(target)
+        } else {
+            target.saturating_mul(pct) / 100
+        };
+        self.resize_buffer_pages((bytes / PAGE_SIZE as u64).max(1024), reset.then_some(false))
+    }
     pub fn set_buffer_pool_pages(&self, pages: u64) -> Result<(), QueryError> {
+        self.resize_buffer_pages(pages, Some(true))
+    }
+
+    fn resize_buffer_pages(&self, pages: u64, explicit: Option<bool>) -> Result<(), QueryError> {
         static RESIZE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         if pages == 0 {
             return Err(error(
@@ -2872,6 +2930,9 @@ impl Database {
                     "buffer pool resize lock poisoned",
                 )
             })?;
+        if explicit.is_none() && self.pages_explicit() {
+            return Ok(());
+        }
         let old_pages = self.buffer_pool_pages();
         crate::engine::executor::mem_budget::validate_controlled_memory_split(pages)?;
         crate::engine::executor::mem_budget::set_controlled_buffer_limit_pages(pages);
@@ -2881,7 +2942,8 @@ impl Database {
         // pages are still reclaimed without waiting; this cap only bounds
         // the idle wait when no clean victim can be found, while staying
         // long enough to outlast a transient pin from a concurrent query.
-        let resize_wait = self.config.lock_wait.min(Duration::from_secs(2));
+        let resize_wait = crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait)
+            .min(Duration::from_secs(2));
         if let Err(err) = set_configured_buffer_pool_capacity(self, pages, resize_wait) {
             crate::engine::executor::mem_budget::set_controlled_buffer_limit_pages(old_pages);
             return Err(err);
@@ -2898,6 +2960,11 @@ impl Database {
         match self.runtime_config_write() {
             Ok(mut config) => {
                 config.buffer_pool_pages = pages;
+                if let Some(explicit) = explicit {
+                    self.buffer_pool
+                        .pages_explicit
+                        .store(explicit, Ordering::Release);
+                }
                 Ok(())
             }
             Err(err) => {
@@ -2909,7 +2976,7 @@ impl Database {
     }
 
     pub(crate) fn reclaim_for_memory_target(&self, target_bytes: usize) -> Result<(), QueryError> {
-        let timeout = self.config.lock_wait.min(Duration::from_secs(2));
+        let timeout = crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait).min(Duration::from_secs(2));
         self.reclaim_zone_maps_for_memory_target(target_bytes);
         self.buffer_pool
             .reclaim_for_memory_target(target_bytes, timeout)
@@ -4462,6 +4529,10 @@ impl Database {
     /// Whole-checkpoint exclusivity comes from `checkpoint_running`;
     /// this entry blocks until any in-progress checkpoint finishes.
     pub fn checkpoint(&self) -> Result<(), QueryError> {
+        self.sharp_checkpoint_pass().map(|_| ())
+    }
+
+    fn sharp_checkpoint_pass(&self) -> Result<bool, QueryError> {
         self.ensure_writable()?;
         let _running = self.checkpoint_running.lock().map_err(|_| {
             error(
@@ -4514,13 +4585,23 @@ impl Database {
             return self.checkpoint();
         }
         const MAX_SHUTDOWN_CHECKPOINT_PASSES: usize = 8;
-        for _ in 0..MAX_SHUTDOWN_CHECKPOINT_PASSES {
-            self.checkpoint()?;
+        let mut retried_tail = false;
+        for pass in 0..MAX_SHUTDOWN_CHECKPOINT_PASSES {
+            let retry_tail = self.sharp_checkpoint_pass()?;
             if self
                 .last_checkpoint_dirty_pages_atomic
                 .load(Ordering::Acquire)
                 == 0
             {
+                // Persisting sequences or AUTO_INCREMENT can append catalog WAL
+                // between Begin and End even after all writers have drained.
+                // Give a fresh checkpoint one chance to cover that tail. It
+                // must independently satisfy every durability and retention
+                // check; a retained tail still goes through ordinary recovery.
+                if retry_tail && !retried_tail && pass + 1 < MAX_SHUTDOWN_CHECKPOINT_PASSES {
+                    retried_tail = true;
+                    continue;
+                }
                 return Ok(());
             }
         }
@@ -4573,7 +4654,7 @@ impl Database {
                 err.sql_state()
             ));
         }
-        let result = self.checkpoint_locked(false, trigger);
+        let result = self.checkpoint_locked(false, trigger).map(|_| ());
         self.last_auto_checkpoint_unix_ms_atomic
             .store(attempted_ms, Ordering::Release);
         if result.is_err() {
@@ -4600,7 +4681,8 @@ impl Database {
         result
     }
 
-    fn checkpoint_locked(&self, sharp: bool, trigger: u8) -> Result<(), QueryError> {
+    /// Returns true if an otherwise unpinned sharp checkpoint saw intervening WAL.
+    fn checkpoint_locked(&self, sharp: bool, trigger: u8) -> Result<bool, QueryError> {
         #[cfg(windows)]
         self.retry_closed_temp_files();
         let started = Instant::now();
@@ -4636,7 +4718,7 @@ impl Database {
                 sync_us,
                 compact_us,
             );
-            return Ok(());
+            return Ok(false);
         }
         // Physical replica: the local WAL is a byte-identical mirror of
         // the master's stream, addressed by the MASTER's LSNs. Appending
@@ -4647,7 +4729,7 @@ impl Database {
         // the durable applied position without writing anything.
         if self.physical_replica_mode() {
             crate::binlog::checkpoint_manifest()?;
-            return self.replica_restartpoint(started, trigger);
+            return self.replica_restartpoint(started, trigger).map(|_| false);
         }
         // Run maintenance that can append WAL BEFORE CheckpointBegin. Its
         // page effects are then flushed by this checkpoint and its records
@@ -4932,11 +5014,9 @@ impl Database {
         // compaction re-verifies the tail is still clean under the log
         // mutex before collapsing, so a racing append falls back to
         // prune-only instead of being destroyed.
-        let quiesced = txn_floor.is_none()
-            && vector_redo_floor.is_none()
-            && slot_floor.is_none()
-            && dirty_pages_empty
-            && end_lsn == begin_lsn.saturating_add(1);
+        let unpinned = txn_floor.is_none() && vector_redo_floor.is_none() && slot_floor.is_none();
+        let intervening_wal = end_lsn != begin_lsn.saturating_add(1);
+        let quiesced = unpinned && dirty_pages_empty && !intervening_wal;
         let floor = if quiesced {
             end_lsn
         } else {
@@ -5000,7 +5080,7 @@ impl Database {
             sync_us,
             compact_us,
         );
-        Ok(())
+        Ok(sharp && unpinned && dirty_pages_empty && intervening_wal)
     }
 
     /// Replica-side restartpoint (PostgreSQL terminology): make every
@@ -5746,7 +5826,7 @@ impl Database {
             active_lock_waits: txn_stats.3,
             oldest_lock_wait_ms: txn_stats.4,
             deadlocks: txn_stats.5,
-            lock_wait_ms: self.config.lock_wait.as_millis().min(u128::from(u64::MAX)) as u64,
+            lock_wait_ms: crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait).as_millis().min(u128::from(u64::MAX)) as u64,
             lock_wait_time_ms: txn_stats.6,
             lock_wait_time_avg_ms: if txn_stats.2 == 0 {
                 0

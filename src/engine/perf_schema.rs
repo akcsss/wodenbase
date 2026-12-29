@@ -593,7 +593,11 @@ pub(crate) fn rows(
                 vec![vec![
                     s("mysql_main"),
                     s("Enabled"),
-                    s(if *on { "Yes" } else { "No" }),
+                    s(if crate::reload::mysql_enabled(*on) {
+                        "Yes"
+                    } else {
+                        "No"
+                    }),
                 ]]
             })
             .unwrap_or_default()),
@@ -1084,9 +1088,8 @@ fn keyring_component_status_rows() -> Vec<Vec<Value>> {
 /// settings carry their actual source; untouched defaults have no audit trail.
 fn variables_info_rows() -> Vec<Vec<Value>> {
     crate::engine::sysvar::registry()
-        .iter()
-        .map(|var| {
-            let name = var.def.name;
+        .visible_names()
+        .map(|name| {
             let provenance = crate::engine::sysvar::registry().provenance(name);
             vec![
                 s(name),                                                 // VARIABLE_NAME
@@ -1662,6 +1665,10 @@ pub(crate) fn global_status_pairs(
     push(
         "Wb_parallel_read_pressure_active",
         exec_permit.parallel_read_pressure_active as u64,
+    );
+    push(
+        "Wb_parallel_read_serial_fallbacks",
+        exec_permit.parallel_read_serial_fallbacks,
     );
     push(
         "Wb_parallel_read_gate_waits",

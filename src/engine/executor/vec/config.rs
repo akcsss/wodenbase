@@ -25,6 +25,12 @@ impl Default for VecMode {
 }
 
 pub fn current_mode() -> VecMode {
+    match crate::engine::sysvar::builtin::tuning::planning().vector {
+        Some(0) => return VecMode::Off,
+        Some(1) => return VecMode::On,
+        Some(_) => return VecMode::Auto,
+        None => {}
+    }
     static MODE: OnceLock<VecMode> = OnceLock::new();
     *MODE.get_or_init(|| match crate::util::env::var("WB_VECTORIZED") {
         Ok(v) => match v.to_ascii_lowercase().as_str() {

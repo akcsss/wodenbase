@@ -141,6 +141,32 @@ Cascading physical replication is not supported: a replica does not open a nativ
 
 Optimizer statistics are authoritative dictionary state received from the source. Query planning and EXPLAIN use those statistics or conservative estimates without publishing local catalog updates. Explicit persistent ANALYZE and histogram writes are rejected before mutation on a physical replica.
 
+### Source admission
+
+`SET GLOBAL wb_repl_max_connections` controls new native connections,
+including pending handshakes. The default is 16 and SQL accepts 1–1024.
+`wb_repl_max_base_backups` controls concurrent base backup transfers,
+defaults to 1 and accepts 1–16. For compatibility the startup options
+still clamp unsigned values to these ranges. SQL rejects out-of-range
+assignments. These pools are separate from MySQL client connections,
+logical replication and ordinary backup jobs.
+
+Lower limits preserve existing senders, transfers and replication slots.
+Allow room for reconnects and handshakes. In native semi-sync mode,
+the connection ceiling cannot be set below the configured acknowledgment
+count. It must also accommodate required remote sequence replicas. If a
+later configuration change makes a persisted ceiling infeasible at boot,
+replay logs the failure and retains the startup ceiling. Capacity alone
+does not guarantee that the required replicas are connected or current.
+Recheck both limits before promoting a replica.
+
+A base backup check needs a connection but consumes no transfer permit.
+A transfer releases its permit when transmission ends or fails. The slot
+still protects the seed until the receiver acknowledges installation.
+Normal WAL streaming does not require a backup permit.
+See [online admission limits](configuration.md#online-admission-limits)
+for runtime counters, persistence and rollback.
+
 ## Base Backup
 
 Capture pauses admission of new writers and lets existing write transactions finish for up to `WB_REPL_BASE_BACKUP_DRAIN_MS` (default 3000 ms). A timeout releases admission and reports active source writers; it does not leave the source frozen. The subsequent file-copy window still pauses physical mutations. During these windows, applications must retry explicit write-admission errors (1290). Resolve XA PREPARED branches with XA COMMIT or XA ROLLBACK before seeding; the native seed protocol currently rejects them explicitly.

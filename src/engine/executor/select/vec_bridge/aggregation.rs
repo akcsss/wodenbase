@@ -2461,7 +2461,7 @@ pub(in crate::engine::executor::select) fn vec_rollup_finest_groups(
 /// `default_parallel_degree`, capped by `WB_PARALLEL_DEGREE` /
 /// disabled via `WB_PARALLEL_DISABLE` / `WB_PARALLEL_AGGREGATE_DISABLE`.
 pub(super) fn scheduler_hash_agg_workers() -> usize {
-    if crate::util::env::var("WB_PARALLEL_DISABLE")
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
         .ok()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
         .unwrap_or(false)
@@ -2475,7 +2475,7 @@ pub(super) fn scheduler_hash_agg_workers() -> usize {
     {
         return 1;
     }
-    crate::util::env::var("WB_PARALLEL_DEGREE")
+    crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n >= 1)
@@ -2488,14 +2488,14 @@ pub(super) fn scheduler_hash_agg_workers() -> usize {
 /// disable knob so the two paths can be toggled independently.
 /// `WB_PARALLEL_DISABLE=1` still kills both (global escape hatch).
 pub(super) fn scheduler_hash_join_workers() -> usize {
-    if crate::util::env::var("WB_PARALLEL_DISABLE")
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
         .ok()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
         .unwrap_or(false)
     {
         return 1;
     }
-    crate::util::env::var("WB_PARALLEL_DEGREE")
+    crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n >= 1)

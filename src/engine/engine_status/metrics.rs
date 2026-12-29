@@ -58,6 +58,7 @@ fn anonymous_huge_pages() -> String {
 
 pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
     let status = db.storage_status();
+    let (requested_files, effective_files, cached_files, excess_files) = db.file_cache_status();
     let (projection_bytes, projection_reserved, projection_live) = db.scan_projection_usage();
     let exec_permit = crate::util::exec_permit::status_snapshot();
     let async_row_lock = crate::mysql::session::async_row_lock_retry_stats();
@@ -259,6 +260,10 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         "buffer_pool_prefetch_queue_wait_avg_us" => status.buffer_pool_prefetch_queue_wait_avg_us.to_string(),
         "buffer_pool_prefetch_lead_avg_us" => status.buffer_pool_prefetch_lead_avg_us.to_string(),
         "buffer_pool_ensure_capacity_busy_us" => status.buffer_pool_ensure_capacity_busy_us.to_string(),
+        "buffer_pool_file_cache_max" => requested_files.to_string(),
+        "buffer_pool_file_cache_effective_max" => effective_files.to_string(),
+        "buffer_pool_file_cache_entries" => cached_files.to_string(),
+        "buffer_pool_file_cache_excess" => excess_files.to_string(),
         "buffer_pool_file_handle_wait_ns" => status.buffer_pool_file_handle_wait_ns.to_string(),
         "buffer_pool_dirty_ratio_samples" => status.buffer_pool_dirty_ratio_samples.to_string(),
         "buffer_pool_dirty_ratio_histogram" =>
@@ -541,6 +546,7 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         "parallel_read_pressure_suppressed_rw_txn" =>
             exec_permit .parallel_read_pressure_suppressed_rw_txn .to_string(),
         "parallel_read_pressure_active" => exec_permit.parallel_read_pressure_active.to_string(),
+        "parallel_read_serial_fallbacks" => exec_permit.parallel_read_serial_fallbacks.to_string(),
         "parallel_read_gate_waits" => exec_permit.parallel_read_gate_waits.to_string(),
         "parallel_read_gate_wait_us" => exec_permit.parallel_read_gate_wait_us.to_string(),
         "select_parse_cache_hits" => status.select_parse_cache_hits.to_string(),
@@ -849,6 +855,8 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
             crate::engine::executor::select::plan::HASH_JOIN_RESIDUAL_PRECHECK .load(std::sync::atomic::Ordering::Relaxed) .to_string(),
         "hash_join_projection_fused" =>
             crate::engine::executor::select::plan::HASH_JOIN_PROJECTION_FUSED .load(std::sync::atomic::Ordering::Relaxed) .to_string(),
+        "vec_hash_join_stream_hits" =>
+            crate::engine::executor::select::vec_bridge::VEC_HASH_JOIN_STREAM_HITS.load(std::sync::atomic::Ordering::Relaxed).to_string(),
         "vec_hash_join_hits" =>
             crate::engine::executor::select::vec_bridge::VEC_HASH_JOIN_HITS .load(std::sync::atomic::Ordering::Relaxed) .to_string(),
         "vec_hash_join_range_partition_count" =>
@@ -1170,9 +1178,14 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
     );
     rows.into_iter()
         .map(|(name, value)| (name.to_string(), value))
+        .chain(crate::reload::metrics())
+        .chain(crate::util::job_queue::metrics())
+        .chain(crate::engine::sysvar::builtin::systems::metrics(db))
         .chain(crate::util::workload::metrics())
         .chain(crate::binlog::semi_sync_status_pairs())
         .chain(hnsw_status_rows(db))
+        .chain(crate::util::admission::metrics())
+        .chain(crate::replication::timing::metrics())
         .collect()
 }
 
@@ -1258,7 +1271,10 @@ fn hnsw_status_rows(db: &Database) -> Vec<(String, String)> {
             indexes.push((label, value));
         }
     }
+    let (hits, inserts) = crate::engine::vector::hnsw_paged::memo_counts();
     let mut rows = vec![
+        ("hnsw_query_memo_hits".to_string(), hits.to_string()),
+        ("hnsw_query_memo_inserts".to_string(), inserts.to_string()),
         (
             "hnsw_indexes".to_string(),
             (indexes.len() - ivf_count).to_string(),

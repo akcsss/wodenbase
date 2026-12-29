@@ -6099,7 +6099,7 @@ impl HeapFile {
     pub(crate) fn prefetch_window_pages(&self) -> usize {
         self.buffer_pool
             .prefetch_base_pages()
-            .saturating_mul(self.buffer_pool.io_threads)
+            .saturating_mul(self.buffer_pool.thread_count())
             .max(1)
     }
 

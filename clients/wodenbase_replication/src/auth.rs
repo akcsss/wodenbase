@@ -1,3 +1,4 @@
+mod credentials;
 use super::*;
 use auth_scope::Rules;
 
@@ -215,6 +216,27 @@ pub fn export(c: &mut Conn, cfg: &Config) -> Result<Auth> {
             retained.extend(scoped.into_iter().map(|sql| (1, a.clone(), sql)));
         }
         statements = retained;
+    }
+    if cfg.include_password_hashes {
+        for (phase, account, sql) in &mut statements {
+            if *phase == 0 && sql.starts_with("CREATE USER ") {
+                *sql = credentials::identity(c, account)
+                    .with_context(|| format!("exporting authentication for {}", account.sql()))?;
+            }
+        }
+    }
+    if !statements.is_empty() && matches!(cfg.command, config::Command::Dump) {
+        // Create an exclusive directory before writing any account artifacts.
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(cfg.dir.join("auth"))?;
+        if cfg.include_password_hashes {
+            eprintln!("Protect the dump directory: auth/*.sql may contain password hashes");
+        }
     }
     statements.sort_by_key(|s| s.0);
     for (stage, account, stmt) in statements {
@@ -520,7 +542,9 @@ impl Plan {
     pub fn create(&self, c: &mut Conn) -> Result<()> {
         for (a, sql) in &self.identities {
             if !self.known.contains(a) {
-                checked(c, sql).with_context(|| format!("creating identity {}", a.sql()))?;
+                credentials::create(c, a, sql)?;
+            } else if credentials::has_login(a, sql) {
+                eprintln!("Retaining existing login settings for {}", a.sql());
             }
         }
         for a in &self.missing {
@@ -529,6 +553,30 @@ impl Plan {
         }
         Ok(())
     }
+    pub fn activate(&self, c: &mut Conn) -> Result<()> {
+        let mut unlock = vec![];
+        for (a, sql) in &self.identities {
+            if self.known.contains(a) || !credentials::has_login(a, sql) {
+                continue;
+            }
+            let actual = credentials::identity(c, a)
+                .with_context(|| format!("checking login settings for {}", a.sql()))?;
+            ensure!(
+                actual == credentials::staged(sql),
+                "restored credentials or login restrictions differ for {}",
+                a.sql()
+            );
+            if sql.ends_with(" ACCOUNT UNLOCK") {
+                unlock.push(a);
+            }
+        }
+        for a in unlock {
+            checked(c, &format!("ALTER USER {} ACCOUNT UNLOCK", a.sql()))
+                .with_context(|| format!("unlocking {}", a.sql()))?;
+        }
+        Ok(())
+    }
+
     pub fn grant(&self, c: &mut Conn) -> Result<()> {
         for (_, a, sql) in &self.statements {
             if !self.known.contains(a) {

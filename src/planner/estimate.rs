@@ -1206,6 +1206,38 @@ pub(super) fn estimate_constant_index_multi_lookup_rows(
                 .clamp(0.0, total_rows.max(0.0));
         }
     }
+    // Before ANALYZE, summing the single-column equality default for
+    // every tuple treats (a = ? AND b = ? AND c IN (...)) like an IN
+    // over the entire table. Price the shared equality prefix once.
+    // Use at most one additional selectivity factor for the suffix:
+    // prefix columns can be correlated. Never change the lookup keys.
+    if let Some(first) = keys.first().filter(|_| {
+        keys.len() > 1
+            && !table.is_partitioned()
+            && !index.is_global()
+            && index.predicate.is_none()
+            && table.stats.columns.is_empty()
+            && table.index_prefix_cardinality(&index.name, 1).is_none()
+    }) {
+        let n = first.0.len();
+        if n >= 2
+            && n <= index.columns.len()
+            && (0..n).all(|pos| {
+                index.column_prefix_len(pos).is_none()
+                    && matches!(
+                        index.key_part(pos),
+                        None | Some(crate::storage::IndexKeyPart::Column(_))
+                    )
+            })
+            && keys
+                .iter()
+                .all(|key| key.0.len() == n && key.0[..n - 1] == first.0[..n - 1])
+        {
+            let prefix = default_eq_rows(total_rows);
+            let per_probe = default_eq_rows(prefix).max(1.0);
+            return (per_probe * keys.len() as f64).min(total_rows.max(0.0));
+        }
+    }
     keys.iter()
         .map(|key| estimate_constant_index_lookup_rows(table, index, key, exact, total_rows))
         .sum::<f64>()

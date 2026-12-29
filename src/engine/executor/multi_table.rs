@@ -7,8 +7,8 @@
 //!   * `DELETE t1, t2 FROM t1, t2 WHERE t1.k = t2.k`
 //!
 //! Only the multi-table case lands here — single-table UPDATE / DELETE stays
-//! on the fast path in [`super::dml`]. The executor materialises rows from
-//! every participating table (a nested-loop join over `scan_rows`), then for
+//! on the fast path in [`super::dml`]. The executor materialises candidate
+//! rows from each table using eligible unique probes or scans, then for
 //! each combined row that satisfies all join conditions + WHERE:
 //!   * UPDATE — for every target participant, dedupes by `row_id` and applies
 //!     each SET assignment via `Database::update_row_by_id_with_changed_columns`.
@@ -378,6 +378,12 @@ fn row_security_read_references(
     super::auth_recipe::BoundAccessRecipe::dml_read_references(db, session, &statement())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LiteralRow<'a> {
+    Projection(&'a [crate::parser::SelectItem]),
+    Materialized(&'a [crate::types::Column], &'a [Value]),
+}
+
 /// Propagate only exact integral equalities between single-column primary
 /// keys of inner inputs. Never infer a key through a string, float, cast,
 /// outer join or disjunction. The original joins remain the final check.
@@ -385,7 +391,7 @@ pub(super) fn integer_join_keys(
     tables: &[(&str, &TableSchema)],
     joins: &[Join],
     selection: Option<&Expr>,
-    literal: Option<(&str, &[crate::parser::SelectItem])>,
+    literal: Option<(&str, LiteralRow<'_>)>,
 ) -> Vec<Option<crate::storage::IndexKey>> {
     use crate::parser::{BinaryOp, SelectItem};
     use crate::storage::{IndexKey, KeyPart};
@@ -401,9 +407,12 @@ pub(super) fn integer_join_keys(
             Expr::Literal(_) | Expr::BoundValue(_) => crate::planner::expr_literal_value(expr)?,
             _ => return None,
         };
+        integer_value(&v)
+    }
+    fn integer_value(v: &Value) -> Option<i128> {
         match v {
-            Value::Int(i) => Some(i as i128),
-            Value::UInt(i) => Some(i as i128),
+            Value::Int(i) => Some(*i as i128),
+            Value::UInt(i) => Some(*i as i128),
             _ => None,
         }
     }
@@ -448,6 +457,20 @@ pub(super) fn integer_join_keys(
             if !alias.eq_ignore_ascii_case(a) {
                 return None;
             }
+            let items = match items {
+                LiteralRow::Projection(items) => items,
+                LiteralRow::Materialized(columns, row) => {
+                    let mut matches = columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, column)| column.name.eq_ignore_ascii_case(c));
+                    let (index, _) = matches.next()?;
+                    return matches
+                        .next()
+                        .is_none()
+                        .then(|| integer_value(row.get(index)?))?;
+                }
+            };
             let mut found = items.iter().filter_map(|item| match item {
                 SelectItem::Expr {
                     expr,
@@ -628,12 +651,25 @@ pub(super) fn probe_filter<'a>(
                 args,
                 distinct: false,
             } => {
+                // Constant folding can wrap a literal CONCAT path with
+                // its result domain. Only accept a validated constant
+                // here, never strip the domain to derive an index key.
+                if name.eq_ignore_ascii_case("__TYPED_CONST") {
+                    return matches!(
+                        crate::engine::expr_type::typed_constant_payload(args),
+                        Ok(Expr::Literal(_) | Expr::BoundValue(_))
+                    );
+                }
                 // These builtins are local and have no side effects. The
                 // clock is statement-stable and never a lookup key here.
                 [
                     "IFNULL",
                     "COALESCE",
                     "CAST",
+                    // A computed residual (e.g. a JSON path) does not
+                    // invalidate independent mandatory key equalities.
+                    // Recurse into every argument before allowing probes.
+                    "CONCAT",
                     "JSON_UNQUOTE",
                     "JSON_EXTRACT",
                     "NOW",

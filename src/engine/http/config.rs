@@ -156,8 +156,18 @@ pub(crate) fn load() -> Result<Arc<Policy>, QueryError> {
     }
     reload()
 }
+static SOURCE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 pub(crate) fn reload() -> Result<Arc<Policy>, QueryError> {
-    let path = source()?;
+    let active = SOURCE.lock();
+    install(active.clone().unwrap_or(source()?))
+}
+pub(crate) fn switch(path: String) -> Result<(), QueryError> {
+    let mut active = SOURCE.lock();
+    install(path.clone())?;
+    *active = Some(path);
+    Ok(())
+}
+fn install(path: String) -> Result<Arc<Policy>, QueryError> {
     let mut charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
         crate::engine::executor::mem_budget::ControlledMemoryCategory::SystemMetadata,
         1024,
@@ -221,6 +231,8 @@ pub(crate) fn reload() -> Result<Arc<Policy>, QueryError> {
             ));
         }
     }
+    // Keep the generation slot stable across path changes.
+    let path = source()?;
     p.source = path.clone();
     p._charge = Some(Arc::new(charge));
     let mut cache = policies().write().unwrap_or_else(|e| e.into_inner());

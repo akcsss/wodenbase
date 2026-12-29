@@ -369,11 +369,26 @@ pub fn initial_handshake_packet_into(
     nonce: &[u8],
     payload: &mut Vec<u8>,
 ) {
+    initial_handshake_with_plugin(
+        connection_id,
+        ssl_supported,
+        nonce,
+        payload,
+        &crate::engine::auth::default_auth_plugin(),
+    )
+}
+
+pub(crate) fn initial_handshake_with_plugin(
+    connection_id: u32,
+    ssl_supported: bool,
+    nonce: &[u8],
+    payload: &mut Vec<u8>,
+    auth_plugin_name: &str,
+) {
     payload.clear();
     let capabilities = server_capabilities(ssl_supported);
     let lower_caps = (capabilities & 0xffff) as u16;
     let upper_caps = (capabilities >> 16) as u16;
-    let auth_plugin_name = crate::engine::auth::default_auth_plugin();
     let auth_plugin_data_len = (nonce.len() + 1) as u8;
     let auth_part_1 = &nonce[..8];
     let auth_part_2 = &nonce[8..];

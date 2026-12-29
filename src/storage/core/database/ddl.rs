@@ -2019,7 +2019,7 @@ impl Database {
                 for index in table.indexes.iter().filter(|index| index.is_global()) {
                     self.prepare_empty_global_index(&table, index)?;
                 }
-                self.initialize_empty_spatial_indexes(&table)?;
+                self.initialize_new_local_indexes(&table)?;
                 self.initialize_empty_zone_maps_for_table(&table)?;
                 let vector_names = table
                     .indexes
@@ -2489,7 +2489,7 @@ impl Database {
                 self.remove_heap_cache_entry(*storage_id)?;
             }
             if let Some(table) = self.table_by_id(id) {
-                self.initialize_empty_spatial_indexes(&table)?;
+                self.initialize_new_local_indexes(&table)?;
                 let names = table
                     .indexes
                     .iter()
@@ -4465,7 +4465,16 @@ impl Database {
             self.write_drop_table_intent(&private)?;
             self.prepare_empty_global_index(&candidate, index)?;
         }
-        self.initialize_empty_spatial_indexes(&candidate)?;
+        // Include all private local files in the cleanup intent before
+        // creating any of them. The old table may still be authoritative.
+        for storage_id in candidate.storage_ids() {
+            for index in candidate.indexes.iter().filter(|i| !i.is_global()) {
+                let path = self.index_path_for_table_schema(&candidate, storage_id, &index.name);
+                private.files.push(self.relative_path(&path));
+            }
+        }
+        self.write_drop_table_intent(&private)?;
+        self.initialize_new_local_indexes(&candidate)?;
         let vector_names = candidate
             .indexes
             .iter()

@@ -470,7 +470,9 @@ Before moving an application, check three areas.
 
 With source writes paused, [`wodenbase_replication copy`](clients/wodenbase_replication/README.md#direct-copy-from-mysql)
 streams MySQL databases into a fresh wodenbase destination, rereads both
-servers and reports differing rows and fields. Run
+servers and reports differing rows and fields. Both `copy` and `dump` include
+[related accounts and password hashes](clients/wodenbase_replication/README.md#users-and-privileges)
+by default. Protect the dump directory or use `--skip-password-hashes`. Run
 [`wodenbase_replication diff`](clients/wodenbase_replication/README.md#compare-live-databases)
 to repeat this check without copying data or reading dump files.
 Use [`repair`](clients/wodenbase_replication/README.md#repair-wodenbase-rows)

@@ -615,6 +615,36 @@ fn workload_simple_session_assignments_are_high_without_planning() {
 }
 
 #[test]
+fn workload_missing_cost_uses_high_without_bypassing_admission() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "SHOW TABLES",
+        "EXPLAIN SELECT 1",
+        "SET @v=ABS(1)",
+        "SELECT TABLE_NAME FROM information_schema.TABLES",
+        "SELECT SLEEP(1)",
+    ] {
+        let parsed = Arc::new(parse_statement(sql).unwrap());
+        for source in [None, Some(&parsed)] {
+            let prepared = engine
+                .prepare_execution(&mut session, sql, source, &[])
+                .unwrap()
+                .unwrap();
+            assert_eq!(prepared.cost, None, "{sql}");
+            assert_eq!(
+                prepared.fallback,
+                Some("complete_cost_unavailable"),
+                "{sql}"
+            );
+            assert_eq!(prepared.ticket.priority, Priority::High, "{sql}");
+            assert!(!prepared.ticket.bypass, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn workload_literal_select_rebinds_after_parameterized_admission() {
     let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
     let engine = open_test_engine(dir.path());
@@ -725,18 +755,15 @@ fn workload_dml_cost_tracks_points_ranges_batches_and_hidden_queries() {
     let batch = prepare("INSERT INTO wl VALUES(1001,1),(1002,2),(1003,NULL)");
     assert!(single.cost.unwrap() < batch.cost.unwrap());
     let hidden = prepare("SELECT (SELECT SUM(v) FROM wl)");
-    assert!(
-        hidden.cost.is_none(),
-        "incomplete scalar cost must never grant HIGH"
-    );
-    assert_eq!(hidden.ticket.priority, Priority::Low);
+    assert!(hidden.cost.is_none());
+    assert_eq!(hidden.ticket.priority, Priority::High);
     assert!(hidden.fallback.is_some());
     let hidden = prepare("SELECT id,(SELECT SUM(v) FROM wl) FROM wl WHERE id=1");
     assert_eq!(
         hidden.cost, None,
         "a small outer lookup cannot hide an uncosted scalar producer"
     );
-    assert_eq!(hidden.ticket.priority, Priority::Low);
+    assert_eq!(hidden.ticket.priority, Priority::High);
 }
 
 #[test]
@@ -855,7 +882,7 @@ fn rows_of(response: QueryResponse) -> Vec<Vec<Value>> {
 }
 
 #[test]
-fn workload_columns_probes_only_promote_bounded_identity_queries() {
+fn workload_columns_probes_only_cost_bounded_identity_queries() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     let mut session = SessionContext::default();
@@ -883,7 +910,8 @@ fn workload_columns_probes_only_promote_bounded_identity_queries() {
         "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME='user'",
     ] {
         let prepared = engine.prepare_execution(&mut session, sql, None, &[]).unwrap().unwrap();
-        assert_eq!(prepared.ticket.priority, Priority::Low, "{sql}");
+        assert_eq!(prepared.cost, None, "{sql}");
+        assert_eq!(prepared.ticket.priority, Priority::High, "{sql}");
     }
     engine
         .execute("CREATE TABLE mysql.local_meta(user INT, host INT)")
@@ -892,7 +920,8 @@ fn workload_columns_probes_only_promote_bounded_identity_queries() {
         .prepare_execution(&mut session, probe, None, &[])
         .unwrap()
         .unwrap();
-    assert_eq!(prepared.ticket.priority, Priority::Low);
+    assert_eq!(prepared.cost, None);
+    assert_eq!(prepared.ticket.priority, Priority::High);
     assert_eq!(
         rows_of(engine.execute(probe).unwrap()).len(),
         rows.len() + 2
@@ -1172,11 +1201,11 @@ fn workload_wildcard_locking_points_preserve_the_key_proof() {
         assert_eq!(prepared.ticket.priority, Priority::High, "{sql}");
         assert!(prepared.cost.is_some());
     }
-    for (predicate, expected) in [
-        ("region='r' AND code='c'", "HIGH"),
-        ("region='r'", "LOW"),
-        ("region='r' AND code='c' AND v>1", "LOW"),
-        ("region='r' AND code=1", "LOW"),
+    for (predicate, costed) in [
+        ("region='r' AND code='c'", true),
+        ("region='r'", false),
+        ("region='r' AND code='c' AND v>1", false),
+        ("region='r' AND code=1", false),
     ] {
         let rows = rows_of(
             engine
@@ -1189,10 +1218,14 @@ fn workload_wildcard_locking_points_preserve_the_key_proof() {
             panic!("expected JSON")
         };
         let plan: serde_json::Value = serde_json::from_str(json).unwrap();
+        let workload = &plan["query_block"]["workload"];
+        assert_eq!(workload["priority"], "HIGH", "{predicate}");
         assert_eq!(
-            plan["query_block"]["workload"]["priority"], expected,
+            workload["estimated_cost"].is_number(),
+            costed,
             "{predicate}"
         );
+        assert_eq!(workload["fallback_reason"].is_null(), costed, "{predicate}");
     }
 }
 
@@ -1212,7 +1245,13 @@ fn workload_parsed_lock_wait_lends_the_protocol_permit() {
     ] {
         engine.execute_with_session(&mut owner, sql).unwrap();
     }
-    let sql = "SELECT v FROM jobs WHERE v=4 FOR UPDATE";
+    // Only NORMAL and LOW lend their class slot while waiting on a lock.
+    let sql = "SELECT v FROM jobs WHERE id=1 FOR UPDATE";
+    engine
+        .execute(
+            "SET GLOBAL workload_high_cost_limit=0, GLOBAL workload_normal_cost_limit=0.000001",
+        )
+        .unwrap();
     let mut session = SessionContext {
         connection_id: 6102,
         ..Default::default()
@@ -1221,6 +1260,8 @@ fn workload_parsed_lock_wait_lends_the_protocol_permit() {
         .prepare_execution(&mut session, sql, None, &[])
         .unwrap()
         .unwrap();
+    engine.execute("SET GLOBAL wb_workload_high_cost_limit=DEFAULT, GLOBAL workload_normal_cost_limit=DEFAULT").unwrap();
+    assert!(execution.cost.is_some());
     assert_eq!(execution.ticket.priority, Priority::Low);
     let active = || workload::global().status(Priority::Low).active;
     let before = active();
@@ -1230,13 +1271,13 @@ fn workload_parsed_lock_wait_lends_the_protocol_permit() {
     session.workload_external = true;
     let other = Arc::clone(&engine);
     let worker = std::thread::spawn(move || {
-        let stmt = Arc::new(parse_statement("SELECT v FROM jobs WHERE v=? FOR UPDATE").unwrap());
+        let stmt = Arc::new(parse_statement("SELECT v FROM jobs WHERE id=? FOR UPDATE").unwrap());
         other.execute_parsed_with_params(
             &mut session,
             sql,
             stmt,
-            vec![Value::Int(4)],
-            Arc::from("SELECT v FROM jobs WHERE v=? FOR UPDATE"),
+            vec![Value::Int(1)],
+            Arc::from("SELECT v FROM jobs WHERE id=? FOR UPDATE"),
         )
     });
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1255,4 +1296,91 @@ fn workload_parsed_lock_wait_lends_the_protocol_permit() {
     assert_eq!(active(), before + 1);
     drop(permit);
     assert_eq!(active(), before);
+}
+
+#[test]
+fn dynamic_cost_thresholds_reclassify_new_tickets_on_the_same_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE wl_cost(id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    let mut session = SessionContext::default();
+    let sql = "SELECT v FROM wl_cost WHERE id=?";
+    let parsed = engine.prepare_cached(&mut session, sql, 1).unwrap();
+    let first = engine
+        .prepare_execution(&mut session, sql, Some(&parsed), &[Value::Int(1)])
+        .unwrap()
+        .unwrap();
+    let cost = first.cost.unwrap();
+    assert!(cost > 0.0);
+    let original = first.ticket.priority;
+    for (high, normal, expected) in [
+        (cost, cost * 2.0, Priority::High),
+        (0.0, cost, Priority::Normal),
+        (0.0, cost / 2.0, Priority::Low),
+    ] {
+        engine.execute(&format!(
+            "SET GLOBAL workload_high_cost_limit='{high}', GLOBAL wb_workload_normal_cost_limit='{normal}'"
+        )).unwrap();
+        let next = engine
+            .try_prepare_execution(&mut session, sql, Some(&parsed), &[Value::Int(1)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.ticket.priority, expected);
+        assert_eq!(first.ticket.priority, original);
+        assert!(Arc::ptr_eq(
+            &first.select.as_ref().unwrap().compiled,
+            &next.select.as_ref().unwrap().compiled
+        ));
+    }
+    engine.execute("SET GLOBAL wb_workload_high_cost_limit=DEFAULT, GLOBAL workload_normal_cost_limit=DEFAULT").unwrap();
+}
+
+#[test]
+fn phase4_sql_execute_routes_provider_waits_off_cpu_admission() {
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for (body, external) in [
+        ("SELECT HTTP_GET(?)", true),
+        ("SELECT AI_GENERATE(?,?)", true),
+        ("SELECT 42", false),
+    ] {
+        engine
+            .execute_with_session(&mut session, &format!("PREPARE ex FROM '{body}'"))
+            .unwrap();
+        let ticket = engine
+            .prepare_execution(&mut session, "EXECUTE ex", None, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.ticket.external_io, external, "{body}");
+        engine
+            .execute_with_session(&mut session, "DEALLOCATE PREPARE ex")
+            .unwrap();
+    }
+}
+
+#[test]
+fn workload_database_listing_only_prices_plain_and_like_forms() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine.execute("CREATE DATABASE listed_example").unwrap();
+    for (sql, estimated) in [
+        ("SHOW DATABASES", true),
+        ("SHOW DATABASES LIKE 'listed%'", true),
+        ("SHOW DATABASES WHERE `Database` = 'listed_example'", false),
+    ] {
+        let prepared = engine
+            .prepare_execution(&mut session, sql, None, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.cost.is_some(), estimated, "{sql}");
+        assert_eq!(prepared.ticket.priority, Priority::High, "{sql}");
+        let rows = rows_of(engine.execute(sql).unwrap());
+        assert!(rows
+            .iter()
+            .any(|r| r[0].to_display_string() == "listed_example"));
+    }
 }

@@ -89,6 +89,7 @@ static TXN_ADMISSION_WAITS: AtomicU64 = AtomicU64::new(0);
 static TXN_ADMISSION_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static MIXED_ADMISSION_WAITS: AtomicU64 = AtomicU64::new(0);
 static MIXED_ADMISSION_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static PARALLEL_READ_SERIAL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_READ_GATE_WAITS: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_READ_GATE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -113,6 +114,7 @@ pub struct ExecPermitStatus {
     pub parallel_read_pressure_entries: u64,
     pub parallel_read_pressure_suppressed_rw_txn: u64,
     pub parallel_read_pressure_active: usize,
+    pub parallel_read_serial_fallbacks: u64,
     pub parallel_read_gate_waits: u64,
     pub parallel_read_gate_wait_us: u64,
 }
@@ -127,6 +129,7 @@ pub fn status_snapshot() -> ExecPermitStatus {
         parallel_read_pressure_suppressed_rw_txn: PARALLEL_READ_PRESSURE_SUPPRESSED_RW_TXN
             .load(Ordering::Relaxed),
         parallel_read_pressure_active: PARALLEL_READ_PRESSURE.load(Ordering::Acquire),
+        parallel_read_serial_fallbacks: PARALLEL_READ_SERIAL_FALLBACKS.load(Ordering::Relaxed),
         parallel_read_gate_waits: PARALLEL_READ_GATE_WAITS.load(Ordering::Relaxed),
         parallel_read_gate_wait_us: PARALLEL_READ_GATE_WAIT_NS.load(Ordering::Relaxed) / 1_000,
     }
@@ -206,7 +209,7 @@ fn parallel_read_gate() -> &'static Arc<ParallelReadGate> {
         let cpus = crate::util::thread_spawn::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4);
-        let degree = crate::util::env::var("WB_PARALLEL_DEGREE")
+        let degree = crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
@@ -214,9 +217,8 @@ fn parallel_read_gate() -> &'static Arc<ParallelReadGate> {
         Arc::new(ParallelReadGate {
             active: std::sync::Mutex::new(ActiveParallelReads::default()),
             available: std::sync::Condvar::new(),
-            // Bound independent analytical statements. Physical topology
-            // and the planned degree of every scan remain unchanged; nested
-            // and sibling operators share their statement's admission.
+            // Bound independent statements using multi-worker scans. Nested
+            // and sibling operators may reuse their statement's admission.
             limit: cpus.div_ceil(degree).max(1),
         })
     })
@@ -252,6 +254,8 @@ impl Drop for ParallelReadPressureGuard {
     }
 }
 
+/// An eligible scan without a lease must use one lane. Ineligible scans
+/// (existing write transactions) keep their independent progress path.
 pub fn enter_parallel_read_pressure(
     query_id: u64,
     eligible: bool,
@@ -261,9 +265,7 @@ pub fn enter_parallel_read_pressure(
         PARALLEL_READ_PRESSURE_SUPPRESSED_RW_TXN.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     }
-    parallel_read_gate()
-        .enter(query_id, check_cancelled)
-        .map(Some)
+    parallel_read_gate().enter(query_id, crate::util::workload::enabled(), check_cancelled)
 }
 
 /// Include interrupted waits in telemetry instead of recording only the
@@ -281,8 +283,9 @@ impl ParallelReadGate {
     fn enter(
         self: &Arc<Self>,
         query_id: u64,
+        allow_serial: bool,
         check_cancelled: impl Fn() -> Result<(), crate::types::QueryError>,
-    ) -> Result<ParallelReadPressureGuard, crate::types::QueryError> {
+    ) -> Result<Option<ParallelReadPressureGuard>, crate::types::QueryError> {
         let mut active = self
             .active
             .lock()
@@ -291,8 +294,21 @@ impl ParallelReadGate {
         let mut process_wait = None;
         loop {
             check_cancelled()?;
-            if active.by_query.contains_key(&query_id) || active.by_query.len() < self.limit {
+            let limit = if let Some(n) = crate::engine::sysvar::builtin::systems::Key::Degree.raw()
+            {
+                crate::util::thread_spawn::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .div_ceil(if n == 0 { 2 } else { n as usize })
+            } else {
+                self.limit
+            };
+            if active.by_query.contains_key(&query_id) || active.by_query.len() < limit {
                 break;
+            }
+            if allow_serial {
+                PARALLEL_READ_SERIAL_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
             }
             process_wait.get_or_insert_with(|| {
                 crate::engine::cancel::enter_wait(
@@ -321,10 +337,10 @@ impl ParallelReadGate {
         PARALLEL_READ_PRESSURE.fetch_add(1, Ordering::Release);
         drop(active);
         PARALLEL_READ_PRESSURE_ENTRIES.fetch_add(1, Ordering::Relaxed);
-        Ok(ParallelReadPressureGuard {
+        Ok(Some(ParallelReadPressureGuard {
             gate: Arc::clone(self),
             query_id,
-        })
+        }))
     }
 }
 
@@ -344,11 +360,12 @@ fn mixed_workload_limit() -> usize {
     let cpus = crate::util::thread_spawn::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4);
-    let parallel_degree = crate::util::env::var("WB_PARALLEL_DEGREE")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(2);
+    let parallel_degree =
+        crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(2);
     mixed_workload_limit_for(cpus, parallel_degree)
 }
 
@@ -437,7 +454,7 @@ pub async fn acquire() -> Option<AdmissionPermit> {
         }
         Err(tokio::sync::TryAcquireError::Closed) => return None,
     };
-    if !crate::util::workload::config().enabled && parallel_read_pressure_active() {
+    if !crate::util::workload::enabled() && parallel_read_pressure_active() {
         let mixed_sem = mixed_workload_semaphore();
         let (permit, queued_at) = match mixed_sem.try_acquire() {
             Ok(permit) => (permit, None),
@@ -592,12 +609,12 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
         let gate = single_query_gate();
-        let outer = gate.enter(1, || Ok(())).unwrap();
-        let nested = gate.enter(1, || Ok(())).unwrap();
+        let outer = gate.enter(1, false, || Ok(())).unwrap();
+        let nested = gate.enter(1, false, || Ok(())).unwrap();
         let (tx, rx) = mpsc::channel();
         let peer_gate = gate.clone();
         let peer = crate::util::thread_spawn::spawn(move || {
-            let permit = peer_gate.enter(2, || Ok(())).unwrap();
+            let permit = peer_gate.enter(2, false, || Ok(())).unwrap();
             tx.send(()).unwrap();
             drop(permit);
         });
@@ -621,7 +638,7 @@ mod tests {
 
         for mode in ["query", "connection", "local", "deadline"] {
             let gate = single_query_gate();
-            let holder = gate.enter(1, || Ok(())).unwrap();
+            let holder = gate.enter(1, false, || Ok(())).unwrap();
             let registry = SessionRegistry::new();
             let handle = registry.register(42, "root".into(), "local".into(), "test".into());
             let _scope = crate::engine::cancel::enter(QueryCancelToken::from_session(handle));
@@ -638,7 +655,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let worker = crate::util::thread_spawn::spawn(move || {
                 started_tx.send(()).unwrap();
-                let result = worker_gate.enter(2, || worker_cancel.check());
+                let result = worker_gate.enter(2, false, || worker_cancel.check());
                 tx.send(result.err().map(|error| error.code())).unwrap();
             });
             started_rx.recv().unwrap();
@@ -670,14 +687,16 @@ mod tests {
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
         let gate = single_query_gate();
-        let holder = gate.enter(1, || Ok(())).unwrap();
+        let holder = gate.enter(1, false, || Ok(())).unwrap();
         let budget = Arc::new(MemBudget::new(1));
         let worker_budget = Arc::clone(&budget);
         let worker_gate = gate.clone();
         let (tx, rx) = mpsc::channel();
         let before = super::status_snapshot();
         let worker = crate::util::thread_spawn::spawn(move || {
-            let result = worker_gate.enter(2, || worker_budget.terminal_oom().map_or(Ok(()), Err));
+            let result = worker_gate.enter(2, false, || {
+                worker_budget.terminal_oom().map_or(Ok(()), Err)
+            });
             tx.send(result.err().map(|error| error.code())).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
@@ -696,13 +715,13 @@ mod tests {
     fn parallel_read_gate_unwind_releases_shared_leases() {
         let gate = single_query_gate();
         let result = std::panic::catch_unwind(|| {
-            let _outer = gate.enter(1, || Ok(())).unwrap();
-            let _inner = gate.enter(1, || Ok(())).unwrap();
+            let _outer = gate.enter(1, false, || Ok(())).unwrap();
+            let _inner = gate.enter(1, false, || Ok(())).unwrap();
             panic!("operator panicked");
         });
         assert!(result.is_err());
         assert!(gate.active.lock().unwrap().by_query.is_empty());
-        drop(gate.enter(2, || Ok(())).unwrap());
+        drop(gate.enter(2, false, || Ok(())).unwrap());
     }
 
     #[test]

@@ -8,42 +8,6 @@ use crate::engine::sysvar::registry::Registry;
 use crate::engine::sysvar::value::SysVarValue;
 use crate::types::QueryError;
 
-// Keep both spellings visible in SHOW VARIABLES, but give each backend one
-// configuration key for option precedence, provenance and persistence.
-pub(crate) const SEMI_SYNC_ALIASES: &[(&str, &str)] = &[
-    (
-        "rpl_semi_sync_master_enabled",
-        "rpl_semi_sync_source_enabled",
-    ),
-    (
-        "rpl_semi_sync_master_timeout",
-        "rpl_semi_sync_source_timeout",
-    ),
-    (
-        "rpl_semi_sync_master_wait_no_slave",
-        "rpl_semi_sync_source_wait_no_replica",
-    ),
-    (
-        "rpl_semi_sync_master_wait_for_slave_count",
-        "rpl_semi_sync_source_wait_for_replica_count",
-    ),
-    (
-        "rpl_semi_sync_slave_enabled",
-        "rpl_semi_sync_replica_enabled",
-    ),
-];
-
-pub(crate) fn config_name(name: &str) -> &str {
-    if name.starts_with("rpl_semi_sync_") {
-        for &(legacy, current) in SEMI_SYNC_ALIASES {
-            if legacy == name {
-                return current;
-            }
-        }
-    }
-    name
-}
-
 /// A snapshot belongs to one registry walk, never to a session or an epoch.
 /// Commits and receiver progress do not bump the system variable epoch.
 #[derive(Default)]
@@ -304,10 +268,7 @@ pub(crate) fn register(reg: &mut Registry) {
         },
     ));
 
-    // Semi-sync (master/source side) — real behavioural knobs wired to the
-    // binlog manager. Both the 8.0.26+ `source` names and the legacy `master`
-    // aliases are registered; each pair shares one setter. SuperReadWrite
-    // (SYSTEM_VARIABLES_ADMIN) like any GLOBAL write.
+    // The registry exposes the legacy spellings of these same backends.
     type BoolSetter = fn(bool) -> Result<(), QueryError>;
     let semi_sync_bools: &[(&'static str, BoolSetter)] = &[
         (
@@ -315,15 +276,7 @@ pub(crate) fn register(reg: &mut Registry) {
             crate::binlog::set_semi_sync_source_enabled as BoolSetter,
         ),
         (
-            "rpl_semi_sync_master_enabled",
-            crate::binlog::set_semi_sync_source_enabled,
-        ),
-        (
             "rpl_semi_sync_source_wait_no_replica",
-            crate::binlog::set_semi_sync_source_wait_no_replica,
-        ),
-        (
-            "rpl_semi_sync_master_wait_no_slave",
             crate::binlog::set_semi_sync_source_wait_no_replica,
         ),
     ];
@@ -348,15 +301,7 @@ pub(crate) fn register(reg: &mut Registry) {
             crate::binlog::set_semi_sync_source_timeout as U64Setter,
         ),
         (
-            "rpl_semi_sync_master_timeout",
-            crate::binlog::set_semi_sync_source_timeout,
-        ),
-        (
             "rpl_semi_sync_source_wait_for_replica_count",
-            crate::binlog::set_semi_sync_source_wait_for_replica_count,
-        ),
-        (
-            "rpl_semi_sync_master_wait_for_slave_count",
             crate::binlog::set_semi_sync_source_wait_for_replica_count,
         ),
     ];
@@ -385,22 +330,19 @@ pub(crate) fn register(reg: &mut Registry) {
     }
 
     // The IO thread negotiates semi-sync on its next connection.
-    for canon in [
-        "rpl_semi_sync_replica_enabled",
-        "rpl_semi_sync_slave_enabled",
-    ] {
-        reg.register(SysVar::settable(
-            SysVarDef::new(canon, Scope::Global, DataType::Bool)
-                .with_access(Access::SuperReadWrite)
-                .with_doc(
-                    "Negotiate durable semi-sync acknowledgements on new receiver connections.",
-                ),
-            move |_ctx| SysVarValue::Bool(crate::binlog::semi_sync_replica_enabled()),
-            move |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-                crate::binlog::set_semi_sync_replica_enabled(v.as_bool().unwrap_or(false))
-            },
-        ));
-    }
+    reg.register(SysVar::settable(
+        SysVarDef::new(
+            "rpl_semi_sync_replica_enabled",
+            Scope::Global,
+            DataType::Bool,
+        )
+        .with_access(Access::SuperReadWrite)
+        .with_doc("Negotiate durable semi-sync acknowledgements on new receiver connections."),
+        move |_ctx| SysVarValue::Bool(crate::binlog::semi_sync_replica_enabled()),
+        move |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
+            crate::binlog::set_semi_sync_replica_enabled(v.as_bool().unwrap_or(false))
+        },
+    ));
 
     // sql_log_bin — Session only. SuperReadWrite (SYSTEM_VARIABLES_ADMIN).
     // mysqldump's default header is `SET @@SESSION.SQL_LOG_BIN=0`; honour

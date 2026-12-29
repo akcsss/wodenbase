@@ -1,12 +1,12 @@
 //! Bounded HTTP SQL effects, independent of AI model execution.
-mod config;
+pub(crate) mod config;
 mod json;
 pub(crate) use json::parse_json as parse_strict_json;
 mod request;
 mod runtime;
 mod scope;
 mod sql;
-pub(crate) use runtime::{admit_coordinator, admit_session, spawn_coordinator};
+pub(crate) use runtime::{admit_coordinator, admit_session, notify_change, spawn_coordinator};
 pub(crate) use sql::{bound_sql, dependency_generation, may_call, sensitive, SensitivityMemo};
 #[cfg(test)]
 mod tests;

@@ -179,9 +179,13 @@ pub(super) struct Batch {
     bytes: u64,
     pool: Option<Pool>,
     width: usize,
+    limit: BatchLimits,
 }
 
 impl Batch {
+    pub(super) fn active(&self) -> bool {
+        !self.tasks.is_empty()
+    }
     pub(super) fn push(
         &mut self,
         runner: &ChannelRunner,
@@ -192,20 +196,21 @@ impl Batch {
         bytes: u64,
         memory: &mut ControlledMemoryCharge,
     ) -> Result<(), ApplyFailure> {
-        let policy = &runner.runtime.flush_policy;
-        if self.width == 0 {
-            self.width = policy
-                .workers
-                .min(policy.apply_batch_txns as usize)
-                .min(thread::available_parallelism().map_or(1, usize::from));
-        }
         record.gtid = record
             .gtid
             .or_else(|| txn.iter().find_map(|r| r.gtid.clone()));
-        if self.bytes.saturating_add(bytes) > policy.apply_batch_bytes
+        if (!self.tasks.is_empty() && self.bytes.saturating_add(bytes) > self.limit.bytes)
             || self.tasks.iter().any(|t| t.boundary.gtid == record.gtid)
         {
             self.flush(runner, path)?;
+        }
+        if self.tasks.is_empty() {
+            let available = runner
+                .runtime
+                .workers()
+                .min(thread::available_parallelism().map_or(1, usize::from));
+            self.limit = BatchLimits::capture(&runner.runtime, available);
+            self.width = self.limit.width;
         }
         self.tasks.push(Task {
             boundary: record,
@@ -215,7 +220,7 @@ impl Batch {
             charge: std::mem::replace(memory, relay_frame::memory()?),
         });
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.tasks.len() >= self.width || self.bytes >= policy.apply_batch_bytes {
+        if self.tasks.len() >= self.width || self.bytes >= self.limit.bytes {
             self.flush(runner, path)?;
         }
         Ok(())
@@ -235,6 +240,7 @@ impl Batch {
                 &mut task.rows,
                 &mut pending,
                 &mut bytes,
+                &mut BatchLimits::default(),
                 task.bytes,
             )?;
             runner.flush_pending_relay_commits(path, &mut pending, &mut bytes)?;
@@ -264,6 +270,15 @@ impl Batch {
         }
         // Reuse the same bounded workers for the entire durable window.
         // Never hold an idle reservation while waiting for the next window.
+        if self
+            .pool
+            .as_ref()
+            .is_some_and(|p| p.workers.len() != self.width)
+        {
+            // No outstanding tasks at a wave boundary. Return the old
+            // reservation before trying to acquire a wider pool.
+            self.pool = None;
+        }
         if self.pool.is_none() {
             self.pool = Pool::new(runner, self.width);
         }
@@ -637,6 +652,7 @@ impl Task {
             unreachable!()
         };
         Ok(Some(PendingRelayCommit {
+            encoded_bytes: self.bytes,
             _claim: None,
             commit: token,
             relay_offset: self.end,

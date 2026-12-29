@@ -204,7 +204,13 @@ http_max_calls_per_statement = 1024
 ```
 
 Each setting has the equivalent uppercase environment variable, for example
-`WB_HTTP_MAX_INFLIGHT`. Inflight, queue and memory limits are fixed at startup.
+`WB_HTTP_MAX_INFLIGHT`. `wb_http_max_inflight`,
+`wb_http_max_queue` and `wb_http_memory_limit_mb` also accept GLOBAL
+changes. New reservations use the current queue limit. Waiting callers
+recheck the instance ceiling before dispatch. Lowering the limit retains
+running calls and existing queue positions. The coordinator pool and
+per-account policy may still limit actual concurrency. Further growth of
+an existing buffer can fail after a memory reduction.
 `SET GLOBAL wb_http_max_calls_per_statement` changes the send budget captured
 on the first HTTP call of a statement. Nested calls share that budget.
 `wb_http_max_header_bytes`, `wb_http_max_request_bytes` and

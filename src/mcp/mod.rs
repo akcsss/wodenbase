@@ -1,6 +1,8 @@
 //! MCP Streamable HTTP adapter over the shared API-key SQL service.
 mod config;
 mod tools;
+use crate::engine::sysvar::builtin::admission::Limit;
+use crate::util::admission::{Gate, Permit};
 use crate::{
     engine::api::QueryEngine,
     sql_service::{
@@ -18,6 +20,17 @@ use axum::{
     Router,
 };
 pub use config::McpConfig;
+pub(crate) fn parse_allowed_origins(
+    s: &str,
+) -> std::result::Result<Vec<String>, crate::types::QueryError> {
+    let invalid =
+        || crate::error::catalog::ER_WRONG_VALUE_FOR_VAR.error("invalid MCP HTTP origin list");
+    let entries = serde_json::from_str::<Vec<String>>(s).map_err(|_| invalid())?;
+    if entries.iter().any(|v| config::parse_origin(v).is_none()) {
+        return Err(invalid());
+    }
+    Ok(entries)
+}
 use parking_lot::Mutex;
 use rmcp::{
     model::*,
@@ -39,7 +52,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::oneshot;
 use tokio_stream::{Stream, StreamExt};
 use tools::*;
 
@@ -52,7 +65,7 @@ struct ResultLimits {
 struct McpState<E: QueryEngine> {
     sql: Arc<sql::State<E>>,
     config: McpConfig,
-    inflight: Arc<Semaphore>,
+    inflight: Arc<Gate>,
 }
 /// Own request and SDK result buffers until HTTP delivery finishes. SQL sessions
 /// remain busy through serialization and slow-client backpressure.
@@ -62,7 +75,7 @@ struct Lease<E: QueryEngine> {
     execution: Mutex<Option<sql::ExecutionStream<E>>>,
     created: Mutex<Option<Arc<sql::Session<E>>>>,
     memory: Mutex<Vec<Memory>>,
-    permit: Mutex<Option<Arc<OwnedSemaphorePermit>>>,
+    permit: Mutex<Option<Arc<Permit>>>,
     delivery: AtomicU8,
     delivery_frames: AtomicUsize,
     supervisor: Mutex<Option<oneshot::Sender<()>>>,
@@ -262,7 +275,7 @@ impl<E: QueryEngine> Stream for Delivery<E> {
 
 pub(crate) fn router<E: QueryEngine>(sql: Arc<sql::State<E>>, config: McpConfig) -> Router {
     let state = Arc::new(McpState {
-        inflight: Arc::new(Semaphore::new(config.max_inflight)),
+        inflight: Gate::new(Limit::Mcp, config.max_inflight),
         sql,
         config,
     });
@@ -273,7 +286,10 @@ pub(crate) fn router<E: QueryEngine>(sql: Arc<sql::State<E>>, config: McpConfig)
         .with_legacy_session_mode(false)
         .with_json_response(false)
         .disable_allowed_hosts()
-        .with_max_request_body_bytes(state.sql.config.max_request_bytes);
+        // admit() authenticates and bounds the entire buffered body before
+        // the SDK sees it. Keep its secondary guard at the registry ceiling
+        // so increasing the application limit also works on old routes.
+        .with_max_request_body_bytes(1 << 30);
     let service = StreamableHttpService::new(
         move || {
             Ok(Handler {
@@ -295,22 +311,26 @@ async fn admit<E: QueryEngine>(
     if request.uri().query().is_some() {
         return Err(Failure::bad("MCP query parameters are unsupported"));
     }
+    let (header_limit, body_limit) = crate::rest::request_limits(&state.sql.config);
     if request
         .headers()
         .iter()
         .map(|(k, v)| k.as_str().len() + v.len() + 4)
         .sum::<usize>()
-        > state.sql.config.max_header_bytes
+        > header_limit
     {
         return Err(Failure::bad("HTTP header limit exceeded"));
     }
+    let allowed = crate::engine::sysvar::builtin::systems::current()
+        .origins
+        .clone();
     let origins = request.headers().get_all("origin");
     if origins.iter().count() > 1
         || origins.iter().any(|value| {
             value.to_str().ok().is_none_or(|v| {
-                !state
-                    .config
-                    .allowed_origins
+                !allowed
+                    .as_deref()
+                    .unwrap_or(&state.config.allowed_origins)
                     .iter()
                     .any(|allowed| same_origin(v, allowed))
             })
@@ -339,8 +359,8 @@ async fn admit<E: QueryEngine>(
     let (head, body) = request.into_parts();
     let mut body_request = Request::new(body);
     *body_request.headers_mut() = head.headers.clone();
-    let (bytes, memory) = crate::rest::body(&state.sql, body_request).await?;
-    crate::rest::strict(&bytes, state.sql.config.max_request_bytes)?;
+    let (bytes, memory) = crate::rest::read_body(&state.sql, body_request, body_limit).await?;
+    crate::rest::strict(&bytes, body_limit)?;
     #[derive(Deserialize)]
     struct Envelope {
         id: Option<Box<RawValue>>,
@@ -597,15 +617,10 @@ impl<E: QueryEngine> Handler<E> {
             }
             "open_session" => {
                 let a: OpenArgs = decode(raw)?;
-                let admission = Arc::new(
-                    self.state
-                        .inflight
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| {
-                            Failure::unavailable("MCP session admission limit exceeded")
-                        })?,
-                );
+                let admission =
+                    Arc::new(self.state.inflight.try_acquire().map_err(|_| {
+                        Failure::unavailable("MCP session admission limit exceeded")
+                    })?);
                 *lease.permit.lock() = Some(admission);
                 let session =
                     sql::create_session(self.state.sql.clone(), lease.identity.clone(), a.database)
@@ -665,8 +680,7 @@ impl<E: QueryEngine> Handler<E> {
         let admission = Arc::new(
             self.state
                 .inflight
-                .clone()
-                .try_acquire_owned()
+                .try_acquire()
                 .map_err(|_| Failure::unavailable("MCP SQL execution limit exceeded"))?,
         );
         *lease.permit.lock() = Some(admission.clone());

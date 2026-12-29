@@ -27,7 +27,7 @@ use crate::mysql::protocol::{
     auth_more_data_fast_success, auth_switch_request_packet, column_definition_packet_full,
     column_definition_packet_full_into_with_fallback, column_definition_packet_full_with_fallback,
     command_err_packet_for_spec, eof_as_ok_packet_with_status_warnings, eof_packet_with_status,
-    eof_packet_with_status_warnings, initial_handshake_packet_into,
+    eof_packet_with_status_warnings, initial_handshake_with_plugin,
     ok_packet_with_full_payload_capabilities_into, parameter_definition_packet,
     parse_change_user_request, parse_handshake_response, parse_query_attributes, parse_ssl_request,
     parse_stmt_execute_params, parse_stmt_execute_with_long_data, server_capabilities,
@@ -318,6 +318,8 @@ pub struct Session<E: QueryEngine> {
     /// full-auth XOR. Password verifiers challenge against this value so a
     /// scramble captured on the wire cannot be replayed on a new connection.
     handshake_nonce: [u8; crate::mysql::protocol::AUTH_PLUGIN_DATA_LEN],
+    /// Chosen once for both the greeting and subsequent authentication.
+    advertised_plugin: String,
     /// Reusable payload buffer for OK packets. The packet layer already
     /// recycles frame buffers; this keeps the smaller OK payload itself
     /// from allocating on every DML/COMMIT response.
@@ -1787,6 +1789,7 @@ where
             registered_replica_guard: None,
             semi_sync_replica_requested: false,
             dump_server_id: None,
+            advertised_plugin: crate::engine::auth::default_auth_plugin(),
             handshake_nonce: crate::mysql::protocol::generate_auth_nonce(),
             ok_packet_scratch: Vec::with_capacity(128),
             text_batch: None,
@@ -2035,11 +2038,12 @@ where
     async fn handshake(&mut self) -> io::Result<()> {
         let nonce = self.handshake_nonce;
         let mut payload = Vec::with_capacity(96);
-        initial_handshake_packet_into(
+        initial_handshake_with_plugin(
             self.connection_id,
             self.tls_acceptor.is_some(),
             &nonce,
             &mut payload,
+            &self.advertised_plugin,
         );
         self.codec
             .write_packet(&mut self.stream, 0, &payload)
@@ -2183,7 +2187,7 @@ where
                 let mut auth_response = handshake.auth_response.clone();
                 let mut auth_plugin_name = handshake.auth_plugin_name.clone();
                 let mut last_client_sequence_id = response.sequence_id;
-                let advertised_plugin = crate::engine::auth::default_auth_plugin();
+                let advertised_plugin = self.advertised_plugin.clone();
                 let client_plugin = auth_plugin_name.as_deref().unwrap_or(&advertised_plugin);
                 // Clients that cannot use the advertised plugin may name their
                 // fallback plugin but defer credentials until AuthSwitchRequest.
@@ -3643,7 +3647,7 @@ where
         let mut auth_response = request.auth_response.clone();
         let mut auth_plugin_name = request.auth_plugin_name.clone();
         let mut last_client_sequence_id = self.command_response_sequence.wrapping_sub(1);
-        let advertised_plugin = crate::engine::auth::default_auth_plugin();
+        let advertised_plugin = self.advertised_plugin.clone();
         let client_plugin = auth_plugin_name.as_deref().unwrap_or(&advertised_plugin);
         let (account_plugin, has_password) = {
             let _catalog = match self.catalog_read_permit().await {
@@ -5020,7 +5024,8 @@ where
                 // acquire row locks (FOR UPDATE / FOR SHARE). Gate it before
                 // it consumes a blocking-pool worker, just like a prepared
                 // locking read.
-                needs_txn_admission = !lock_safe;
+                needs_txn_admission =
+                    !lock_safe && !worker_read_avoids_txn_admission(&self.context, &parsed);
                 parsed_for_blocking = Some((parsed, params));
             }
         }
@@ -10052,7 +10057,12 @@ where
         // gate. Match the text HTTP route; retain any already-owned permit.
         // Transaction control can finish an already-open transaction. Never
         // queue its completion behind admission for new lock-taking statements.
-        if !http && !graph_read && !is_transaction_control(statement.as_ref()) && !lock_safe {
+        if !http
+            && !graph_read
+            && !is_transaction_control(statement.as_ref())
+            && !lock_safe
+            && !worker_read_avoids_txn_admission(&self.context, &statement)
+        {
             self.acquire_txn_admission().await;
         }
         let _http_session = if http {
@@ -13505,6 +13515,54 @@ fn read_avoids_txn_admission(context: &SessionContext, statement: &Statement) ->
         && statement_is_lock_safe_read(statement)
 }
 
+// A worker-only expression can keep a CPU busy or sleep without taking
+// transaction locks. Keep the stricter inline check above: these reads must
+// never block a connection reactor. Do not relax admission for open transactions.
+fn worker_read_avoids_txn_admission(context: &SessionContext, statement: &Statement) -> bool {
+    context.autocommit && !context.in_transaction() && nonlocking_worker_query(statement)
+}
+
+pub(crate) fn nonlocking_worker_query(statement: &Statement) -> bool {
+    if !crate::util::workload::enabled()
+        || !matches!(
+            statement,
+            Statement::Select(_) | Statement::SetOperation(_) | Statement::WithCte(_)
+        )
+    {
+        return false;
+    }
+    struct ReadOnly(bool);
+    impl crate::parser::visit::AstVisitor for ReadOnly {
+        fn enter_statement(&mut self, statement: &Statement) {
+            // A WITH body may itself be a mutation.
+            self.0 &= !matches!(
+                crate::parser::QueryRef::from(statement),
+                crate::parser::QueryRef::Other(_)
+            );
+        }
+        fn enter_select(&mut self, select: &Select) {
+            self.0 &= !select.for_update;
+        }
+        fn enter_expr(&mut self, expr: &Expr) {
+            if let Expr::Function { name, .. } = expr {
+                // Exclude stored functions, sequence mutations, advisory
+                // locks, imports and any other blocking call by default.
+                self.0 &= name.eq_ignore_ascii_case("SLEEP")
+                    || name.eq_ignore_ascii_case("BENCHMARK")
+                    || (!expr_is_blocking_function(expr)
+                        && (crate::parser::is_aggregate_function(name)
+                            || crate::engine::cbo::function_cost::is_known_builtin_function(name)));
+            }
+        }
+        fn continue_expr_walk(&self) -> bool {
+            self.0
+        }
+    }
+    let mut visitor = ReadOnly(true);
+    crate::parser::visit::visit_statement(&mut visitor, statement);
+    visitor.0
+}
+
 pub(crate) fn statement_contains_blocking_function<'q>(
     statement: impl Into<crate::parser::QueryRef<'q>>,
 ) -> bool {
@@ -16905,6 +16963,40 @@ SELECT 1 +";
     }
 
     #[test]
+    fn nonlocking_worker_reads_do_not_consume_writer_capacity() {
+        let mut context = SessionContext::default();
+        for sql in [
+            "SELECT SUM(SLEEP(0.01)) FROM t",
+            "SELECT BENCHMARK(10, ABS(1))",
+            "SELECT SUM(id) OVER (ORDER BY id) FROM t",
+            "WITH x AS (SELECT SLEEP(1) AS s) SELECT s FROM x",
+        ] {
+            let stmt = parse_statement(sql).unwrap();
+            assert!(!statement_is_lock_safe_read(&stmt), "{sql}");
+            assert!(worker_read_avoids_txn_admission(&context, &stmt), "{sql}");
+        }
+        for sql in [
+            "UPDATE t SET id=SLEEP(1)",
+            "SELECT SLEEP(1) FROM t FOR UPDATE",
+            "SELECT SLEEP(1) FROM t FOR SHARE",
+            "SELECT BENCHMARK(10,GET_LOCK('x',1))",
+            "SELECT SLEEP(1), user_function()",
+            "SELECT SLEEP(1), NEXTVAL('s')",
+        ] {
+            assert!(
+                !worker_read_avoids_txn_admission(&context, &parse_statement(sql).unwrap()),
+                "{sql}"
+            );
+        }
+        context.autocommit = false;
+        let read = parse_statement("SELECT SLEEP(1)").unwrap();
+        assert!(!worker_read_avoids_txn_admission(&context, &read));
+        context.autocommit = true;
+        context.explicit_txn = true;
+        assert!(!worker_read_avoids_txn_admission(&context, &read));
+    }
+
+    #[test]
     fn transaction_admission_preserves_locking_and_serializable_reads() {
         use crate::storage::IsolationLevel;
         let mut context = SessionContext::default();
@@ -19300,12 +19392,12 @@ mod release1202_header_tests {
 #[cfg(test)]
 mod release_report_tests;
 
-/// Only cheap, already-admitted work may execute on a connection reactor.
+/// A missing estimate grants HIGH priority but does not prove inline eligibility.
 fn workload_allows_inline(context: &SessionContext) -> bool {
-    context
-        .workload
-        .as_ref()
-        .is_none_or(|execution| execution.ticket.priority == crate::util::workload::Priority::High)
+    context.workload.as_ref().is_none_or(|execution| {
+        execution.ticket.priority == crate::util::workload::Priority::High
+            && (execution.cost.is_some() || execution.ticket.bypass)
+    })
 }
 
 fn prepared_select_needs_retry(error: &QueryError) -> bool {

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use super::backend::SysVar;
-use super::builtin::binlog::config_name;
+use super::builtin::VISIBLE_ALIASES;
+use super::builtin::{admission, execution, systems, tuning};
 use super::ctx::{ReadCtx, WriteCtx};
 use super::errors::{access_denied, unknown_system_variable};
 use super::meta::{Access, Scope, SetScope};
@@ -46,6 +47,14 @@ pub(crate) struct VariableProvenance {
     pub host: Option<String>,
 }
 
+/// A visible name refers to the same definition as its canonical spelling.
+/// The pair index lets a full scan sample each shared backend only once.
+struct ShowEntry {
+    name: &'static str,
+    var: Arc<SysVar>,
+    pair: Option<usize>,
+}
+
 pub struct Registry {
     provenance:
         crate::engine::perf_native::ObservedRwLock<HashMap<&'static str, VariableProvenance>>,
@@ -55,7 +64,7 @@ pub struct Registry {
     aliases: NameIndex<&'static str>,
     /// Stable iteration order for `SHOW VARIABLES`. Sorted by name to
     /// match MySQL's output.
-    sorted_names: Vec<&'static str>,
+    shown: Vec<ShowEntry>,
     session_initializers: Vec<super::backend::WriteFn>,
 }
 
@@ -65,7 +74,7 @@ impl Registry {
             provenance: Default::default(),
             by_name: NameIndex::default(),
             aliases: NameIndex::default(),
-            sorted_names: Vec::new(),
+            shown: Vec::new(),
             session_initializers: Vec::new(),
         };
         super::builtin::register_all(&mut reg);
@@ -90,26 +99,46 @@ impl Registry {
     }
 
     fn finalize(&mut self) {
-        self.sorted_names = self.by_name.keys().copied().collect();
-        self.sorted_names.sort_unstable();
-        self.session_initializers = self
-            .sorted_names
-            .iter()
-            .filter_map(|name| self.by_name[name].inherit.clone())
+        let mut pairs = NameIndex::default();
+        for (index, &(legacy, current)) in VISIBLE_ALIASES.iter().enumerate() {
+            assert!(self.by_name.contains_key(current) && !self.by_name.contains_key(legacy));
+            assert!(self.aliases.insert(legacy, current).is_none());
+            assert!(pairs.insert(current, index).is_none());
+        }
+        self.shown = self
+            .by_name
+            .keys()
+            .copied()
+            .chain(VISIBLE_ALIASES.iter().map(|&(legacy, _)| legacy))
+            .map(|name| {
+                let var = self.get(name).expect("registered SHOW variable");
+                ShowEntry {
+                    name,
+                    pair: pairs.get(var.def.name).copied(),
+                    var,
+                }
+            })
             .collect();
+        self.shown.sort_unstable_by_key(|e| e.name);
+        self.session_initializers = self.iter().filter_map(|var| var.inherit.clone()).collect();
+    }
+
+    pub(crate) fn visible_names(&self) -> impl ExactSizeIterator<Item = &'static str> + '_ {
+        self.shown.iter().map(|e| e.name)
     }
 
     pub(crate) fn provenance_lock_snapshot(&self) -> (u64, Option<u64>, u64) {
         self.provenance.snapshot()
     }
     pub(crate) fn provenance(&self, name: &str) -> Option<VariableProvenance> {
-        self.provenance.read().get(config_name(name)).cloned()
+        let canonical = self.get_entry(name)?.def.name;
+        self.provenance.read().get(canonical).cloned()
     }
 
     fn startup_provenance(&self, name: &str, source: &'static str, path: Option<String>) {
         if let Some(var) = self.get(name) {
             self.provenance.write().insert(
-                config_name(var.def.name),
+                var.def.name,
                 VariableProvenance {
                     source,
                     path,
@@ -167,9 +196,10 @@ impl Registry {
 
     /// Iterator over all canonical variables in name-sorted order.
     pub fn iter(&self) -> impl Iterator<Item = Arc<SysVar>> + '_ {
-        self.sorted_names
+        self.shown
             .iter()
-            .filter_map(move |name| self.by_name.get(name).cloned())
+            .filter(|e| e.name == e.var.def.name)
+            .map(|e| Arc::clone(&e.var))
     }
 
     /// Snapshot every variable's current value for `SHOW VARIABLES` /
@@ -193,22 +223,31 @@ impl Registry {
         let binlog = super::builtin::binlog::Snapshot::default();
         let mut ctx = ReadCtx::new(session, db, scope);
         ctx.binlog = Some(&binlog);
+        let execution = execution::current();
+        ctx.execution = Some(&execution);
+        let publication = systems::PUBLICATION.read();
+        let admission = *admission::read();
+        ctx.admission = Some(&admission);
+        let tuning = *tuning::read();
+        ctx.tuning = Some(&tuning);
+        let systems = systems::snapshot();
+        ctx.systems = Some(&systems);
+        drop(publication);
         let names = match name {
-            None => self.sorted_names.as_slice(),
+            None => self.shown.as_slice(),
             Some(name) => {
-                // SHOW views expose canonical names only. Do not resolve aliases.
+                // Lookup-only aliases must stay hidden in filtered scans too.
                 let lower = name.to_ascii_lowercase();
-                let Ok(index) = self
-                    .sorted_names
-                    .binary_search_by(|n| (*n).cmp(lower.as_str()))
-                else {
+                let Ok(index) = self.shown.binary_search_by(|e| e.name.cmp(lower.as_str())) else {
                     return Ok(Vec::new());
                 };
-                &self.sorted_names[index..=index]
+                &self.shown[index..=index]
             }
         };
-        let mut rows = Vec::with_capacity(names.len());
-        for var in names.iter().filter_map(|name| self.by_name.get(name)) {
+        let mut rows: Vec<VariableRow> = Vec::with_capacity(names.len());
+        let mut first_row: [Option<usize>; VISIBLE_ALIASES.len()] = [None; VISIBLE_ALIASES.len()];
+        for entry in names {
+            let var = &entry.var;
             let effective_scope = match (scope, var.scope()) {
                 // Session-scope view of a Global-only var: still return
                 // the global value (MySQL behaviour).
@@ -219,10 +258,20 @@ impl Registry {
                 (Scope::Global, Scope::Session) => continue,
                 _ => scope,
             };
+            if let Some(pair) = entry.pair {
+                if let Some(index) = first_row[pair] {
+                    rows.push(VariableRow {
+                        name: entry.name,
+                        value: rows[index].value.clone(),
+                    });
+                    continue;
+                }
+                first_row[pair] = Some(rows.len());
+            }
             ctx.scope = effective_scope;
             let value = (var.read)(&ctx).map_err(unbox_read_error)?;
             rows.push(VariableRow {
-                name: var.def.name,
+                name: entry.name,
                 value: match value {
                     SysVarValue::String(text) => text,
                     other => other.to_display_string(),
@@ -419,6 +468,12 @@ impl Registry {
             .get(name)
             .ok_or_else(|| unknown_system_variable(name))?;
         let effective_scope = Self::writable_scope(&var, set_scope, session, db)?;
+        if let Some(db) = db.filter(|_| {
+            effective_scope == Scope::Global
+                && (systems::is_setting(var.def.name) || var.def.name == "wb_repl_max_connections")
+        }) {
+            return self.write_policy_group(&[(var.def.name, set_scope, &value)], session, db);
+        }
         if set_scope.is_persist() {
             db.ok_or_else(super::errors::persist_requires_database)?
                 .persisted_variables()
@@ -449,27 +504,17 @@ impl Registry {
                 )?;
                 match effective_scope {
                     Scope::Session => {
-                        if var.def.name == "transaction_isolation" {
+                        if matches!(
+                            var.def.name,
+                            "transaction_isolation" | "max_delayed_threads"
+                        ) {
                             session.mark_pfs_variables_dirty();
                         } else {
                             session.mark_pfs_variable_dirty(var.def.name);
                         }
                     }
                     Scope::Global => {
-                        self.provenance.write().insert(
-                            config_name(var.def.name),
-                            VariableProvenance {
-                                source: "DYNAMIC",
-                                path: None,
-                                set_time: Some(
-                                    chrono::Local::now()
-                                        .format("%Y-%m-%d %H:%M:%S%.6f")
-                                        .to_string(),
-                                ),
-                                user: Some(session.authenticated_as.user.clone()),
-                                host: Some(session.authenticated_as.host.clone()),
-                            },
-                        );
+                        self.record_global_write(var.def.name, session);
                         super::bump_pfs_global_variable_epoch();
                     }
                     Scope::Both => unreachable!("resolved SET scope"),
@@ -499,6 +544,88 @@ impl Registry {
             change.finish()?;
         }
         Ok(())
+    }
+
+    fn record_global_write(&self, name: &'static str, session: &SessionContext) {
+        self.provenance.write().insert(
+            name,
+            VariableProvenance {
+                source: "DYNAMIC",
+                path: None,
+                set_time: Some(
+                    chrono::Local::now()
+                        .format("%Y-%m-%d %H:%M:%S%.6f")
+                        .to_string(),
+                ),
+                user: Some(session.authenticated_as.user.clone()),
+                host: Some(session.authenticated_as.host.clone()),
+            },
+        );
+    }
+
+    /// Publish related execution and admission settings from a single SET together.
+    /// Scope, privileges and type conversion are checked before any write.
+    pub(crate) fn write_policy_group(
+        &self,
+        changes: &[(&str, SetScope, &SysVarValue)],
+        session: &SessionContext,
+        db: &Database,
+    ) -> Result<(), QueryError> {
+        let mut runtime = Vec::new();
+        let mut persisted = Vec::new();
+        for &(name, scope, value) in changes {
+            let var = self
+                .get(name)
+                .ok_or_else(|| unknown_system_variable(name))?;
+            let value = Self::validate_entry_value(&var, scope, session, Some(db), value.clone())?;
+            if scope.is_persist() {
+                persisted.push((var.def.name, value.clone()));
+            }
+            if !scope.is_persist_only() {
+                runtime.push((var.def.name, value));
+            }
+        }
+        let (limits, execution): (Vec<_>, Vec<_>) =
+            runtime.iter().map(|(k, v)| (*k, v)).partition(|(name, _)| {
+                admission::is_setting(name) || tuning::is_setting(name) || systems::is_setting(name)
+            });
+        if !execution.is_empty() {
+            execution::candidate(&execution)?;
+        }
+        let recovery = if runtime.iter().any(|(n, _)| *n == "wb_repl_mode") {
+            crate::admin::context::before_change(Some(db), "wb_repl_mode")?
+        } else {
+            None
+        };
+        let apply = || {
+            if !runtime.is_empty() {
+                execution::apply_after(&execution, || publish_settings(&limits, db))?;
+                for &(name, _) in &runtime {
+                    self.record_global_write(name, session);
+                }
+                super::bump_pfs_global_variable_epoch();
+            }
+            Ok(())
+        };
+        let saved: Vec<_> = persisted.iter().map(|(k, v)| (*k, v)).collect();
+        let result = if saved.is_empty() {
+            apply()
+        } else {
+            db.persisted_variables().upsert_group_and_apply(
+                &saved,
+                &session.authenticated_as.user,
+                &session.authenticated_as.host,
+                crate::storage::naming::current_unix_ms(),
+                db,
+                apply,
+            )
+        };
+        // Even a rejected candidate must restore the recovery context that
+        // before_change marked pending. Always describe the actual mode.
+        if let Some(change) = recovery {
+            change.finish_native(systems::current().configured(systems::Key::Mode) != 0)?;
+        }
+        result
     }
 
     /// Validate an SQL value before the sysvar representation loses its
@@ -635,6 +762,27 @@ impl Registry {
     }
 }
 
+fn publish_settings(changes: &[(&str, &SysVarValue)], db: &Database) -> Result<(), QueryError> {
+    let mut service = Vec::new();
+    let mut tuning = Vec::new();
+    for &(name, value) in changes {
+        if admission::is_setting(name) {
+            service.push((name, value));
+        }
+        if tuning::is_setting(name) {
+            tuning.push((name, value));
+        }
+    }
+    systems::publish(changes, Some(db), || {
+        if !service.is_empty() {
+            admission::apply(&service);
+        }
+        if !tuning.is_empty() {
+            tuning::apply(&tuning, Some(db));
+        }
+    })
+}
+
 /// Re-apply the contents of `mysqld-auto.cnf` to the live registry as
 /// GLOBAL values. Called once during server startup, after the auth
 /// catalog is loaded so SuperReadWrite gating still works (the system
@@ -652,9 +800,55 @@ pub fn apply_persisted_on_startup(db: &Database) {
         entries[..=index].rotate_right(1);
     }
     let mut sys = SessionContext::system_default();
-    for entry in entries {
+    // A persisted pair may cross both startup thresholds in either direction.
+    // Replay it as a single candidate, leaving both defaults on failure.
+    let costs: Vec<_> = entries
+        .iter()
+        .filter(|e| execution::is_cost(&e.name))
+        .map(|e| (e.name.as_str(), SysVarValue::String(e.value.clone())))
+        .collect();
+    if !costs.is_empty() {
+        let changes: Vec<_> = costs
+            .iter()
+            .map(|(k, v)| (*k, SetScope::Global, v))
+            .collect();
+        if let Err(err) = registry().write_policy_group(&changes, &sys, db) {
+            let message = format!(
+                "failed to apply persisted workload thresholds: error {} ({})",
+                err.code(),
+                err.sql_state()
+            );
+            crate::engine::logging::record_error_log_line("ERROR", "Sysvar", &message);
+            crate::util::logging::log_message(message);
+        } else {
+            for (name, _) in &costs {
+                registry().startup_provenance(
+                    name,
+                    "PERSISTED",
+                    Some(store.file_path().display().to_string()),
+                );
+            }
+        }
+    }
+    // Service creation comes after this pass. Validate stale overrides
+    // independently, then publish all valid admission settings together.
+    let mut restored_admission = Vec::new();
+    for entry in &entries {
+        if execution::is_cost(&entry.name) {
+            continue;
+        }
         let raw = SysVarValue::String(entry.value.clone());
-        if let Err(err) = registry().write(&entry.name, SetScope::Global, &mut sys, Some(db), raw) {
+        let result = if admission::is_setting(&entry.name)
+            || tuning::is_setting(&entry.name)
+            || systems::is_setting(&entry.name)
+        {
+            registry()
+                .validate(&entry.name, SetScope::Global, &sys, Some(db), raw)
+                .map(|value| restored_admission.push((entry.name.as_str(), value)))
+        } else {
+            registry().write(&entry.name, SetScope::Global, &mut sys, Some(db), raw)
+        };
+        if let Err(err) = result {
             // Values and coercion diagnostics may contain credentials. Keep
             // startup failures observable without copying them into logs.
             let message = format!(
@@ -672,6 +866,30 @@ pub fn apply_persisted_on_startup(db: &Database) {
                 Some(store.file_path().display().to_string()),
             );
         }
+    }
+    if !restored_admission.is_empty() {
+        let updates: Vec<_> = restored_admission.iter().map(|(k, v)| (*k, v)).collect();
+        if let Err(error) = publish_settings(&updates, db) {
+            // An infeasible native pair must not suppress unrelated settings.
+            crate::util::logging::log_message(format!(
+                "persisted system policy rejected: error {}",
+                error.code()
+            ));
+            let (native, remaining): (Vec<_>, Vec<_>) = updates
+                .into_iter()
+                .partition(|(name, _)| systems::native_key(name));
+            if !native.is_empty() && publish_settings(&native, db).is_err() {
+                for (name, _) in native {
+                    registry().provenance.write().remove(name);
+                }
+            }
+            for setting in remaining {
+                if publish_settings(&[setting], db).is_err() {
+                    registry().provenance.write().remove(setting.0);
+                }
+            }
+        }
+        super::bump_pfs_global_variable_epoch();
     }
 }
 

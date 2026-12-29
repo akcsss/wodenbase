@@ -192,6 +192,92 @@ def main():
         m(f"CREATE DATABASE {db}")
         caught_up()
         if not args.bench_only:
+            # Change a live receiver, including the idle tail after its last
+            # complete transaction. Keep source coordinates and GTIDs intact.
+            m(f"CREATE TABLE {db}.tune_wave(id INT PRIMARY KEY, v INT)")
+            caught_up()
+            try:
+                r("SET GLOBAL repl_require_secure_transport=ON")
+                raise AssertionError("accepted live plaintext replication")
+            except pymysql.MySQLError as err:
+                assert err.args[0] == 3159, err
+            initial = r("SELECT @@global.wb_repl_apply_workers")[0][0]
+            for count, size, ms in [(1, 512, 20), (8, 1048576, 30), (2, 2048, 25)]:
+                workers = 4 if count == 8 else 1
+                r(f"SET GLOBAL repl_apply_workers={workers}, GLOBAL repl_relay_segment_bytes={count*4096}")
+                r(f"SET GLOBAL repl_apply_batch_txns={count}, GLOBAL repl_apply_batch_bytes={size}, "
+                  f"GLOBAL repl_relay_sync_txns=200, GLOBAL repl_relay_sync_interval_ms={ms}, "
+                  f"GLOBAL repl_progress_sync_txns=200, GLOBAL repl_progress_sync_interval_ms={ms}")
+                for j in range(6):
+                    m(f"INSERT INTO {db}.tune_wave VALUES({count*10+j}, {j})")
+                caught_up()
+                equal("tune_wave")
+                deadline = time.monotonic() + 10
+                while True:
+                    metrics = dict(r("SELECT METRIC_NAME,METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS "
+                                     "WHERE METRIC_NAME LIKE 'repl_%'"))
+                    if (metrics.get("repl_channel[default]_relay_pending") == "0"
+                            and metrics.get("repl_channel[default]_progress_pending") == "0"):
+                        break
+                    assert time.monotonic() < deadline, metrics
+                    time.sleep(.02)
+                assert 0 < int(metrics["repl_channel[default]_last_batch_transactions"]) <= count
+                assert int(metrics["repl_channel[default]_last_batch_bytes"]) > 0
+                assert metrics["repl_channel[default]_last_batch_flush"] in {
+                    "count", "bytes", "width", "binlog", "boundary"}
+                for name, expected in [("apply_workers_target", workers), ("segment_bytes_target", count*4096)]:
+                    assert int(metrics["repl_channel[default]_" + name]) == expected, metrics
+                assert 1 <= int(metrics["repl_channel[default]_last_batch_width_limit"]) <= workers
+                for name, expected in [("last_batch_txns_limit", count), ("last_batch_bytes_limit", size),
+                                       ("relay_interval_ms", ms), ("progress_interval_ms", ms)]:
+                    assert int(metrics["repl_channel[default]_" + name]) == expected, metrics
+            r(f"SET GLOBAL repl_apply_workers={initial}, GLOBAL repl_relay_segment_bytes=DEFAULT")
+            passed("online worker resize, relay segmentation and live transport validation")
+            # Fail an atomic progress-file replacement in this harness's
+            # private replica directory. Keep the pending group on the old
+            # policy, then retry without a new transaction from the source.
+            def progress():
+                return dict(r("SELECT METRIC_NAME,METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS "
+                              "WHERE METRIC_NAME LIKE 'repl_channel[default]_progress_%'"))
+
+            def await_progress(test):
+                end = time.monotonic() + 10
+                while True:
+                    state = progress()
+                    if test(state):
+                        return
+                    assert time.monotonic() < end, state
+                    time.sleep(.02)
+
+            r("SET GLOBAL repl_progress_sync_interval_ms=60000, GLOBAL repl_progress_sync_txns=1000000")
+            m(f"INSERT INTO {db}.tune_wave VALUES(99, 9)")
+            caught_up()
+            prefix = "repl_channel[default]_progress_"
+            await_progress(lambda s: int(s[prefix + "pending"]) > 0)
+            metadata = root / "data/system/replication/channels/default.json"
+            saved = metadata.with_suffix(".saved")
+            metadata.rename(saved)
+            try:
+                metadata.mkdir()
+                try:
+                    r("SET GLOBAL repl_progress_sync_interval_ms=10")
+                    await_progress(lambda s: int(s[prefix + "sync_failed"]) == 1)
+                    pending = progress()
+                    assert int(pending[prefix + "pending"]) > 0
+                    assert int(pending[prefix + "interval_ms"]) == 60000
+                finally:
+                    metadata.rmdir()
+            finally:
+                saved.rename(metadata)
+            await_progress(lambda s: int(s[prefix + "sync_failed"]) == 0
+                           and int(s[prefix + "pending"]) == 0
+                           and int(s[prefix + "interval_ms"]) == 10)
+            equal("tune_wave")
+            passed("failed progress persistence retains old policy and retries on idle channel")
+            r("SET GLOBAL repl_apply_batch_txns=DEFAULT, GLOBAL repl_apply_batch_bytes=DEFAULT, "
+              "GLOBAL repl_relay_sync_txns=DEFAULT, GLOBAL repl_relay_sync_interval_ms=DEFAULT, "
+              "GLOBAL repl_progress_sync_txns=DEFAULT, GLOBAL repl_progress_sync_interval_ms=DEFAULT")
+            passed("live apply batch and durable relay/progress thresholds")
             try:
                 r("CHANGE REPLICATION SOURCE TO SOURCE_DELAY=1")
                 raise AssertionError("running channel accepted CHANGE SOURCE")

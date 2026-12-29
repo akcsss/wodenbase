@@ -212,7 +212,7 @@ where
 
             let engine = Arc::clone(&self.engine);
             let registry = Arc::clone(&self.registry);
-            let tls_acceptor = self.tls_acceptor.clone();
+            let tls_acceptor = crate::reload::mysql(&self.tls_acceptor);
             let connection_id = registry.allocate_thread_id();
             crate::mysql::connection_manager::record_thread_created();
 
@@ -556,7 +556,7 @@ impl OsSignals {
                     Some(hup) => { hup.recv().await; },
                     None => std::future::pending::<()>().await,
                 }} => {
-                    log_message(format_args!("SIGHUP received: configuration reload is unsupported; use SQL FLUSH commands for log maintenance"));
+                    crate::reload::request();
                 }
             }
         }
@@ -852,14 +852,22 @@ pub fn bind_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 pub fn load_or_generate_tls_acceptor(
     configured_paths: Option<(&Path, &Path)>,
 ) -> std::io::Result<Option<TlsAcceptor>> {
-    let Some((cert_path, key_path)) = configured_paths else {
-        return generated_tls_acceptor().map(Some);
-    };
-
-    tls_acceptor_from_cert_and_key(load_certs(cert_path)?, load_private_key(key_path)?).map(Some)
+    let ca = crate::util::env::var_os("WB_SSL_CA");
+    create_acceptor(configured_paths, ca.as_deref().map(Path::new)).map(Some)
 }
 
-fn generated_tls_acceptor() -> std::io::Result<TlsAcceptor> {
+pub(crate) fn create_acceptor(
+    configured_paths: Option<(&Path, &Path)>,
+    ca: Option<&Path>,
+) -> std::io::Result<TlsAcceptor> {
+    let Some((cert_path, key_path)) = configured_paths else {
+        return generated_tls_acceptor(ca);
+    };
+
+    tls_acceptor_from_cert_and_key(load_certs(cert_path)?, load_private_key(key_path)?, ca)
+}
+
+fn generated_tls_acceptor(ca: Option<&Path>) -> std::io::Result<TlsAcceptor> {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["localhost".to_string()]).map_err(|err| {
             std::io::Error::new(
@@ -869,12 +877,13 @@ fn generated_tls_acceptor() -> std::io::Result<TlsAcceptor> {
         })?;
     let certs = vec![cert.der().clone()];
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-    tls_acceptor_from_cert_and_key(certs, key)
+    tls_acceptor_from_cert_and_key(certs, key, ca)
 }
 
 fn tls_acceptor_from_cert_and_key(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+    ca: Option<&Path>,
 ) -> std::io::Result<TlsAcceptor> {
     use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 
@@ -892,7 +901,7 @@ fn tls_acceptor_from_cert_and_key(
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(std::io::Error::other)?;
-    let config = if let Some(ca_path) = crate::util::env::var_os("WB_SSL_CA") {
+    let config = if let Some(ca_path) = ca {
         let ca_certs = load_certs(Path::new(&ca_path))?;
         let mut roots = RootCertStore::empty();
         let (added, ignored) = roots.add_parsable_certificates(ca_certs);

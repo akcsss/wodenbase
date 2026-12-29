@@ -1377,6 +1377,8 @@ pub(super) struct AggregateStorageWorker {
 }
 
 pub(super) struct AggregateScanWork {
+    // The originating stream may be dropped immediately after worker transfer.
+    pub(super) _pressure: Option<crate::util::exec_permit::ParallelReadPressureGuard>,
     pub(super) queues: Vec<
         parking_lot::Mutex<
             std::collections::VecDeque<crate::engine::executor::select::parallel::ScanTask>,
@@ -1655,15 +1657,16 @@ impl ParallelStorageBatchStream {
         }
         // Acquire before consuming pending state so an interrupted open
         // never leaves an apparently started stream without a receiver.
-        let pressure = self
-            .execution
-            .worker_context
-            .enter_parallel_read_pressure()?;
+        let planned = match self.pending.as_ref().expect("pending scan checked") {
+            ParallelStoragePending::Plain { degree, .. }
+            | ParallelStoragePending::Filtered(_, degree) => *degree,
+        };
+        let (degree, pressure) = self.execution.worker_context.admit_scan(planned)?;
         let started = match self.pending.take().expect("pending scan checked") {
-            ParallelStoragePending::Plain { source, degree, .. } => {
+            ParallelStoragePending::Plain { source, .. } => {
                 Self::start_plain(source, degree, self.execution.worker_context.clone())
             }
-            ParallelStoragePending::Filtered(source, degree) => {
+            ParallelStoragePending::Filtered(source, _) => {
                 Self::start_filtered(source, degree, self.execution.worker_context.clone())
             }
         };
@@ -1880,10 +1883,7 @@ impl BatchOperator for ParallelStorageBatchStream {
             return Ok(None);
         };
         let charge = Arc::new(charge);
-        self.execution.txn_pressure = self
-            .execution
-            .worker_context
-            .enter_parallel_read_pressure()?;
+        let (degree, pressure) = self.execution.worker_context.admit_scan(degree)?;
         let mut source = match self.pending.take().expect("unopened source checked") {
             ParallelStoragePending::Plain { source, .. } => ParallelStorageWorker::Plain(source),
             ParallelStoragePending::Filtered(source, _) => ParallelStorageWorker::Filtered(source),
@@ -1908,6 +1908,7 @@ impl BatchOperator for ParallelStorageBatchStream {
             ParallelStorageWorker::Filtered(source) => source.morsel_pages,
         };
         let work = Arc::new(AggregateScanWork {
+            _pressure: pressure,
             queues: partitions
                 .into_iter()
                 .map(parking_lot::Mutex::new)
@@ -2034,16 +2035,13 @@ impl ParallelIndexBatchStream {
     }
 
     pub(super) fn ensure_started(&mut self) -> Result<(), QueryError> {
-        if self.pending.is_none() {
+        let Some(pending) = &self.pending else {
             return Ok(());
-        }
-        self.execution.txn_pressure = self
-            .execution
-            .worker_context
-            .enter_parallel_read_pressure()?;
-        let workers = self.pending.take().expect("pending index scan checked");
+        };
+        let (degree, pressure) = self.execution.worker_context.admit_scan(pending.len())?;
+        self.execution.txn_pressure = pressure;
+        let mut workers = self.pending.take().expect("pending index scan checked");
         PARALLEL_INDEX_BATCH_SCAN_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let degree = workers.len();
         let (sender, receiver) = std::sync::mpsc::sync_channel(degree.saturating_mul(2).max(2));
         let visit_collector =
             crate::engine::executor::partition_router::current_partition_visit_collector();
@@ -2053,10 +2051,20 @@ impl ParallelIndexBatchStream {
             "index_entries_examined",
             None,
         );
-        for mut worker in workers {
-            if let Some(progress) = &self.progress {
+        if let Some(progress) = &self.progress {
+            for worker in &mut workers {
                 worker.set_parallel_progress(progress.worker_meter());
             }
+        }
+        // Index ranges are already split. A single lane must drain every
+        // range in sequence, including those following empty partitions.
+        let mut workers = workers.into_iter();
+        while let Some(mut worker) = workers.next() {
+            let mut remaining = if degree == 1 {
+                std::mem::take(&mut workers)
+            } else {
+                Default::default()
+            };
             let sender = sender.clone();
             let context = self.execution.worker_context.clone();
             let db = Arc::clone(&self.db);
@@ -2082,7 +2090,10 @@ impl ParallelIndexBatchStream {
                                                 break;
                                             }
                                         }
-                                        Ok(None) => break,
+                                        Ok(None) => match remaining.next() {
+                                            Some(next) => worker = next,
+                                            None => break,
+                                        },
                                         Err(error) => {
                                             let error = context.terminal_error(error);
                                             let _ = send_parallel_scan_message(

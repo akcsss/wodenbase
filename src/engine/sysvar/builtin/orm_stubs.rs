@@ -577,6 +577,64 @@ fn register_misc_stubs(reg: &mut Registry) {
         },
     ));
 
+    // These MySQL compatibility settings retain their values across SET
+    // and restart. They do not change the native relay or WAL flush policy.
+    for (name, default, min, max) in [
+        ("sync_source_info", 10_000, 0, u64::from(u32::MAX)),
+        ("sync_relay_log", 10_000, 0, u64::from(u32::MAX)),
+        ("sync_relay_log_info", 10_000, 0, u64::from(u32::MAX)),
+        ("replica_net_timeout", 60, 1, 31_536_000),
+        ("rpl_stop_replica_timeout", 31_536_000, 2, 31_536_000),
+    ] {
+        let cell = std::sync::Arc::new(AtomicU64::new(default));
+        let reader = cell.clone();
+        reg.register(SysVar::settable(
+            SysVarDef::new(name, Scope::Global, DataType::UIntClamped { min, max })
+                .with_access(Access::SuperReadWrite)
+                .with_doc("MySQL replication compatibility setting."),
+            move |_| SysVarValue::UInt(reader.load(Ordering::Relaxed)),
+            move |_, value| {
+                cell.store(
+                    value.as_u64().expect("validated unsigned integer"),
+                    Ordering::Relaxed,
+                );
+                Ok(())
+            },
+        ));
+    }
+
+    // Continue to load older persisted paths and startup option files.
+    // Clients cannot change this startup-only value at runtime.
+    let tmpdir = leak_string("replica_load_tmpdir", "/tmp");
+    reg.register(
+        SysVar::settable(
+            SysVarDef::new(
+                "replica_load_tmpdir",
+                Scope::Global,
+                DataType::String { max_len: None },
+            )
+            .without_persistence()
+            .with_doc("Startup-only MySQL replica temporary directory metadata."),
+            move |_| SysVarValue::String(tmpdir.read().expect("replica_load_tmpdir").clone()),
+            move |_, value| {
+                *tmpdir.write().expect("replica_load_tmpdir") = value.to_display_string();
+                Ok(())
+            },
+        )
+        .with_validation(|ctx, _| {
+            if ctx
+                .session
+                .is_some_and(|session| session.internal_system_session)
+            {
+                Ok(())
+            } else {
+                Err(crate::engine::sysvar::read_only_variable(
+                    "replica_load_tmpdir",
+                ))
+            }
+        }),
+    );
+
     let bool_stubs: &[(&'static str, bool)] = &[
         ("automatic_sp_privileges_compat", true),
         ("flush", false),
@@ -591,12 +649,10 @@ fn register_misc_stubs(reg: &mut Registry) {
         // — it backs the L9 RestrictionEntry flow. The stub here used to
         // expose only a static ORM-friendly value; remove from stubs to
         // avoid duplicate registration.
+        ("source_verify_checksum", false),
         ("relay_log_purge", true),
         ("relay_log_recovery", false),
         ("ssl_fips_mode", false),
-        ("sync_master_info", false),
-        ("sync_relay_log", false),
-        ("sync_relay_log_info", false),
         ("tls_ciphersuites_passes", false),
     ];
     reg.register(SysVar::const_read_only(
@@ -608,9 +664,6 @@ fn register_misc_stubs(reg: &mut Registry) {
         let cell: &'static std::sync::atomic::AtomicBool = leak_atomic_bool(name, default);
         let def = SysVarDef::new(name, Scope::Global, DataType::Bool);
         let def = match name {
-            "sync_master_info" | "sync_relay_log" | "sync_relay_log_info" => {
-                def.with_select_type(SelectType::UInt)
-            }
             "ssl_fips_mode" => def.with_select_type(SelectType::Text),
             _ => def,
         };
@@ -642,8 +695,6 @@ fn register_misc_stubs(reg: &mut Registry) {
         ("metadata_locks_hash_instances", 8),
         ("range_alloc_block_size_compat", 4096),
         ("rpl_read_size", 8192),
-        ("rpl_stop_replica_timeout", 31536000),
-        ("rpl_stop_slave_timeout", 31536000),
         ("slow_launch_time", 2),
         ("ssl_session_cache_timeout", 300),
         ("stored_program_cache", 256),
@@ -671,8 +722,6 @@ fn register_misc_stubs(reg: &mut Registry) {
             | "max_relay_log_size"
             | "max_write_lock_count"
             | "rpl_read_size"
-            | "rpl_stop_replica_timeout"
-            | "rpl_stop_slave_timeout"
             | "slow_launch_time"
             | "stored_program_cache"
             | "stored_program_definition_cache"
@@ -728,11 +777,6 @@ fn register_misc_stubs(reg: &mut Registry) {
         ("relay_log_info_file", "relay-log.info"),
         ("relay_log_info_repository", "TABLE"),
         ("master_info_repository", "TABLE"),
-        ("source_verify_checksum", "OFF"),
-        ("replica_load_tmpdir", "/tmp"),
-        ("slave_load_tmpdir", "/tmp"),
-        ("replica_net_timeout", "60"),
-        ("slave_net_timeout", "60"),
         ("report_host", ""),
         ("report_password", ""),
         ("report_port", "3306"),
@@ -750,12 +794,7 @@ fn register_misc_stubs(reg: &mut Registry) {
         let d: &'static str = default;
         let cell: &'static std::sync::RwLock<String> = leak_string(n, d);
         let data_type = match name {
-            "source_verify_checksum" => DataType::Bool,
-            "replica_net_timeout"
-            | "slave_net_timeout"
-            | "report_port"
-            | "admin_port"
-            | "mysqlx_port" => DataType::UInt {
+            "report_port" | "admin_port" | "mysqlx_port" => DataType::UInt {
                 min: 0,
                 max: u64::MAX,
             },
@@ -849,7 +888,6 @@ fn register_scoped_advisory_variables(reg: &mut Registry) {
                 Scope::Both,
                 DataType::UInt { min: 0, max: 16384 },
             )
-            .with_aliases(&["max_insert_delayed_threads"])
             .with_scope_access(Access::SessionAdmin, Access::ReadWrite)
             .with_doc("Compatibility limit for deprecated INSERT DELAYED workers."),
             SysVarValue::UInt(20),

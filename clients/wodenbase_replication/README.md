@@ -78,8 +78,9 @@ need SQL expressions, when the target disables LOCAL, or with
 `--no-local-infile`. No client-side data, DDL or manifest files are written.
 Database servers still use their own storage, logs and temporary space.
 
-- Copy defaults to `--users none`. Use `--users related` to include related
-  grants. Missing definers can still require locked accounts.
+- Copy and dump default to [related accounts and their password hashes](#users-and-privileges).
+  Use `--skip-password-hashes` for grants with locked logins or `--users none`
+  to skip account selection. Missing definers can still require locked accounts.
 - Use a fresh destination. Only `--on-existing error` is supported. A table
   or object conflict stops the group before target changes. Database names
   follow the target's identifier case rules.
@@ -474,7 +475,7 @@ arbitrary SQL semantic equivalence.
 
 For manifests with account data, the verifier needs access to grant metadata.
 It compares the selected accounts, grants, memberships, ADMIN OPTION and
-default roles. Authentication secrets are never compared. Verification reads
+default roles. Standalone `verify` does not compare passwords. It reads
 the files without executing their SQL, uses the connection settings from
 `[load]` and assumes a full restore. Additional rows from an append cause
 a mismatch. It also works after a third-party restore of the same frozen
@@ -569,7 +570,9 @@ Run `--help` to list the options.
 | `--threads` | CPU count capped at 16 | Limit worker connections to 1–256, plus a coordinator connection. |
 | `--chunk-rows` | 250000 | Upper bound on rows per data file. |
 | `--format` | `csv` | Dump data as `csv`, `parquet` or `sql`. DDL is always SQL. |
-| `--users` | `related` | Select identities and grants at dump time. |
+| `--users` | `related` | Select identities and grants for dump or copy. |
+| `--include-password-hashes[=BOOL]` | `true` | Transfer supported password hashes for selected users. |
+| `--skip-password-hashes` | off | Same as `--include-password-hashes=false`. |
 | `--on-existing` | `error` | Choose a target conflict policy at load time. |
 | `--no-local-infile` | off | Force batched INSERT for CSV. |
 | `--create-missing-srs` | off | Allow creation of missing server-wide spatial reference systems on MySQL during load. |
@@ -587,7 +590,8 @@ Run `--help` to list the options.
 - `schema/spatial.sql` records the referenced nonzero spatial reference
   systems as CREATE statements. The file is omitted if none are required.
 - `auth/*.sql` stores identities, grants, restrictions, memberships and default
-  roles separately. Login passwords and authentication strings are not exported.
+  roles separately. **Identity files contain sensitive password hashes by default.**
+  Protect the entire directory, including incomplete exports and backups.
 - `data/<hex database>/<table ordinal>/part-<range>-<sequence>.*` contains
   data files. Look up table names and column order in `manifest.json`.
 - `manifest.json` is published last. It includes column metadata,
@@ -1155,9 +1159,11 @@ traffic as described in the [migration guide](../../docs/mysql-migration.md).
 
 ### Users and privileges
 
-Use an account authorized to read grant metadata and execute the selected
-DDL. Choose an export scope using `--users` or the `users` setting in
-`[dump]`.
+Both `copy` and `dump` default to `--users related`. Choose the scope with
+`--users` or `users` in `[dump]` (alias `[source]`). Freeze account changes
+along with data and DDL. The source needs read access to grant metadata
+including `mysql.user`. The target needs account and grant administration
+privileges and read access to verify new accounts.
 
 | Scope | Result |
 | --- | --- |
@@ -1166,11 +1172,34 @@ DDL. Choose an export scope using `--users` or the `users` setting in
 | `user@host,user2@host` | Include the named accounts with their full grants and role dependencies. Other referenced schemas may need to exist on the destination. |
 | `none` | Skip grant export. Objects still retain their DEFINER. |
 
-Missing definers are created as locked accounts, including with `--users none`.
-Configure authentication separately. Passwords and authentication strings
-are never copied. Check whether definers require additional global privileges
-before enabling workloads. Unsupported proxy grants and incompatible privilege
-semantics can block a restore.
+Selected users keep their authentication plugin and password hash by default.
+The supported plugins are `caching_sha2_password`, `mysql_native_password`
+and `sha256_password`. The client never requests the users' plaintext passwords.
+Use `--skip-password-hashes` or set `include-password-hashes = false` in
+`[dump]` to create locked identities without login settings. This choice is
+made at export time. Older dumps with locked identities keep that behavior.
+
+- The loader creates new users locked, reads back the credentials and login
+  restrictions, and unlocks eligible users after data, object and grant checks.
+  Existing users keep their target credentials and login policies. A failed
+  restore can leave accounts behind. Inspect them before retrying.
+- Explicit locks, expired passwords and TLS requirements are preserved.
+  Password age starts over on the target for unexpired credentials. Review
+  server defaults, password rotation, failed-login policies and resource limits
+  separately. Temporary lockouts and password history are not transferred.
+- Roles, accounts with empty authentication strings and missing definers
+  stay locked. This also applies to definers created with `--users none`.
+  MySQL accounts used as roles are restored as roles. Check whether definers
+  need additional privileges before enabling workloads.
+- Unsupported authentication plugins and MySQL dual-password or multi-factor
+  metadata stop credential export. Use `--skip-password-hashes` to provision
+  those logins separately. Unsupported proxy grants and incompatible
+  privilege semantics can also block a restore.
+
+Treat the export as credential material. Restrict access to the dump and
+use verified TLS (`--ssl-ca` and, for copy, `--target-ssl-ca`). Use the
+current loader to enforce staged activation. Test application logins and
+denied operations before cutover.
 
 ### Database grant patterns
 
@@ -1256,6 +1285,7 @@ python3 tests/trigger_order.py --mysql 3306 --wb 8738
 python3 tests/names.py --mysql 3306 --wb 8738
 python3 tests/name_grants.py --mysql 3306 --wb 8738
 python3 tests/grant_scope.py --mysql 3306 --wb 8738
+python3 tests/password_hashes.py --mysql 3306 --wb 8738
 python3 tests/benchmark.py --mysql 3306 --wb 8738 --threads 8 --rows 1000000 --repeats 3
 ```
 

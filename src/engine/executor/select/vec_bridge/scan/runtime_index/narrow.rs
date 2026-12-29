@@ -220,12 +220,14 @@ impl RuntimeIndexScan<'_> {
             return Ok(());
         }
         let degree = degree.min(leaves.len());
-        let chunk = leaves.len().div_ceil(degree);
         let context =
             crate::engine::executor::select::execution_context::ExecutionContext::capture(self.txn);
-        let _pressure = (degree > 1)
-            .then(|| context.enter_parallel_read_pressure())
-            .transpose()?;
+        let (degree, _pressure) = if degree > 1 {
+            context.admit_scan(degree)?
+        } else {
+            (degree, None)
+        };
+        let chunk = leaves.len().div_ceil(degree);
         let count = AtomicUsize::new(0);
         let examined = AtomicUsize::new(0);
         let refused = AtomicBool::new(false);

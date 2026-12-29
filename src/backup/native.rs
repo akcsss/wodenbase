@@ -398,7 +398,9 @@ pub(super) fn finish(
     cancelled: &AtomicBool,
     mut progress: impl FnMut(&str),
 ) -> Result<BackupManifest, QueryError> {
-    let target = super::resources::limits()?.foreground_commit_target_us;
+    let freeze_budget_ms = manifest.capture_stats.get("freeze_budget_ms").copied();
+    let budgets = super::resources::limits()?;
+    let target = budgets.foreground_commit_target_us;
     let pressured = target > 0
         && manifest
             .capture_stats
@@ -438,24 +440,60 @@ pub(super) fn finish(
         "WB_BUFFER_POOL_DECODED_CACHE_MAX_PCT",
         "WB_EXECUTOR_MEMORY_TARGET",
         "WB_EXECUTOR_MEMORY_PCT",
+        "WB_QUERY_MEM_QUOTA_PCT",
         "WB_QUERY_MEM_LIMIT_MB",
         "WB_UNDO_MEM_SOFT_LIMIT",
         "WB_TEMP_DISK_LIMIT",
         "WB_TEMP_DISK_RESERVE_PCT",
-        "WB_BACKUP_WORKERS",
-        "WB_BACKUP_QUEUE_CAPACITY",
-        "WB_BACKUP_OPEN_FILES",
-        "WB_BACKUP_CHUNK_MEMORY_BYTES",
-        "WB_BACKUP_SPOOL_LIMIT_BYTES",
-        "WB_BACKUP_BANDWIDTH_BYTES_PER_SEC",
-        "WB_BACKUP_FREEZE_BUDGET_MS",
-        "WB_BACKUP_FOREGROUND_COMMIT_TARGET_US",
     ] {
         if let Some(value) = crate::startup_config::var_os(key) {
             command.env(key, value);
         }
     }
-    command.env("WB_BACKUP_COPY_THREADS", grants.len().to_string());
+    for (key, value) in [
+        "WB_BUFFER_POOL_PCT",
+        "WB_EXECUTOR_MEMORY_PCT",
+        "WB_QUERY_MEM_QUOTA_PCT",
+    ]
+    .into_iter()
+    .zip(budgets.percentages)
+    {
+        match value {
+            Some(0) => {
+                command.env_remove(key);
+            }
+            Some(n) => {
+                command.env(key, n.to_string());
+            }
+            None => {}
+        }
+    }
+    if let Some(ms) = freeze_budget_ms {
+        command.env("WB_BACKUP_FREEZE_BUDGET_MS", ms.to_string());
+    }
+    // A worker has its own process environment. Pass the parent task's
+    // resource snapshot plus the permits actually acquired by the parent.
+    command
+        .env("WB_BACKUP_WORKERS", budgets.workers.to_string())
+        .env(
+            "WB_BACKUP_QUEUE_CAPACITY",
+            budgets.queue_capacity.to_string(),
+        )
+        .env("WB_BACKUP_OPEN_FILES", budgets.open_files.to_string())
+        .env(
+            "WB_BACKUP_CHUNK_MEMORY_BYTES",
+            budgets.chunk_memory_bytes.to_string(),
+        )
+        .env(
+            "WB_BACKUP_SPOOL_LIMIT_BYTES",
+            budgets.spool_limit_bytes.to_string(),
+        )
+        .env(
+            "WB_BACKUP_BANDWIDTH_BYTES_PER_SEC",
+            budgets.bandwidth_bytes_per_sec.to_string(),
+        )
+        .env("WB_BACKUP_FOREGROUND_COMMIT_TARGET_US", target.to_string())
+        .env("WB_BACKUP_COPY_THREADS", grants.len().to_string());
     #[cfg(not(test))]
     command
         .arg("--seal-worker")

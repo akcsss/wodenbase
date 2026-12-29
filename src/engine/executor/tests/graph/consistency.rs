@@ -285,6 +285,78 @@ fn graph_name_length_is_shared() {
 }
 
 #[test]
+fn graph_locked_target_detects_commit_ahead_of_snapshot_frontier() {
+    use std::sync::{mpsc, Mutex};
+    let (_dir, e, mut writer) = fixture();
+    let mut earlier = SessionContext::default();
+    earlier.connection_id = 103;
+    query(&e, &mut earlier, "CREATE TABLE blocker(id INT PRIMARY KEY)");
+    query(&e, &mut earlier, "BEGIN");
+    query(&e, &mut earlier, "INSERT INTO blocker VALUES(1)");
+    query(&e, &mut writer, "BEGIN");
+    query(
+        &e,
+        &mut writer,
+        "MATCH (:N {k:1})-[r:R]->(:N {k:3}) SET r.v=4",
+    );
+    query(&e, &mut writer, "MATCH (n:N {k:2}) SET n.v=4");
+    let txn = writer.current_txn.unwrap();
+    let mut reader = SessionContext::default();
+    reader.connection_id = 102;
+    query(&e, &mut reader, "SESSION SET GRAPH kg");
+    query(&e, &mut reader, "BEGIN");
+
+    // Pause a different commit after SCN allocation. The later writer can
+    // publish its row and unlock it, but neither COMMIT can return yet.
+    let (ready, wait) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let paused = Mutex::new(paused);
+    let db = e.clone();
+    let stalled = std::thread::spawn(move || {
+        let owner = std::thread::current().id();
+        crate::storage::commit_visibility_test_hook::install(Arc::new(move |_| {
+            if std::thread::current().id() == owner {
+                let _ = ready.send(());
+                let _ = paused.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            }
+        }));
+        db.execute_with_session(&mut earlier, "COMMIT")
+    });
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    crate::storage::commit_visibility_test_hook::clear();
+    let db = e.clone();
+    let published = std::thread::spawn(move || db.execute_with_session(&mut writer, "COMMIT"));
+    let start = Instant::now();
+    while e.db.is_txn_active(txn) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let in_gap = !e.db.is_txn_active(txn) && !published.is_finished();
+    // An ordinary snapshot still has the old node. A simple update can
+    // recheck its predicate, whereas a relationship match must conflict.
+    let snapshot = rows(
+        &e,
+        &mut reader,
+        "MATCH (n:N {k:2}) RETURN CAST(n.v AS INT64)",
+    );
+    let simple = e.execute_with_session(&mut reader, "MATCH (n:N {k:2}) WHERE n.v=1 SET n.v=9");
+    let result = e.execute_with_session(
+        &mut reader,
+        "MATCH (:N {k:1})-[r:R]->(:N {k:3}) WHERE r.v IS NULL SET r.v=9",
+    );
+    let _ = resume.send(());
+    stalled.join().unwrap().unwrap();
+    published.join().unwrap().unwrap();
+    query(&e, &mut reader, "ROLLBACK");
+    assert!(in_gap);
+    assert_eq!(snapshot, vec![vec![Value::Int(1)]]);
+    assert!(matches!(
+        simple.unwrap(),
+        QueryResponse::OkAffected { affected_rows: 0 }
+    ));
+    assert_eq!(result.unwrap_err().code(), 1020);
+}
+
+#[test]
 fn graph_complex_stale_target_reports_conflict() {
     let (_dir, e, mut a) = fixture();
     query(&e, &mut a, "BEGIN");

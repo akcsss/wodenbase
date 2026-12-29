@@ -27,6 +27,7 @@ async fn server_tls_negotiates_hybrid_and_classical_key_exchange() {
     let acceptor = tls_acceptor_from_cert_and_key(
         vec![cert.der().clone()],
         PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der())),
+        None,
     )
     .unwrap();
     let mut hybrid_only = aws_lc_rs::default_provider();
