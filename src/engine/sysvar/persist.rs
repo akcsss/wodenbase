@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use super::builtin::binlog::{config_name, SEMI_SYNC_ALIASES};
 use super::value::SysVarValue;
 
 /// JSON wrapper for the on-disk file. MySQL writes
@@ -133,7 +134,7 @@ impl PersistedVariables {
                 }
                 let mut entries = BTreeMap::new();
                 for (name, entry) in on_disk.mysql_server {
-                    let name = canonical_name(&name);
+                    let name = registered_name(&name);
                     if entries.contains_key(&name) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -143,13 +144,27 @@ impl PersistedVariables {
                     entries.insert(
                         name.clone(),
                         PersistedEntry {
+                            value: normalized_value(config_name(&name), entry.value),
                             name,
-                            value: entry.value,
                             timestamp_ms: entry.metadata.timestamp,
                             user: entry.metadata.user,
                             host: entry.metadata.host,
                         },
                     );
+                }
+                // Older servers wrote the SHOW spellings independently. Honor
+                // the most recent SET, preferring the current spelling on ties.
+                // Leave unrelated duplicate-key detection above unchanged.
+                for &(legacy, current) in SEMI_SYNC_ALIASES {
+                    if let Some(mut old) = entries.remove(legacy) {
+                        if entries
+                            .get(current)
+                            .is_none_or(|new| old.timestamp_ms > new.timestamp_ms)
+                        {
+                            old.name = current.to_owned();
+                            entries.insert(old.name.clone(), old);
+                        }
+                    }
                 }
                 entries
             }
@@ -181,8 +196,8 @@ impl PersistedVariables {
         candidate.insert(
             name.to_string(),
             PersistedEntry {
+                value: normalized_value(&name, value.to_config_string()),
                 name: name.to_string(),
-                value: value.to_config_string(),
                 timestamp_ms,
                 user: user.to_string(),
                 host: host.to_string(),
@@ -216,8 +231,8 @@ impl PersistedVariables {
         candidate.insert(
             canonical.clone(),
             PersistedEntry {
+                value: normalized_value(&canonical, value.to_config_string()),
                 name: canonical,
-                value: value.to_config_string(),
                 timestamp_ms,
                 user: user.to_string(),
                 host: host.to_string(),
@@ -377,7 +392,27 @@ impl PersistedVariables {
     }
 }
 
+// Mirror the source setter's minimum quorum after ordinary unsigned SQL
+// validation. Apply the same rule to old files and to PERSIST_ONLY writes.
+fn normalized_value(key: &str, value: String) -> String {
+    if key == "rpl_semi_sync_source_wait_for_replica_count" && value == "0" {
+        "1".into()
+    } else {
+        value
+    }
+}
+
 fn canonical_name(name: &str) -> String {
+    let registered = registered_name(name);
+    let key = config_name(&registered);
+    if key == registered {
+        registered
+    } else {
+        key.to_owned()
+    }
+}
+
+fn registered_name(name: &str) -> String {
     super::registry()
         .get(name)
         .map(|v| v.def.name.to_string())
@@ -388,6 +423,47 @@ fn canonical_name(name: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn migrate_legacy_semi_sync_overrides_by_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let raw = serde_json::json!({
+            "Version": FILE_VERSION,
+            "mysql_server": {
+                "rpl_semi_sync_source_timeout": {"Value":"11","Metadata":{"Timestamp":1}},
+                "rpl_semi_sync_master_timeout": {"Value":"22","Metadata":{"Timestamp":2}},
+                "rpl_semi_sync_master_enabled": {"Value":"OFF","Metadata":{"Timestamp":3}},
+                "rpl_semi_sync_source_enabled": {"Value":"ON","Metadata":{"Timestamp":3}},
+                "rpl_semi_sync_master_wait_for_slave_count": {"Value":"0"}
+            }
+        });
+        fs::write(&path, raw.to_string()).unwrap();
+        let store = PersistedVariables::open(dir.path()).unwrap();
+        assert_eq!(store.snapshot().len(), 3);
+        assert_eq!(
+            store.get("rpl_semi_sync_source_timeout").unwrap().value,
+            "22"
+        );
+        assert_eq!(
+            store.get("rpl_semi_sync_master_enabled").unwrap().value,
+            "ON"
+        );
+        assert_eq!(
+            store
+                .get("rpl_semi_sync_source_wait_for_replica_count")
+                .unwrap()
+                .value,
+            "1"
+        );
+        assert!(store.remove("rpl_semi_sync_master_timeout").unwrap());
+        let reopened = PersistedVariables::open(dir.path()).unwrap();
+        assert!(reopened.get("rpl_semi_sync_source_timeout").is_none());
+        assert!(reopened
+            .snapshot()
+            .iter()
+            .all(|e| e.name.starts_with("rpl_semi_sync_source_")));
+    }
 
     #[test]
     fn upsert_and_reload_round_trip() {

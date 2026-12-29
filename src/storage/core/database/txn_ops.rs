@@ -3119,6 +3119,10 @@ impl Database {
     /// P0/B2 - Set the in-memory undo `records` soft cap in bytes (0 =
     /// disabled). Over-cap fires an immediate `purge_obsolete_undo()`.
     pub fn set_undo_mem_soft_limit_bytes(&self, bytes: u64) -> Result<(), QueryError> {
+        // Serialize the manager change and its status mirror without nesting
+        // the Undo and runtime config locks in opposite orders.
+        static UPDATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _update = UPDATE.lock();
         self.undo_lock()?.set_mem_soft_limit_bytes(bytes);
         self.runtime_config_write()?.undo_mem_soft_limit_bytes = bytes;
         Ok(())

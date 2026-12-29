@@ -73,6 +73,42 @@ def binlog(cluster):
     check_values(cluster, initial)
 
 
+def semi_sync_aliases(cluster):
+    start(cluster, WB_LOG_BIN=1)
+    aliases = [
+        ("source_enabled", "master_enabled", "OFF", "ON"),
+        ("source_timeout", "master_timeout", 12, 56),
+        ("source_wait_for_replica_count", "master_wait_for_slave_count", 2, 3),
+        ("source_wait_no_replica", "master_wait_no_slave", "ON", "OFF"),
+        ("replica_enabled", "slave_enabled", "OFF", "ON"),
+    ]
+    expected = {}
+    for current, legacy, first, last in aliases:
+        key = "rpl_semi_sync_" + current
+        cluster.query(1, f"SET PERSIST {key}={first}")
+        cluster.query(1, f"SET PERSIST rpl_semi_sync_{legacy}={last}")
+        expected[key] = last
+    check_values(cluster, expected)
+    restart(cluster, WB_LOG_BIN=1)
+    check_values(cluster, expected)
+    for current, legacy, _, last in aliases:
+        check_values(cluster, {"rpl_semi_sync_" + legacy: last})
+    rejected(lambda sql: cluster.query(1, sql),
+             "SET PERSIST rpl_semi_sync_source_wait_for_replica_count=-1", 1231)
+    cluster.query(1, "SET PERSIST_ONLY rpl_semi_sync_master_wait_for_slave_count=0")
+    check_values(cluster, expected)
+    expected["rpl_semi_sync_source_wait_for_replica_count"] = 1
+    stored = cluster.query(1, "SELECT VARIABLE_NAME, VARIABLE_VALUE "
+                              "FROM performance_schema.persisted_variables")
+    assert {r["VARIABLE_NAME"]: r["VARIABLE_VALUE"] for r in stored} == {
+        k: str(v) for k, v in expected.items()
+    }, stored
+    cluster.query(1, "RESET PERSIST rpl_semi_sync_master_timeout")
+    restart(cluster, WB_LOG_BIN=1)
+    expected["rpl_semi_sync_source_timeout"] = 10000
+    check_values(cluster, expected)
+
+
 def rejected(run, sql, code):
     try:
         run(sql)
@@ -273,7 +309,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
-    for test in [binlog, limits, sessions, services, outbound, native_backup]:
+    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))
             try:

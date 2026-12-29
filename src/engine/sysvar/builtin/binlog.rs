@@ -9,6 +9,42 @@ use crate::engine::sysvar::registry::Registry;
 use crate::engine::sysvar::value::SysVarValue;
 use crate::types::QueryError;
 
+// Keep both spellings visible in SHOW VARIABLES, but give each backend one
+// configuration key for option precedence, provenance and persistence.
+pub(crate) const SEMI_SYNC_ALIASES: &[(&str, &str)] = &[
+    (
+        "rpl_semi_sync_master_enabled",
+        "rpl_semi_sync_source_enabled",
+    ),
+    (
+        "rpl_semi_sync_master_timeout",
+        "rpl_semi_sync_source_timeout",
+    ),
+    (
+        "rpl_semi_sync_master_wait_no_slave",
+        "rpl_semi_sync_source_wait_no_replica",
+    ),
+    (
+        "rpl_semi_sync_master_wait_for_slave_count",
+        "rpl_semi_sync_source_wait_for_replica_count",
+    ),
+    (
+        "rpl_semi_sync_slave_enabled",
+        "rpl_semi_sync_replica_enabled",
+    ),
+];
+
+pub(crate) fn config_name(name: &str) -> &str {
+    if name.starts_with("rpl_semi_sync_") {
+        for &(legacy, current) in SEMI_SYNC_ALIASES {
+            if legacy == name {
+                return current;
+            }
+        }
+    }
+    name
+}
+
 /// Read a binlog / GTID variable's current value out of the
 /// `binlog::variables_snapshot` pipeline (single source of truth).
 fn snapshot_value(canon: &str) -> SysVarValue {

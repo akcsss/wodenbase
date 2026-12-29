@@ -1817,7 +1817,8 @@ fn resolve_sysvar_entries(
                         err.message()
                     ))
                 })?;
-            selected.insert(var.def.name.to_string(), (entry, coerced));
+            let name = crate::engine::sysvar::builtin::binlog::config_name(var.def.name);
+            selected.insert(name.to_owned(), (entry, coerced));
         }
     }
     let mut assignments = Vec::new();

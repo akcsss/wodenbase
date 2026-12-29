@@ -1479,6 +1479,15 @@ writer. Their persisted values override the startup defaults even when
 binary logging is off. Enabling the writer itself still requires `log_bin`
 at startup.
 
+The legacy `rpl_semi_sync_master_*` and `rpl_semi_sync_slave_enabled`
+names share their persisted settings with the corresponding `source` and
+`replica` names. Both spellings remain visible in `SHOW GLOBAL VARIABLES`.
+Use either spelling for `SET PERSIST`, `SET PERSIST_ONLY` or `RESET PERSIST`.
+For older files containing both spellings, the newer timestamp wins.
+Equal timestamps favor the current spelling. The persisted view reports
+one entry under the current name. A replica wait count of zero is
+normalized to one before persistence, matching the effective quorum.
+
 `sync_binlog=0` relies on OS flushing, `1` syncs every binlog commit group,
 and `N>1` syncs every N groups. Rotation closes the outstanding sync interval
 when syncing is enabled. `SET GLOBAL max_binlog_size` changes the soft rotation

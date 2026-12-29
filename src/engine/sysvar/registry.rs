@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use super::backend::SysVar;
+use super::builtin::binlog::config_name;
 use super::ctx::{ReadCtx, WriteCtx};
 use super::errors::{access_denied, unknown_system_variable};
 use super::meta::{Access, Scope, SetScope};
@@ -102,13 +103,13 @@ impl Registry {
         self.provenance.snapshot()
     }
     pub(crate) fn provenance(&self, name: &str) -> Option<VariableProvenance> {
-        self.provenance.read().get(name).cloned()
+        self.provenance.read().get(config_name(name)).cloned()
     }
 
     fn startup_provenance(&self, name: &str, source: &'static str, path: Option<String>) {
         if let Some(var) = self.get(name) {
             self.provenance.write().insert(
-                var.def.name,
+                config_name(var.def.name),
                 VariableProvenance {
                     source,
                     path,
@@ -451,7 +452,7 @@ impl Registry {
                     }
                     Scope::Global => {
                         self.provenance.write().insert(
-                            var.def.name,
+                            config_name(var.def.name),
                             VariableProvenance {
                                 source: "DYNAMIC",
                                 path: None,
