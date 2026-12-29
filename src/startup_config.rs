@@ -673,11 +673,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "buffer_pool_file_cache_max",
-        "WB_BUFFER_POOL_FILE_CACHE_MAX",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "buffer_pool_file_cache_max",
+        env: "WB_BUFFER_POOL_FILE_CACHE_MAX",
+        kind: OptionKind::U64,
+        aliases: &["wb_buffer_pool_file_cache_max"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "undo_retention_ms",
         env: "WB_UNDO_RETENTION_MS",
@@ -2064,6 +2067,7 @@ mod tests {
         for name in [
             "slow_sql_ms",
             "backup_freeze_budget_ms",
+            "buffer_pool_file_cache_max",
             "checkpoint_interval_ms",
             "undo_mem_soft_limit",
             "session_result_limit_bytes",

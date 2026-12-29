@@ -47,7 +47,7 @@ See [interface stability](configuration.md#interface-stability).
 | `binlog_rotate_bytes` | `WB_BINLOG_ROTATE_BYTES` | `Byte size` | — | Yes |
 | `buffer_pool_decoded_cache` | `WB_BUFFER_POOL_DECODED_CACHE` | `Rejected: decoded cache has been removed` | — | No |
 | `buffer_pool_decoded_cache_max_pct` | `WB_BUFFER_POOL_DECODED_CACHE_MAX_PCT` | `Rejected: decoded cache has been removed` | — | No |
-| `buffer_pool_file_cache_max` | `WB_BUFFER_POOL_FILE_CACHE_MAX` | `Unsigned 64-bit integer` | — | No |
+| `buffer_pool_file_cache_max` | `WB_BUFFER_POOL_FILE_CACHE_MAX` | `Unsigned 64-bit integer` | wb_buffer_pool_file_cache_max | No |
 | `buffer_pool_io_threads` | `WB_BUFFER_POOL_IO_THREADS` | `Unsigned 64-bit integer` | — | No |
 | `buffer_pool_pages` | `WB_BUFFER_POOL_PAGES` | `Unsigned 64-bit integer` | wb_buffer_pool_pages | No |
 | `buffer_pool_pct` | `WB_BUFFER_POOL_PCT` | `Integer 1..100` | — | No |

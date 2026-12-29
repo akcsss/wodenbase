@@ -305,6 +305,38 @@ def native_backup(cluster):
         assert cluster.query(2, "SELECT id FROM drain_t") == [{"id": 1}]
 
 
+def file_cache(cluster):
+    # Check the option-file overlay without an environment variable. Use
+    # the Cluster port and data directory so the same client helpers apply.
+    import os
+    import subprocess
+    path = cluster.root / "file-cache.cnf"
+    path.write_text("[wodenbase]\nbuffer_pool_file_cache_max=7\n")
+    path.chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WB_")}
+    with (cluster.root / "node-1.log").open("ab") as log:
+        cluster.nodes[1] = subprocess.Popen([
+            cluster.binary, "--config", str(path), "--host", "127.0.0.1",
+            "--port", str(cluster.ports[1][0]), "--data-dir", str(cluster.root / "1"),
+        ], env=dict(env, WB_TOKIO_WORKERS="2", WB_MEMORY_TARGET="768M"), stdout=log, stderr=log)
+    cluster.until(lambda: cluster.query(1, "SELECT 1"))
+
+    def metrics():
+        return {r["METRIC_NAME"]: int(r["METRIC_VALUE"]) for r in cluster.query(
+            1, "SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS "
+               "WHERE METRIC_NAME LIKE 'buffer_pool_file_cache_%'")}
+
+    assert metrics()["buffer_pool_file_cache_max"] == 7
+    cluster.query(1, "SET GLOBAL buffer_pool_file_cache_max=0")
+    assert metrics()["buffer_pool_file_cache_effective_max"] == 0
+    cluster.query(1, "SET PERSIST wb_buffer_pool_file_cache_max=2")
+    restart(cluster, WB_BUFFER_POOL_FILE_CACHE_MAX=4)
+    values = metrics()
+    assert values["buffer_pool_file_cache_max"] == 2
+    assert values["buffer_pool_file_cache_effective_max"] == 2
+    assert values["buffer_pool_file_cache_excess"] == max(0, values["buffer_pool_file_cache_entries"] - 2)
+
+
 def diagnostics(cluster):
     start(cluster, WB_SLOW_SQL_MS=60000)
     log = cluster.root / "node-1.log"
@@ -327,7 +359,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
-    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup, diagnostics]:
+    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup, diagnostics, file_cache]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))
             try:

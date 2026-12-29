@@ -85,6 +85,8 @@ macro_rules! limits {
 }
 
 limits! {
+    FILE_CACHE: "buffer_pool_file_cache_max", "WB_BUFFER_POOL_FILE_CACHE_MAX", 1024, 0, usize::MAX as u64,
+        "Requested file handle cache capacity. Zero removes the cache bound.";
     SLOW_SQL: "slow_sql_ms", "WB_SLOW_SQL_MS", crate::engine::QueryLogConfig::DEFAULT_SLOW_SQL_MS, 0, u64::MAX,
         "Diagnostic slow SQL threshold in milliseconds, independent of long_query_time.";
     BACKUP_FREEZE: "backup_freeze_budget_ms", "WB_BACKUP_FREEZE_BUDGET_MS", 1000, 1, 30_000,
