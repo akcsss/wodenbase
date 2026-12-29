@@ -3873,3 +3873,68 @@ fn prepared_string_in_partition_dml_rebinds_candidates_and_preserves_numeric_fal
         .unwrap();
     assert_eq!(values(&mut session), ["1", "0", "1", "1", "1", "1"]);
 }
+
+#[test]
+fn prepared_range_update_fallback_releases_only_rejected_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE pending(id INT PRIMARY KEY,g INT,deleted INT,info LONGTEXT,KEY by_group(g),CHECK (g>0))").unwrap();
+    engine
+        .execute(
+            "INSERT INTO pending VALUES (1,7,1,'old'),(2,7,0,'same'),(3,7,1,'prior'),(4,7,0,'old')",
+        )
+        .unwrap();
+    let mut owner = SessionContext::default();
+    let mut observer = SessionContext::default();
+    let sql = "UPDATE pending SET info=? WHERE g=? AND deleted=?";
+    let parsed = engine.prepare_cached(&mut owner, sql, 3).unwrap();
+    let mut state = PreparedDmlState::default();
+    engine.execute_with_session(&mut owner, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut owner, "SELECT id FROM pending WHERE id=3 FOR UPDATE")
+        .unwrap();
+    let response = fast(
+        &engine,
+        &mut owner,
+        &mut state,
+        &parsed,
+        sql,
+        &[Value::String("same".into()), Value::Int(7), Value::Int(0)],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(affected(response), 1);
+    assert!(matches!(state, PreparedDmlState::Ready(ref p) if p.range_update.is_some()));
+    engine.execute_with_session(&mut observer, "BEGIN").unwrap();
+    let visible = result_rows(
+        engine
+            .execute_with_session(
+                &mut observer,
+                "SELECT id FROM pending WHERE id=1 FOR UPDATE NOWAIT",
+            )
+            .unwrap(),
+    );
+    assert_eq!(visible, vec![vec![Value::Int(1)]]);
+    for id in [2, 3, 4] {
+        let err = engine
+            .execute_with_session(
+                &mut observer,
+                &format!("SELECT id FROM pending WHERE id={id} FOR UPDATE NOWAIT"),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), 3572);
+    }
+    engine
+        .execute_with_session(&mut observer, "ROLLBACK")
+        .unwrap();
+    engine.execute_with_session(&mut owner, "ROLLBACK").unwrap();
+    assert_eq!(
+        result_rows(
+            engine
+                .execute("SELECT info FROM pending WHERE id=4")
+                .unwrap()
+        )[0][0]
+            .to_display_string(),
+        "old"
+    );
+}

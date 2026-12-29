@@ -1966,6 +1966,10 @@ pub(super) fn execute_prepared_range_update(
             for (index, row_id) in candidates.rows.into_iter().enumerate() {
                 let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 crate::engine::cancel::check_cancelled()?;
+                // The sparse attempt can return None after acquiring a lock.
+                // Remember ownership before either path touches the candidate.
+                let held_before =
+                    txn.txn_id == 0 || db.txn_holds_row_lock(txn.txn_id, table.id, row_id);
                 let row_matched = std::cell::Cell::new(false);
                 let mut predicate = |values: &[Value]| {
                     let matches = predicate(values)?;
@@ -2003,6 +2007,12 @@ pub(super) fn execute_prepared_range_update(
                         },
                     )?,
                 };
+                // A rejected full-row candidate must not block another
+                // writer until COMMIT. Retain locks on matched no-op rows
+                // and locks owned before this statement.
+                if result.is_none() && !updated && !row_matched.get() && !held_before {
+                    db.release_new_point_row_lock(txn.txn_id, table.id, row_id);
+                }
                 matched += u64::from(row_matched.get());
                 changed += u64::from(updated);
             }
