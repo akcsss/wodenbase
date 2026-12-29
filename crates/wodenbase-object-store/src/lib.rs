@@ -541,7 +541,9 @@ pub fn reload_config(config_path: Option<&Path>) -> Result<(), Error> {
     if config_path.is_some() {
         load_clients(runtime, &mut next, config_path)?;
     }
-    *runtime.clients.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    // An operator can explicitly revoke all future opens. In that case
+    // even a caller holding the old configuration path must stay denied.
+    *runtime.clients.lock().unwrap_or_else(|e| e.into_inner()) = Some(next.unwrap_or_default());
     Ok(())
 }
 
@@ -619,13 +621,14 @@ fn load_clients(
             return Err(Error::Configuration);
         }
     }
-    *clients = Some(configured);
+    // Initial validation historically permits a later nonempty load.
+    *clients = (!configured.is_empty()).then_some(configured);
     Ok(())
 }
 
 impl Store {
     /// Open an allowed bucket/prefix using the process-wide client cache.
-    /// An explicitly empty allow-list remains empty until reloaded.
+    /// An explicitly reloaded empty allow-list stays empty until reloaded.
     pub fn open(location: &Location, config_path: Option<&Path>) -> Result<Self, Error> {
         let runtime = runtime()?;
         let mut clients = runtime.clients.lock().unwrap_or_else(|e| e.into_inner());

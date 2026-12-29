@@ -1,6 +1,6 @@
 //! Exercise explicit configuration and cache behavior through the public API.
 use std::path::PathBuf;
-use wodenbase_object_store::{validate_config, Error, Location, Store};
+use wodenbase_object_store::{reload_config, validate_config, Error, Location, Store};
 
 #[test]
 fn explicit_configuration_retries_failed_loads_and_preserves_cached_prefix_admission() {
@@ -91,4 +91,22 @@ fn explicit_configuration_retries_failed_loads_and_preserves_cached_prefix_admis
             ));
         }
     }
+
+    assert_eq!(reload_config(Some(&path)), Err(Error::Configuration));
+    let active = Store::open(&allowed, None).unwrap();
+    let empty = directory.path().join("empty.json");
+    std::fs::write(&empty, br#"{"buckets":[]}"#).unwrap();
+    reload_config(Some(&empty)).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"buckets": buckets})).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        Store::open(&allowed, Some(&path)),
+        Err(Error::Configuration)
+    ));
+    reload_config(Some(&path)).unwrap();
+    assert!(Store::open(&allowed, None).is_ok());
+    drop(active);
 }
