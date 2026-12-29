@@ -82,8 +82,15 @@ pub(crate) struct InputSchema {
     fingerprint: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TABLE_SCHEMA_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl InputSchema {
     pub(crate) fn from_table(table: &TableSchema) -> Self {
+        #[cfg(test)]
+        TABLE_SCHEMA_BUILDS.set(TABLE_SCHEMA_BUILDS.get() + 1);
         let columns = table
             .columns
             .iter()
@@ -2459,8 +2466,70 @@ impl ExprProgram {
 #[derive(Debug, Clone)]
 pub(crate) enum CompiledTableExpr {
     SimpleColumn(usize),
+    Parameter(usize, crate::engine::expr_type::ExprType),
     Program(Arc<ExprProgram>),
     Legacy(Expr),
+}
+
+/// Bind expressions from one statement against the same immutable table.
+/// Cache hits need only the fingerprint. On misses, build the column maps
+/// once and drop them when compilation finishes, before consuming rows.
+pub(crate) struct TableExprCompiler<'a> {
+    table: &'a TableSchema,
+    fingerprint: Option<u64>,
+    input: Option<InputSchema>,
+}
+
+impl<'a> TableExprCompiler<'a> {
+    pub(crate) fn new(table: &'a TableSchema) -> Self {
+        Self {
+            table,
+            fingerprint: None,
+            input: None,
+        }
+    }
+
+    pub(crate) fn table(&self) -> &TableSchema {
+        self.table
+    }
+
+    /// A bare assignment parameter has no column dependencies. Keep its
+    /// descriptor for binary conversions, but read the value on each execution.
+    pub(crate) fn compile_assignment(&mut self, expr: &Expr) -> CompiledTableExpr {
+        if let Expr::Placeholder(index) = expr {
+            if !crate::engine::expr::prepared_string_parameter_requires_scalar(expr) {
+                let ty = crate::engine::expr_type::infer_expr_type_in_table(expr, self.table);
+                return CompiledTableExpr::Parameter(*index, ty);
+            }
+        }
+        self.compile(expr)
+    }
+
+    pub(crate) fn compile(&mut self, expr: &Expr) -> CompiledTableExpr {
+        let table = self.table;
+        if let Some(idx) = expr_column_index(expr, table) {
+            return CompiledTableExpr::SimpleColumn(idx);
+        }
+        let fingerprint = *self
+            .fingerprint
+            .get_or_insert_with(|| table_input_fingerprint(table));
+        let input = &mut self.input;
+        match ExprCompiler::compile_cached_lazy(expr, fingerprint, move || {
+            input.get_or_insert_with(|| InputSchema::from_table(table))
+        }) {
+            Ok(program) => CompiledTableExpr::Program(program),
+            Err(_) => CompiledTableExpr::Legacy(expr.clone()),
+        }
+    }
+}
+
+fn bound_parameter(index: usize) -> Result<Value, QueryError> {
+    crate::engine::params::current_param(index).ok_or_else(|| {
+        error(
+            crate::error::catalog::ER_WRONG_ARGUMENTS,
+            "parameter is not bound",
+        )
+    })
 }
 
 impl CompiledTableExpr {
@@ -2485,6 +2554,7 @@ impl CompiledTableExpr {
                     _ => None,
                 }
             }
+            Self::Parameter(_, ty) => ty.kind,
             Self::Program(program) => program.result_type().kind,
             Self::Legacy(expr) => {
                 crate::engine::expr_type::infer_expr_type_in_table(expr, table).kind
@@ -2499,6 +2569,7 @@ impl CompiledTableExpr {
     pub(crate) fn source_charset(&self, table: &TableSchema) -> &'static str {
         let collation = match self {
             Self::SimpleColumn(index) => resolve_column_collation_id(table, &table.columns[*index]),
+            Self::Parameter(_, ty) => ty.collation_id,
             Self::Program(program) => program.result_type().collation_id,
             Self::Legacy(expr) => {
                 crate::engine::expr::expr_collation(expr, table).map(|c| c.collation_id)
@@ -2510,20 +2581,7 @@ impl CompiledTableExpr {
     }
 
     pub(crate) fn compile_once(expr: &Expr, table: &TableSchema) -> Self {
-        if let Some(idx) = expr_column_index(expr, table) {
-            return Self::SimpleColumn(idx);
-        }
-        // Cache-hit fast path: key on the cheap `table_input_fingerprint`
-        // and only build the full `InputSchema` if we actually miss and
-        // need to compile. `from_table` sets the identical fingerprint, so
-        // the probe and any stored entry agree.
-        let fingerprint = table_input_fingerprint(table);
-        match ExprCompiler::compile_cached_lazy(expr, fingerprint, || {
-            InputSchema::from_table(table)
-        }) {
-            Ok(program) => Self::Program(program),
-            Err(_) => Self::Legacy(expr.clone()),
-        }
+        TableExprCompiler::new(table).compile(expr)
     }
 
     /// Append every input-column index this expression reads to `out`.
@@ -2543,6 +2601,7 @@ impl CompiledTableExpr {
                 out.insert(*idx);
                 true
             }
+            Self::Parameter(..) => true,
             Self::Program(program) => {
                 out.extend(program.referenced_columns());
                 true
@@ -2553,6 +2612,7 @@ impl CompiledTableExpr {
 
     pub(crate) fn eval(&self, table: &TableSchema, values: &[Value]) -> Result<Value, QueryError> {
         match self {
+            Self::Parameter(index, _) => bound_parameter(*index),
             Self::SimpleColumn(idx) => values.get(*idx).cloned().ok_or_else(|| {
                 error(
                     crate::error::catalog::ER_BAD_FIELD_ERROR,
@@ -2950,27 +3010,7 @@ impl ExprCompiler {
         expr: &Expr,
         schema: &InputSchema,
     ) -> Result<Arc<ExprProgram>, CompileError> {
-        if expression_depth_exceeds(expr, MAX_COMPILED_EXPRESSION_DEPTH) {
-            return Err(CompileError::TooDeep);
-        }
-        let generation = PROGRAM_CACHE_GENERATION.load(AtomicOrdering::Acquire);
-        let key = ProgramCacheKey {
-            expr_fingerprint: expr_fingerprint(expr),
-            schema_fingerprint: schema.fingerprint(),
-            semantics: ExprProgramSemantics::current(),
-        };
-        if let Some(hit) = Self::cache_probe(&key, expr, generation) {
-            return hit;
-        }
-        COMPILE_CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
-        let (compiled, admitted) = Self::compile_for_cache(expr, schema);
-        if compiled.is_err() {
-            COMPILE_UNSUPPORTED.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        if admitted {
-            Self::cache_store(key, expr, generation, &compiled);
-        }
-        compiled
+        Self::compile_cached_lazy(expr, schema.fingerprint(), || schema)
     }
 
     /// Capture a closed deterministic operand for one opened execution.
@@ -3028,10 +3068,10 @@ impl ExprCompiler {
     /// `build_schema().fingerprint()` or the probe and the stored entry would
     /// disagree; `table_input_fingerprint` / `InputSchema::from_table`
     /// guarantee this by construction.
-    pub(crate) fn compile_cached_lazy(
+    fn compile_cached_lazy<'a>(
         expr: &Expr,
         schema_fingerprint: u64,
-        build_schema: impl FnOnce() -> InputSchema,
+        build_schema: impl FnOnce() -> &'a InputSchema,
     ) -> Result<Arc<ExprProgram>, CompileError> {
         if expression_depth_exceeds(expr, MAX_COMPILED_EXPRESSION_DEPTH) {
             return Err(CompileError::TooDeep);
@@ -3052,7 +3092,7 @@ impl ExprCompiler {
             schema_fingerprint,
             "compile_cached_lazy fingerprint must match the built schema"
         );
-        let (compiled, admitted) = Self::compile_for_cache(expr, &schema);
+        let (compiled, admitted) = Self::compile_for_cache(expr, schema);
         if compiled.is_err() {
             COMPILE_UNSUPPORTED.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -8486,14 +8526,7 @@ impl ExprNode {
             }),
             ExprNode::FieldCount => Ok(Value::Int(row.len() as i64)),
             ExprNode::Const(value) => Ok(value.clone()),
-            ExprNode::Placeholder(idx) => {
-                crate::engine::params::current_param(*idx).ok_or_else(|| {
-                    error(
-                        crate::error::catalog::ER_WRONG_ARGUMENTS,
-                        "parameter is not bound",
-                    )
-                })
-            }
+            ExprNode::Placeholder(idx) => bound_parameter(*idx),
             ExprNode::Unary {
                 op,
                 expr,

@@ -82,6 +82,7 @@ pub(super) struct RuntimeIndexScan<'a> {
     opened: bool,
     allowed: bool,
     residual: Option<Arc<expr_batch::BatchExprProgram>>,
+    pending_residual: Option<(&'a Expr, Arc<BatchSchema>)>,
 }
 
 impl RuntimeIndexScan<'_> {
@@ -181,7 +182,8 @@ impl RuntimeIndexScan<'_> {
             .saturating_mul(crate::storage::PAGE_SIZE as u64);
         let allow_locality_discovery = composite_filter
             || heap_bytes > mem_budget::effective_memory_limit_bytes() as u64
-            || (self.residual.is_some() && heap_bytes > local::residency_limit());
+            || ((self.residual.is_some() || self.pending_residual.is_some())
+                && heap_bytes > local::residency_limit());
         // All filters must be checkable against the candidate projection. A
         // scan's private predicate-only columns need the original reader.
         for filter in &self.filters {
@@ -260,7 +262,7 @@ impl RuntimeIndexScan<'_> {
                     filter.len(),
                     workspace,
                     allow_locality_discovery,
-                    self.residual.is_some(),
+                    self.residual.is_some() || self.pending_residual.is_some(),
                 ) else {
                     continue;
                 };
@@ -289,6 +291,12 @@ impl RuntimeIndexScan<'_> {
     }
 
     fn start(&mut self) -> Result<(), QueryError> {
+        // A parent may still install filters up to the first pull. Without
+        // any keys none of the optional RID sources can replace the scan.
+        if self.filters.is_empty() {
+            self.opened = true;
+            return Ok(());
+        }
         let choice = self.choice();
         let intersection = choice
             .is_none()
@@ -298,6 +306,17 @@ impl RuntimeIndexScan<'_> {
             .then(|| self.narrow_choice())
             .flatten();
         self.opened = true;
+        if choice.is_none() && intersection.is_none() && narrow.is_none() {
+            return Ok(());
+        }
+        // The original storage reader already enforces the predicate.
+        // Only a viable alternate reader needs a batch recheck program.
+        if let Some((predicate, schema)) = self.pending_residual.take() {
+            let Some(program) = expr_batch::BatchExprProgram::compile(predicate, &schema)? else {
+                return Ok(());
+            };
+            self.residual = Some(program);
+        }
         if let Some(intersection) = intersection {
             return self.start_intersection(intersection);
         }
@@ -636,6 +655,7 @@ pub(super) fn wrap<'a>(
         opened: false,
         allowed: true,
         residual: None,
+        pending_residual: None,
     })
 }
 
@@ -649,7 +669,7 @@ pub(super) fn wrap_filtered<'a>(
     mut columns: Vec<usize>,
     filters: &[RuntimeFilter],
     original: Box<dyn BatchOperator + 'a>,
-    predicate: &Expr,
+    predicate: &'a Expr,
 ) -> Result<Box<dyn BatchOperator + 'a>, QueryError> {
     if !crate::planner::expr_is_deterministic(predicate) {
         return Ok(original);
@@ -677,9 +697,6 @@ pub(super) fn wrap_filtered<'a>(
     } else {
         schema.clone()
     };
-    let Some(residual) = expr_batch::BatchExprProgram::compile(predicate, &residual_schema)? else {
-        return Ok(original);
-    };
     Ok(Box::new(RuntimeIndexScan {
         db: db.clone(),
         txn,
@@ -692,7 +709,8 @@ pub(super) fn wrap_filtered<'a>(
         probes: Vec::new(),
         opened: false,
         allowed: true,
-        residual: Some(residual),
+        residual: None,
+        pending_residual: Some((predicate, residual_schema)),
     }))
 }
 
@@ -857,6 +875,7 @@ mod integration_tests {
                     opened: false,
                     allowed: true,
                     residual: None,
+                    pending_residual: None,
                 };
                 assert!(
                     source.benefits_from_runtime_key_components(&[Expr::CompoundIdentifier(vec![
@@ -1085,6 +1104,7 @@ mod integration_tests {
                     opened: false,
                     allowed: true,
                     residual: None,
+                    pending_residual: None,
                 };
                 if pages == 10 {
                     assert!(

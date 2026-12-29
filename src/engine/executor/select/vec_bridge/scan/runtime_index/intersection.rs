@@ -564,6 +564,7 @@ mod tests {
                 opened: false,
                 allowed: true,
                 residual: None,
+                pending_residual: None,
             };
             assert!(scan.choice().is_none());
             assert!(scan.intersection_choice().is_some());

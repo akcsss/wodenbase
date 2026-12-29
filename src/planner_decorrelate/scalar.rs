@@ -380,6 +380,72 @@ fn build_decorrelation(
     })
 }
 
+/// Building a second copy of the outer scan and hashing its keys is rarely
+/// useful when the inner MIN/MAX already reads a small index slice. This is
+/// only a cost decision: retain the independent inner predicate and the final
+/// correlation join, even when the two bindings have different values.
+fn small_indexed_self_aggregate(inner: &Select, source: &TableRef, schema: &TableSchema) -> bool {
+    let [table] = inner.from.as_slice() else {
+        return false;
+    };
+    if !table.name.eq_ignore_ascii_case(&source.name)
+        || !inner.joins.is_empty()
+        || inner.derived.is_some()
+        || !table.index_hints.is_empty()
+        || schema.stats.row_count == 0
+        || !matches!(inner.projection.last(), Some(SelectItem::Expr {
+            expr: Expr::Function {name, args, ..}, ..
+        }) if (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max"))
+            && matches!(args.as_slice(), [Expr::Identifier(_) | Expr::CompoundIdentifier(_)]))
+    {
+        return false;
+    }
+    let Some(Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    }) = &inner.selection
+    else {
+        return false;
+    };
+    let fixed = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_)
+        )
+    };
+    let column = if fixed(right) {
+        left
+    } else if fixed(left) {
+        right
+    } else {
+        return false;
+    };
+    let key = match column.as_ref() {
+        Expr::Identifier(name) => name,
+        Expr::CompoundIdentifier(parts)
+            if parts.len() == 2 && source_matches_qualifier(table, &parts[0]) =>
+        {
+            &parts[1]
+        }
+        _ => return false,
+    };
+    // Use the analyzed average fanout only to choose between two equivalent
+    // plans. Unknown statistics and broad prefixes retain domain reduction.
+    const SMALL_SLICE_ROWS: u64 = 64;
+    schema.indexes.iter().any(|index| {
+        index.visible
+            && index.predicate.is_none()
+            && index
+                .columns
+                .first()
+                .is_some_and(|c| c.eq_ignore_ascii_case(key))
+            && schema
+                .index_prefix_cardinality(&index.name, 1)
+                .is_some_and(|ndv| schema.stats.row_count <= ndv.saturating_mul(SMALL_SLICE_ROWS))
+    })
+}
+
 /// Restrict a decorrelated aggregate to the correlation-key domain that can
 /// survive deterministic predicates on one outer base table.  The domain is
 /// represented as an ordinary `SELECT key...` derived input, so the
@@ -405,6 +471,15 @@ fn add_outer_key_domain(
     let Some((source, schema)) = resolve_common_outer_source(state, pairs) else {
         return;
     };
+
+    if derived_join
+        .derived
+        .as_ref()
+        .and_then(SubQuery::as_select)
+        .is_some_and(|inner| small_indexed_self_aggregate(inner, source, &schema))
+    {
+        return;
+    }
 
     let mut conjuncts = Vec::new();
     split_conjuncts_owned(selection.clone(), &mut conjuncts);

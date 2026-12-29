@@ -1224,6 +1224,7 @@ fn compile_update(
     let mut assignments: Vec<PreparedPointAssignment> = Vec::with_capacity(stmt.assignments.len());
     let mut changed_columns = Vec::with_capacity(stmt.assignments.len());
     let mut required_columns = std::collections::HashSet::new();
+    let mut compiler = crate::engine::expr_program::TableExprCompiler::new(table);
     for assignment in &stmt.assignments {
         dml_exec::validate_assignment_qualifier(
             assignment,
@@ -1252,10 +1253,7 @@ fn compile_update(
         } else {
             None
         };
-        let compiled = crate::engine::expr_program::CompiledTableExpr::compile_once(
-            literal.as_ref().unwrap_or(&assignment.value),
-            table,
-        );
+        let compiled = compiler.compile_assignment(literal.as_ref().unwrap_or(&assignment.value));
         if !compiled.try_collect_referenced_columns(&mut required_columns) {
             return None;
         }

@@ -7716,3 +7716,31 @@ fn strict_self_anti_cost_accounts_for_extrema_even_with_full_key_coverage() {
     assert_eq!(winners, rows("a.rev>b.rev"));
     assert!(rows("b.rev>=a.rev") < winners);
 }
+
+#[test]
+fn sip_keeps_composite_probes_for_broad_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE batches (k INT, rev INT, flag INT)",
+        "CREATE TABLE items (k INT, rev INT, UNIQUE KEY by_rev(k,rev))",
+        "INSERT INTO batches SELECT FLOOR(n/2), MOD(n,2), MOD(n,2) FROM generate_series(1,400) g(n)",
+        "INSERT INTO items SELECT k,rev FROM batches",
+        "INSERT INTO items VALUES (500,1)",
+        "ANALYZE TABLE batches",
+        "ANALYZE TABLE items",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql =
+        "SELECT COUNT(*) FROM batches b JOIN items i ON b.k=i.k AND b.rev=i.rev WHERE b.flag=1";
+    let Statement::Select(mut select) = parse_statement(sql).unwrap() else {
+        unreachable!()
+    };
+    let original = select.selection.clone();
+    propagate_sideways_dimension_filters(engine.db_for_tests(), &mut select);
+    assert_eq!(
+        select.selection, original,
+        "a partial IN duplicates the unique probe"
+    );
+}

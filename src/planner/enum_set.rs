@@ -2,6 +2,73 @@
 
 use super::*;
 
+/// A direct projection of ordinary catalog fields cannot contribute
+/// member definitions to the parent. Describing the whole subquery for
+/// this negative check would plan its filters and scalar subqueries again.
+/// Leave synthetic sources and computed output types to the binder.
+fn ordinary_derived_fields(db: &Database, query: &SubQuery) -> bool {
+    let Some(select) = query.as_select() else {
+        return false;
+    };
+    let [source] = select.from.as_slice() else {
+        return false;
+    };
+    if select.derived.is_some()
+        || !select.joins.is_empty()
+        || select.json_table.is_some()
+        || select.values.is_some()
+        || select.merged_output.is_some()
+        || select.inlined_cte
+        || select.rls_security_context.is_some()
+        || select.rls_expression_settings.is_some()
+        || source.generate_series.is_some()
+        || source.graph_table.is_some()
+        || source.system_time.is_some()
+        || !source.column_aliases.is_empty()
+        || crate::engine::executor::cte::lookup_cte(&source.name).is_some()
+    {
+        return false;
+    }
+    let Ok(schema) = db.table(&source.name) else {
+        return false;
+    };
+    if schema.columns.iter().any(|c| {
+        matches!(
+            c.data_type,
+            crate::storage::DataTypeKind::Enum { .. } | crate::storage::DataTypeKind::Set { .. }
+        )
+    }) {
+        return false;
+    }
+    let local = |name: &str| {
+        source
+            .alias
+            .as_ref()
+            .unwrap_or(&source.name)
+            .eq_ignore_ascii_case(name)
+    };
+    let field = |expr: &Expr| match expr {
+        Expr::Identifier(name) => schema.find_column_index(name).is_some(),
+        Expr::CompoundIdentifier(parts) => {
+            matches!(parts.as_slice(), [qualifier,name] if local(qualifier) && schema.find_column_index(name).is_some())
+        }
+        _ => false,
+    };
+    select.projection.iter().all(|item| match item {
+        SelectItem::Wildcard => true,
+        SelectItem::QualifiedWildcard(name) => local(name),
+        SelectItem::Expr {
+            expr: Expr::Function { name, args, .. },
+            ..
+        } => {
+            name.eq_ignore_ascii_case("COUNT")
+                || ((name.eq_ignore_ascii_case("MIN") || name.eq_ignore_ascii_case("MAX"))
+                    && matches!(args.as_slice(), [arg] if field(arg)))
+        }
+        SelectItem::Expr { expr, .. } => field(expr),
+    })
+}
+
 /// MySQL ENUM/SET columns sort and compare numerically — by declaration
 /// ordinal (ENUM) / member bitmask (SET) — whenever the other operand
 /// is a number, while the stored row value is the display string. The
@@ -97,11 +164,13 @@ pub(crate) fn rewrite_enum_set_numeric_semantics(db: &Database, select: &mut Sel
                     .and_then(|join| join.derived.as_ref())
             });
         if let Some(derived) = derived {
+            if ordinary_derived_fields(db, derived) {
+                continue;
+            }
             if let Ok(fields) =
                 crate::engine::executor::select::describe_subquery_columns(db, derived)
             {
-                let schema = crate::storage::TableSchema::synthetic_for_planning(name, &fields);
-                columns.add_schema(&schema, name, alias);
+                columns.add_fields(&fields, name, alias);
             }
         } else {
             columns.add_table(db, name, alias);

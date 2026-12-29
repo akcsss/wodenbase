@@ -1093,16 +1093,18 @@ pub(super) fn execute_update(
         changed_column_indexes.push(idx);
     }
     let has_update_triggers = table_has_update_triggers(db, &stmt.table);
+    let mut compiler = crate::engine::expr_program::TableExprCompiler::new(&table);
     let compiled_updates = updates
         .iter()
         .map(|(idx, expr, correlated)| {
             if *correlated {
                 Ok(None)
             } else {
-                compile_update_assignment(&table, *idx, expr).map(Some)
+                compile_update_assignment(&mut compiler, *idx, expr).map(Some)
             }
         })
         .collect::<Result<Vec<_>, QueryError>>()?;
+    drop(compiler);
     let apply_updates = |values: &[Value]| -> Result<Vec<Value>, QueryError> {
         let mut new_values = values.to_vec();
         for ((idx, expr, correlated), compiled) in updates.iter().zip(&compiled_updates) {
@@ -1654,12 +1656,13 @@ impl CompiledUpdateAssignment {
 }
 
 fn compile_update_assignment(
-    table: &TableSchema,
+    compiler: &mut crate::engine::expr_program::TableExprCompiler<'_>,
     column_index: usize,
     expr: &Expr,
 ) -> Result<CompiledUpdateAssignment, QueryError> {
-    let bound = crate::engine::expr::bind_column_defaults(expr, table, Some(column_index))?;
-    let program = crate::engine::expr_program::CompiledTableExpr::compile_once(&bound, table);
+    let bound =
+        crate::engine::expr::bind_column_defaults(expr, compiler.table(), Some(column_index))?;
+    let program = compiler.compile_assignment(&bound);
     Ok(CompiledUpdateAssignment {
         column_index,
         expression: bound,
@@ -1706,6 +1709,7 @@ pub(super) fn execute_update_borrowed_simple(
         crate::engine::expr::validate_expr_temporal_literals(selection, &table)?;
         crate::engine::expr::validate_dml_temporal_functions(selection)?;
     }
+    let mut compiler = crate::engine::expr_program::TableExprCompiler::new(&table);
     let mut updates = Vec::with_capacity(stmt.assignments.len());
     let mut changed_column_indexes = Vec::new();
     for assignment in &stmt.assignments {
@@ -1723,8 +1727,13 @@ pub(super) fn execute_update_borrowed_simple(
         if !changed_column_indexes.contains(&idx) {
             changed_column_indexes.push(idx);
         }
-        updates.push(compile_update_assignment(&table, idx, &assignment.value)?);
+        updates.push(compile_update_assignment(
+            &mut compiler,
+            idx,
+            &assignment.value,
+        )?);
     }
+    drop(compiler);
     // B7 — snapshot the user-set columns BEFORE appending the auto
     // `ON UPDATE CURRENT_TIMESTAMP` columns. No-op detection must compare
     // only user-set columns: an on-update timestamp always differs, so

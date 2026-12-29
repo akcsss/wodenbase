@@ -2105,9 +2105,13 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
         });
     }
 
-    let mut extended_fields = base_schema.fields().to_vec();
-    extended_fields.extend(private_fields);
-    let extended_schema = Arc::new(BatchSchema::new(extended_fields));
+    let extended_schema = if private_fields.is_empty() {
+        base_schema
+    } else {
+        let mut fields = base_schema.fields().to_vec();
+        fields.extend(private_fields);
+        Arc::new(BatchSchema::new(fields))
+    };
     let row_major = programs.len() > 1
         && programs
             .iter()

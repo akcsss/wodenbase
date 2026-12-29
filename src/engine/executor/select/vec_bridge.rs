@@ -1983,7 +1983,7 @@ fn preflight_result_projection(
         return preflight_hash_aggregate_result_projection(plan, projection);
     }
     let planned_template = plan_output_template(plan);
-    let schema = template_to_batch_schema(&planned_template);
+    let mut schema = None;
     let mut output = Vec::new();
     let mut expression_count = 0usize;
     let mut has_erroring_expression = false;
@@ -2053,13 +2053,16 @@ fn preflight_result_projection(
                     output.push(VecResultProjection::Scalar(expr.clone()));
                     continue;
                 }
-                let Some(mut program) = expr_batch::compile_for_batch(expr, &schema).ok()? else {
+                // Pure column and wildcard projections need no expression schema.
+                let schema =
+                    schema.get_or_insert_with(|| template_to_batch_schema(&planned_template));
+                let Some(mut program) = expr_batch::compile_for_batch(expr, schema).ok()? else {
                     expression_count += 1;
                     has_erroring_expression = true;
                     output.push(VecResultProjection::Scalar(expr.clone()));
                     continue;
                 };
-                if extrema && !program.has_column_contract(&schema) {
+                if extrema && !program.has_column_contract(schema) {
                     expression_count += 1;
                     has_erroring_expression = true;
                     output.push(VecResultProjection::Scalar(expr.clone()));
@@ -2115,12 +2118,12 @@ fn preflight_result_projection(
                 // precedence, including packet-size warnings and slicing errors.
                 // This is a kernel choice in the same pipeline: input is not
                 // replayed and the projection remains batch-driven.
-                let typed_value_operations = program.has_column_contract(&schema);
+                let typed_value_operations = program.has_column_contract(schema);
                 let ordered_value_kernel = !source_sensitive_number_rendering
                     && !source_sensitive_value_provenance
                     && !source_sensitive_string_coercion
                     && (program.has_ordered_value_kernel_root()
-                        || program.has_ordered_integer_case(&schema));
+                        || program.has_ordered_integer_case(schema));
                 if crate::engine::expr::strict_numeric_materialization_active()
                     || (!typed_value_operations
                         && !ordered_value_kernel
@@ -2129,7 +2132,7 @@ fn preflight_result_projection(
                             || !program.capability().deterministic
                             || program.capability().depends_on_session))
                 {
-                    let Some(legacy) = expr_batch::compile_legacy_for_batch(expr, &schema).ok()?
+                    let Some(legacy) = expr_batch::compile_legacy_for_batch(expr, schema).ok()?
                     else {
                         expression_count += 1;
                         has_erroring_expression = true;

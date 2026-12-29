@@ -29024,14 +29024,22 @@ impl EnumSetColumns {
 
     fn add_table(&mut self, db: &Database, name: &str, alias: Option<&str>) {
         if let Some(cte) = crate::engine::executor::cte::lookup_cte(name) {
-            let schema = crate::storage::TableSchema::synthetic_for_planning(name, &cte.columns);
-            self.add_schema(&schema, name, alias);
+            self.add_fields(&cte.columns, name, alias);
             return;
         }
         let Ok(schema) = db.table(name) else {
             return;
         };
         self.add_schema(&schema, name, alias);
+    }
+
+    fn add_fields(&mut self, fields: &[crate::types::Column], name: &str, alias: Option<&str>) {
+        // Only columns carrying member definitions can become ENUM/SET in
+        // a synthetic schema. Avoid rebuilding every ordinary field.
+        if fields.iter().any(|c| c.source.enum_set_values.is_some()) {
+            let schema = crate::storage::TableSchema::synthetic_for_planning(name, fields);
+            self.add_schema(&schema, name, alias);
+        }
     }
 
     fn add_schema(

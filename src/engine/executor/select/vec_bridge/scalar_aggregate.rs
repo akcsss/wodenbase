@@ -120,6 +120,29 @@ pub(super) struct ScalarAggregateKernelBatchOperator<'a> {
     pub(super) memory_charge: crate::engine::executor::mem_budget::ScopedCharge,
 }
 
+/// Adjacent join results often repeat the same set of group columns.
+/// Byte identity is sufficient, never necessary: on any mismatch use the
+/// canonical key encoder, including its collation and NULL rules.
+fn identical_group_lanes(batch: &Batch, columns: &[usize], a: usize, b: usize) -> bool {
+    use crate::engine::executor::vec::batch::ColumnVector;
+    columns.iter().all(|&i| {
+        let column = &batch.columns()[i];
+        if column.is_null(a) || column.is_null(b) {
+            return column.is_null(a) && column.is_null(b);
+        }
+        match column {
+            ColumnVector::I64 { data, .. } => data[a] == data[b],
+            ColumnVector::U64 { data, .. } => data[a] == data[b],
+            ColumnVector::Utf8 { offsets, data, .. }
+            | ColumnVector::Bytes { offsets, data, .. } => {
+                let bytes = |i: usize| &data[offsets[i] as usize..offsets[i + 1] as usize];
+                bytes(a) == bytes(b)
+            }
+            _ => false,
+        }
+    })
+}
+
 impl ScalarAggregateKernelBatchOperator<'_> {
     pub(super) fn hidden_first_value_only(&self) -> bool {
         !self.slots.is_empty()
@@ -345,35 +368,46 @@ impl ScalarAggregateKernelBatchOperator<'_> {
         while let Some(batch) = self.input.next_batch()? {
             crate::engine::cancel::check_cancelled()?;
             self.batches_consumed = self.batches_consumed.saturating_add(1);
+            let mut previous: Option<(usize, usize)> = None;
             for row in batch.visible_indices() {
                 self.rows_consumed = self.rows_consumed.saturating_add(1);
                 saw_row = true;
-                key_program.encode_row(&batch, row, &mut key);
-                let group_index = if let Some(&index) = by_key.get(&key) {
+                let repeated = previous.filter(|&(prev, _)| {
+                    identical_group_lanes(&batch, &self.group_columns, prev, row)
+                });
+                let group_index = if let Some((_, index)) = repeated {
                     index
                 } else {
-                    let containers_before =
-                        Self::container_capacity_bytes(&by_key, groups.capacity());
-                    let index = groups.len();
-                    let owned_key = key.clone();
-                    let key_values = self
-                        .group_columns
-                        .iter()
-                        .map(|&column| batch.columns()[column].value_at(row))
-                        .collect();
-                    let group = self.make_group(key_values);
-                    let owned_bytes = owned_key
-                        .capacity()
-                        .saturating_add(Self::group_owned_capacity_bytes(&group));
-                    groups.push(group);
-                    by_key.insert(owned_key, index);
-                    let container_growth =
-                        Self::container_capacity_bytes(&by_key, groups.capacity())
-                            .saturating_sub(containers_before);
-                    self.memory_charge
-                        .add_with_workspace(container_growth.saturating_add(owned_bytes))?;
-                    index
+                    key_program.encode_row(&batch, row, &mut key);
+                    if let Some(&index) = by_key.get(&key) {
+                        index
+                    } else {
+                        let containers_before =
+                            Self::container_capacity_bytes(&by_key, groups.capacity());
+                        let index = groups.len();
+                        let owned_key = key.clone();
+                        let key_values = self
+                            .group_columns
+                            .iter()
+                            .map(|&column| batch.columns()[column].value_at(row))
+                            .collect();
+                        let group = self.make_group(key_values);
+                        let owned_bytes = owned_key
+                            .capacity()
+                            .saturating_add(Self::group_owned_capacity_bytes(&group));
+                        groups.push(group);
+                        by_key.insert(owned_key, index);
+                        let container_growth =
+                            Self::container_capacity_bytes(&by_key, groups.capacity())
+                                .saturating_sub(containers_before);
+                        self.memory_charge
+                            .add_with_workspace(container_growth.saturating_add(owned_bytes))?;
+                        index
+                    }
                 };
+                if self.group_columns.len() > 1 {
+                    previous = Some((row, group_index));
+                }
                 let group = &mut groups[group_index];
                 for (slot, (runtime, accumulator)) in
                     self.slots.iter().zip(&mut group.accumulators).enumerate()
