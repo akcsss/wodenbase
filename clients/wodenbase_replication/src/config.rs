@@ -38,6 +38,22 @@ pub enum Existing {
     Skip,
 }
 
+#[derive(Debug, Default, Clone, Copy, ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonMode {
+    #[default]
+    Text,
+    Typed,
+}
+
+#[derive(Debug, Default, Clone, Copy, ValueEnum, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ForeignKeyChecks {
+    #[default]
+    Off,
+    On,
+}
+
 // Preserve scalar TOML keys and allow the same repeated arguments as the CLI.
 fn one_or_many<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
 where
@@ -79,12 +95,27 @@ struct Settings {
     /// Data workers (default: number of CPUs, capped at 16).
     #[arg(long)]
     threads: Option<usize>,
+    /// Copy only: commit after this many rows per table (default 1000000, 0 disables).
+    #[arg(long)]
+    commit_rows: Option<u64>,
+    /// Copy only: source row bytes per commit (default 268435456, 0 disables).
+    /// Set both limits to 0 for one transaction per table.
+    #[arg(long)]
+    commit_bytes: Option<u64>,
     /// Approximate rows per output file.
     #[arg(long)]
     chunk_rows: Option<usize>,
     /// Data format for dump (default csv). DDL is always SQL.
     #[arg(long)]
     format: Option<Format>,
+    /// JSON columns: text skips discovery (default), typed preserves MySQL scalar types.
+    /// Load and verify follow the dump unless a matching mode is specified.
+    #[arg(long, value_enum)]
+    json_mode: Option<JsonMode>,
+    /// Enforce foreign keys in copy and load target sessions (default off).
+    /// Off preserves existing orphan rows and still restores foreign key definitions.
+    #[arg(long, value_enum)]
+    foreign_key_checks: Option<ForeignKeyChecks>,
     /// Load conflict policy (default error). Drop and truncate destroy data.
     #[arg(long)]
     on_existing: Option<Existing>,
@@ -178,6 +209,14 @@ struct FileConfig {
     #[serde(deserialize_with = "one_or_many")]
     dir: Option<Vec<PathBuf>>,
     threads: Option<usize>,
+    #[serde(rename = "commit-rows")]
+    commit_rows: Option<u64>,
+    #[serde(rename = "commit-bytes")]
+    commit_bytes: Option<u64>,
+    #[serde(rename = "json-mode")]
+    json_mode: Option<JsonMode>,
+    #[serde(rename = "foreign-key-checks")]
+    foreign_key_checks: Option<ForeignKeyChecks>,
     #[serde(alias = "source")]
     dump: Settings,
     #[serde(alias = "target")]
@@ -199,7 +238,10 @@ pub struct Config {
     pub dir: PathBuf,
     pub threads: usize,
     pub chunk_rows: usize,
+    pub commit: copy::Limits,
     pub format: Format,
+    pub json_mode: Option<JsonMode>,
+    pub foreign_key_checks: ForeignKeyChecks,
     pub existing: Existing,
     pub users: String,
     pub include_password_hashes: bool,
@@ -217,6 +259,7 @@ pub struct Config {
 }
 
 pub const RESET_SQL_MODE: &str = "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'";
+const SOURCE_WRITE_TIMEOUT_SECS: u64 = 3600;
 
 impl Config {
     pub fn read() -> Result<Invocation> {
@@ -234,6 +277,11 @@ impl Config {
         } else {
             FileConfig::default()
         };
+        ensure!(
+            matches!(cli.command, Command::Copy)
+                || (cli.settings.commit_rows.is_none() && cli.settings.commit_bytes.is_none()),
+            "--commit-rows and --commit-bytes apply to copy only"
+        );
         if matches!(cli.command, Command::CompareSql) {
             return Self::compare(cli.settings, cli.target, cli.compare, file);
         }
@@ -242,6 +290,11 @@ impl Config {
             "SQL comparison options require compare-sql"
         );
         let repair = matches!(cli.command, Command::Repair);
+        ensure!(
+            cli.settings.foreign_key_checks.is_none()
+                || matches!(cli.command, Command::Copy | Command::Load),
+            "--foreign-key-checks applies to copy and load only"
+        );
         ensure!(
             repair || (cli.target.input.is_none() && !cli.target.dry_run && !cli.target.parallel),
             "--input, --parallel and --dry-run apply to repair"
@@ -298,6 +351,8 @@ impl Config {
                 && a.dir.is_none()
                 && a.format.is_none()
                 && a.chunk_rows.is_none()
+                && a.json_mode.is_none()
+                && a.foreign_key_checks.is_none()
                 && a.users.is_none()
                 && a.include_password_hashes.is_none()
                 && !a.skip_password_hashes
@@ -358,6 +413,10 @@ impl Config {
                 bail!("copy requires two endpoints")
             }
         };
+        b.json_mode = b.json_mode.or(file.json_mode);
+        if matches!(command, Command::Load) {
+            b.foreign_key_checks = b.foreign_key_checks.or(file.foreign_key_checks);
+        }
         let dirs = a
             .dir
             .take()
@@ -398,7 +457,42 @@ impl Config {
             .or(file.load.threads)
             .or(file.dump.threads)
             .or(file.threads);
+        // A live comparison must project the same fields on both endpoints.
+        if a.json_mode.is_none() {
+            if let (Some(src), Some(dst)) = (file.dump.json_mode, file.load.json_mode) {
+                ensure!(
+                    src == dst,
+                    "conflicting source and target json-mode settings"
+                );
+            }
+            a.json_mode = file
+                .dump
+                .json_mode
+                .or(file.load.json_mode)
+                .or(file.json_mode);
+        }
+        let defaults = copy::Limits::default();
+        let commit = copy::Limits {
+            rows: a
+                .commit_rows
+                .or(file.load.commit_rows)
+                .or(file.dump.commit_rows)
+                .or(file.commit_rows)
+                .unwrap_or(defaults.rows),
+            bytes: a
+                .commit_bytes
+                .or(file.load.commit_bytes)
+                .or(file.dump.commit_bytes)
+                .or(file.commit_bytes)
+                .unwrap_or(defaults.bytes),
+        };
         let dest = Settings {
+            json_mode: a.json_mode,
+            foreign_key_checks: a
+                .foreign_key_checks
+                .take()
+                .or(file.load.foreign_key_checks)
+                .or(file.foreign_key_checks),
             host: target.target_host,
             port: target.target_port,
             user: target.target_user,
@@ -415,7 +509,9 @@ impl Config {
         let dirs = vec![PathBuf::new(); count];
         let sources = Self::resolve(Command::Dump, a, file.dump, threads, dirs.clone(), true)?;
         let mut targets = Self::resolve(Command::Load, dest, file.load, threads, dirs, true)?;
-        for (dest, source) in targets.iter_mut().zip(sources) {
+        for (dest, mut source) in targets.iter_mut().zip(sources) {
+            source.commit = commit;
+            dest.commit = commit;
             dest.source = Some(Box::new(source));
             dest.client_verify = target.client_verify;
             dest.output = target.output.clone();
@@ -460,6 +556,10 @@ impl Config {
                 bail!("expected source or destination settings")
             }
             Command::Dump => {
+                ensure!(
+                    b.foreign_key_checks.is_none(),
+                    "foreign-key-checks belongs in [load] or [target]"
+                );
                 ensure!(
                     databases.len() == dirs.len(),
                     "provide one -D DATABASE per --dir"
@@ -535,9 +635,15 @@ impl Config {
                 database,
                 threads,
                 chunk_rows,
+                commit: copy::Limits::default(),
                 users: users.clone(),
                 include_password_hashes: hashes.unwrap_or(true) && users != "none",
                 format: format.unwrap_or(Format::Csv),
+                json_mode: a.json_mode.or(b.json_mode),
+                foreign_key_checks: a
+                    .foreign_key_checks
+                    .or(b.foreign_key_checks)
+                    .unwrap_or_default(),
                 existing: existing.unwrap_or(Existing::Error),
                 restore_database_collations,
                 create_missing_srs,
@@ -608,12 +714,55 @@ impl Config {
         }
         Ok(opts.into())
     }
+
+    // Both ends of a direct copy have Command::Copy. Only the destination
+    // owns a source config. Diff and repair reuse the endpoint options.
+    fn target_fk_sql(&self) -> Option<&'static str> {
+        match self.command {
+            Command::Load => (),
+            Command::Copy if self.source.is_some() => (),
+            _ => return None,
+        }
+        Some(match self.foreign_key_checks {
+            ForeignKeyChecks::Off => "SET SESSION foreign_key_checks=0",
+            ForeignKeyChecks::On => "SET SESSION foreign_key_checks=1",
+        })
+    }
+
     pub fn connect(&self) -> Result<Conn> {
         let mut c = Conn::new(self.opts.clone())?;
         c.query_drop("SET NAMES utf8mb4")?;
         c.query_drop("SET SESSION time_zone = '+00:00'")?;
         c.query_drop(RESET_SQL_MODE)?;
+        // A slow target can stop the reader draining the source result for
+        // minutes. Preserve a longer server timeout or a disabled limit.
+        if self.is_source() {
+            let timeout: u64 = c
+                .query_first("SELECT @@session.net_write_timeout")?
+                .context("missing source net_write_timeout")?;
+            if (1..SOURCE_WRITE_TIMEOUT_SECS).contains(&timeout) {
+                c.query_drop(format!(
+                    "SET SESSION net_write_timeout={SOURCE_WRITE_TIMEOUT_SECS}"
+                ))
+                .context("setting source net_write_timeout")?;
+            }
+        }
+        // Coordinators and workers own dedicated connections. Closing each
+        // connection discards the setting, including on interrupted uploads.
+        if matches!(self.command, Command::Copy) && self.source.is_some() {
+            // Each direct LOCAL statement must commit before the next upload.
+            c.query_drop("SET SESSION autocommit=1")
+                .context("enabling target autocommit for copy")?;
+        }
+        if let Some(sql) = self.target_fk_sql() {
+            c.query_drop(sql)
+                .context("setting target foreign_key_checks")?;
+        }
         Ok(c)
+    }
+
+    fn is_source(&self) -> bool {
+        matches!(self.command, Command::Dump | Command::Copy) && self.source.is_none()
     }
 }
 
@@ -798,6 +947,106 @@ fn password_hash_selection() -> Result<()> {
             Config::merge(Command::Dump, cli.settings, file()?)?[0].include_password_hashes,
             expected
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn json_mode_defaults_and_precedence() -> Result<()> {
+    use JsonMode::{Text, Typed};
+    for (args, settings, expected) in [
+        (vec![], "", Text),
+        (vec![], "json-mode='typed'", Typed),
+        (vec!["--json-mode", "typed"], "", Typed),
+        (vec!["--json-mode", "text"], "json-mode='typed'", Text),
+    ] {
+        let cli = Cli::try_parse_from(["wr", "copy", "-D", "app"].into_iter().chain(args))?;
+        let cfg = Config::copy(cli.settings, cli.target, toml::from_str(settings)?)?.remove(0);
+        assert_eq!(cfg.json_mode.unwrap_or_default(), expected);
+        assert_eq!(cfg.source.unwrap().json_mode, cfg.json_mode);
+    }
+    let file = toml::from_str("dir='out'\n[dump]\ndatabase='db'\njson-mode='typed'")?;
+    let dump = Config::merge(Command::Dump, Settings::default(), file)?.remove(0);
+    assert_eq!(dump.json_mode, Some(Typed));
+    assert!(Cli::try_parse_from(["wr", "copy", "--json-mode", "auto"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn foreign_key_checks_only_apply_to_copy_and_load_targets() -> Result<()> {
+    let off = Some("SET SESSION foreign_key_checks=0");
+    let on = Some("SET SESSION foreign_key_checks=1");
+    for (args, settings, expected) in [
+        (vec![], "", off),
+        (vec!["--foreign-key-checks", "on"], "", on),
+        (vec![], "foreign-key-checks='on'", on),
+        (vec![], "[target]\nforeign-key-checks='on'", on),
+        (
+            vec!["--foreign-key-checks", "off"],
+            "[load]\nforeign-key-checks='on'",
+            off,
+        ),
+    ] {
+        let cli =
+            Cli::try_parse_from(["wr", "copy", "-D", "a", "-D", "b"].into_iter().chain(args))?;
+        for mut target in Config::copy(cli.settings, cli.target, toml::from_str(settings)?)? {
+            assert_eq!(target.target_fk_sql(), expected);
+            assert!(!target.is_source());
+            assert!(target.source.as_ref().unwrap().is_source());
+            assert_eq!(target.source.as_ref().unwrap().target_fk_sql(), None);
+            for command in [Command::Diff, Command::Repair] {
+                target.command = command;
+                assert!(!target.is_source());
+                assert!(target.source.as_ref().unwrap().is_source());
+                assert_eq!(target.target_fk_sql(), None);
+            }
+        }
+    }
+    let file = "dir='out'\n[dump]\ndatabase='app'\n[load]\nforeign-key-checks='on'";
+    for (command, expected) in [
+        (Command::Dump, None),
+        (Command::Verify, None),
+        (Command::Load, on),
+    ] {
+        let cfg = Config::merge(command, Settings::default(), toml::from_str(file)?)?;
+        assert_eq!(cfg[0].target_fk_sql(), expected);
+        assert_eq!(cfg[0].is_source(), matches!(command, Command::Dump));
+    }
+    assert!(Cli::try_parse_from(["wr", "copy", "--foreign-key-checks", "auto"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn commit_limits_are_independent_and_accept_zero() -> Result<()> {
+    for (args, file, rows, bytes) in [
+        (vec![], "", 1_000_000, 268_435_456),
+        (vec!["--commit-rows", "0"], "", 0, 268_435_456),
+        (vec!["--commit-bytes", "0"], "", 1_000_000, 0),
+        (
+            vec!["--commit-rows", "0", "--commit-bytes", "0"],
+            "commit-rows=2\ncommit-bytes=5",
+            0,
+            0,
+        ),
+        (
+            vec!["--commit-rows", "7"],
+            "commit-rows=2\ncommit-bytes=5\n[target]\ncommit-bytes=13",
+            7,
+            13,
+        ),
+    ] {
+        let cli = Cli::try_parse_from(
+            ["wr", "copy", "-D", "one", "-D", "two"]
+                .into_iter()
+                .chain(args),
+        )?;
+        for cfg in Config::copy(cli.settings, cli.target, toml::from_str(file)?)? {
+            assert_eq!(cfg.commit, copy::Limits { rows, bytes });
+            assert_eq!(cfg.commit, cfg.source.unwrap().commit);
+        }
+    }
+    for arg in ["--commit-rows", "--commit-bytes"] {
+        assert!(Cli::try_parse_from(["wr", "copy", arg, "-1"]).is_err());
     }
     Ok(())
 }

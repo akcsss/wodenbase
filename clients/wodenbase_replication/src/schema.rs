@@ -137,6 +137,16 @@ pub struct Object {
     pub creation: Option<creation::Creation>,
 }
 impl Table {
+    // Empty paths mean plain wire text. A typed plan has an entry for
+    // every JSON column, even when no candidate paths were found.
+    pub fn plan_json(&mut self, c: &mut Conn, mode: config::JsonMode) -> Result<()> {
+        if mode == config::JsonMode::Typed {
+            self.json_paths = json::discover(c, self)?;
+            self.json_checksum = json::checksum(&self.json_paths)?;
+        }
+        Ok(())
+    }
+
     pub fn file_name(&self) -> &str {
         self.source_name.as_deref().unwrap_or(&self.name)
     }
@@ -483,8 +493,7 @@ pub fn tables(c: &mut Conn, cfg: &Config) -> Result<Vec<Table>> {
             rows: 0,
         };
         table.check_layout(&definition)?;
-        table.json_paths = json::discover(c, &table)?;
-        table.json_checksum = json::checksum(&table.json_paths)?;
+        table.plan_json(c, cfg.json_mode.unwrap_or_default())?;
         tables.push(table);
     }
     Ok(tables)

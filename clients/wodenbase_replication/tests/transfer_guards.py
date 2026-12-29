@@ -138,6 +138,24 @@ class TransferGuards(unittest.TestCase):
         self.assertIn("invalid SQL header", p.stderr)
         self.assertEqual(self.q(wb, f"SELECT id FROM {db}.a; SHOW TABLES FROM {db}"), "99\na")
 
+    def test_text_json_preflight_precedes_drop(self):
+        db = self.db
+        self.q(mysql, f"""CREATE DATABASE {db}; USE {db};
+            CREATE TABLE docs(id INT PRIMARY KEY, j JSON);
+            INSERT INTO docs VALUES(1,'[1,2]')""")
+        self.export(mysql)
+        path = self.dump / "manifest.json"
+        manifest = json.loads(path.read_text())
+        self.assertEqual(manifest["json_mode"], "text")
+        manifest["parts"][0]["digest"] ^= 1
+        path.write_text(json.dumps(manifest))
+        self.q(wb, f"""CREATE DATABASE {db}; USE {db};
+            CREATE TABLE docs(id INT PRIMARY KEY, j JSON);
+            INSERT INTO docs VALUES(99,'[9]')""")
+        p = self.cmd(wb, "load", "--dir", self.dump, "--on-existing", "drop", status=1)
+        self.assertEqual(self.q(wb, f"SELECT id FROM {db}.docs"), "99")
+        self.assertIn("JSON preflight mismatch", p.stderr)
+
     def test_target_json(self):
         db = self.db
         for port in passwords:
@@ -147,7 +165,7 @@ class TransferGuards(unittest.TestCase):
         text = "JSON_OBJECT('y',JSON_ARRAY('2021-09-15'))"
         date = "JSON_OBJECT('y',JSON_ARRAY(CAST('2021-09-15' AS DATE)))"
         self.q(wb, f"USE {db}; INSERT INTO bag VALUES({text}); INSERT INTO keyed VALUES(1,{text})")
-        live = ["--target-port", str(wb), "-D", db]
+        live = ["--target-port", str(wb), "-D", db, "--json-mode", "typed"]
         for table in ("keyed", "bag"):
             path = self.root / (table + ".json")
             self.cmd(mysql, "diff", *live, "-t", table, "--output", path, status=2)

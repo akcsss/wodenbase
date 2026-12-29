@@ -95,7 +95,7 @@ def run(mysql, wb, root):
             dumps = {}
             for fmt in ("csv", "parquet", "sql"):
                 path = root / (src + "-" + fmt)
-                cmd(src, "dump", path, "-D", db, "--format", fmt, "--users", "none")
+                cmd(src, "dump", path, "--json-mode", "typed", "-D", db, "--format", fmt, "--users", "none")
                 manifest = json.loads((path / "manifest.json").read_text())
                 t = next(t for t in manifest["tables"] if t["name"] == "docs")
                 assert set(t["json_paths"]) == {"j", "k"} and t["json_checksum"]
@@ -116,18 +116,21 @@ def run(mysql, wb, root):
                         f"USE {db};UPDATE docs SET j=JSON_QUOTE('2020-02-29') WHERE id=1",
                     )
                     cmd(dst, "verify", path, error="content mismatch")
-                    # MySQL may elide an update between numerically equal
-                    # signed and unsigned JSON values. Force a real change.
+                    # MySQL can skip an update from unsigned 7 to signed 7
+                    # because the numbers compare equal. Force a real change.
                     q(
                         dst,
-                        f"USE {db};UPDATE docs SET j=CAST(DATE '2020-02-29' AS JSON),k=NULL WHERE id=1;UPDATE docs SET k='7' WHERE id=1",
+                        f"USE {db};UPDATE docs SET j=CAST(DATE '2020-02-29' AS JSON), k=NULL WHERE id=1;"
+                        "UPDATE docs SET k='7' WHERE id=1",
                     )
                     assert q(dst, f"SELECT JSON_TYPE(k) FROM {db}.docs WHERE id=1") == "INTEGER"
                     cmd(dst, "verify", path, error="content mismatch")
                     # Changing a nested DATE to the same text must also be detected.
                     q(
                         dst,
-                        f"USE {db};UPDATE docs SET k=NULL WHERE id=1;UPDATE docs SET k=CAST(CAST(7 AS UNSIGNED) AS JSON) WHERE id=1;UPDATE docs SET j=JSON_REPLACE(j,'$.day','2020-02-29') WHERE id=4",
+                        f"USE {db};UPDATE docs SET k=NULL WHERE id=1;"
+                        "UPDATE docs SET k=CAST(CAST(7 AS UNSIGNED) AS JSON) WHERE id=1;"
+                        "UPDATE docs SET j=JSON_REPLACE(j,'$.day','2020-02-29') WHERE id=4",
                     )
                     assert q(dst, f"SELECT JSON_TYPE(k) FROM {db}.docs WHERE id=1") == "UNSIGNED INTEGER"
                     cmd(dst, "verify", path, error="content mismatch")

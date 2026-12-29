@@ -93,29 +93,61 @@ fn parallel_limit<T: Send, R: Send>(
     ensure!(limit > 0, "worker limit cannot be zero");
     let count = jobs.len().min(cfg.threads).min(limit);
     let jobs = Mutex::new(jobs.into_iter());
+    parallel_queue(
+        cfg,
+        count,
+        |_| jobs.lock().unwrap().next(),
+        |conn, job, _| f(conn, job),
+    )
+}
+
+fn worker_error(error: &anyhow::Error) {
+    eprintln!("worker {:?} failed: {error:#}", std::thread::current().id());
+}
+
+fn rollback_after_error(conn: &mut Conn, error: anyhow::Error) -> anyhow::Error {
+    eprintln!(
+        "worker {:?} starting rollback after error: {error:#}",
+        std::thread::current().id()
+    );
+    match conn.query_drop("ROLLBACK") {
+        Ok(()) => error,
+        Err(rollback) => error.context(format!("ROLLBACK also failed: {rollback}")),
+    }
+}
+
+// A worker may be stuck in server-side cleanup long before the coordinator
+// can join it. Report errors in the failing worker and keep the final summary.
+fn parallel_queue<T, R: Send>(
+    cfg: &Config,
+    count: usize,
+    next: impl Fn(usize) -> Option<T> + Sync,
+    f: impl Fn(&mut Conn, T, &AtomicBool) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    ensure!(count <= cfg.threads, "worker count exceeds thread budget");
     let failed = AtomicBool::new(false);
     let out = Mutex::new(Vec::new());
+    let report = |err: &anyhow::Error| {
+        failed.store(true, Ordering::Release);
+        worker_error(err);
+    };
+    let run = |worker| -> Result<()> {
+        let mut conn = cfg
+            .connect()
+            .context("connecting worker")
+            .inspect_err(report)?;
+        while !failed.load(Ordering::Acquire) {
+            let Some(job) = next(worker) else { break };
+            let value = f(&mut conn, job, &failed).inspect_err(report)?;
+            out.lock().unwrap().push(value);
+        }
+        Ok(())
+    };
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
-        for _ in 0..count {
-            workers.push(scope.spawn(|| -> Result<()> {
-                let mut conn = cfg
-                    .connect()
-                    .inspect_err(|_| failed.store(true, Ordering::Release))?;
-                while !failed.load(Ordering::Acquire) {
-                    let Some(job) = jobs.lock().unwrap().next() else {
-                        break;
-                    };
-                    match f(&mut conn, job) {
-                        Ok(x) => out.lock().unwrap().push(x),
-                        Err(e) => {
-                            failed.store(true, Ordering::Release);
-                            return Err(e);
-                        }
-                    }
-                }
-                Ok(())
-            }));
+        for worker in 0..count {
+            let run = &run;
+            workers.push(scope.spawn(move || run(worker)));
         }
         let mut errors = Vec::new();
         for worker in workers {
@@ -188,9 +220,12 @@ fn ddl_notice(code: u16, text: &str) -> bool {
         }
         1235 => text.starts_with("Descending key parts are retained as metadata;"),
         1287 => {
-            // InnoDB's default physical row format does not change the
-            // logical row. Keep reporting the server's metadata notice.
+            // Neither the default physical row format nor the average row
+            // length hint changes logical rows. Keep reporting both notices.
             text == "table option ROW_FORMAT=DYNAMIC is retained as metadata only"
+                || text.strip_prefix("table option AVG_ROW_LENGTH=")
+                    .and_then(|s| s.strip_suffix(" is retained as metadata only"))
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok())
                 || text.starts_with("'BINARY expr' is deprecated")
                 || text.starts_with("'utf8mb3' is deprecated")
                 || LEGACY_CHARSETS.iter().any(|cs| {
@@ -212,6 +247,23 @@ fn ddl_notice(code: u16, text: &str) -> bool {
         }
         _ => false,
     }
+}
+
+#[test]
+fn average_row_length_notice_requires_a_retained_numeric_hint() {
+    for value in ["0", "688", "1475", "16384"] {
+        let notice = format!("table option AVG_ROW_LENGTH={value} is retained as metadata only");
+        assert!(ddl_notice(1287, &notice));
+        assert!(!ddl_notice(1265, &notice));
+    }
+    for value in ["", "-1", "+1", "18446744073709551616", "1 ENCRYPTION=Y"] {
+        let notice = format!("table option AVG_ROW_LENGTH={value} is retained as metadata only");
+        assert!(!ddl_notice(1287, &notice));
+    }
+    assert!(!ddl_notice(
+        1287,
+        "table option AVG_ROW_LENGTH=1475 was discarded"
+    ));
 }
 
 #[test]

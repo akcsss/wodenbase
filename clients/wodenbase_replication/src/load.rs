@@ -3,7 +3,7 @@ mod generated;
 mod graph;
 mod triggers;
 use super::*;
-use config::{Existing, Format};
+use config::{Existing, ForeignKeyChecks, Format};
 use mysql::LocalInfileHandler;
 use schema::{Object, Table};
 use std::cmp::Reverse;
@@ -141,9 +141,14 @@ fn write(c: &mut Conn, cfg: &Config, m: &Manifest, p: &Part, local: bool) -> Res
                 Ok(())
             }
             other => {
-                let _ = c.query_drop("ROLLBACK");
-                let n = other?;
-                bail!("expected {} rows, loaded {n}", p.rows)
+                let err = match other {
+                    Ok(n) => anyhow::anyhow!("expected {} rows, loaded {n}", p.rows),
+                    Err(err) => err,
+                };
+                Err(rollback_after_error(
+                    c,
+                    err.context(format!("loading {}", p.file.path)),
+                ))
             }
         }
     })
@@ -612,6 +617,12 @@ pub fn run(configs: &[Config]) -> Result<u64> {
     };
     let input_time = start.elapsed();
     let mut c = configs[0].connect()?;
+    match configs[0].foreign_key_checks {
+        ForeignKeyChecks::Off => eprintln!(
+            "target foreign_key_checks=off: restoring foreign keys without checking for orphan rows"
+        ),
+        ForeignKeyChecks::On => eprintln!("target foreign_key_checks=on"),
+    }
     let is_wb = names::bind(&mut c, &mut group, configs)? == names::Target::Wodenbase;
     ensure!(!direct || is_wb, "copy requires a Wodenbase destination");
     let mut members = foreign::Members::new();
@@ -704,6 +715,11 @@ pub fn run(configs: &[Config]) -> Result<u64> {
         plans.len(),
         plans.iter().any(|p| !p.needs.is_empty()),
     );
+    let slots = if direct {
+        slots.min(copy::MAX_LARGE_TABLES)
+    } else {
+        slots
+    };
     let mut total = 0u64;
     let mut index_time = std::time::Duration::ZERO;
     if !is_wb && plans.len() > 1 && plans.iter().all(|p| p.needs.is_empty()) {
@@ -749,7 +765,6 @@ pub fn run(configs: &[Config]) -> Result<u64> {
     for p in &plans {
         c.query_drop(format!("USE {}", ident(&p.m.database)))?;
         if !p.constraints.is_empty() {
-            c.query_drop("SET SESSION foreign_key_checks=1")?;
             for (i, _, keys) in &p.constraints {
                 let t = &p.m.tables[*i];
                 for fk in keys {
@@ -757,7 +772,11 @@ pub fn run(configs: &[Config]) -> Result<u64> {
                         checked(c, &format!("ALTER TABLE {} ADD {}", ident(&t.name), fk))
                     })
                     .with_context(|| {
-                        format!("validating foreign key on {}.{}", p.m.database, t.name)
+                        let action = match p.cfg.foreign_key_checks {
+                            ForeignKeyChecks::On => "validating",
+                            ForeignKeyChecks::Off => "adding",
+                        };
+                        format!("{action} foreign key on {}.{}", p.m.database, t.name)
                     })?;
                 }
             }
@@ -921,7 +940,7 @@ fn populate(
         .collect();
     if !constraints.is_empty() {
         eprintln!(
-            "loading fresh tables before validation of {} foreign keys",
+            "loading fresh tables before adding {} foreign keys",
             constraints.iter().map(|x| x.2.len()).sum::<usize>()
         );
     }
@@ -939,7 +958,7 @@ fn populate(
             ddl = schema::mysql_table_ddl(&ddl);
         }
         let mut deferred = false;
-        if t.rows >= 250_000 && !referenced.contains(&t.name) {
+        if t.rows >= copy::LARGE_ROWS && !referenced.contains(&t.name) {
             if let Some((base, alter)) = schema::defer_indexes(&t.name, &ddl) {
                 ddl = base;
                 indexes.push((i, alter));
@@ -989,17 +1008,23 @@ fn populate(
     for mut group in levels {
         group.sort_by_key(|&i| Reverse(m.tables[i].rows));
         if let Some(source) = cfg.source.as_deref() {
-            let (workers, jobs) = copy::schedule(m, group, cfg.threads, local);
-            let results = parallel_limit(cfg, workers, jobs, |c, (i, readers)| {
-                let t = &m.tables[i];
-                c.query_drop(format!("USE {quoted}"))?;
-                let contents =
-                    with_calendar(c, t, |c| copy::table(c, source, m, t, local, readers))
-                        .with_context(|| {
-                            format!("copying {db}.{}; inspect target before retry", t.name)
-                        })?;
-                Ok((i, contents))
-            })?;
+            let jobs = copy::schedule(m, group, cfg.threads, slots, local);
+            let workers = jobs.workers;
+            let jobs = Mutex::new(jobs);
+            let results = parallel_queue(
+                cfg,
+                workers,
+                |worker| jobs.lock().unwrap().claim(worker),
+                |c, (i, readers), failed| {
+                    let t = &m.tables[i];
+                    c.query_drop(format!("USE {quoted}"))?;
+                    let contents = with_calendar(c, t, |c| {
+                        copy::table(c, source, m, t, local, readers, failed)
+                    })
+                    .with_context(|| format!("copying {db}.{}", t.name))?;
+                    Ok((i, contents))
+                },
+            )?;
             for (i, contents) in results {
                 expected[i] = contents;
                 total = total
@@ -1096,6 +1121,7 @@ fn populate(
                                 Err(e) if memory_pressure(&e) => Ok(None),
                                 Err(e) => Err(e),
                             }
+                            .inspect_err(worker_error)
                         }));
                     }
                 }
@@ -1135,6 +1161,13 @@ fn build_indexes(c: &mut Conn, p: &mut Restore<'_>, cfg: &Config, slots: usize) 
     let is_wb = p.is_wb;
     indexes.sort_by_key(|(i, _)| Reverse(m.tables[*i].rows));
     let limit = wave_limit(cfg.threads, indexes.iter().map(|(i, _)| m.tables[*i].rows));
+    // Only large tables defer secondary indexes. Keep the same I/O
+    // bound when one schema builds indexes while another is still copying.
+    let limit = if cfg.source.is_some() {
+        limit.min(copy::MAX_LARGE_TABLES / slots)
+    } else {
+        limit
+    };
     let budget = ddl_buffer_size(limit.min(indexes.len()) * slots);
     let tune_ddl = if !is_wb && budget > 0 {
         c.query_first::<(String, String), _>(
@@ -1175,9 +1208,10 @@ fn build_indexes(c: &mut Conn, p: &mut Restore<'_>, cfg: &Config, slots: usize) 
                 if checks.len() < spare {
                     let target = expected[i];
                     checks.push(scope.spawn(move || -> Result<usize> {
-                        let mut conn = cfg.connect()?;
-                        verify_one(&mut conn, db, t, target)?;
-                        Ok(i)
+                        cfg.connect()
+                            .and_then(|mut conn| verify_one(&mut conn, db, t, target))
+                            .map(|()| i)
+                            .inspect_err(worker_error)
                     }));
                 }
             }

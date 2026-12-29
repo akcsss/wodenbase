@@ -190,7 +190,7 @@ struct ResultInfo {
 
 fn phase(workers: &mut [Worker], f: impl Fn(&mut Worker) -> Result<()> + Sync) -> Result<()> {
     if let [worker] = workers {
-        return f(worker);
+        return f(worker).inspect_err(worker_error);
     }
     let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -201,7 +201,10 @@ fn phase(workers: &mut [Worker], f: impl Fn(&mut Worker) -> Result<()> + Sync) -
                     if failed.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    f(worker).inspect_err(|_| failed.store(true, Ordering::Release))
+                    f(worker).inspect_err(|err| {
+                        failed.store(true, Ordering::Release);
+                        worker_error(err);
+                    })
                 })
             })
             .collect();

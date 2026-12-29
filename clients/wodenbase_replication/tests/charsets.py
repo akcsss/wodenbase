@@ -146,7 +146,7 @@ def run(mysql, wb, root):
             dirs = {}
             for fmt in ("csv", "parquet", "sql"):
                 path = root / (src + "-" + fmt)
-                cmd(src, "dump", path, "-D", db, "--format", fmt, "--users", "none")
+                cmd(src, "dump", path, "--json-mode", "typed", "-D", db, "--format", fmt, "--users", "none")
                 meta = json.loads((path / "manifest.json").read_text())
                 assert meta["text_checksum"]
                 columns = next(t for t in meta["tables"] if t["name"] == "chars")[

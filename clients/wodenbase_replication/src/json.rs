@@ -199,7 +199,15 @@ pub fn checksum(paths: &Paths) -> Result<Option<String>> {
     ))
 }
 
-pub fn validate(t: &Table) -> Result<()> {
+pub fn validate(t: &Table, mode: config::JsonMode) -> Result<()> {
+    if mode == config::JsonMode::Text {
+        ensure!(
+            t.json_paths.is_empty() && t.json_checksum.is_none(),
+            "unexpected typed JSON metadata in text dump: {}",
+            t.name
+        );
+        return Ok(());
+    }
     ensure!(
         t.json_checksum == checksum(&t.json_paths)?,
         "JSON path checksum mismatch: {}",
