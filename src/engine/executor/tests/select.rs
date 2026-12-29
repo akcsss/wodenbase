@@ -24420,6 +24420,155 @@ fn broad_parameterized_text_filters_keep_borrowed_decode_and_rebind() {
 }
 
 #[test]
+fn lob_mixed_and_filtered_projection_skips_unused_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE lob_rows(id INT PRIMARY KEY, n INT, b LONGBLOB)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO lob_rows VALUES(1,10,REPEAT('abcd',65536)),(2,11,NULL),(3,12,'xyz')")
+        .unwrap();
+    let before = crate::storage::lob_full_materializations_for_test();
+    for sql in [
+        "SELECT id,LENGTH(b),LEFT(b,2),RIGHT(b,3) FROM lob_rows WHERE id=1",
+        "SELECT id,LENGTH(b),LEFT(b,2),RIGHT(b,3) FROM lob_rows LIMIT 1",
+    ] {
+        assert_eq!(
+            collect_select_response_rows(engine.execute(sql).unwrap()),
+            vec![vec![
+                Value::Int(1),
+                Value::Int(262144),
+                Value::Bytes(b"ab".to_vec()),
+                Value::Bytes(b"bcd".to_vec()),
+            ]]
+        );
+        assert_eq!(
+            crate::storage::lob_full_materializations_for_test(),
+            before,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        collect_select_response_rows(
+            engine
+                .execute("SELECT id, LEFT(b,2) FROM lob_rows WHERE n>10 LIMIT 1 OFFSET 1")
+                .unwrap()
+        ),
+        vec![vec![Value::Int(3), Value::Bytes(b"xy".to_vec())]]
+    );
+    assert_eq!(
+        collect_select_response_rows(
+            engine
+                .execute("SELECT LENGTH(b), RIGHT(b,2) FROM lob_rows WHERE id=2")
+                .unwrap()
+        ),
+        vec![vec![Value::Null, Value::Null]]
+    );
+    assert_eq!(
+        collect_select_response_rows(
+            engine
+                .execute("SELECT id,LENGTH(b) FROM lob_rows WHERE b='xyz'")
+                .unwrap()
+        ),
+        vec![vec![Value::Int(3), Value::Int(3)]]
+    );
+}
+
+#[test]
+fn lob_first_fixed_update_preserves_external_value_without_materializing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE edge(id INT PRIMARY KEY,n INT,b LONGBLOB)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO edge VALUES(1,10,REPEAT('abcd',65536))")
+        .unwrap();
+    let before = crate::storage::lob_full_materializations_for_test();
+    engine.execute("UPDATE edge SET n=n+1 WHERE id=1").unwrap();
+    assert_eq!(crate::storage::lob_full_materializations_for_test(), before);
+    let mut session = SessionContext::default();
+    for sql in ["BEGIN", "UPDATE edge SET n=NULL WHERE id=1", "ROLLBACK"] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    assert_eq!(
+        collect_select_response_rows(engine.execute("SELECT n,b FROM edge").unwrap()),
+        vec![vec![Value::Int(11), Value::Bytes(b"abcd".repeat(65536))]]
+    );
+}
+
+#[test]
+fn lob_local_index_projection_keeps_partition_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE p(id INT PRIMARY KEY,b LONGBLOB) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN(10),PARTITION p1 VALUES LESS THAN MAXVALUE)").unwrap();
+    engine
+        .execute("INSERT INTO p VALUES(1,REPEAT('A',9000)),(11,REPEAT('B',18000))")
+        .unwrap();
+    for (id, len, ch) in [(1, 9000, b'A'), (11, 18000, b'B')] {
+        let sql = format!("SELECT id,LENGTH(b),RIGHT(b,2) FROM p WHERE id={id}");
+        assert_eq!(
+            collect_select_response_rows(engine.execute(&sql).unwrap()),
+            vec![vec![
+                Value::Int(id),
+                Value::Int(len),
+                Value::Bytes(vec![ch; 2])
+            ]]
+        );
+    }
+}
+
+#[test]
+fn lob_secondary_cursor_observes_snapshot_and_limits_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE r(id INT PRIMARY KEY,n INT,b LONGBLOB,INDEX ix(n))")
+        .unwrap();
+    let input = (1..=320)
+        .map(|id| format!("({id},1,REPEAT('X',4300))"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO r VALUES {input}"))
+        .unwrap();
+    let before = crate::storage::lob_full_materializations_for_test();
+    let sql = "SELECT id,LENGTH(b),RIGHT(b,1) FROM r FORCE INDEX(ix) WHERE n=1 AND id>20 LIMIT 44 OFFSET 256";
+    let tail = collect_select_response_rows(engine.execute(sql).unwrap());
+    assert_eq!(tail.len(), 44);
+    assert!(tail
+        .iter()
+        .all(|row| row[1] == Value::Int(4300) && row[2] == Value::Bytes(vec![b'X'])));
+    assert_eq!(crate::storage::lob_full_materializations_for_test(), before);
+    let mut reader = SessionContext::default();
+    for sql in [
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "BEGIN",
+    ] {
+        engine.execute_with_session(&mut reader, sql).unwrap();
+    }
+    let sql = "SELECT id,LENGTH(b) FROM r FORCE INDEX(ix) WHERE n BETWEEN 1 AND 2";
+    let read = |reader: &mut SessionContext| {
+        let mut rows =
+            collect_select_response_rows(engine.execute_with_session(reader, sql).unwrap());
+        rows.sort_unstable_by_key(|row| match row[0] {
+            Value::Int(x) => x,
+            _ => panic!(),
+        });
+        rows
+    };
+    let initial = read(&mut reader);
+    assert_eq!(initial.len(), 320);
+    engine
+        .execute("UPDATE r SET n=3,b=REPEAT('Y',8000) WHERE id IN (1,256,320)")
+        .unwrap();
+    assert_eq!(read(&mut reader), initial);
+    engine.execute_with_session(&mut reader, "COMMIT").unwrap();
+    assert_eq!(read(&mut reader).len(), 317);
+}
+
+#[test]
 fn unicode_text_update_reuses_proven_operands_and_checks_new_domains() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());

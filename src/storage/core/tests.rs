@@ -30596,6 +30596,8 @@ fn aggregate_page_count_disambiguates_repair_epoch_collisions() {
     db.rollback_txn(view.txn_id).unwrap();
 }
 
+#[path = "lob_integrity_tests.rs"]
+mod lob_integrity;
 #[test]
 fn empty_table_indexes_survive_clean_startup_without_repair() {
     let dir = tempfile::tempdir().unwrap();

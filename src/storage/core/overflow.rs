@@ -20,7 +20,8 @@
 //   22   flags         u16    bit0 OVFL_FLAG_HEAD (chain head)
 //   24   next_page_id  u64    next page in chain; 0 = chain tail
 //   32   generation    u64    allocation identity; identical on every page
-//   40   payload...           OVFL_PAGE_PAYLOAD bytes
+//   40   owner and page identity (24 bytes)
+//   64   payload...           OVFL_PAGE_PAYLOAD bytes
 //
 // Page 0 is a metadata page: its payload holds `free_head` (head of the
 // free-page singly-linked list; 0 = empty), `page_count` (the high-water
@@ -44,7 +45,7 @@
 const OVFL_MAGIC: u32 = 0x4d_4f_56_31; // "MOV1"
 use crate::storage::format_versions::OVERFLOW_VERSION as OVFL_VERSION;
 const OVFL_HEADER_SIZE: usize = 64;
-const OVFL_PAGE_PAYLOAD: usize = PAGE_SIZE - OVFL_HEADER_SIZE; // 16344
+const OVFL_PAGE_PAYLOAD: usize = PAGE_SIZE - OVFL_HEADER_SIZE; // 16320
 const LOB_STREAM_BATCH_PAGES: usize = 64;
 const OVFL_FLAG_HEAD: u16 = 1 << 0;
 /// M5 (LOB compression) — head page flags bit1: the entire chain's payload is the lz4-compressed
@@ -394,8 +395,15 @@ impl OverflowFile {
     fn count_free_list(&self) -> Result<u64, QueryError> {
         let mut n: u64 = 0;
         let mut pid = self.free_head;
-        let mut guard: u64 = 0;
         while pid != 0 {
+            // A valid FPI can exist beyond the published high-water mark.
+            // Only the published extent can be part of the allocator.
+            if pid >= self.page_count || n >= self.page_count - 1 {
+                return Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "corrupt overflow free list (cycle or out-of-range page)",
+                ));
+            }
             n += 1;
             let next = self.buffer_pool.with_raw_page(self.page_key(pid), |page| {
                 if page.len() != PAGE_SIZE
@@ -410,13 +418,6 @@ impl OverflowFile {
                 Ok(read_u64(page, OVFL_OFF_NEXT))
             })?;
             pid = next;
-            guard += 1;
-            if guard > self.page_count + 2 {
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "corrupt overflow free list (cycle)",
-                ));
-            }
         }
         Ok(n)
     }
@@ -512,7 +513,11 @@ impl OverflowFile {
                         "overflow allocation generation is exhausted",
                     )
                 })?;
-                write_u64(&mut after, OVFL_META_NEXT_GENERATION, self.next_generation);
+                if page_id == 0 {
+                    write_u64(&mut after, OVFL_META_NEXT_GENERATION, self.next_generation);
+                } else {
+                    write_u64(&mut after, OVFL_OFF_GENERATION, generation);
+                }
             }
             refresh_page_checksum(&mut after);
             self.buffer_pool
@@ -532,7 +537,11 @@ impl OverflowFile {
                         "overflow allocation generation is exhausted",
                     )
                 })?;
-                write_u64(&mut after, OVFL_META_NEXT_GENERATION, self.next_generation);
+                if page_id == 0 {
+                    write_u64(&mut after, OVFL_META_NEXT_GENERATION, self.next_generation);
+                } else {
+                    write_u64(&mut after, OVFL_OFF_GENERATION, lsn);
+                }
             }
             set_page_lsn(&mut after, lsn);
             refresh_page_checksum(&mut after);
@@ -694,15 +703,29 @@ impl OverflowFile {
         let mut run_predecessor = 0u64;
         let mut pages: Vec<u64> = Vec::with_capacity(n_pages);
         let mut scanned = 0u64;
-        while pid != 0 && scanned < self.free_count.min(lob_extent_scan_pages()) {
-            let page = self.read_raw_page(pid)?;
-            if page.len() != PAGE_SIZE || read_u32(&page, OVFL_OFF_MAGIC) != OVFL_MAGIC {
-                return Err(error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "corrupt overflow page in free extent",
-                ));
+        // Bound the number of candidate starts, not the extent length.
+        // A run started inside the window can consume at most n_pages-1
+        // further checks. Never start another run beyond the window.
+        let window = lob_extent_scan_pages();
+        while pid != 0 && scanned < self.free_count {
+            if scanned >= window
+                && pages
+                    .last()
+                    .is_none_or(|last| pid != last.saturating_add(1))
+            {
+                break;
             }
-            let next = read_u64(&page, OVFL_OFF_NEXT);
+            if pid >= self.page_count {
+                return Err(invalid_lob_stream());
+            }
+            let next = self.buffer_pool.with_raw_page(self.page_key(pid), |page| {
+                if read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC
+                    || read_u16(page, OVFL_OFF_VERSION) != OVFL_VERSION
+                {
+                    return Err(invalid_lob_stream());
+                }
+                Ok(read_u64(page, OVFL_OFF_NEXT))
+            })?;
             if pages
                 .last()
                 .is_some_and(|last| pid != last.saturating_add(1))
@@ -724,7 +747,7 @@ impl OverflowFile {
                             "corrupt overflow free-extent predecessor",
                         ));
                     }
-                    let mut predecessor_after = predecessor_before.clone();
+                    let mut predecessor_after = predecessor_before;
                     write_u64(&mut predecessor_after, OVFL_OFF_NEXT, next);
                     // Stage the unlink until reservation metadata succeeds.
                     // A failed meta write must leave the persistent free list
@@ -741,17 +764,32 @@ impl OverflowFile {
         Ok(None)
     }
 
+    #[allow(dead_code)]
+    fn allocate_chain_compressible(
+        &mut self,
+        data: &[u8],
+        compressible: bool,
+    ) -> Result<LobRef, QueryError> {
+        let compressed = Self::prepare_compressed_lob(data, compressible)?;
+        self.allocate_prepared_chain(data, compressed.as_ref().map(|(v, _)| v.as_slice()))
+    }
+
     /// M5 (LOB compression) — writes a new chain; `total_len` is always `data`'s **original logical
     /// length**. When `compressible` and `WB_LOB_COMPRESSION=lz4`, the original length is >=
     /// `WB_LOB_COMPRESS_MIN_BYTES`, **and lz4 compression really is smaller**, the chain stores
     /// compressed bytes and the head is flagged `OVFL_FLAG_COMPRESSED`; otherwise it is stored as-is (avoiding a net loss).
     /// The chain's page count follows the **actually written (possibly compressed) bytes**, so compressed chains use fewer pages
     /// (consistent with M3 shrink / M4 extent thresholds — both look at actual page counts).
-    fn allocate_chain_compressible(
-        &mut self,
+    fn prepare_compressed_lob(
         data: &[u8],
         compressible: bool,
-    ) -> Result<LobRef, QueryError> {
+    ) -> Result<
+        Option<(
+            Vec<u8>,
+            crate::engine::executor::mem_budget::ControlledMemoryCharge,
+        )>,
+        QueryError,
+    > {
         let total_len = data.len() as u64; // original logical length (written into LobRef)
         if total_len > u64::from(u32::MAX) {
             return Err(error(
@@ -761,16 +799,32 @@ impl OverflowFile {
         }
         crate::engine::cancel::check_cancelled()?;
 
-        // Compression decision: only attempted when enabled + column compressible + threshold met; if it does not shrink, store uncompressed.
-        let mut compressed_buf: Option<Vec<u8>> = None;
         if compressible && lob_compression_lz4() && data.len() >= lob_compress_min_bytes() {
-            let c = lz4_flex::compress(data);
-            if c.len() < data.len() {
-                compressed_buf = Some(c);
+            use crate::engine::executor::mem_budget::{
+                ControlledMemoryCategory, ControlledMemoryCharge,
+            };
+            let capacity = lz4_flex::block::get_maximum_output_size(data.len());
+            let mut charge = ControlledMemoryCharge::try_new(
+                ControlledMemoryCategory::StorageScratch,
+                capacity.saturating_add(64 * 1024),
+            )?;
+            let compressed = lz4_flex::compress(data);
+            if compressed.len() < data.len() {
+                charge.shrink(charge.bytes().saturating_sub(compressed.capacity()));
+                return Ok(Some((compressed, charge)));
             }
         }
-        let (stored, compressed_flag) = match &compressed_buf {
-            Some(c) => (c.as_slice(), OVFL_FLAG_COMPRESSED),
+        Ok(None)
+    }
+
+    fn allocate_prepared_chain(
+        &mut self,
+        data: &[u8],
+        compressed: Option<&[u8]>,
+    ) -> Result<LobRef, QueryError> {
+        let total_len = data.len() as u64;
+        let (stored, compressed_flag) = match compressed {
+            Some(c) => (c, OVFL_FLAG_COMPRESSED),
             None => (data, 0),
         };
         crate::engine::cancel::check_cancelled()?;
@@ -778,10 +832,16 @@ impl OverflowFile {
         // Admit the entire chain before writing its first page. The bytes are
         // already resident, so only the page IDs are needed during the write.
         let n_pages = stored.len().div_ceil(OVFL_PAGE_PAYLOAD).max(1);
-        let (generation, allocated) = self.reserve_chain_pages(n_pages)?;
+        let _pages = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
+            n_pages * std::mem::size_of::<u64>(),
+        )?;
+        let previous_count = self.page_count;
+        let (mut generation, allocated) = self.reserve_chain_pages(n_pages)?;
         let contiguous = allocated
             .windows(2)
             .all(|pair| pair[1] == pair[0].saturating_add(1));
+        let mut formatted_count = previous_count;
         let write_result = (|| {
             for (i, &pid) in allocated.iter().enumerate() {
                 let start = i * OVFL_PAGE_PAYLOAD;
@@ -810,13 +870,25 @@ impl OverflowFile {
                         "injected LOB chain page write failure",
                     ));
                 }
-                self.write_page_logged(pid, after)?;
+                if generation == 0 {
+                    // Pure growth takes its allocation identity from the head
+                    // FPI. No free-list metadata had to change beforehand.
+                    generation = self.write_page_logged_inner(pid, after, true)?;
+                } else {
+                    self.write_page_logged(pid, after)?;
+                }
+            }
+            formatted_count = self.page_count;
+            if self.page_count != previous_count {
+                // Every redo prefix that includes this larger high-water
+                // mark now includes all the initialized pages as well.
+                self.persist_meta()?;
             }
             Ok(())
         })();
         if let Err(original) = write_result {
             return Err(
-                match self.reclaim_reserved_chain_pages(&allocated, generation) {
+                match self.reclaim_reserved_chain_pages(&allocated, generation, formatted_count) {
                     Ok(()) => original,
                     Err(cleanup) => original.map_message(|message| {
                         format!(
@@ -834,11 +906,13 @@ impl OverflowFile {
             generation,
             delta: JsonDelta::default(),
         };
-        // Once reservation metadata is published, finish initializing every
-        // page so cancellation can reclaim the complete private chain.
-        if let Err(err) = crate::engine::cancel::check_cancelled() {
-            return Err(self.reclaim_unpublished_lob(lob, err));
+        #[cfg(test)]
+        if CANCEL_LOB_BEFORE_RETURN.with(|flag| flag.replace(false)) {
+            crate::engine::cancel::current_token().unwrap().cancel_local();
+            FAIL_LOB_META_ONCE.with(|flag| flag.set(true));
         }
+        // Transfer the initialized chain before checking cancellation.
+        // Only the database can persist a retry outside the overflow latch.
         Ok(lob)
     }
 
@@ -848,37 +922,34 @@ impl OverflowFile {
         &mut self,
         pages: &[u64],
         generation: u64,
+        formatted_count: u64,
     ) -> Result<(), QueryError> {
+        // If cleanup also fails, a subsequent metadata write must not
+        // publish a hole. Keep fully formatted growth when only the original
+        // metadata write failed, since its WAL record may already exist.
+        let reserved_count = std::mem::replace(&mut self.page_count, formatted_count);
         self.clear_free_list_cache();
         for (index, &page) in pages.iter().enumerate() {
             let next = pages.get(index + 1).copied().unwrap_or(self.free_head);
+            #[cfg(test)]
+            if FAIL_LOB_RECLAIM_PAGE_ONCE.with(|flag| flag.replace(false)) {
+                return Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "injected LOB cleanup page write failure",
+                ));
+            }
             self.write_page_logged(page, encode_overflow_page(0, next, generation, &[]))?;
         }
+        self.page_count = reserved_count;
         self.free_head = pages[0];
         self.free_count = self.free_count.saturating_add(pages.len() as u64);
         self.persist_meta()
     }
 
-    fn reclaim_unpublished_lob(&mut self, lob: LobRef, error: QueryError) -> QueryError {
-        match self.free_chain(&lob) {
-            Ok(()) => error,
-            Err(cleanup) => error.map_message(|message| {
-                format!(
-                    "{message}; could not reclaim unpublished LOB: {}",
-                    cleanup.message()
-                )
-            }),
-        }
-    }
-
-    /// Take a generation and `n_pages` pages for a new chain and persist the
-    /// meta page before any page is overwritten with chain data. Pages popped
-    /// from the free list are then no longer reachable from it, whatever
-    /// happens to the chain writes. BUG-6 (docs/lob-management-audit-2026-07.md):
-    /// a failure before the meta write restores the in-memory allocator, which
-    /// still matches the durable meta page.
+    /// Detach reused pages before overwriting them. Keep fresh pages outside
+    /// the published high-water mark until all their FPIs have been logged.
+    /// A zero generation means the head FPI must supply the allocation LSN.
     fn reserve_chain_pages(&mut self, n_pages: usize) -> Result<(u64, Vec<u64>), QueryError> {
-        self.clear_free_list_cache();
         let saved_free_head = self.free_head;
         let saved_page_count = self.page_count;
         let saved_next_generation = self.next_generation;
@@ -893,19 +964,36 @@ impl OverflowFile {
             })?;
             let mut unlink = None;
             let allocated = self.alloc_pages_for_chain(n_pages, &mut unlink)?;
+            if self.free_count == saved_free_count {
+                return Ok((0, allocated));
+            }
+            let grown = self.page_count;
+            self.page_count = saved_page_count;
             let generation = self.persist_metadata(true)?;
+            self.page_count = grown;
             reserved = true;
             if let Some((page_id, after)) = unlink {
                 self.write_page_logged(page_id, after)?;
             }
             Ok((generation, allocated))
         })();
-        if result.is_err() && !reserved {
+        if let Ok((_, allocated)) = &result {
+            // Removing a known sublist preserves every other verified suffix.
+            // Discard an oversized cache rather than pinning its peak capacity.
+            if self.free_count == 0 || self.free_count < saved_free_count / 2 {
+                self.clear_free_list_cache();
+            } else if self.free_count != saved_free_count && !self.free_list_cache.is_empty() {
+                for pid in allocated {
+                    self.free_list_cache.remove(pid);
+                }
+            }
+        } else if !reserved {
             self.free_head = saved_free_head;
             self.page_count = saved_page_count;
             self.next_generation = saved_next_generation;
             self.free_count = saved_free_count;
-        } else if result.is_err() {
+        } else {
+            self.clear_free_list_cache();
             // Metadata already owns the reservation. Do not pretend the old
             // generation/free-list counters are still authoritative after an
             // ambiguous WAL/page publication failure. Reopen recomputes them.
@@ -918,6 +1006,10 @@ impl OverflowFile {
     /// the chain tail to the current free_head, then point free_head at
     /// the chain head). No-op for a null/empty descriptor.
     fn free_chain(&mut self, lob: &LobRef) -> Result<(), QueryError> {
+        self.free_chain_inner(lob, false)
+    }
+
+    fn free_chain_inner(&mut self, lob: &LobRef, retry: bool) -> Result<(), QueryError> {
         if lob.first_page_id == 0 {
             return Ok(());
         }
@@ -1003,18 +1095,62 @@ impl OverflowFile {
         // free head would sever that live chain (and leak this one's real
         // tail). Refuse to relink a page that is not a true tail rather
         // than corrupt an in-use chain.
-        if read_u64(&before_last, OVFL_OFF_NEXT) != 0 {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "corrupt overflow chain (last page is not a tail)",
-            ));
+        let linked = read_u64(&before_last, OVFL_OFF_NEXT);
+        if linked != 0 {
+            // A durable retry can observe a crash between the tail FPI and
+            // the meta FPI. Verify that the old suffix is still free or
+            // was reallocated after this link. Never follow the old link
+            // when splicing into the current free list.
+            if !retry
+                || linked >= self.page_count
+                || self.free_list_contains(lob.last_page_id)?
+                || !(self.free_list_contains(linked)?
+                    || self.reallocated_after_link(linked, crate::wal::page_lsn(&before_last))?)
+                || self.walk_chain_page_count(
+                    lob.first_page_id, lob.last_page_id, lob.generation,
+                )? != chain_pages
+            {
+                return Err(error(
+                    crate::error::catalog::ER_GET_ERRNO,
+                    "corrupt overflow chain (last page is not a tail)",
+                ));
+            }
         }
         let mut after_last = before_last.clone();
         write_u64(&mut after_last, OVFL_OFF_NEXT, old_free_head);
         self.write_page_logged(lob.last_page_id, after_last)?;
         self.free_head = lob.first_page_id;
+        if let Err(err) = self.persist_meta() {
+            // A retry must not see an unpublished head as already free.
+            // Reassert the old metadata before detaching the old free list
+            // from the tail, including after an ambiguous buffer write.
+            self.free_head = old_free_head;
+            self.persist_meta()?;
+            if old_free_head != 0 {
+                self.write_page_logged(lob.last_page_id, before_last)?;
+            }
+            return Err(err);
+        }
         self.free_count = self.free_count.saturating_add(chain_pages);
-        self.persist_meta()
+        Ok(())
+    }
+
+    fn reallocated_after_link(&self, pid: u64, link_lsn: u64) -> Result<bool, QueryError> {
+        // Durable allocation generations are WAL LSNs. A live continuation
+        // of the original chain cannot have a newer generation than its tail.
+        if self.durability == DurabilityMode::Memory || link_lsn == 0 {
+            return Ok(false);
+        }
+        self.buffer_pool.with_raw_page(self.page_key(pid), |page| {
+            if page.len() != PAGE_SIZE
+                || read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC
+                || read_u16(page, OVFL_OFF_VERSION) != OVFL_VERSION
+            {
+                return Ok(false);
+            }
+            let generation = read_u64(page, OVFL_OFF_GENERATION);
+            Ok(generation > link_lsn && generation <= crate::wal::page_lsn(page))
+        })
     }
 
     fn free_list_contains(&self, target: u64) -> Result<bool, QueryError> {
@@ -1191,14 +1327,34 @@ impl OverflowFile {
         if self.page_count <= 1 || self.free_count == 0 {
             return Ok(0);
         }
-        // 1) free list → set.
-        let mut free_set: std::collections::HashSet<u64> =
-            std::collections::HashSet::with_capacity(self.free_count as usize);
+        // Admit the membership set and original order before either grows.
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        let count = self.free_count as usize;
+        let _charge = ControlledMemoryCharge::try_new(
+            ControlledMemoryCategory::StorageScratch,
+            count.saturating_mul(48),
+        )?;
+        let oom = || {
+            error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                "cannot reserve LOB shrink workspace",
+            )
+        };
+        let mut free_set = HashSet::new();
+        free_set.try_reserve(count).map_err(|_| oom())?;
+        let mut survivors = Vec::new();
+        survivors.try_reserve_exact(count).map_err(|_| oom())?;
         {
             let mut pid = self.free_head;
             let mut guard: u64 = 0;
             while pid != 0 {
-                free_set.insert(pid);
+                crate::engine::cancel::check_cancelled()?;
+                if pid >= self.page_count || survivors.len() == count || !free_set.insert(pid) {
+                    return Err(invalid_lob_stream());
+                }
+                survivors.push(pid);
                 let next = self.buffer_pool.with_raw_page(self.page_key(pid), |page| {
                     if page.len() != PAGE_SIZE || read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC {
                         return Err(error(
@@ -1218,6 +1374,9 @@ impl OverflowFile {
                 }
             }
         }
+        if survivors.len() != count {
+            return Err(invalid_lob_stream());
+        }
         // 2) From the tail downward, find the longest contiguous free suffix (page 0 untouched).
         let mut new_page_count = self.page_count;
         while new_page_count > 1 && free_set.contains(&(new_page_count - 1)) {
@@ -1228,32 +1387,8 @@ impl OverflowFile {
         if shrink_pages == 0 || shrink_pages < min_pages.max(1) {
             return Ok(0);
         }
-        // The set of removed tail pages [new_page_count, page_count).
-        let truncated: std::collections::HashSet<u64> = (new_page_count..self.page_count).collect();
-        // 3) Rebuild the free list: keep the pages not in truncated, re-string them in the original order.
-        //    Collect the surviving pages (order does not matter; correctness only requires the chain to be connected and free of removed pages).
-        let survivors: Vec<u64> = {
-            let mut out = Vec::new();
-            let mut pid = self.free_head;
-            let mut guard: u64 = 0;
-            while pid != 0 {
-                if !truncated.contains(&pid) {
-                    out.push(pid);
-                }
-                let next = self
-                    .buffer_pool
-                    .with_raw_page(self.page_key(pid), |page| Ok(read_u64(page, OVFL_OFF_NEXT)))?;
-                pid = next;
-                guard += 1;
-                if guard > self.page_count + 2 {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt overflow free list (cycle)",
-                    ));
-                }
-            }
-            out
-        };
+        survivors.retain(|&pid| pid < new_page_count);
+        drop(free_set);
         let old_page_count = self.page_count;
         self.clear_free_list_cache();
         // Re-string the surviving pages into a chain: survivors[i].next = survivors[i+1], tail 0.
@@ -1374,6 +1509,15 @@ impl OverflowFile {
                         format!("overflow page {pid} has invalid magic"),
                     ));
                 }
+                if read_u32(page, 16) != page_checksum(page, 16) {
+                    return Err(error(
+                        crate::error::catalog::ER_GET_ERRNO,
+                        format!(
+                            "overflow page {pid} has invalid checksum in {}",
+                            self.path.display()
+                        ),
+                    ));
+                }
                 if pid != 0 {
                     let plen = read_u16(page, OVFL_OFF_PAYLOAD_LEN) as usize;
                     if plen > OVFL_PAGE_PAYLOAD {
@@ -1433,30 +1577,64 @@ impl OverflowFile {
         }
     }
 
-    /// M5 — reads the head page flags to tell whether the chain is lz4-compressed (for read_chain_range's
-    /// compressed fallback branch). A null chain returns false.
+    fn validate_chain_page(
+        lob: &LobRef,
+        pid: u64,
+        page: &[u8],
+        flags: u16,
+    ) -> Result<usize, QueryError> {
+        if page.len() != PAGE_SIZE
+            || read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC
+            || read_u16(page, OVFL_OFF_VERSION) != OVFL_VERSION
+            || read_u64(page, OVFL_OFF_GENERATION) != lob.generation
+            || lob.generation == 0
+        {
+            return Err(invalid_lob_stream());
+        }
+        let length = read_u16(page, OVFL_OFF_PAYLOAD_LEN) as usize;
+        let page_flags = read_u16(page, OVFL_OFF_FLAGS);
+        let expected_flags = if pid == lob.first_page_id { flags } else { 0 };
+        let next = read_u64(page, OVFL_OFF_NEXT);
+        const KNOWN: u16 = OVFL_FLAG_HEAD | OVFL_FLAG_COMPRESSED | OVFL_FLAG_CONTIGUOUS;
+        if flags & OVFL_FLAG_HEAD == 0
+            || flags & !KNOWN != 0
+            || page_flags != expected_flags
+            || next == pid
+            || next == lob.first_page_id
+            || next > u64::from(u32::MAX)
+            || (length == 0 && lob.total_len != 0)
+            || length > OVFL_PAGE_PAYLOAD
+            || (next != 0 && length != OVFL_PAGE_PAYLOAD)
+            || (next == 0) != (pid == lob.last_page_id)
+            || (flags & OVFL_FLAG_CONTIGUOUS != 0 && next != 0 && pid.checked_add(1) != Some(next))
+        {
+            return Err(invalid_lob_stream());
+        }
+        Ok(length)
+    }
+
     fn chain_flags(&self, lob: &LobRef) -> Result<u16, QueryError> {
-        if lob.first_page_id == 0 {
-            return Ok(0);
+        if lob.first_page_id == 0
+            || lob.last_page_id == 0
+            || lob.first_page_id > u64::from(u32::MAX)
+            || lob.last_page_id > u64::from(u32::MAX)
+        {
+            return Err(invalid_lob_stream());
         }
         self.buffer_pool
             .with_raw_page(self.page_key(lob.first_page_id), |page| {
-                if page.len() != PAGE_SIZE
-                    || read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC
-                    || read_u16(page, OVFL_OFF_VERSION) != OVFL_VERSION
-                    || read_u64(page, OVFL_OFF_GENERATION) != lob.generation
-                {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt overflow head page or generation",
-                    ));
-                }
                 let flags = read_u16(page, OVFL_OFF_FLAGS);
-                if flags & OVFL_FLAG_HEAD == 0 {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt overflow chain (first page is not a head)",
-                    ));
+                Self::validate_chain_page(lob, lob.first_page_id, page, flags)?;
+                if flags & OVFL_FLAG_CONTIGUOUS != 0 {
+                    let pages = lob
+                        .last_page_id
+                        .checked_sub(lob.first_page_id)
+                        .ok_or_else(invalid_lob_stream)?
+                        + 1;
+                    let max = lob.total_len.div_ceil(OVFL_PAGE_PAYLOAD as u64).max(1);
+                    if pages > max || (flags & OVFL_FLAG_COMPRESSED == 0 && pages != max) {
+                        return Err(invalid_lob_stream());
+                    }
                 }
                 Ok(flags)
             })
@@ -1578,35 +1756,13 @@ impl OverflowFile {
         })?;
         let mut pid = lob.first_page_id;
         let mut guard: u64 = 0;
-        let mut compressed = false;
-        let mut first = true;
+        let compressed = flags & OVFL_FLAG_COMPRESSED != 0;
         while pid != 0 {
+            crate::engine::cancel::check_cancelled()?;
             let next = self.buffer_pool.with_raw_page(self.page_key(pid), |page| {
-                if page.len() != PAGE_SIZE
-                    || read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC
-                    || read_u16(page, OVFL_OFF_VERSION) != OVFL_VERSION
-                    || read_u64(page, OVFL_OFF_GENERATION) != lob.generation
-                {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt overflow page or generation in chain",
-                    ));
-                }
-                if first {
-                    compressed = read_u16(page, OVFL_OFF_FLAGS) & OVFL_FLAG_COMPRESSED != 0;
-                }
-                let plen = read_u16(page, OVFL_OFF_PAYLOAD_LEN) as usize;
-                // BUG-3 (docs/lob-management-audit-2026-07.md) — a
-                // corrupt page (bit-flip / torn write) that keeps the
-                // magic but inflates `payload_len` past the payload
-                // region would slice out of bounds and PANIC. Reject
-                // it as a 1030 corruption like every other check here,
-                // never letting a bad page reach the slice.
-                if plen > OVFL_PAGE_PAYLOAD {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt overflow page (payload_len)",
-                    ));
+                let plen = Self::validate_chain_page(lob, pid, page, flags)?;
+                if plen > total.saturating_sub(stored.len()) {
+                    return Err(invalid_lob_stream());
                 }
                 let required = stored.len().saturating_add(plen);
                 if required > stored.capacity() {
@@ -1623,7 +1779,6 @@ impl OverflowFile {
                 stored.extend_from_slice(&page[OVFL_HEADER_SIZE..OVFL_HEADER_SIZE + plen]);
                 Ok(read_u64(page, OVFL_OFF_NEXT))
             })?;
-            first = false;
             pid = next;
             guard += 1;
             // Replay can grow the file after this reader was opened. Chains
@@ -1707,25 +1862,25 @@ impl OverflowFile {
         if !lob.delta.is_empty() {
             let end = offset.saturating_add(len).min(total);
             let base = lob.base();
+            // The projection reader has its own workspace. Standalone
+            // delta reads also need room to assemble the edited range.
+            let _assembled = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+                crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
+                (end - offset) as usize,
+            )?;
             return self.resolve_delta(lob)?.range(offset as usize, end as usize, |start, count| {
                 self.read_chain_range(&base, start as u64, count as u64)
             });
         }
         let flags = self.chain_flags(lob)?;
+        let end = offset.saturating_add(len).min(total);
+        let needed = (end - offset) as usize;
+        let _charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
+            needed,
+        )?;
         if flags & OVFL_FLAG_COMPRESSED != 0 {
-            let end = offset.saturating_add(len).min(total);
-            let needed = (end - offset) as usize;
-            let _charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
-                crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
-                needed,
-            )?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(needed).map_err(|_| {
-                error(
-                    crate::error::catalog::ER_OUTOFMEMORY,
-                    "cannot reserve LOB slice",
-                )
-            })?;
+            let mut out = Self::reserve_slice(needed)?;
             let mut stream = OverflowStream::new(self, lob, flags)?;
             visit_legacy_compressed_lob(&mut stream, |start, bytes| {
                 let lo = start.max(offset);
@@ -1740,6 +1895,18 @@ impl OverflowFile {
         self.read_uncompressed_range(lob, flags, offset, len)
     }
 
+    fn reserve_slice(len: usize) -> Result<Vec<u8>, QueryError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| {
+            error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                "cannot reserve LOB slice",
+            )
+        })?;
+        Ok(out)
+    }
+
+    // Callers retain either a StorageScratch lease or the result charge.
     fn read_uncompressed_range(
         &self,
         lob: &LobRef,
@@ -1753,7 +1920,7 @@ impl OverflowFile {
         let end = offset.saturating_add(len).min(total) as usize;
         debug_assert!(start < end);
         let want = end - start;
-        let mut out = Vec::with_capacity(want);
+        let mut out = Self::reserve_slice(want)?;
 
         // M4: prefetch only the pages covering the range (precise read-ahead for contiguous extent chains; for fragmented chains
         // the page-id range may contain pages outside this chain — mere cache warming, no correctness impact).
@@ -1787,24 +1954,15 @@ impl OverflowFile {
         };
         let mut guard: u64 = 0;
         while pid != 0 && out.len() < want {
+            crate::engine::cancel::check_cancelled()?;
             let next = self.buffer_pool.with_raw_page(self.page_key(pid), |page| {
-                if page.len() != PAGE_SIZE
-                    || read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC
-                    || read_u16(page, OVFL_OFF_VERSION) != OVFL_VERSION
-                    || read_u64(page, OVFL_OFF_GENERATION) != lob.generation
+                let plen = Self::validate_chain_page(lob, pid, page, flags)?;
+                if plen
+                    != (total as usize)
+                        .saturating_sub(consumed)
+                        .min(OVFL_PAGE_PAYLOAD)
                 {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt overflow page or generation in chain",
-                    ));
-                }
-                let plen = read_u16(page, OVFL_OFF_PAYLOAD_LEN) as usize;
-                // BUG-3 — same out-of-bounds guard as `read_chain`.
-                if plen > OVFL_PAGE_PAYLOAD {
-                    return Err(error(
-                        crate::error::catalog::ER_GET_ERRNO,
-                        "corrupt overflow page (payload_len)",
-                    ));
+                    return Err(invalid_lob_stream());
                 }
                 let page_start = consumed; // logical start of this page's payload
                 let page_end = consumed + plen; // logical end of this page's payload (exclusive)
@@ -1851,6 +2009,7 @@ impl OverflowFile {
 /// A forward reader over stored LOB bytes. Only one physical page remains
 /// in scratch, and callers consume bytes after releasing the cache latch.
 struct OverflowStream<'a> {
+    flags: u16,
     file: &'a OverflowFile,
     lob: &'a LobRef,
     next: u64,
@@ -1870,6 +2029,7 @@ impl<'a> OverflowStream<'a> {
         Ok(Self {
             file,
             lob,
+            flags,
             next: lob.first_page_id,
             prefetch_at: (flags & OVFL_FLAG_CONTIGUOUS != 0 && !lob_prefetch_disabled())
                 .then_some(lob.first_page_id),
@@ -1907,24 +2067,9 @@ impl<'a> OverflowStream<'a> {
             self.file
                 .buffer_pool
                 .with_raw_page(self.file.page_key(page_id), |page| {
-                    if page.len() != PAGE_SIZE
-                        || read_u32(page, OVFL_OFF_MAGIC) != OVFL_MAGIC
-                        || read_u16(page, OVFL_OFF_VERSION) != OVFL_VERSION
-                        || read_u64(page, OVFL_OFF_GENERATION) != self.lob.generation
-                        || read_u32(page, 16) != page_checksum(page, 16)
-                    {
-                        return Err(invalid_lob_stream());
-                    }
-                    let length = read_u16(page, OVFL_OFF_PAYLOAD_LEN) as usize;
-                    let head = read_u16(page, OVFL_OFF_FLAGS) & OVFL_FLAG_HEAD != 0;
+                    let length =
+                        OverflowFile::validate_chain_page(self.lob, page_id, page, self.flags)?;
                     let next = read_u64(page, OVFL_OFF_NEXT);
-                    if head != (self.stored == 0)
-                        || length > OVFL_PAGE_PAYLOAD
-                        || (next != 0 && length != OVFL_PAGE_PAYLOAD)
-                        || (next == 0) != (page_id == self.lob.last_page_id)
-                    {
-                        return Err(invalid_lob_stream());
-                    }
                     self.page.clear();
                     self.page
                         .extend_from_slice(&page[OVFL_HEADER_SIZE..OVFL_HEADER_SIZE + length]);
@@ -1993,9 +2138,8 @@ fn visit_legacy_compressed_lob(
     let mut history = vec![0u8; WINDOW];
     let mut written = 0u64;
     let expected = stream.lob.total_len;
-    let mut emit = |written: &mut u64, byte: u8, history: &mut [u8]| {
-        history[*written as usize & (WINDOW - 1)] = byte;
-        *written += 1;
+    let mut advance = |written: &mut u64, n: usize, history: &[u8]| {
+        *written += n as u64;
         if *written % WINDOW as u64 == 0 {
             crate::engine::cancel::check_cancelled()?;
             visit(*written - WINDOW as u64, history)?;
@@ -2008,8 +2152,17 @@ fn visit_legacy_compressed_lob(
         if literals > expected - written {
             return Err(invalid_lob_stream());
         }
-        for _ in 0..literals {
-            emit(&mut written, stream.byte()?, &mut history)?;
+        let mut left = literals as usize;
+        while left != 0 {
+            if !stream.fill()? {
+                return Err(invalid_lob_stream());
+            }
+            let dest = written as usize & (WINDOW - 1);
+            let n = left.min(stream.end - stream.offset).min(WINDOW - dest);
+            history[dest..dest + n].copy_from_slice(&stream.page[stream.offset..stream.offset + n]);
+            stream.offset += n;
+            advance(&mut written, n, &history)?;
+            left -= n;
         }
         let Some(low) = stream.next_byte()? else {
             break;
@@ -2019,9 +2172,24 @@ fn visit_legacy_compressed_lob(
         if distance == 0 || distance > written || matches > expected - written {
             return Err(invalid_lob_stream());
         }
-        for _ in 0..matches {
-            let byte = history[(written - distance) as usize & (WINDOW - 1)];
-            emit(&mut written, byte, &mut history)?;
+        let mut left = matches as usize;
+        while left != 0 {
+            let dest = written as usize & (WINDOW - 1);
+            let source = (written - distance) as usize & (WINDOW - 1);
+            let n = left.min(WINDOW - dest);
+            // Seed one period from the ring. A match may refer to the
+            // bytes it just produced, so double only the initialized run.
+            let mut copied = n.min(distance as usize).min(WINDOW - source);
+            history.copy_within(source..source + copied, dest);
+            if copied == distance as usize {
+                while copied < n {
+                    let chunk = copied.min(n - copied);
+                    history.copy_within(dest..dest + chunk, dest + copied);
+                    copied += chunk;
+                }
+            }
+            left -= copied;
+            advance(&mut written, copied, &history)?;
         }
     }
     if written != expected {
@@ -2088,17 +2256,12 @@ impl LobMaterializer for OverflowReader {
         projection: &crate::engine::json::JsonArrayProjection,
     ) -> Result<Option<Value>, QueryError> {
         let file = self.overflow.read();
-        let flags = file.chain_flags(&lob)?;
+        // Edits can cross a page boundary without changing the physical
+        // chain. Validate the base extent against its stored length.
+        let base = lob.base();
+        let flags = file.chain_flags(&base)?;
         let total = lob.total_len as usize;
         if flags & (OVFL_FLAG_CONTIGUOUS | OVFL_FLAG_COMPRESSED) == OVFL_FLAG_CONTIGUOUS {
-            let base = lob.base();
-            if lob
-                .first_page_id
-                .checked_add(base.total_len.div_ceil(OVFL_PAGE_PAYLOAD as u64) - 1)
-                != Some(lob.last_page_id)
-            {
-                return Err(invalid_lob_stream());
-            }
             let delta = file.resolve_delta(&lob)?;
             return projection
                 .project(total, OVFL_PAGE_PAYLOAD, &mut |offset, len| {
@@ -2188,9 +2351,12 @@ impl LobMaterializer for LobRefCollector {
 static LOB_FULL_MATERIALIZATIONS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-thread_local! { static FAIL_LOB_META_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-#[cfg(test)]
-thread_local! { static FAIL_LOB_CHAIN_PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static FAIL_LOB_META_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_LOB_CHAIN_PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_LOB_RECLAIM_PAGE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CANCEL_LOB_BEFORE_RETURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 pub(crate) fn lob_full_materializations_for_test() -> u64 {

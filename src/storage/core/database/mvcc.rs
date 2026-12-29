@@ -394,7 +394,7 @@ impl Database {
         // Allocation/queue pressure must not itself abandon a reclaimable
         // chain. Persistent instances normally use the durable spool above.
         if self
-            .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(&entry.lob))
+            .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain_inner(&entry.lob, true))
             .is_err()
         {
             self.dml_stats.record_lob_leak_unrecovered(1);
@@ -422,7 +422,7 @@ impl Database {
                 break;
             };
             if self
-                .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(&entry.lob))
+                .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain_inner(&entry.lob, true))
                 .is_err()
             {
                 entry.attempts = entry.attempts.saturating_add(1);
@@ -472,7 +472,7 @@ impl Database {
                     return Err(io_err(std::io::Error::other("invalid LOB reclaim intent")));
                 }
                 if self.table_by_id(entry.table_id).is_some() {
-                    self.with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(&entry.lob))?;
+                    self.with_overflow_mut(entry.table_id, |ovf| ovf.free_chain_inner(&entry.lob, true))?;
                 }
                 // Persist the freed pages before deleting their last owner.
                 let lsn = self.append_wal(
@@ -502,54 +502,25 @@ impl Database {
     /// correctness never depends on space reclamation succeeding inline.
     fn free_external_refs(&self, table_id: u64, refs: &[(usize, LobRef)]) {
         for lob in refs.iter().flat_map(|(_, lob)| lob.owned_chains()) {
-            if self
-                .with_overflow_mut(table_id, |ovf| ovf.free_chain(lob))
-                .is_err()
-            {
-                self.enqueue_lob_reclaim(LobReclaimEntry {
-                    table_id,
-                    lob: lob.base(),
-                    attempts: 1,
-                });
-            }
+            self.free_lob_or_defer(table_id, lob);
         }
     }
 
-    /// M1 (LOB) — rebuild the external column mask when rollback restores an old version.
-    ///
-    /// `before_external` is the combined owned + borrowed descriptor set still held
-    /// by the old row after rollback; matching `values` slots hold Null placeholders.
-    /// Those chains are fed to
-    /// `externalize_row_lobs_with_reuse` as "kept" entries: kept chains stay as-is (no
-    /// reallocation); unexpected over-threshold inline columns get fresh chains. The mask feeds `write_mvcc_ext`,
-    /// restoring the old version while honoring the one-page constraint. With no reuse it degrades to
-    /// `external_mask_from(before_external)` (the externalize path allocates nothing new for
-    /// all-Null values, keeping only forced chains), equivalent to the old behavior.
-    fn rebuild_external_for_rollback(
-        &self,
-        table_id: u64,
-        before_external: &[(usize, LobRef)],
-        values: &[Value],
-    ) -> Result<Vec<Option<LobRef>>, QueryError> {
-        let codec = self
-            .table_by_id(table_id)
-            .map(|t| t.row_codec.clone())
-            .or_else(|| {
-                crate::storage::data_dictionary::dd_table_schema(table_id)
-                    .map(|dd| dd.row_codec.clone())
-            });
-        let Some(codec) = codec else {
-            // No codec (theoretically unreachable) — fall back to the old behavior, at least keeping the chains.
-            return Ok(external_mask_from(before_external, values.len()));
-        };
-        let keep_mask = external_mask_from(before_external, values.len());
-        // Rollback restore: any newly-allocated chain (for an unexpected
-        // oversized inline column) belongs to the restored
-        // row; failure of the restore itself surfaces up the rollback,
-        // which is not a leak vector here — discard the alloc list.
-        let (mask, _newly_allocated) =
-            self.externalize_row_lobs_with_reuse(table_id, &codec, values, &keep_mask)?;
-        Ok(mask)
+    /// Only for private allocations or chains whose ownership has ended.
+    /// Release the file lock before recording a durable retry intent.
+    fn free_lob_or_defer(&self, table_id: u64, lob: &LobRef) -> bool {
+        if self
+            .with_overflow_mut(table_id, |ovf| ovf.free_chain(lob))
+            .is_ok()
+        {
+            return true;
+        }
+        self.enqueue_lob_reclaim(LobReclaimEntry {
+            table_id,
+            lob: lob.base(),
+            attempts: 1,
+        });
+        false
     }
 
     fn visible_version(
@@ -1848,11 +1819,9 @@ impl Database {
                         .filter(|(_, r)| !old_pages.contains(&(r.first_page_id, r.generation)))
                         .map(|(col, r)| (col, r.base()))
                         .collect::<Vec<_>>();
-                    let mask = self.rebuild_external_for_rollback(
-                        record.table_id,
-                        &old_external,
-                        &values,
-                    )?;
+                    // Undo already describes a fitting row. A concurrent change
+                    // to the inline threshold must not allocate new chains here.
+                    let mask = external_mask_from(&old_external, values.len());
                     self.with_heap_mut(record.table_id, |heap| {
                         heap.write_mvcc_ext(txn_id_for_ddl(), record.row_id, header, &values, &mask)
                     })?;

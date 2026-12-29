@@ -1611,40 +1611,56 @@ impl Database {
     /// Decoding an empty column set still yields RowId + MVCC header, so the
     /// scan never materializes an inline or external value. Invisible top
     /// versions are resolved after releasing the heap latch.
-    pub(crate) fn scan_visible_row_ids(
+    pub(crate) fn visit_lob_row_ids(
         &self,
         table: &TableSchema,
         txn: TxnView,
-    ) -> Result<Vec<RowId>, QueryError> {
+        mut remaining: usize,
+        mut visit: impl FnMut(RowId) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
         self.check_primary_read_view(table, txn)?;
-        if table.is_partitioned() {
-            return Err(error(
-                crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                "descriptor-only LOB scan does not support partitioned tables",
-            ));
-        }
-        let scan_policy = self.scan_cache_policy_for_table(table)?;
-        let mut visible = Vec::new();
-        let mut deferred = Vec::new();
+        debug_assert!(!table.is_partitioned());
+        let pages = self.heap_page_count_for_storage(table.id)?;
+        let policy = self.buffer_pool.scan_cache_policy(pages);
+        let mut memory = crate::engine::executor::mem_budget::ScopedCharge::tracked();
+        let mut candidates = Vec::new();
         let mut vis_cache = ScanVisibilityCache::new();
-        self.with_heap_read(table.id, |heap| {
-            heap.scan_mvcc_columns_until_with_policy(&[], scan_policy, |row| {
-                if self.row_version_visible_cached(&mut vis_cache, row.header, txn)? {
-                    if !row.header.is_deleted() {
-                        visible.push(row.row_id);
+        // Do not pin a heap page during range I/O or retain a table-sized
+        // RowId vector. Preserve scan order even for deferred undo checks.
+        const BATCH_PAGES: usize = 16;
+        for lo in (0..pages).step_by(BATCH_PAGES) {
+            candidates.clear();
+            let mut known = 0;
+            self.with_heap_read(table.id, |heap| {
+                heap.scan_mvcc_columns_range_until_with_policy(
+                    &[],
+                    lo,
+                    lo.saturating_add(BATCH_PAGES as u64).min(pages),
+                    policy,
+                    |row| {
+                        let current =
+                            self.row_version_visible_cached(&mut vis_cache, row.header, txn)?;
+                        if !current || !row.header.is_deleted() {
+                            memory.push_owned(&mut candidates, (row.row_id, current), 0)?;
+                            known += usize::from(current);
+                        }
+                        Ok(known >= remaining)
+                    },
+                )
+            })?;
+            for &(id, current) in &candidates {
+                if current || self.is_row_id_visible(table, id, txn)? {
+                    if visit(id)? {
+                        return Ok(());
                     }
-                } else {
-                    deferred.push(row.row_id);
+                    remaining = remaining.saturating_sub(1);
+                    if remaining == 0 {
+                        return Ok(());
+                    }
                 }
-                Ok(false)
-            })
-        })?;
-        for row_id in deferred {
-            if self.is_row_id_visible(table, row_id, txn)? {
-                visible.push(row_id);
             }
         }
-        Ok(visible)
+        Ok(())
     }
 
     /// Column-projected streaming scan that lets the visitor stop the

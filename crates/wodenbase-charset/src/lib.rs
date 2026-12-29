@@ -152,7 +152,7 @@ pub struct CharsetInfo {
     pub client_allowed: bool,
 }
 
-/// A metadata label limit is measured in encoded octets. Return a source
+/// A metadata label or TEXT column limit is measured in encoded octets. Return a source
 /// slice so neither UTF-8 nor a multibyte destination character is split.
 pub fn prefix_with_encoded_byte_limit<'a>(
     charset: Option<&'static CharsetInfo>,
@@ -170,15 +170,40 @@ pub fn prefix_with_encoded_byte_limit<'a>(
     if text.len() <= limit / usize::from(charset.max_len.max(1)) {
         return text;
     }
-    let mut bytes = 0;
+    if charset.max_len == 1 {
+        return &text[..text
+            .char_indices()
+            .nth(limit)
+            .map_or(text.len(), |(i, _)| i)];
+    }
+    // Count without allocating an encoded buffer per scalar for the
+    // native multibyte codecs. Invalid input has the width of '?' here,
+    // consistent with the lossy encoder. Assignment validates the prefix.
+    let chinese = chinese::codec(charset.name);
+    let mut remaining = limit;
     for (index, character) in text.char_indices() {
-        let mut buffer = [0; 4];
-        let width =
-            encode_string_lossy_cow_info(Some(charset), character.encode_utf8(&mut buffer)).len();
-        if bytes + width > limit {
+        let width = if let Some(codec) = chinese {
+            match codec.scalar(character).unwrap_or(u32::from(b'?')) {
+                0..=0x7f => 1,
+                0x80..=0xffff => 2,
+                _ => 4,
+            }
+        } else {
+            match charset.name {
+                "utf16" | "utf16le" => 2 * character.len_utf16(),
+                "ucs2" => 2,
+                "utf32" => 4,
+                _ => {
+                    let mut buffer = [0; 4];
+                    encode_string_lossy_cow_info(Some(charset), character.encode_utf8(&mut buffer))
+                        .len()
+                }
+            }
+        };
+        if width > remaining {
             return &text[..index];
         }
-        bytes += width;
+        remaining -= width;
     }
     text
 }

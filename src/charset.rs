@@ -36,6 +36,21 @@ fn query_error(error: Error) -> QueryError {
     spec.error(error.into_message())
 }
 
+/// TEXT limits count destination octets. Return a UTF-8 boundary into the
+/// original value and leave repertoire validation to the assignment path.
+#[inline]
+pub(crate) fn text_column_prefix_len(
+    charset: Option<&str>,
+    text: &str,
+    limit: u32,
+) -> Result<usize, QueryError> {
+    let info = match charset {
+        None | Some("" | "utf8mb4" | "utf8mb3" | "utf8" | "binary") => None,
+        Some(name) => Some(resolve_charset(name)?),
+    };
+    Ok(prefix_with_encoded_byte_limit(info, text, limit as usize).len())
+}
+
 #[inline]
 pub fn resolve_charset(name: &str) -> Result<&'static CharsetInfo, QueryError> {
     wodenbase_charset::resolve_charset(name).map_err(query_error)

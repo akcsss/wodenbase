@@ -1099,10 +1099,10 @@ explicit read-only transactions remain eligible. Legacy
 `Wb_parallel_read_pressure_*` counters remain available. The transaction
 admission safety caps described above apply in either mode.
 
-LOB extent allocation scans at most `WB_LOB_EXTENT_SCAN_PAGES=8192` page
-descriptors of the free list to find a contiguous run; beyond that bounded effort
-it safely falls back to ordinary allocation, so a fragmented free list cannot
-amplify one large-object write into an unbounded scan. Contiguous chains record a
+LOB extent allocation considers the first `WB_LOB_EXTENT_SCAN_PAGES=8192`
+free-list entries as candidate starts. It can follow up to one requested
+extent minus one additional page to verify a run that starts inside that
+window. On a miss, the allocator grows the file. Contiguous chains record a
 flag on the head page, making free-count and uncompressed-range lookups O(1);
 older non-contiguous chains keep being validated by walking next pointers.
 

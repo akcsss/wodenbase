@@ -1425,7 +1425,17 @@ fn coerce_column_value(
     data_type: &DataTypeKind,
     unsigned: bool,
 ) -> Result<Value, QueryError> {
-    coerce_value_with_unsigned(value, data_type, unsigned, column_name).map_err(|err| {
+    coerce_column_with_charset(value, column_name, data_type, unsigned, None)
+}
+
+fn coerce_column_with_charset(
+    value: Value,
+    column_name: &str,
+    data_type: &DataTypeKind,
+    unsigned: bool,
+    charset: Option<&str>,
+) -> Result<Value, QueryError> {
+    coerce_value_in_charset(value, data_type, unsigned, column_name, charset).map_err(|err| {
         if err.is(crate::error::catalog::ER_DATA_TOO_LONG) {
             err.with_message(format!("Data too long for column '{column_name}' at row 1"))
         } else {
@@ -1446,7 +1456,13 @@ fn coerce_partition_bound(value: Value, column: &ColumnSchema) -> Result<Value, 
     }
     let previous = PARTITION_BOUND_COERCION.with(|flag| flag.replace(true));
     let _guard = Guard(previous);
-    coerce_column_value(value, &column.name, &column.data_type, column.unsigned)
+    coerce_column_with_charset(
+        value,
+        &column.name,
+        &column.data_type,
+        column.unsigned,
+        column.charset.as_deref(),
+    )
 }
 
 /// Coerce a stored-program parameter, local variable, OUT value or return
@@ -1552,7 +1568,13 @@ fn coerce_column_value_for_schema(
             return Ok(value);
         }
     }
-    let value = coerce_column_value(value, &column.name, &column.data_type, column.unsigned)?;
+    let value = coerce_column_with_charset(
+        value,
+        &column.name,
+        &column.data_type,
+        column.unsigned,
+        column.charset.as_deref(),
+    )?;
     // Collation-aware ENUM/SET re-canonicalisation: the inner
     // coerce_value_with_unsigned lacks the column's collation and
     // falls back to ASCII case folding. Redo the lookup here with the
@@ -2994,15 +3016,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     (truncated, dropped_nonspace)
 }
 
-/// Truncate a UTF-8 string to at most `max_bytes` bytes on a char boundary.
-fn truncate_bytes_on_char_boundary(text: &str, max_bytes: usize) -> String {
-    let mut end = max_bytes.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
-}
-
 /// Largest in-range DECIMAL magnitude as a canonical `[-]int.frac` string:
 /// `int_digits` nines, then `scale` fractional nines (e.g. (2, 2) → "99.99",
 /// (0, 2) → "0.99"). Used for MySQL's non-strict saturating store.
@@ -3509,6 +3522,16 @@ fn coerce_value_with_unsigned(
     data_type: &DataTypeKind,
     unsigned: bool,
     column: &str,
+) -> Result<Value, QueryError> {
+    coerce_value_in_charset(value, data_type, unsigned, column, None)
+}
+
+fn coerce_value_in_charset(
+    value: Value,
+    data_type: &DataTypeKind,
+    unsigned: bool,
+    column: &str,
+    charset: Option<&str>,
 ) -> Result<Value, QueryError> {
     if matches!(value, Value::Null) {
         return Ok(Value::Null);
@@ -4251,16 +4274,16 @@ fn coerce_value_with_unsigned(
         DataTypeKind::Set { values } => coerce_set_assignment(value, values, column, None),
         DataTypeKind::Bit { len } => coerce_bit_assignment(value, len.unwrap_or(1), column),
         DataTypeKind::Text { max_len } => {
-            let s = match value {
+            let mut s = match value {
                 Value::String(v) | Value::Decimal(v) => v,
                 Value::Bytes(v) => String::from_utf8_lossy(&v).to_string(),
                 other => value_to_coercion_string(&other)?,
             };
-            // MySQL TEXT-family caps are byte-based (TINYTEXT = 255 bytes).
-            if s.len() as u64 > u64::from(*max_len) {
-                let truncated = truncate_bytes_on_char_boundary(&s, *max_len as usize);
-                let warn = s[truncated.len()..].chars().any(|c| c != ' ');
-                return too_long_1406(Value::String(truncated), column, warn);
+            let end = crate::charset::text_column_prefix_len(charset, &s, *max_len)?;
+            if end < s.len() {
+                let warn = s[end..].chars().any(|c| c != ' ');
+                s.truncate(end);
+                return too_long_1406(Value::String(s), column, warn);
             }
             Ok(Value::String(s))
         }
