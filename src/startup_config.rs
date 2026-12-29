@@ -127,16 +127,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_WORKLOAD_PRIORITY_ENABLED",
         OptionKind::Bool
     ),
-    spec!(
-        "workload_high_cost_limit",
-        "WB_WORKLOAD_HIGH_COST_LIMIT",
-        OptionKind::NonNegativeFloat
-    ),
-    spec!(
-        "workload_normal_cost_limit",
-        "WB_WORKLOAD_NORMAL_COST_LIMIT",
-        OptionKind::NonNegativeFloat
-    ),
+    OptionSpec {
+        name: "workload_high_cost_limit",
+        env: "WB_WORKLOAD_HIGH_COST_LIMIT",
+        kind: OptionKind::NonNegativeFloat,
+        aliases: &["wb_workload_high_cost_limit"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "workload_normal_cost_limit",
+        env: "WB_WORKLOAD_NORMAL_COST_LIMIT",
+        kind: OptionKind::NonNegativeFloat,
+        aliases: &["wb_workload_normal_cost_limit"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "startup_log_detail",
         "WB_STARTUP_LOG_DETAIL",
@@ -369,7 +375,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: true,
         sensitive: false,
     },
-    spec!(cli, "slow_sql_ms", "WB_SLOW_SQL_MS", OptionKind::U64),
+    OptionSpec {
+        name: "slow_sql_ms",
+        env: "WB_SLOW_SQL_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_slow_sql_ms"],
+        cli: true,
+        sensitive: false,
+    },
     OptionSpec {
         name: "ssl_cert",
         env: "WB_SSL_CERT",
@@ -666,11 +679,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "buffer_pool_file_cache_max",
-        "WB_BUFFER_POOL_FILE_CACHE_MAX",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "buffer_pool_file_cache_max",
+        env: "WB_BUFFER_POOL_FILE_CACHE_MAX",
+        kind: OptionKind::U64,
+        aliases: &["wb_buffer_pool_file_cache_max"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "undo_retention_ms",
         env: "WB_UNDO_RETENTION_MS",
@@ -798,7 +814,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         OptionKind::Bool
     ),
     spec!("plan_cache", "WB_PLAN_CACHE", OptionKind::Bool),
-    spec!("hnsw_query_memo", "WB_HNSW_QUERY_MEMO", OptionKind::Bool),
+    OptionSpec {
+        name: "hnsw_query_memo",
+        env: "WB_HNSW_QUERY_MEMO",
+        kind: OptionKind::Bool,
+        aliases: &["wb_hnsw_query_memo"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "query_mem_limit_mb",
         env: "WB_QUERY_MEM_LIMIT_MB",
@@ -888,31 +911,43 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "hash_join_grace_partitions",
-        "WB_HASH_JOIN_GRACE_PARTITIONS",
-        OptionKind::U64Range(2, 256)
-    ),
-    spec!(
-        "hash_join_grace_max_depth",
-        "WB_HASH_JOIN_GRACE_MAX_DEPTH",
-        OptionKind::U64Range(1, 8)
-    ),
+    OptionSpec {
+        name: "hash_join_grace_partitions",
+        env: "WB_HASH_JOIN_GRACE_PARTITIONS",
+        kind: OptionKind::U64Range(2, 256),
+        aliases: &["wb_hash_join_grace_partitions"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "hash_join_grace_max_depth",
+        env: "WB_HASH_JOIN_GRACE_MAX_DEPTH",
+        kind: OptionKind::U64Range(1, 8),
+        aliases: &["wb_hash_join_grace_max_depth"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "hash_join_parallelism",
         "WB_HASH_JOIN_PARALLELISM",
         OptionKind::U64Range(1, 64)
     ),
-    spec!(
-        "hash_join_work_area",
-        "WB_HASH_JOIN_WORK_AREA",
-        OptionKind::Bool
-    ),
-    spec!(
-        "hash_join_fallback",
-        "WB_HASH_JOIN_FALLBACK",
-        OptionKind::Enum(&["chunked", "error"])
-    ),
+    OptionSpec {
+        name: "hash_join_work_area",
+        env: "WB_HASH_JOIN_WORK_AREA",
+        kind: OptionKind::Bool,
+        aliases: &["wb_hash_join_work_area"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "hash_join_fallback",
+        env: "WB_HASH_JOIN_FALLBACK",
+        kind: OptionKind::Enum(&["chunked", "error"]),
+        aliases: &["wb_hash_join_fallback"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "vector_storage",
         "WB_VECTOR_STORAGE",
@@ -1236,11 +1271,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_BACKUP_FOREGROUND_COMMIT_TARGET_US",
         OptionKind::U64Range(0, 60_000_000)
     ),
-    spec!(
-        "backup_freeze_budget_ms",
-        "WB_BACKUP_FREEZE_BUDGET_MS",
-        OptionKind::U64Range(1, 30000)
-    ),
+    OptionSpec {
+        name: "backup_freeze_budget_ms",
+        env: "WB_BACKUP_FREEZE_BUDGET_MS",
+        kind: OptionKind::U64Range(1, 30000),
+        aliases: &["wb_backup_freeze_budget_ms"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "object_store_config",
         "WB_OBJECT_STORE_CONFIG",
@@ -2052,6 +2090,9 @@ mod tests {
     fn dynamic_limits_share_sql_and_file_aliases_and_ranges() {
         let registry = crate::engine::sysvar::registry();
         for name in [
+            "slow_sql_ms",
+            "backup_freeze_budget_ms",
+            "buffer_pool_file_cache_max",
             "checkpoint_interval_ms",
             "undo_mem_soft_limit",
             "session_result_limit_bytes",

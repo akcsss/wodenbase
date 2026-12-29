@@ -88,7 +88,7 @@ impl WorkQueue {
         self.queues.iter().all(Injector::is_empty)
     }
     fn steal(&self) -> Steal<Task> {
-        if !crate::util::workload::config().enabled {
+        if !crate::util::workload::startup_config().enabled {
             return self.queues[crate::util::workload::Priority::High as usize].steal();
         }
         let order = crate::util::workload::DISPATCH_ORDER;

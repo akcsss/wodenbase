@@ -310,17 +310,26 @@ fn apply_buffer_file_read_advice(_file: &File) {
 /// Bound retained file handles while reserving descriptors for other owners.
 /// Pressure syncs make idle handles reclaimable without waiting for checkpoint.
 /// Zero explicitly disables the bound.
-fn file_cache_max() -> usize {
-    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let configured = env::var("WB_BUFFER_POOL_FILE_CACHE_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(1024);
-        // Linux may retain both buffered and direct-I/O descriptors per entry.
-        let descriptors_per_entry = if cfg!(target_os = "linux") { 2 } else { 1 };
-        crate::platform::file::bounded_file_cache_capacity(configured, 4 * descriptors_per_entry)
-    })
+fn file_cache_limits() -> (usize, usize) {
+    let limit = &crate::engine::sysvar::builtin::limits::FILE_CACHE;
+    static STARTUP: OnceLock<u64> = OnceLock::new();
+    let requested = limit.get_or(*STARTUP.get_or_init(|| limit.startup())) as usize;
+    // Linux may retain both buffered and direct-I/O descriptors per entry.
+    let descriptors_per_entry = if cfg!(target_os = "linux") { 2 } else { 1 };
+    let effective = crate::platform::file::bounded_file_cache_capacity(
+        requested, 4 * descriptors_per_entry,
+    );
+    (requested, effective)
+}
+
+impl Database {
+    pub(crate) fn file_cache_status(&self) -> (usize, usize, usize, usize) {
+        let (requested, effective) = file_cache_limits();
+        let entries = self.buffer_pool.file_cache.read()
+            .unwrap_or_else(|e| e.into_inner()).len();
+        let excess = if effective == 0 { 0 } else { entries.saturating_sub(effective) };
+        (requested, effective, entries, excess)
+    }
 }
 
 /// B2 - when the resident set is ≥ `EVICT_DIRTY_PCT_FOR_PRESCAN_SKIP` dirty,
@@ -6738,7 +6747,9 @@ impl BufferPool {
         let wait_started = Instant::now();
         // Reclaim before open: once descriptors are exhausted, even a
         // checkpoint may fail before reaching its file-sync phase.
-        self.reclaim_file_handles(file_key, file_cache_max())?;
+        // A miss uses a single budget, including the post-open eviction.
+        let (_, cap) = file_cache_limits();
+        self.reclaim_file_handles(file_key, cap)?;
         // Miss: open the file unlocked so the (potentially blocking)
         // syscall doesn't sit inside the write lock.
         let file = crate::storage::image_io::open_data_file(&file_key.path).map_err(io_err)?;
@@ -6799,7 +6810,6 @@ impl BufferPool {
         // B3 - bound the handle cache. Only runs on the (rare) open-miss
         // path and only when a cap is configured, so the hot hit path pays
         // nothing. The just-inserted handle is protected by its clock bit.
-        let cap = file_cache_max();
         if cap > 0 && files.len() > cap {
             Self::evict_idle_file_handles(
                 &mut files,
@@ -12640,6 +12650,45 @@ mod oldest_dirty_tests {
     }
 
     #[test]
+    fn dynamic_file_cache_shrinks_on_miss_and_preserves_active_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = BufferPool::new_with_options(
+            8, Arc::new(parking_lot::Mutex::new(LogManager::open(dir.path()).unwrap())),
+            DurabilityMode::Strict, Duration::ZERO, 1, 0,
+        );
+        let set = |n| {
+            use crate::engine::sysvar::{write_var, SetScope, SysVarValue};
+            write_var("buffer_pool_file_cache_max", SetScope::Global,
+                &mut crate::engine::SessionContext::system_default(), None, SysVarValue::UInt(n))
+                .unwrap();
+        };
+        let keys: Vec<_> = (0..6).map(|i| {
+            let path = dir.path().join(format!("{i}.idx"));
+            std::fs::write(&path, vec![0_u8; PAGE_SIZE]).unwrap();
+            BufferPool::index_file_key(path)
+        }).collect();
+        set(0);
+        let active = pool.open_cached_file(&keys[0]).unwrap();
+        for key in &keys[1..4] {
+            let file = pool.open_cached_file(key).unwrap();
+            write_all_at(&file.file, &[42], 0).unwrap();
+            file.mark_needs_sync();
+        }
+        set(2);
+        assert_eq!(pool.file_cache.read().unwrap().len(), 4);
+        drop(pool.open_cached_file(&keys[4]).unwrap());
+        assert!(Arc::ptr_eq(&active, &pool.open_cached_file(&keys[0]).unwrap()));
+        drop(active);
+        drop(pool.open_cached_file(&keys[5]).unwrap());
+        assert!(pool.file_cache.read().unwrap().len() <= 2);
+        pool.sync_cached_files().unwrap();
+        for key in &keys[1..4] {
+            assert_eq!(std::fs::read(&key.path).unwrap()[0], 42);
+        }
+        set(1024);
+    }
+
+    #[test]
     fn file_cache_pressure_preserves_active_handles() {
         std::fs::create_dir_all("/tmp/mydb").unwrap();
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
@@ -12711,7 +12760,7 @@ mod oldest_dirty_tests {
     fn persistent_file_cache_stays_bounded_before_checkpoint() {
         std::fs::create_dir_all("/tmp/mydb").unwrap();
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
-        let cap = file_cache_max();
+        let (_, cap) = file_cache_limits();
         assert!(cap > 0);
         for durability in [DurabilityMode::Strict, DurabilityMode::Relaxed] {
             let root = dir.path().join(format!("{durability:?}"));

@@ -31,7 +31,7 @@ See [interface stability](configuration.md#interface-stability).
 | `backup_chunk_memory_bytes` | `WB_BACKUP_CHUNK_MEMORY_BYTES` | `Integer 8 << 20..1 << 30` | — | No |
 | `backup_copy_threads` | `WB_BACKUP_COPY_THREADS` | `Integer 1..64` | — | No |
 | `backup_foreground_commit_target_us` | `WB_BACKUP_FOREGROUND_COMMIT_TARGET_US` | `Integer 0..60000000` | — | No |
-| `backup_freeze_budget_ms` | `WB_BACKUP_FREEZE_BUDGET_MS` | `Integer 1..30000` | — | No |
+| `backup_freeze_budget_ms` | `WB_BACKUP_FREEZE_BUDGET_MS` | `Integer 1..30000` | wb_backup_freeze_budget_ms | No |
 | `backup_key_file` | `WB_BACKUP_KEY_FILE` | `Nonempty string` | — | No |
 | `backup_open_files` | `WB_BACKUP_OPEN_FILES` | `Integer 16..4096` | — | No |
 | `backup_queue_capacity` | `WB_BACKUP_QUEUE_CAPACITY` | `Integer 1..256` | — | No |
@@ -47,7 +47,7 @@ See [interface stability](configuration.md#interface-stability).
 | `binlog_rotate_bytes` | `WB_BINLOG_ROTATE_BYTES` | `Byte size` | — | Yes |
 | `buffer_pool_decoded_cache` | `WB_BUFFER_POOL_DECODED_CACHE` | `Rejected: decoded cache has been removed` | — | No |
 | `buffer_pool_decoded_cache_max_pct` | `WB_BUFFER_POOL_DECODED_CACHE_MAX_PCT` | `Rejected: decoded cache has been removed` | — | No |
-| `buffer_pool_file_cache_max` | `WB_BUFFER_POOL_FILE_CACHE_MAX` | `Unsigned 64-bit integer` | — | No |
+| `buffer_pool_file_cache_max` | `WB_BUFFER_POOL_FILE_CACHE_MAX` | `Unsigned 64-bit integer` | wb_buffer_pool_file_cache_max | No |
 | `buffer_pool_io_threads` | `WB_BUFFER_POOL_IO_THREADS` | `Unsigned 64-bit integer` | — | No |
 | `buffer_pool_pages` | `WB_BUFFER_POOL_PAGES` | `Unsigned 64-bit integer` | wb_buffer_pool_pages | No |
 | `buffer_pool_pct` | `WB_BUFFER_POOL_PCT` | `Integer 1..100` | — | No |
@@ -68,13 +68,13 @@ See [interface stability](configuration.md#interface-stability).
 | `group_commit_adaptive` | `WB_GROUP_COMMIT_ADAPTIVE` | `ON/OFF` | wb_group_commit_adaptive | No |
 | `group_commit_us` | `WB_GROUP_COMMIT_US` | `Unsigned 64-bit integer` | wb_group_commit_us | No |
 | `handshake_timeout` | `WB_HANDSHAKE_TIMEOUT` | `Unsigned 64-bit integer` | — | No |
-| `hash_join_fallback` | `WB_HASH_JOIN_FALLBACK` | `One of: chunked, error` | — | No |
-| `hash_join_grace_max_depth` | `WB_HASH_JOIN_GRACE_MAX_DEPTH` | `Integer 1..8` | — | No |
-| `hash_join_grace_partitions` | `WB_HASH_JOIN_GRACE_PARTITIONS` | `Integer 2..256` | — | No |
+| `hash_join_fallback` | `WB_HASH_JOIN_FALLBACK` | `One of: chunked, error` | wb_hash_join_fallback | No |
+| `hash_join_grace_max_depth` | `WB_HASH_JOIN_GRACE_MAX_DEPTH` | `Integer 1..8` | wb_hash_join_grace_max_depth | No |
+| `hash_join_grace_partitions` | `WB_HASH_JOIN_GRACE_PARTITIONS` | `Integer 2..256` | wb_hash_join_grace_partitions | No |
 | `hash_join_mem_limit_mb` | `WB_HASH_JOIN_MEM_LIMIT_MB` | `MiB (bare number)` | wb_hash_join_mem_limit_mb | No |
 | `hash_join_parallelism` | `WB_HASH_JOIN_PARALLELISM` | `Integer 1..64` | — | No |
-| `hash_join_work_area` | `WB_HASH_JOIN_WORK_AREA` | `ON/OFF` | — | No |
-| `hnsw_query_memo` | `WB_HNSW_QUERY_MEMO` | `ON/OFF` | — | No |
+| `hash_join_work_area` | `WB_HASH_JOIN_WORK_AREA` | `ON/OFF` | wb_hash_join_work_area | No |
+| `hnsw_query_memo` | `WB_HNSW_QUERY_MEMO` | `ON/OFF` | wb_hnsw_query_memo | No |
 | `host` | `WB_HOST` | `IPv4 or IPv6 address` | bind_address | Yes |
 | `http_enabled` | `WB_HTTP_ENABLED` | `ON/OFF` | — | Yes |
 | `http_local_config` | `WB_HTTP_LOCAL_CONFIG` | `String` | — | Yes |
@@ -211,7 +211,7 @@ See [interface stability](configuration.md#interface-stability).
 | `session_temp_undo_limit_bytes` | `WB_SESSION_TEMP_UNDO_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_undo_limit_bytes | No |
 | `slow_query_log` | `WB_SLOW_QUERY_LOG` | `ON/OFF` | — | Yes |
 | `slow_query_log_file` | `WB_SLOW_QUERY_LOG_FILE` | `Nonempty string` | — | Yes |
-| `slow_sql_ms` | `WB_SLOW_SQL_MS` | `Unsigned 64-bit integer` | — | Yes |
+| `slow_sql_ms` | `WB_SLOW_SQL_MS` | `Unsigned 64-bit integer` | wb_slow_sql_ms | Yes |
 | `ssl_ca` | `WB_SSL_CA` | `Nonempty string` | — | No |
 | `ssl_cert` | `WB_SSL_CERT` | `Nonempty string` | ssl_certificate | Yes |
 | `ssl_key` | `WB_SSL_KEY` | `Nonempty string` | — | Yes |
@@ -238,7 +238,7 @@ See [interface stability](configuration.md#interface-stability).
 | `wal_sync_method` | `WB_WAL_SYNC_METHOD` | `One of: fdatasync, fsync, fullfsync, barrierfsync, nosync` | wb_wal_sync_method | No |
 | `wal_write_buffer_bytes` | `WB_WAL_WRITE_BUFFER_BYTES` | `Bytes 0..crate::wal::MAXWALWRITEBUFFERBYTES` | wb_wal_write_buffer_bytes | No |
 | `work_area_oversubscribe_pct` | `WB_WORK_AREA_OVERSUBSCRIBE_PCT` | `Integer 100..100000` | — | No |
-| `workload_high_cost_limit` | `WB_WORKLOAD_HIGH_COST_LIMIT` | `NonNegativeFloat` | — | No |
-| `workload_normal_cost_limit` | `WB_WORKLOAD_NORMAL_COST_LIMIT` | `NonNegativeFloat` | — | No |
+| `workload_high_cost_limit` | `WB_WORKLOAD_HIGH_COST_LIMIT` | `NonNegativeFloat` | wb_workload_high_cost_limit | No |
+| `workload_normal_cost_limit` | `WB_WORKLOAD_NORMAL_COST_LIMIT` | `NonNegativeFloat` | wb_workload_normal_cost_limit | No |
 | `workload_priority_enabled` | `WB_WORKLOAD_PRIORITY_ENABLED` | `ON/OFF` | — | No |
 | `zone_map_enabled` | `WB_ZONE_MAP_ENABLED` | `ON/OFF` | wb_zone_map_enabled | No |

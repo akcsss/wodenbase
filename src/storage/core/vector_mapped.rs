@@ -1547,7 +1547,8 @@ impl MappedVectorNavigation {
                 "vector mapping query dimension mismatch",
             ));
         }
-        if let Some(result) = self.cache.get(query, k, ef) {
+        let memo_epoch = self.cache.hnsw_epoch();
+        if let Some(result) = memo_epoch.and_then(|epoch| self.cache.get_at(query, k, ef, epoch)) {
             return Ok(result);
         }
         let metric = match self.meta.metric {
@@ -1789,7 +1790,9 @@ impl MappedVectorNavigation {
         }
         out.sort_unstable_by(compare);
         out.truncate(k);
-        self.cache.insert(query, k, ef, &out);
+        if let Some(epoch) = memo_epoch {
+            self.cache.insert_at(query, k, ef, &out, epoch);
+        }
         Ok(out)
     }
 }

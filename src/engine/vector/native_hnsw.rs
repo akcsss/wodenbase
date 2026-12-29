@@ -3190,10 +3190,10 @@ impl NativeHnsw {
         let cache_key = state
             .query_cache
             .as_ref()
-            .filter(|cache| cache.cache.enabled())
-            .map(|_| query.encode());
-        if let (Some(cache), Some(key)) = (&state.query_cache, &cache_key) {
-            if let Some(candidates) = cache.cache.get_bytes(key, limit, ef) {
+            .and_then(|cache| cache.cache.hnsw_epoch())
+            .map(|epoch| (query.encode(), epoch));
+        if let (Some(cache), Some((key, epoch))) = (&state.query_cache, &cache_key) {
+            if let Some(candidates) = cache.cache.get_bytes_at(key, limit, ef, *epoch) {
                 return Ok(VectorSearchResult {
                     candidates,
                     exact_order: self.quantizer().is_none(),
@@ -3204,7 +3204,7 @@ impl NativeHnsw {
         }
         let _compute = if limit <= NATIVE_MEMO_MAX_CANDIDATES {
             match (&state.query_cache, &cache_key) {
-                (Some(cache), Some(key)) => {
+                (Some(cache), Some((key, _))) => {
                     let slot = super::hnsw_paged::QueryNavCache::hash_bytes(key, limit, ef)
                         as usize
                         % NATIVE_MEMO_GATES;
@@ -3216,8 +3216,8 @@ impl NativeHnsw {
             None
         };
         if _compute.is_some() {
-            if let (Some(cache), Some(key)) = (&state.query_cache, &cache_key) {
-                if let Some(candidates) = cache.cache.get_bytes(key, limit, ef) {
+            if let (Some(cache), Some((key, epoch))) = (&state.query_cache, &cache_key) {
+                if let Some(candidates) = cache.cache.get_bytes_at(key, limit, ef, *epoch) {
                     return Ok(VectorSearchResult {
                         candidates,
                         exact_order: self.quantizer().is_none(),
@@ -3328,8 +3328,10 @@ impl NativeHnsw {
                 }
             }
         }
-        if let (Some(cache), Some(key)) = (&state.query_cache, &cache_key) {
-            cache.cache.insert_bytes(key, limit, ef, &candidates);
+        if let (Some(cache), Some((key, epoch))) = (&state.query_cache, &cache_key) {
+            cache
+                .cache
+                .insert_bytes_at(key, limit, ef, &candidates, *epoch);
         }
         Ok(VectorSearchResult {
             candidates,

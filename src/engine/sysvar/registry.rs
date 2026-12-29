@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use super::backend::SysVar;
 use super::builtin::binlog::config_name;
+use super::builtin::execution;
 use super::ctx::{ReadCtx, WriteCtx};
 use super::errors::{access_denied, unknown_system_variable};
 use super::meta::{Access, Scope, SetScope};
@@ -193,6 +194,8 @@ impl Registry {
         let binlog = super::builtin::binlog::Snapshot::default();
         let mut ctx = ReadCtx::new(session, db, scope);
         ctx.binlog = Some(&binlog);
+        let execution = execution::current();
+        ctx.execution = Some(&execution);
         let names = match name {
             None => self.sorted_names.as_slice(),
             Some(name) => {
@@ -456,20 +459,7 @@ impl Registry {
                         }
                     }
                     Scope::Global => {
-                        self.provenance.write().insert(
-                            config_name(var.def.name),
-                            VariableProvenance {
-                                source: "DYNAMIC",
-                                path: None,
-                                set_time: Some(
-                                    chrono::Local::now()
-                                        .format("%Y-%m-%d %H:%M:%S%.6f")
-                                        .to_string(),
-                                ),
-                                user: Some(session.authenticated_as.user.clone()),
-                                host: Some(session.authenticated_as.host.clone()),
-                            },
-                        );
+                        self.record_global_write(var.def.name, session);
                         super::bump_pfs_global_variable_epoch();
                     }
                     Scope::Both => unreachable!("resolved SET scope"),
@@ -499,6 +489,74 @@ impl Registry {
             change.finish()?;
         }
         Ok(())
+    }
+
+    fn record_global_write(&self, name: &'static str, session: &SessionContext) {
+        self.provenance.write().insert(
+            config_name(name),
+            VariableProvenance {
+                source: "DYNAMIC",
+                path: None,
+                set_time: Some(
+                    chrono::Local::now()
+                        .format("%Y-%m-%d %H:%M:%S%.6f")
+                        .to_string(),
+                ),
+                user: Some(session.authenticated_as.user.clone()),
+                host: Some(session.authenticated_as.host.clone()),
+            },
+        );
+    }
+
+    /// Publish all related execution settings from a single SET together.
+    /// Scope, privileges and type conversion are checked before any write.
+    pub(crate) fn write_execution_group(
+        &self,
+        changes: &[(&str, SetScope, &SysVarValue)],
+        session: &SessionContext,
+        db: &Database,
+    ) -> Result<(), QueryError> {
+        let mut runtime = Vec::new();
+        let mut persisted = Vec::new();
+        for &(name, scope, value) in changes {
+            let var = self
+                .get(name)
+                .ok_or_else(|| unknown_system_variable(name))?;
+            Self::writable_scope(&var, scope, session, Some(db))?;
+            let value = var.def.data_type.coerce(var.def.name, value.clone())?;
+            if scope.is_persist() {
+                persisted.push((var.def.name, value.clone()));
+            }
+            if !scope.is_persist_only() {
+                runtime.push((var.def.name, value));
+            }
+        }
+        let runtime: Vec<_> = runtime.iter().map(|(k, v)| (*k, v)).collect();
+        if !runtime.is_empty() {
+            execution::candidate(&runtime)?;
+        }
+        let apply = || {
+            if !runtime.is_empty() {
+                execution::apply(&runtime)?;
+                for &(name, _) in &runtime {
+                    self.record_global_write(name, session);
+                }
+                super::bump_pfs_global_variable_epoch();
+            }
+            Ok(())
+        };
+        if persisted.is_empty() {
+            return apply();
+        }
+        let saved: Vec<_> = persisted.iter().map(|(k, v)| (*k, v)).collect();
+        db.persisted_variables().upsert_group_and_apply(
+            &saved,
+            &session.authenticated_as.user,
+            &session.authenticated_as.host,
+            crate::storage::naming::current_unix_ms(),
+            db,
+            apply,
+        )
     }
 
     /// Validate an SQL value before the sysvar representation loses its
@@ -652,7 +710,40 @@ pub fn apply_persisted_on_startup(db: &Database) {
         entries[..=index].rotate_right(1);
     }
     let mut sys = SessionContext::system_default();
+    // A persisted pair may cross both startup thresholds in either direction.
+    // Replay it as a single candidate, leaving both defaults on failure.
+    let costs: Vec<_> = entries
+        .iter()
+        .filter(|e| execution::is_cost(&e.name))
+        .map(|e| (e.name.as_str(), SysVarValue::String(e.value.clone())))
+        .collect();
+    if !costs.is_empty() {
+        let changes: Vec<_> = costs
+            .iter()
+            .map(|(k, v)| (*k, SetScope::Global, v))
+            .collect();
+        if let Err(err) = registry().write_execution_group(&changes, &sys, db) {
+            let message = format!(
+                "failed to apply persisted workload thresholds: error {} ({})",
+                err.code(),
+                err.sql_state()
+            );
+            crate::engine::logging::record_error_log_line("ERROR", "Sysvar", &message);
+            crate::util::logging::log_message(message);
+        } else {
+            for (name, _) in &costs {
+                registry().startup_provenance(
+                    name,
+                    "PERSISTED",
+                    Some(store.file_path().display().to_string()),
+                );
+            }
+        }
+    }
     for entry in entries {
+        if execution::is_cost(&entry.name) {
+            continue;
+        }
         let raw = SysVarValue::String(entry.value.clone());
         if let Err(err) = registry().write(&entry.name, SetScope::Global, &mut sys, Some(db), raw) {
             // Values and coercion diagnostics may contain credentials. Keep

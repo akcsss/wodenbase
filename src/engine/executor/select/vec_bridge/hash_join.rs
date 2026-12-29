@@ -326,9 +326,9 @@ pub(in crate::engine::executor::select) fn try_vec_hash_join(
     let hj_limits = crate::engine::executor::select::plan::hash_join_limits();
     let grace_cap = vec_hash_join::BuildCap {
         max_rows: hj_limits.max_build_rows,
-        max_bytes: hj_limits.mem_limit_bytes,
+        max_bytes: hj_limits.vector_replay_bytes(),
     };
-    let work_area = register_hash_join_work_area();
+    let work_area = register_hash_join_work_area(hj_limits.work_area);
     let admission_cap = vec_hash_join_admission_cap(
         hj_limits.max_build_rows,
         hj_limits.mem_limit_bytes,
@@ -346,6 +346,7 @@ pub(in crate::engine::executor::select) fn try_vec_hash_join(
         scheduler_hash_join_workers(),
     );
     if build_overflow {
+        hj_limits.allow_spill()?;
         drop(work_area);
         let join_spec = (!semi_or_anti).then(|| vec_hash_join::VecJoinSpec {
             build_keys: &build_key_idx,
@@ -488,6 +489,7 @@ pub(in crate::engine::executor::select) fn try_vec_hash_join(
             ))
         }
         Err(e) if vec_hash_join::is_vec_build_overflow(&e) => {
+            hj_limits.allow_spill()?;
             drop(work_area);
             let join_spec = (!semi_or_anti).then(|| vec_hash_join::VecJoinSpec {
                 build_keys: &build_key_idx,
@@ -759,8 +761,10 @@ fn run_parallel_unique_build_count_probe(
 }
 
 /// Register only when the shared work-area policy is enabled.
-fn register_hash_join_work_area() -> Option<crate::engine::executor::work_area::WorkAreaHandle> {
-    if crate::engine::executor::select::plan::hash_join_work_area_disabled() {
+fn register_hash_join_work_area(
+    enabled: bool,
+) -> Option<crate::engine::executor::work_area::WorkAreaHandle> {
+    if !enabled {
         return None;
     }
     Some(crate::engine::executor::work_area::WorkAreaHandle::register())
@@ -779,7 +783,11 @@ pub(super) fn vec_hash_join_admission_cap(
         // executor target/fair share, so do not let a parent's conservative
         // query-budget reservation force this child to disk. Explicit
         // WB_HASH_JOIN_MEM_LIMIT_MB remains a hard operator cap.
-        max_bytes: if work_area_registered && !mem_limit_explicit {
+        // BuildCap uses zero for unbounded. One byte forces the first
+        // nonempty build batch to cross the cap when SQL requested zero.
+        max_bytes: if mem_limit_explicit {
+            mem_limit_bytes.max(1)
+        } else if work_area_registered {
             0
         } else {
             mem_limit_bytes
@@ -797,7 +805,7 @@ fn vec_hash_join_collector_cap(
     vec_hash_join::BuildCap {
         max_rows: limits.max_build_rows,
         max_bytes: if limits.mem_limit_explicit {
-            granted.min(limits.mem_limit_bytes)
+            granted.min(limits.mem_limit_bytes.max(1))
         } else {
             // The collector's key-aware estimate is intentionally more
             // conservative than the preflight capacity charge. Treating the
@@ -1523,9 +1531,9 @@ impl HashJoinBatchOperator<'_> {
         let limits = crate::engine::executor::select::plan::hash_join_limits();
         let grace_cap = vec_hash_join::BuildCap {
             max_rows: limits.max_build_rows,
-            max_bytes: limits.mem_limit_bytes,
+            max_bytes: limits.vector_replay_bytes(),
         };
-        let work_area = register_hash_join_work_area();
+        let work_area = register_hash_join_work_area(limits.work_area);
         let admission_cap = vec_hash_join_admission_cap(
             limits.max_build_rows,
             limits.mem_limit_bytes,
@@ -1610,6 +1618,7 @@ impl HashJoinBatchOperator<'_> {
             }
         });
         if overflow {
+            limits.allow_spill()?;
             drop(work_area);
             let batches = run_vec_grace_hash_join_stream(
                 &self.db,
@@ -1759,6 +1768,7 @@ impl HashJoinBatchOperator<'_> {
             let payload = match payload {
                 Ok(payload) => payload,
                 Err(error) if vec_hash_join::is_vec_build_overflow(&error) => {
+                    limits.allow_spill()?;
                     // Exact encoded-key accounting can exceed the coarse
                     // batch preflight.  The collector has not probed yet, so
                     // replay the shared build prefix through Grace spill.

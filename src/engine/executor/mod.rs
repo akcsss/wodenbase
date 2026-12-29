@@ -8840,7 +8840,8 @@ impl StorageQueryEngine {
         // opted-in failure details retain the same bounded path in tests.
         let emit_routine_test_log = !cfg!(test);
         let emit_ddl_log = metadata.is_ddl && emit_routine_test_log;
-        let emit_slow_log = elapsed > log_config.slow_sql_threshold && emit_routine_test_log;
+        let diagnostic = log_config.diagnostic_snapshot();
+        let emit_slow_log = elapsed > diagnostic.slow_sql_threshold && emit_routine_test_log;
         if result.is_err() && !crate::util::logging::statement_limit::admit_failure() {
             return;
         }
@@ -8863,7 +8864,7 @@ impl StorageQueryEngine {
                 log_message(slow_sql_log_line(
                     session,
                     elapsed_ms,
-                    log_config,
+                    &diagnostic,
                     metadata,
                     &sql_for_log,
                 ));

@@ -437,7 +437,7 @@ pub async fn acquire() -> Option<AdmissionPermit> {
         }
         Err(tokio::sync::TryAcquireError::Closed) => return None,
     };
-    if !crate::util::workload::config().enabled && parallel_read_pressure_active() {
+    if !crate::util::workload::startup_config().enabled && parallel_read_pressure_active() {
         let mixed_sem = mixed_workload_semaphore();
         let (permit, queued_at) = match mixed_sem.try_acquire() {
             Ok(permit) => (permit, None),

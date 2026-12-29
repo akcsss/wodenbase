@@ -568,6 +568,39 @@ fn execute_set_statement_validated(
         )?;
     }
 
+    if prepared.len() > 1 {
+        let group: Vec<_> = prepared
+            .iter()
+            .filter_map(|step| match step {
+                PreparedSet::SystemDefault {
+                    name,
+                    set_scope,
+                    coerced,
+                }
+                | PreparedSet::SystemValue {
+                    name,
+                    set_scope,
+                    coerced,
+                } if sysvar::builtin::execution::is_setting(name) => {
+                    Some((name.as_str(), *set_scope, coerced))
+                }
+                _ => None,
+            })
+            .collect();
+        if !group.is_empty() {
+            sysvar::registry().write_execution_group(&group, session, db)?;
+            for &(name, _, _) in &group {
+                track_sysvar_session_change(session, db, name);
+            }
+            prepared.retain(|step| match step {
+                PreparedSet::SystemDefault { name, .. } | PreparedSet::SystemValue { name, .. } => {
+                    !sysvar::builtin::execution::is_setting(name)
+                }
+                _ => true,
+            });
+        }
+    }
+
     // Phase 2 — apply system variables. Validation already filtered
     // every common error; the only failure modes left are PERSIST I/O
     // (which MySQL also reports late) and back-end-specific guards.

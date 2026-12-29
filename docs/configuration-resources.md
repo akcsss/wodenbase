@@ -145,7 +145,12 @@ environment variables `WB_SLOW_QUERY_LOG` / `WB_LOG_OUTPUT` /
 `WB_LONG_QUERY_TIME`, or `SET GLOBAL`; `log_output` controls the output
 destination of both the general log and the slow log, and the general log remains
 disabled by default. When `long_query_time` is not set, the threshold falls back
-to `slow_sql_ms` (default 1000 milliseconds).
+to the startup `slow_sql_ms` (default 1000 milliseconds). Later changes
+and persisted replay of `wb_slow_sql_ms` affect only the server's
+`[slow-sql]` diagnostics. The decision and printed threshold use the same
+value at statement completion. A duration strictly above zero qualifies
+when the threshold is zero, which can produce substantial log volume.
+Use `long_query_time` in seconds for the SQL slow query log.
 
 Slow-log FILE records use RFC3339 timestamps with microseconds and an explicit
 time-zone offset. `Query_time` and `Lock_time` are numeric seconds, suitable
@@ -311,9 +316,8 @@ default pool is 488 MiB, without a discontinuity at the 1 GiB boundary.
 explicitly.
 
 `open_files_limit` / `WB_OPEN_FILES_LIMIT` defaults to `65535` and is the
-process file descriptor soft limit requested at startup. The writable
-`open_files_limit` SQL compatibility variable is advisory: changing it at runtime
-does not change the OS limit. The effective OS value is
+process file descriptor soft limit requested at startup. The read-only SQL variable
+`open_files_limit` reports the effective operating system limit. The effective OS value is
 constrained by the operating system hard limit and the outcome of the request; a
 higher inherited soft limit is never lowered. A positive integer can be set
 explicitly to override the default. This value does not open files in advance and
@@ -327,7 +331,18 @@ second chance before opening another file; under strict/relaxed durability,
 pressure syncs pending writes in bounded batches before releasing descriptors,
 without depending on checkpoint progress. Active handles can temporarily exceed
 the limit; `0` explicitly disables the limit. Object handle caches also reserve
-descriptor headroom. Checkpoints in both modes
+descriptor headroom.
+
+`SET GLOBAL wb_buffer_pool_file_cache_max` changes the requested capacity.
+Each miss takes one snapshot for pressure recovery and eviction. Reductions
+converge on future misses as handles become idle. Cached reads alone do not
+force a sweep. Compare `buffer_pool_file_cache_max`,
+`buffer_pool_file_cache_effective_max`, `buffer_pool_file_cache_entries` and
+`buffer_pool_file_cache_excess` in `information_schema.WB_ENGINE_STATUS`.
+The startup value now honors the option-file overlay. Check previously
+ignored file settings before upgrading, especially small values.
+
+Checkpoints in both modes
 sync written-back data files before releasing WAL; when history retention is
 enabled, undo history is synced as well, and replica restartpoints always sync
 undo. Outside of checkpoints, relaxed mode keeps its original weaker durability
@@ -720,6 +735,13 @@ construction graph is admitted; only compressed payloads survive publication. Th
   to measure graph searches without candidate-memo hits or publication. Index
   mappings, navigation payloads, exact row norms, and heap caching remain enabled.
   This diagnostic switch does not change search effort or the rerank pool.
+  `SET GLOBAL wb_hnsw_query_memo=OFF` also applies to already open native,
+  paged and mapped indexes. Each transition invalidates earlier candidates
+  without freeing the entire arena. A search crossing a transition cannot
+  publish into the new generation. Session `wb_vector_query_cache` must
+  also allow caching. IVF retains its own invalidation epoch.
+  Compare `hnsw_query_memo_hits` and `hnsw_query_memo_inserts` in
+  `information_schema.WB_ENGINE_STATUS` across repeated searches.
 - INSERT, UPDATE and DELETE revoke the mapping before changing index pages and
   drain in-flight mapped readers. Subsequent queries use the live WAL/buffer-pool
   path and see incremental maintenance immediately; no navigation rebuild is
@@ -801,19 +823,36 @@ growth become significant. PQ remains `PENDING_TRAINING` and queries use exact
 scans until at least `2^pq_bits` committed rows are available for training.
 See [quantization](vector-indexes.md#quantization) for model and payload behavior.
 
-Stable startup options for Hash Join include:
+Hash Join options are [dynamic GLOBAL settings](configuration.md#dynamic-storage-and-service-limits)
+except for `hash_join_parallelism`. Each query retains its policy through
+parallel work, recursive partitions and deferred result consumption.
+A prepared statement takes the latest policy on its next execution.
+Available query memory and work-area grants continue to vary during execution.
+
+Supported options include the following.
 
 - `hash_join_mem_limit_mb`: uses the query's remaining grant when unset, `0`
-  forces spill, and a positive value is the per-operator spill watermark;
+  forces spill for a nonempty hash build, and a positive value is the
+  per-operator spill watermark. SQL accepts whole MiB and `'AUTO'`.
+  Both `DEFAULT` and `'AUTO'` restore automatic sizing. SQL and persistence
+  represent the value as canonical decimal text or `AUTO`. Omit the
+  startup option for automatic sizing;
 - `hash_join_grace_partitions`: `2..=256`;
 - `hash_join_grace_max_depth`: `1..=8`, default `4`;
-- `hash_join_parallelism`: `1..=64`;
+- `hash_join_parallelism`: `1..=64`, startup only;
 - `hash_join_work_area`: enabled by default, can be set explicitly to `OFF` as a
   compatibility escape switch;
 - `hash_join_fallback`: `chunked` (default) or `error`. When a hot partition can
   no longer be reduced, `chunked` rescans the probe side with grant-bounded build
-  blocks instead of using a generic NLJ.
+  blocks instead of using a generic NLJ. With `error`, an overflowing
+  build that would enter Grace returns an error in both row and vector
+  execution. The forced-spill setting still allows a bounded 64 KiB
+  vector replay window under the query and global memory governors.
+  This policy does not prevent the optimizer or adaptive
+  execution from selecting another algorithm before the hash build.
 
+`vec_hash_join_stream_hits` counts vector streaming join operators.
+`vec_hash_join_hits` counts the materialized vector path.
 Hash Join grant, peak charge, spill bytes read/written, Grace
 depth/repartitioning, hot partition chunking, and memory rejection sources can be
 inspected with `information_schema.WB_ENGINE_STATUS`. After a query completes, fails,
@@ -916,8 +955,12 @@ optimizer coefficients, physical plans, transaction isolation, or durability.
 
 Use these options in the `[wodenbase]` section of the explicit startup option file.
 The thresholds must be finite, non-negative, and strictly increasing. Invalid
-values fail startup. They are startup settings, not SESSION or dynamic GLOBAL
-system variables. Cost at or below the first threshold is `HIGH`; cost above
+values fail startup. Only `workload_priority_enabled` is startup-only.
+The two `wb_workload_*_cost_limit` variables are dynamic GLOBAL defaults.
+New admissions use a single pair, including executions reusing a cached
+cost. Queued and running tickets retain their assigned class. The progress
+bypass is unchanged. If priority scheduling is disabled, the thresholds
+are stored but do not activate it. See [dynamic limits](configuration.md#dynamic-storage-and-service-limits). Cost at or below the first threshold is `HIGH`; cost above
 it and at or below the second threshold is `NORMAL`; larger or unavailable
 complete cost is `LOW`. Cost units are optimizer units, not milliseconds.
 
