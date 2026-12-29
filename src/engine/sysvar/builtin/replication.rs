@@ -53,6 +53,17 @@ fn forced_read_only_error(db: Option<&crate::storage::Database>) -> QueryError {
     }
 }
 
+/// Old releases treated replication sync intervals as boolean options.
+/// Accept their file spellings on input while keeping SQL counters numeric.
+pub(crate) fn legacy_sync_interval(name: &str, value: &str) -> Option<&'static str> {
+    match name {
+        "sync_source_info" | "sync_relay_log" | "sync_relay_log_info" => {
+            crate::util::env::parse_bool(value).map(|on| if on { "1" } else { "0" })
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn register(reg: &mut Registry) {
     reg.register(SysVar::settable(
         SysVarDef::new("read_only", Scope::Global, DataType::Bool)
@@ -301,7 +312,6 @@ pub(crate) fn register(reg: &mut Registry) {
                 Scope::Global,
                 DataType::UInt { min: 0, max: u64::MAX },
             )
-            .with_aliases(&["slave_transaction_retries"])
             .with_access(Access::SuperReadWrite)
             .with_doc("Retries after a replica transaction deadlock or lock wait timeout. Zero disables retries."),
             |_ctx| SysVarValue::UInt(crate::replication::transaction_retries()),
@@ -318,38 +328,42 @@ pub(crate) fn register(reg: &mut Registry) {
     // before-image (surfacing divergence); IDEMPOTENT skips those. Real
     // effect: wired into the row-apply path via
     // `crate::replication::apply_is_idempotent`.
-    for name in &["slave_exec_mode", "replica_exec_mode"] {
-        let n: &'static str = *name;
-        reg.register(SysVar::settable(
-            SysVarDef::new(
-                n,
-                Scope::Global,
-                DataType::Enum {
-                    values: &["STRICT", "IDEMPOTENT"],
-                },
-            )
-            .with_access(Access::SuperReadWrite)
-            .with_doc(
-                "Replica row-event execution mode: STRICT stops on conflict, IDEMPOTENT skips.",
-            ),
-            |_ctx| SysVarValue::String(crate::replication::slave_exec_mode().to_string()),
-            |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-                let text = v.to_display_string().to_ascii_uppercase();
-                crate::replication::set_slave_exec_mode(text == "IDEMPOTENT" || text == "1");
-                Ok(())
+    reg.register(SysVar::settable(
+        SysVarDef::new(
+            "replica_exec_mode",
+            Scope::Global,
+            DataType::Enum {
+                values: &["STRICT", "IDEMPOTENT"],
             },
-        ));
-    }
+        )
+        .with_access(Access::SuperReadWrite)
+        .with_doc("Replica row-event execution mode: STRICT stops on conflict, IDEMPOTENT skips."),
+        |_ctx| SysVarValue::String(crate::replication::slave_exec_mode().to_string()),
+        |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
+            let text = v.to_display_string().to_ascii_uppercase();
+            crate::replication::set_slave_exec_mode(text == "IDEMPOTENT" || text == "1");
+            Ok(())
+        },
+    ));
+
+    reg.register(SysVar::runtime_read_only(
+        SysVarDef::new("skip_replica_start", Scope::Global, DataType::Bool)
+            .without_persistence()
+            .with_doc("Suppress automatic startup of persisted MySQL replication channels."),
+        || SysVarValue::Bool(crate::replication::skip_replica_start()),
+    ));
 
     // Replication-related read-only knobs that monitoring tools probe.
-    for name in ["slave_skip_errors", "replica_skip_errors"] {
-        reg.register(SysVar::const_read_only(
-            SysVarDef::new(name, Scope::Global, DataType::String { max_len: None })
-                .without_persistence()
-                .with_doc("Unsupported replication error-skip setting; read-only."),
-            SysVarValue::String("OFF".into()),
-        ));
-    }
+    reg.register(SysVar::const_read_only(
+        SysVarDef::new(
+            "replica_skip_errors",
+            Scope::Global,
+            DataType::String { max_len: None },
+        )
+        .without_persistence()
+        .with_doc("Unsupported replication error-skip setting; read-only."),
+        SysVarValue::String("OFF".into()),
+    ));
     for name in &[
         "skip_name_resolve",
         "skip_show_database",
@@ -381,18 +395,18 @@ pub(crate) fn register(reg: &mut Registry) {
         },
     ));
 
-    for name in ["slave_parallel_workers", "replica_parallel_workers"] {
-        reg.register(SysVar::const_read_only(
-            SysVarDef::new(name, Scope::Global, DataType::UInt { min: 1, max: 16 })
-                .without_persistence()
-                .with_doc("Logical replica worker limit per channel at startup."),
-            SysVarValue::UInt(crate::replication::configured_workers() as u64),
-        ));
-    }
+    reg.register(SysVar::const_read_only(
+        SysVarDef::new(
+            "replica_parallel_workers",
+            Scope::Global,
+            DataType::UInt { min: 1, max: 16 },
+        )
+        .without_persistence()
+        .with_doc("Logical replica worker limit per channel at startup."),
+        SysVarValue::UInt(crate::replication::configured_workers() as u64),
+    ));
     for name in &[
-        "slave_pending_jobs_size_max",
         "replica_pending_jobs_size_max",
-        "slave_max_allowed_packet",
         "replica_max_allowed_packet",
     ] {
         let n: &'static str = *name;
@@ -411,68 +425,54 @@ pub(crate) fn register(reg: &mut Registry) {
         ));
     }
 
-    // Accept and expose MySQL's MTS configuration knobs so standard replica
-    // configuration can be loaded. These are configuration metadata only:
-    // the current applier remains single-threaded.
-    for name in &["slave_parallel_type", "replica_parallel_type"] {
-        let n: &'static str = *name;
-        reg.register(SysVar::settable(
-            SysVarDef::new(
-                n,
-                Scope::Global,
-                DataType::Enum {
-                    values: &["LOGICAL_CLOCK", "DATABASE"],
-                },
-            )
-            .without_persistence()
-            .with_doc("Replica scheduling mode; accepted for configuration compatibility."),
-            |_ctx| {
-                SysVarValue::String(if SLAVE_PARALLEL_TYPE.load(Ordering::Relaxed) == 0 {
-                    "LOGICAL_CLOCK".to_string()
-                } else {
-                    "DATABASE".to_string()
-                })
+    // Scheduling metadata only. The worker limit is a startup setting.
+    reg.register(SysVar::settable(
+        SysVarDef::new(
+            "replica_parallel_type",
+            Scope::Global,
+            DataType::Enum {
+                values: &["LOGICAL_CLOCK", "DATABASE"],
             },
-            |_ctx: &mut WriteCtx<'_>, value: SysVarValue| -> Result<(), QueryError> {
-                let mode = match value {
-                    SysVarValue::String(mode) => mode,
-                    other => other.to_display_string(),
-                };
-                let encoded = match mode.to_ascii_uppercase().as_str() {
-                    "LOGICAL_CLOCK" => 0,
-                    "DATABASE" => 1,
-                    _ => return Err(crate::engine::sysvar::errors::wrong_value_for_var(n, &mode)),
-                };
-                SLAVE_PARALLEL_TYPE.store(encoded, Ordering::Relaxed);
-                Ok(())
-            },
-        ));
-    }
-    for name in &[
-        "slave_preserve_commit_order",
-        "replica_preserve_commit_order",
-    ] {
-        let n: &'static str = *name;
-        reg.register(SysVar::settable(
-            SysVarDef::new(n, Scope::Global, DataType::Bool)
-                .without_persistence()
-                .with_doc(
-                    "Replica commit-order setting; accepted for configuration compatibility.",
-                ),
-            |_ctx| SysVarValue::Bool(SLAVE_PRESERVE_COMMIT_ORDER.load(Ordering::Relaxed)),
-            |_ctx: &mut WriteCtx<'_>, value: SysVarValue| -> Result<(), QueryError> {
-                SLAVE_PRESERVE_COMMIT_ORDER
-                    .store(value.as_bool().unwrap_or(false), Ordering::Relaxed);
-                Ok(())
-            },
-        ));
-    }
-    for name in &[
-        "slave_checkpoint_period",
-        "replica_checkpoint_period",
-        "slave_checkpoint_group",
-        "replica_checkpoint_group",
-    ] {
+        )
+        .without_persistence()
+        .with_doc("Replica scheduling mode; accepted for configuration compatibility."),
+        |_| {
+            SysVarValue::String(if SLAVE_PARALLEL_TYPE.load(Ordering::Relaxed) == 0 {
+                "LOGICAL_CLOCK".to_string()
+            } else {
+                "DATABASE".to_string()
+            })
+        },
+        |_, value| {
+            let mode = match value.to_display_string().as_str() {
+                "LOGICAL_CLOCK" => 0,
+                "DATABASE" => 1,
+                other => {
+                    return Err(crate::engine::sysvar::errors::wrong_value_for_var(
+                        "replica_parallel_type",
+                        other,
+                    ))
+                }
+            };
+            SLAVE_PARALLEL_TYPE.store(mode, Ordering::Relaxed);
+            Ok(())
+        },
+    ));
+    reg.register(SysVar::settable(
+        SysVarDef::new(
+            "replica_preserve_commit_order",
+            Scope::Global,
+            DataType::Bool,
+        )
+        .without_persistence()
+        .with_doc("Replica commit-order setting; accepted for configuration compatibility."),
+        |_| SysVarValue::Bool(SLAVE_PRESERVE_COMMIT_ORDER.load(Ordering::Relaxed)),
+        |_, value| {
+            SLAVE_PRESERVE_COMMIT_ORDER.store(value.as_bool().unwrap_or(false), Ordering::Relaxed);
+            Ok(())
+        },
+    ));
+    for name in &["replica_checkpoint_period", "replica_checkpoint_group"] {
         let n: &'static str = *name;
         let is_group = n.ends_with("checkpoint_group");
         reg.register(SysVar::settable(

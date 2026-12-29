@@ -1084,9 +1084,8 @@ fn keyring_component_status_rows() -> Vec<Vec<Value>> {
 /// settings carry their actual source; untouched defaults have no audit trail.
 fn variables_info_rows() -> Vec<Vec<Value>> {
     crate::engine::sysvar::registry()
-        .iter()
-        .map(|var| {
-            let name = var.def.name;
+        .visible_names()
+        .map(|name| {
             let provenance = crate::engine::sysvar::registry().provenance(name);
             vec![
                 s(name),                                                 // VARIABLE_NAME

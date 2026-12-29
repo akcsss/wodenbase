@@ -522,12 +522,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_BINLOG_RETENTION_BYTES",
         OptionKind::Bytes
     ),
-    spec!(
-        cli,
-        "log_replica_updates",
-        "WB_LOG_REPLICA_UPDATES",
-        OptionKind::Bool
-    ),
+    OptionSpec {
+        name: "log_replica_updates",
+        env: "WB_LOG_REPLICA_UPDATES",
+        kind: OptionKind::Bool,
+        aliases: &["log_slave_updates"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "skip_replica_start",
+        env: "WB_SKIP_REPLICA_START",
+        kind: OptionKind::Bool,
+        aliases: &["skip_slave_start"],
+        cli: true,
+        sensitive: false,
+    },
     spec!(cli, "sync_binlog", "WB_SYNC_BINLOG", OptionKind::U64),
     spec!(
         cli,
@@ -1933,7 +1943,12 @@ fn resolve_sysvar_entries(
                 warnings.push(format!("{location}: ignoring {message}"));
                 continue;
             }
-            let raw = normalize_sysvar_bool(&var.def.data_type, &entry.value);
+            let raw = crate::engine::sysvar::builtin::replication::legacy_sync_interval(
+                var.def.name,
+                &entry.value,
+            )
+            .map(str::to_owned)
+            .unwrap_or_else(|| normalize_sysvar_bool(&var.def.data_type, &entry.value));
             let coerced = var
                 .def
                 .data_type
@@ -1951,7 +1966,7 @@ fn resolve_sysvar_entries(
                         err.message()
                     ))
                 })?;
-            let name = crate::engine::sysvar::builtin::binlog::config_name(var.def.name);
+            let name = var.def.name;
             selected.insert(name.to_owned(), (entry, coerced));
         }
     }
@@ -1984,7 +1999,9 @@ fn find_spec(key: &str) -> Option<(&'static OptionSpec, bool)> {
             return Some((spec, false));
         }
         if matches!(spec.kind, OptionKind::Bool)
-            && normalized.strip_prefix("skip_") == Some(spec.name)
+            && normalized
+                .strip_prefix("skip_")
+                .is_some_and(|key| key == spec.name || spec.aliases.contains(&key))
         {
             return Some((spec, true));
         }
@@ -2614,6 +2631,45 @@ mod tests {
         .unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("test.cnf:2"));
+    }
+
+    #[test]
+    fn mysql_visible_alias_legacy_sync_options() {
+        let entries =
+            parse(b"[mysqld]\nsync_master_info=ON\nsync_relay_log=OFF\nsync_relay_log_info=234\n")
+                .unwrap();
+        let (settings, warnings) =
+            resolve_sysvar_entries(&entries, &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
+        assert!(warnings.is_empty());
+        let values: BTreeMap<_, _> = settings.into_iter().map(|v| (v.name, v.value)).collect();
+        assert_eq!(values["sync_source_info"], SysVarValue::UInt(1));
+        assert_eq!(values["sync_relay_log"], SysVarValue::UInt(0));
+        assert_eq!(values["sync_relay_log_info"], SysVarValue::UInt(234));
+    }
+
+    #[test]
+    fn mysql_visible_alias_option_precedence() {
+        let entries = parse(b"[wodenbase]\nlog-slave-updates=OFF\nslave-exec-mode=STRICT\nskip_slave_start=ON\n[mysqld]\nlog_replica_updates=ON\nreplica_exec_mode=IDEMPOTENT\nskip_replica_start=OFF\n").unwrap();
+        let env = BTreeMap::new();
+        let mut resolved = resolve_fixed_entries(&entries, &env).unwrap();
+        assert_eq!(resolved["WB_LOG_REPLICA_UPDATES"], "OFF");
+        assert_eq!(resolved["WB_SKIP_REPLICA_START"], "ON");
+        let (settings, warnings) = resolve_sysvar_entries(&entries, &resolved, &env, None).unwrap();
+        assert!(warnings.is_empty());
+        let applied: Vec<_> = settings.iter().filter(|v| v.apply).collect();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].name, "replica_exec_mode");
+        assert_eq!(applied[0].value.to_display_string(), "STRICT");
+        apply_cli(
+            &[
+                "--log-slave-updates=ON".into(),
+                "--skip-replica-start=OFF".into(),
+            ],
+            &mut resolved,
+        )
+        .unwrap();
+        assert_eq!(resolved["WB_LOG_REPLICA_UPDATES"], "ON");
+        assert_eq!(resolved["WB_SKIP_REPLICA_START"], "OFF");
     }
 
     #[test]

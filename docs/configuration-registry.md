@@ -94,7 +94,7 @@ See [interface stability](configuration.md#interface-stability).
 | `log_error_verbosity` | `WB_LOG_ERROR_VERBOSITY` | `Integer 1..3` | — | Yes |
 | `log_output` | `WB_LOG_OUTPUT` | `LogOutput` | — | Yes |
 | `log_queries_not_using_indexes` | `WB_LOG_QUERIES_NOT_USING_INDEXES` | `ON/OFF` | — | Yes |
-| `log_replica_updates` | `WB_LOG_REPLICA_UPDATES` | `ON/OFF` | — | Yes |
+| `log_replica_updates` | `WB_LOG_REPLICA_UPDATES` | `ON/OFF` | log_slave_updates | Yes |
 | `log_slow_admin_statements` | `WB_LOG_SLOW_ADMIN_STATEMENTS` | `ON/OFF` | — | Yes |
 | `log_timestamps` | `WB_LOG_TIMESTAMPS` | `One of: UTC, SYSTEM` | — | Yes |
 | `long_query_time` | `WB_LONG_QUERY_TIME` | `NonNegativeFloat` | — | Yes |
@@ -209,6 +209,7 @@ See [interface stability](configuration.md#interface-stability).
 | `session_temp_storage_limit_bytes` | `WB_SESSION_TEMP_STORAGE_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_storage_limit_bytes | No |
 | `session_temp_table_limit` | `WB_SESSION_TEMP_TABLE_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_table_limit | No |
 | `session_temp_undo_limit_bytes` | `WB_SESSION_TEMP_UNDO_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_undo_limit_bytes | No |
+| `skip_replica_start` | `WB_SKIP_REPLICA_START` | `ON/OFF` | skip_slave_start | Yes |
 | `slow_query_log` | `WB_SLOW_QUERY_LOG` | `ON/OFF` | — | Yes |
 | `slow_query_log_file` | `WB_SLOW_QUERY_LOG_FILE` | `Nonempty string` | — | Yes |
 | `slow_sql_ms` | `WB_SLOW_SQL_MS` | `Unsigned 64-bit integer` | wb_slow_sql_ms | Yes |

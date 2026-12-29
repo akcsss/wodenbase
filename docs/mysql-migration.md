@@ -228,8 +228,10 @@ SET GLOBAL wb_replica_read_only = OFF;
 transactions before resuming replication.
 
 Preserve the final status. Before allowing independent destination writes,
-configure `skip_replica_start=ON` for subsequent starts if retaining the channel,
-or remove the channel after recording recovery coordinates. This keeps a
+set `skip_replica_start=ON` in the wodenbase option file if retaining the
+channel, or remove the channel after recording recovery coordinates. Leave
+`WB_REPL_START` unset. On older releases without this option, use
+`WB_SKIP_REPLICA_START=1` in the service environment. This keeps a
 restart from replaying source changes over local writes. Switch application
 connections only after validation.
 
