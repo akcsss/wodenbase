@@ -196,7 +196,7 @@ impl<'a> HashJoinBatchOperator<'a> {
             return Ok(false);
         }
         let limits = crate::engine::executor::select::plan::hash_join_limits();
-        let area = register_hash_join_work_area();
+        let area = register_hash_join_work_area(limits.work_area);
         let budget = mem_budget::current_budget();
         let mut cap = budget
             .as_ref()

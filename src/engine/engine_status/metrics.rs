@@ -854,6 +854,8 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
             crate::engine::executor::select::plan::HASH_JOIN_RESIDUAL_PRECHECK .load(std::sync::atomic::Ordering::Relaxed) .to_string(),
         "hash_join_projection_fused" =>
             crate::engine::executor::select::plan::HASH_JOIN_PROJECTION_FUSED .load(std::sync::atomic::Ordering::Relaxed) .to_string(),
+        "vec_hash_join_stream_hits" =>
+            crate::engine::executor::select::vec_bridge::VEC_HASH_JOIN_STREAM_HITS.load(std::sync::atomic::Ordering::Relaxed).to_string(),
         "vec_hash_join_hits" =>
             crate::engine::executor::select::vec_bridge::VEC_HASH_JOIN_HITS .load(std::sync::atomic::Ordering::Relaxed) .to_string(),
         "vec_hash_join_range_partition_count" =>

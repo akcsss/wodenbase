@@ -9,8 +9,76 @@ use std::sync::Arc;
 const HIGH: &str = "wb_workload_high_cost_limit";
 const NORMAL: &str = "wb_workload_normal_cost_limit";
 
+pub(crate) const MEMORY: &str = "wb_hash_join_mem_limit_mb";
+const PARTITIONS: &str = "wb_hash_join_grace_partitions";
+const DEPTH: &str = "wb_hash_join_grace_max_depth";
+const WORK_AREA: &str = "wb_hash_join_work_area";
+const FALLBACK: &str = "wb_hash_join_fallback";
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashJoinPolicy {
+    pub mem_limit_bytes: Option<u64>,
+    pub partitions: u32,
+    pub depth: u32,
+    pub work_area: bool,
+    pub fallback_error: bool,
+}
+
+impl HashJoinPolicy {
+    fn load() -> Self {
+        let number = |key: &str| crate::util::env::var(key).ok()?.parse::<u64>().ok();
+        Self {
+            mem_limit_bytes: number("WB_HASH_JOIN_MEM_LIMIT_MB").and_then(|n| n.checked_mul(MIB)),
+            partitions: number("WB_HASH_JOIN_GRACE_PARTITIONS")
+                .filter(|n| (2..=256).contains(n))
+                .unwrap_or(128) as u32,
+            depth: number("WB_HASH_JOIN_GRACE_MAX_DEPTH")
+                .filter(|n| (1..=8).contains(n))
+                .unwrap_or(4) as u32,
+            work_area: crate::util::env::flag("WB_HASH_JOIN_WORK_AREA", true),
+            fallback_error: crate::util::env::var("WB_HASH_JOIN_FALLBACK")
+                .is_ok_and(|s| s.eq_ignore_ascii_case("error")),
+        }
+    }
+
+    fn startup() -> Self {
+        #[cfg(not(test))]
+        {
+            static CONFIG: std::sync::OnceLock<HashJoinPolicy> = std::sync::OnceLock::new();
+            *CONFIG.get_or_init(Self::load)
+        }
+        #[cfg(test)]
+        Self::load()
+    }
+}
+
+// AUTO must survive SET DEFAULT and file replay without colliding with a
+// zero-byte cap. Normalize before persisting, including PERSIST_ONLY.
+pub(crate) fn coerce_memory(value: SysVarValue) -> Result<SysVarValue, QueryError> {
+    let raw = match value {
+        SysVarValue::UInt(n) => n.to_string(),
+        SysVarValue::Int(n) => n.to_string(),
+        SysVarValue::String(s) => s.trim().to_owned(),
+        _ => return Err(super::super::wrong_type_for_var(MEMORY)),
+    };
+    if raw.eq_ignore_ascii_case("AUTO") {
+        return Ok(SysVarValue::String("AUTO".into()));
+    }
+    let n = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|n| {
+            n.checked_mul(MIB)
+                .is_some_and(|bytes| usize::try_from(bytes).is_ok())
+        })
+        .ok_or_else(|| super::super::wrong_value_for_var(MEMORY, &raw))?;
+    Ok(SysVarValue::String(n.to_string()))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Policy {
+    pub hash_join: HashJoinPolicy,
     pub workload: workload::Config,
 }
 
@@ -18,6 +86,7 @@ impl Policy {
     fn startup() -> Self {
         Self {
             workload: workload::startup_config(),
+            hash_join: HashJoinPolicy::startup(),
         }
     }
 
@@ -25,6 +94,22 @@ impl Policy {
         match name {
             HIGH => self.workload.high_limit = value.as_f64().unwrap(),
             NORMAL => self.workload.normal_limit = value.as_f64().unwrap(),
+            MEMORY => {
+                self.hash_join.mem_limit_bytes = match value.as_str() {
+                    Some("AUTO") => None,
+                    Some(raw) => Some(
+                        raw.parse::<u64>()
+                            .ok()
+                            .and_then(|n| n.checked_mul(MIB))
+                            .ok_or_else(|| super::super::wrong_value_for_var(MEMORY, raw))?,
+                    ),
+                    None => return Err(super::super::wrong_type_for_var(MEMORY)),
+                };
+            }
+            PARTITIONS => self.hash_join.partitions = value.as_u64().unwrap() as u32,
+            DEPTH => self.hash_join.depth = value.as_u64().unwrap() as u32,
+            WORK_AREA => self.hash_join.work_area = value.as_bool().unwrap(),
+            FALLBACK => self.hash_join.fallback_error = value.as_str() == Some("error"),
             _ => return Err(super::super::unknown_system_variable(name)),
         }
         Ok(())
@@ -47,7 +132,13 @@ pub(crate) fn is_cost(name: &str) -> bool {
 pub(crate) fn is_setting(name: &str) -> bool {
     matches!(
         name.strip_prefix("wb_").unwrap_or(name),
-        "workload_high_cost_limit" | "workload_normal_cost_limit"
+        "workload_high_cost_limit"
+            | "workload_normal_cost_limit"
+            | "hash_join_mem_limit_mb"
+            | "hash_join_grace_partitions"
+            | "hash_join_grace_max_depth"
+            | "hash_join_work_area"
+            | "hash_join_fallback"
     )
 }
 
@@ -99,6 +190,84 @@ const COST_TYPE: DataType = DataType::Double {
 };
 
 pub(super) fn register(reg: &mut Registry) {
+    let joins: &[(
+        &'static str,
+        &'static [&'static str],
+        DataType,
+        SysVarValue,
+        &'static str,
+    )] = &[
+        (
+            MEMORY,
+            &["hash_join_mem_limit_mb"],
+            DataType::String { max_len: None },
+            SysVarValue::String("AUTO".into()),
+            "Per-operator MiB. AUTO follows the live budget, zero forces spill.",
+        ),
+        (
+            PARTITIONS,
+            &["hash_join_grace_partitions"],
+            DataType::UInt { min: 2, max: 256 },
+            SysVarValue::UInt(128),
+            "Upper bound on Grace hash join partition count.",
+        ),
+        (
+            DEPTH,
+            &["hash_join_grace_max_depth"],
+            DataType::UInt { min: 1, max: 8 },
+            SysVarValue::UInt(4),
+            "Maximum Grace hash join recursion depth.",
+        ),
+        (
+            WORK_AREA,
+            &["hash_join_work_area"],
+            DataType::Bool,
+            SysVarValue::Bool(true),
+            "Use shared work-area grants for hash join.",
+        ),
+        (
+            FALLBACK,
+            &["hash_join_fallback"],
+            DataType::Enum {
+                values: &["chunked", "error"],
+            },
+            SysVarValue::String("chunked".into()),
+            "Hash join overflow strategy.",
+        ),
+    ];
+    for &(name, aliases, ref ty, ref default, doc) in joins {
+        reg.register(
+            SysVar::settable(
+                SysVarDef::new(name, Scope::Global, ty.clone())
+                    .with_aliases(aliases)
+                    .with_doc(doc),
+                move |ctx| {
+                    let join = ctx.execution.copied().unwrap_or_else(current).hash_join;
+                    match name {
+                        MEMORY => SysVarValue::String(
+                            join.mem_limit_bytes
+                                .map_or_else(|| "AUTO".into(), |n| (n / MIB).to_string()),
+                        ),
+                        PARTITIONS => SysVarValue::UInt(join.partitions.into()),
+                        DEPTH => SysVarValue::UInt(join.depth.into()),
+                        WORK_AREA => SysVarValue::Bool(join.work_area),
+                        FALLBACK => SysVarValue::String(
+                            if join.fallback_error {
+                                "error"
+                            } else {
+                                "chunked"
+                            }
+                            .into(),
+                        ),
+                        _ => unreachable!(),
+                    }
+                },
+                move |_, v| apply(&[(name, &v)]),
+            )
+            .with_default(default.clone()),
+        );
+    }
+
     for (name, aliases, default, doc) in [
         (
             HIGH,

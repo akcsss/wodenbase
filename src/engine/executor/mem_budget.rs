@@ -2217,6 +2217,9 @@ fn record_process_release(bytes: usize) {
 
 #[derive(Debug)]
 pub struct MemBudget {
+    // Shared by the query, parallel workers, nested operators and cursor
+    // continuations. Grants and available bytes are still evaluated live.
+    pub(super) hash_join: crate::engine::sysvar::builtin::execution::HashJoinPolicy,
     query_id: u64,
     used: AtomicUsize,
     peak_used: AtomicUsize,
@@ -2243,6 +2246,7 @@ impl MemBudget {
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
             observation: OnceLock::new(),
+            hash_join: crate::engine::sysvar::builtin::execution::current().hash_join,
             limit: limit_bytes,
             track_process: false,
             spill_bytes: AtomicU64::new(0),
@@ -2271,6 +2275,7 @@ impl MemBudget {
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
             observation: OnceLock::new(),
+            hash_join: crate::engine::sysvar::builtin::execution::current().hash_join,
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -2292,6 +2297,7 @@ impl MemBudget {
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
             observation: OnceLock::new(),
+            hash_join: crate::engine::sysvar::builtin::execution::current().hash_join,
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -2312,6 +2318,7 @@ impl MemBudget {
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
             observation: OnceLock::new(),
+            hash_join: crate::engine::sysvar::builtin::execution::current().hash_join,
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -2329,6 +2336,7 @@ impl MemBudget {
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
             observation: OnceLock::new(),
+            hash_join: crate::engine::sysvar::builtin::execution::current().hash_join,
             limit: query_mem_limit_bytes(),
             track_process: true,
             spill_bytes: AtomicU64::new(0),
@@ -4348,6 +4356,7 @@ mod tests {
             used: AtomicUsize::new(0),
             peak_used: AtomicUsize::new(0),
             observation: OnceLock::new(),
+            hash_join: crate::engine::sysvar::builtin::execution::current().hash_join,
             limit: 64,
             track_process: true,
             spill_bytes: AtomicU64::new(0),

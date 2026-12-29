@@ -911,31 +911,43 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "hash_join_grace_partitions",
-        "WB_HASH_JOIN_GRACE_PARTITIONS",
-        OptionKind::U64Range(2, 256)
-    ),
-    spec!(
-        "hash_join_grace_max_depth",
-        "WB_HASH_JOIN_GRACE_MAX_DEPTH",
-        OptionKind::U64Range(1, 8)
-    ),
+    OptionSpec {
+        name: "hash_join_grace_partitions",
+        env: "WB_HASH_JOIN_GRACE_PARTITIONS",
+        kind: OptionKind::U64Range(2, 256),
+        aliases: &["wb_hash_join_grace_partitions"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "hash_join_grace_max_depth",
+        env: "WB_HASH_JOIN_GRACE_MAX_DEPTH",
+        kind: OptionKind::U64Range(1, 8),
+        aliases: &["wb_hash_join_grace_max_depth"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "hash_join_parallelism",
         "WB_HASH_JOIN_PARALLELISM",
         OptionKind::U64Range(1, 64)
     ),
-    spec!(
-        "hash_join_work_area",
-        "WB_HASH_JOIN_WORK_AREA",
-        OptionKind::Bool
-    ),
-    spec!(
-        "hash_join_fallback",
-        "WB_HASH_JOIN_FALLBACK",
-        OptionKind::Enum(&["chunked", "error"])
-    ),
+    OptionSpec {
+        name: "hash_join_work_area",
+        env: "WB_HASH_JOIN_WORK_AREA",
+        kind: OptionKind::Bool,
+        aliases: &["wb_hash_join_work_area"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "hash_join_fallback",
+        env: "WB_HASH_JOIN_FALLBACK",
+        kind: OptionKind::Enum(&["chunked", "error"]),
+        aliases: &["wb_hash_join_fallback"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "vector_storage",
         "WB_VECTOR_STORAGE",

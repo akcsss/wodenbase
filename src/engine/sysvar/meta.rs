@@ -426,6 +426,9 @@ impl DataType {
                     canonical
                 }))
             }
+            DataType::String { .. } if name == super::builtin::execution::MEMORY => {
+                super::builtin::execution::coerce_memory(raw)
+            }
             DataType::String { max_len } | DataType::StrictString { max_len, .. } => {
                 let s = match raw {
                     SysVarValue::String(s) => s,
