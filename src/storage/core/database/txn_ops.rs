@@ -4529,6 +4529,10 @@ impl Database {
     /// Whole-checkpoint exclusivity comes from `checkpoint_running`;
     /// this entry blocks until any in-progress checkpoint finishes.
     pub fn checkpoint(&self) -> Result<(), QueryError> {
+        self.sharp_checkpoint_pass().map(|_| ())
+    }
+
+    fn sharp_checkpoint_pass(&self) -> Result<bool, QueryError> {
         self.ensure_writable()?;
         let _running = self.checkpoint_running.lock().map_err(|_| {
             error(
@@ -4581,13 +4585,23 @@ impl Database {
             return self.checkpoint();
         }
         const MAX_SHUTDOWN_CHECKPOINT_PASSES: usize = 8;
-        for _ in 0..MAX_SHUTDOWN_CHECKPOINT_PASSES {
-            self.checkpoint()?;
+        let mut retried_tail = false;
+        for pass in 0..MAX_SHUTDOWN_CHECKPOINT_PASSES {
+            let retry_tail = self.sharp_checkpoint_pass()?;
             if self
                 .last_checkpoint_dirty_pages_atomic
                 .load(Ordering::Acquire)
                 == 0
             {
+                // Persisting sequences or AUTO_INCREMENT can append catalog WAL
+                // between Begin and End even after all writers have drained.
+                // Give a fresh checkpoint one chance to cover that tail. It
+                // must independently satisfy every durability and retention
+                // check; a retained tail still goes through ordinary recovery.
+                if retry_tail && !retried_tail && pass + 1 < MAX_SHUTDOWN_CHECKPOINT_PASSES {
+                    retried_tail = true;
+                    continue;
+                }
                 return Ok(());
             }
         }
@@ -4640,7 +4654,7 @@ impl Database {
                 err.sql_state()
             ));
         }
-        let result = self.checkpoint_locked(false, trigger);
+        let result = self.checkpoint_locked(false, trigger).map(|_| ());
         self.last_auto_checkpoint_unix_ms_atomic
             .store(attempted_ms, Ordering::Release);
         if result.is_err() {
@@ -4667,7 +4681,8 @@ impl Database {
         result
     }
 
-    fn checkpoint_locked(&self, sharp: bool, trigger: u8) -> Result<(), QueryError> {
+    /// Returns true if an otherwise unpinned sharp checkpoint saw intervening WAL.
+    fn checkpoint_locked(&self, sharp: bool, trigger: u8) -> Result<bool, QueryError> {
         #[cfg(windows)]
         self.retry_closed_temp_files();
         let started = Instant::now();
@@ -4703,7 +4718,7 @@ impl Database {
                 sync_us,
                 compact_us,
             );
-            return Ok(());
+            return Ok(false);
         }
         // Physical replica: the local WAL is a byte-identical mirror of
         // the master's stream, addressed by the MASTER's LSNs. Appending
@@ -4714,7 +4729,7 @@ impl Database {
         // the durable applied position without writing anything.
         if self.physical_replica_mode() {
             crate::binlog::checkpoint_manifest()?;
-            return self.replica_restartpoint(started, trigger);
+            return self.replica_restartpoint(started, trigger).map(|_| false);
         }
         // Run maintenance that can append WAL BEFORE CheckpointBegin. Its
         // page effects are then flushed by this checkpoint and its records
@@ -4999,11 +5014,9 @@ impl Database {
         // compaction re-verifies the tail is still clean under the log
         // mutex before collapsing, so a racing append falls back to
         // prune-only instead of being destroyed.
-        let quiesced = txn_floor.is_none()
-            && vector_redo_floor.is_none()
-            && slot_floor.is_none()
-            && dirty_pages_empty
-            && end_lsn == begin_lsn.saturating_add(1);
+        let unpinned = txn_floor.is_none() && vector_redo_floor.is_none() && slot_floor.is_none();
+        let intervening_wal = end_lsn != begin_lsn.saturating_add(1);
+        let quiesced = unpinned && dirty_pages_empty && !intervening_wal;
         let floor = if quiesced {
             end_lsn
         } else {
@@ -5067,7 +5080,7 @@ impl Database {
             sync_us,
             compact_us,
         );
-        Ok(())
+        Ok(sharp && unpinned && dirty_pages_empty && intervening_wal)
     }
 
     /// Replica-side restartpoint (PostgreSQL terminology): make every

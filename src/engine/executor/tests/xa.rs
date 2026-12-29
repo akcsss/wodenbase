@@ -1125,3 +1125,43 @@ fn txn_audit_mixed_set_does_not_leave_autocommit_read_open() {
     expect_ok(&engine, &mut s, "ROLLBACK");
     assert!(fetch_int_rows(&engine, &mut s, "SELECT id FROM set_lifetime").is_empty());
 }
+
+#[test]
+fn shutdown_with_auto_increment_preserves_prepared_xa() {
+    for action in ["COMMIT", "ROLLBACK"] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = open_strict_test_engine(dir.path());
+            let mut s = fresh_root_session();
+            for sql in [
+                "CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)",
+                "INSERT INTO t(v) VALUES (1)",
+                "XA START 'pending'",
+                "INSERT INTO t(v) VALUES (2)",
+                "XA END 'pending'",
+                "XA PREPARE 'pending'",
+            ] {
+                expect_ok(&engine, &mut s, sql);
+            }
+            engine.shutdown().unwrap();
+        }
+        let engine = open_strict_test_engine(dir.path());
+        let summary = engine.database().storage_status().last_recovery_summary;
+        assert!(
+            summary.contains("startup_validation_path=full"),
+            "{summary}"
+        );
+        let mut s = fresh_root_session();
+        assert_eq!(row_count(&engine, &mut s, "XA RECOVER"), 1);
+        let read = "SELECT v FROM t ORDER BY v";
+        assert_eq!(fetch_int_rows(&engine, &mut s, read), vec![1]);
+        expect_ok(&engine, &mut s, &format!("XA {action} 'pending'"));
+        assert_eq!(row_count(&engine, &mut s, "XA RECOVER"), 0);
+        let expected = if action == "COMMIT" {
+            vec![1, 2]
+        } else {
+            vec![1]
+        };
+        assert_eq!(fetch_int_rows(&engine, &mut s, read), expected);
+    }
+}
