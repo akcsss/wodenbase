@@ -1165,7 +1165,7 @@ impl Database {
                     for (ordinal, (&column, text)) in columns.iter().zip(&texts).enumerate() {
                         if let Some((_, lob)) = refs.iter().find(|(pos, _)| *pos == column) {
                             builder.add_stream(tokenizer.as_ref(), ordinal, &mut |visit| {
-                                overflow.read().visit_chain(*lob, visit)
+                                overflow.read().visit_chain(lob, visit)
                             })?;
                         } else if let Some(text) = text {
                             builder.add_inline(tokenizer.as_ref(), ordinal, text)?;

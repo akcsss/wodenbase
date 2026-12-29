@@ -5991,26 +5991,35 @@ impl TableSchema {
         let Some(Expr::Function { name, args, .. }) = expr.ast.as_ref() else {
             return multi_valued_index_elements(
                 &self.eval_index_expression(expr, values, index_name)?,
+                MviCast::Json,
             );
         };
         if !name.eq_ignore_ascii_case("CAST") || args.len() < 2 {
             return multi_valued_index_elements(
                 &self.eval_index_expression(expr, values, index_name)?,
+                MviCast::Json,
             );
         }
         expr.context.evaluate(|| {
-            let source = crate::engine::expr::eval_expr_legacy(&args[0], self, values)?;
+            // A plain field is already in the row. Only computed sources need
+            // the evaluator to materialize an intermediate SQL value.
+            let evaluated;
+            let source = match crate::engine::expr::expr_column_index(&args[0], self)
+                .and_then(|index| values.get(index))
+            {
+                Some(value) => value,
+                None => {
+                    evaluated = crate::engine::expr::eval_expr_legacy(&args[0], self, values)?;
+                    &evaluated
+                }
+            };
             let target = match &args[1] {
                 Expr::Literal(crate::parser::Literal::String(s)) => {
-                    cast_target_with_params(s, &args[2..])
+                    MviCast::parse(&cast_target_with_params(s, &args[2..]))
                 }
-                _ => "JSON".to_string(),
+                _ => MviCast::Json,
             };
-            let mut out = Vec::new();
-            for element in multi_valued_index_elements(&source)? {
-                out.push(cast_multi_valued_index_element(element, &target)?);
-            }
-            Ok(out)
+            multi_valued_index_elements(source, target)
         })?
     }
 
@@ -6500,16 +6509,14 @@ pub fn apply_key_part_prefix(part: KeyPart, prefix_len: Option<usize>) -> KeyPar
     }
 }
 
-fn multi_valued_index_elements(value: &Value) -> Result<Vec<Value>, QueryError> {
-    if matches!(value, Value::Null) {
-        return Ok(Vec::new());
-    }
+fn multi_valued_index_elements(value: &Value, target: MviCast) -> Result<Vec<Value>, QueryError> {
     let converted;
     let bytes = match value {
+        Value::Null => return Ok(Vec::new()),
         Value::Json(bytes) => bytes,
         other => {
             converted = crate::engine::json::parse_text(
-                &other.to_display_string(),
+                &crate::engine::expr::str_value(other),
                 1,
                 "multi-valued index",
             )?;
@@ -6518,22 +6525,35 @@ fn multi_valued_index_elements(value: &Value) -> Result<Vec<Value>, QueryError> 
     };
     let root = crate::engine::json::JsonbRef::new(bytes)?;
     if root.is_array() {
-        if root.array_iter().any(|node| node.is_null()) {
-            return Err(mvi_cast_error("ARRAY"));
+        // Validate the entire shape before any conversion. A later null
+        // takes priority over a nested container or an earlier bad scalar.
+        let mut nested = false;
+        for (i, node) in root.array_iter().enumerate() {
+            if i & 1023 == 1023 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            if node.is_null() {
+                return Err(mvi_cast_error("ARRAY"));
+            }
+            nested |= node.is_array() || node.is_object();
         }
-        if root
-            .array_iter()
-            .any(|node| node.is_array() || node.is_object())
-        {
+        if nested {
             return Err(error(
                 crate::error::catalog::ER_WRONG_MVI_VALUE,
                 "Nested JSON containers cannot be indexed by a multi-valued index",
             ));
         }
-        return Ok(root
-            .array_iter()
-            .map(|node| Value::Json(node.to_owned_bytes()))
-            .collect());
+        let mut elements = crate::engine::executor::mem_budget::try_vec_with_capacity(
+            root.container_len().unwrap_or(0),
+            "multi-valued index elements",
+        )?;
+        for (i, node) in root.array_iter().enumerate() {
+            if i & 1023 == 1023 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            elements.push(target.cast_node(node)?);
+        }
+        return Ok(elements);
     }
     if root.is_null() {
         return Err(error(
@@ -6547,91 +6567,154 @@ fn multi_valued_index_elements(value: &Value) -> Result<Vec<Value>, QueryError> 
             "CAST-ing JSON OBJECT type to array is not supported",
         ));
     }
-    Ok(vec![Value::Json(bytes.clone())])
+    Ok(vec![target.cast_node(root)?])
+}
+
+/// Resolve the target once per row and share the same conversion rules
+/// between index construction and the planner's lookup keys.
+#[derive(Clone, Copy)]
+enum MviCast {
+    Integer { unsigned: bool },
+    Char(Option<usize>),
+    Binary,
+    Date,
+    Time,
+    Datetime,
+    Decimal { precision: u8, scale: u8 },
+    Json,
+}
+
+impl MviCast {
+    fn parse(target: &str) -> Self {
+        let target = target.to_ascii_uppercase();
+        let (base, params) = target
+            .split_once('(')
+            .map_or((target.as_str(), None), |(base, rest)| {
+                (base.trim(), rest.strip_suffix(')'))
+            });
+        match base {
+            "SIGNED" | "UNSIGNED" => Self::Integer {
+                unsigned: base == "UNSIGNED",
+            },
+            "CHAR" => Self::Char(params.and_then(|v| v.trim().parse().ok())),
+            "BINARY" => Self::Binary,
+            "DATE" => Self::Date,
+            "DATETIME" => Self::Datetime,
+            "TIME" => Self::Time,
+            "DECIMAL" => {
+                let params = decimal_target_params(&target);
+                Self::Decimal {
+                    precision: params.first().copied().unwrap_or(65),
+                    scale: params.get(1).copied().unwrap_or(0),
+                }
+            }
+            _ => Self::Json,
+        }
+    }
+
+    fn cast_node(self, node: crate::engine::json::JsonbRef<'_>) -> Result<Value, QueryError> {
+        use crate::engine::json::JsonType;
+        match self {
+            Self::Integer { unsigned } => {
+                let name = if unsigned { "UNSIGNED" } else { "SIGNED" };
+                match node.json_type() {
+                    JsonType::Integer | JsonType::UnsignedInteger => {
+                        let value = if unsigned {
+                            node.as_u64().map(Value::UInt)
+                        } else {
+                            node.as_i64().map(Value::Int)
+                        };
+                        value.ok_or_else(|| {
+                            mvi_integer_error(&node.number_text().unwrap_or_default(), name)
+                        })
+                    }
+                    JsonType::Boolean => {
+                        let n = i64::from(node.as_bool() == Some(true));
+                        Ok(if unsigned {
+                            Value::UInt(n as u64)
+                        } else {
+                            Value::Int(n)
+                        })
+                    }
+                    _ => {
+                        // Preserve the exact decimal rounding and signedness rules.
+                        let number;
+                        let text = if let Some(text) = node.as_str() {
+                            text
+                        } else if let Some(text) = node.number_text() {
+                            number = text;
+                            &number
+                        } else {
+                            return Err(mvi_cast_error(name));
+                        };
+                        parse_mvi_int(text, unsigned).ok_or_else(|| mvi_integer_error(text, name))
+                    }
+                }
+            }
+            Self::Json => Ok(Value::Json(node.to_owned_bytes())),
+            _ => {
+                let text = match node.as_str() {
+                    Some(s) => std::borrow::Cow::Borrowed(s),
+                    None => {
+                        std::borrow::Cow::Owned(crate::engine::json::unquote_text(node.as_bytes()))
+                    }
+                };
+                self.cast_text(text)
+            }
+        }
+    }
+
+    fn cast_text(self, text: std::borrow::Cow<'_, str>) -> Result<Value, QueryError> {
+        match self {
+            Self::Char(length) => {
+                if length.is_some_and(|len| text.len() > len && text.chars().count() > len) {
+                    return Err(error(
+                        crate::error::catalog::ER_FUNCTIONAL_INDEX_DATA_IS_TOO_LONG,
+                        "Data too long for functional index",
+                    ));
+                }
+                Ok(Value::String(text.into_owned()))
+            }
+            Self::Binary => Ok(Value::Bytes(text.into_owned().into_bytes())),
+            Self::Date => crate::storage::parse_date_to_days_bytes(text.as_bytes())
+                .map(Value::Date)
+                .map_err(|_| mvi_cast_error("DATE")),
+            Self::Time => crate::storage::parse_time_to_micros(&text)
+                .map(Value::Time)
+                .map_err(|_| mvi_cast_error("TIME")),
+            Self::Datetime => crate::storage::parse_datetime_to_micros(&text)
+                .map(Value::DateTime)
+                .map_err(|_| mvi_cast_error("DATETIME")),
+            Self::Decimal { precision, scale } => {
+                use crate::util::decimal as dk;
+                let (magnitude, source_scale) =
+                    dk::parse_exact_decimal_big(&text).ok_or_else(|| mvi_cast_error("DECIMAL"))?;
+                let rounded = dk::rescale_exact(
+                    dk::ExactDecimal::from_big(magnitude, source_scale),
+                    scale,
+                    true,
+                );
+                let (value, overflow) = dk::clamp_exact_to_precision(rounded, precision);
+                if overflow {
+                    return Err(mvi_cast_error("DECIMAL"));
+                }
+                Ok(Value::from_exact_decimal(value))
+            }
+            _ => unreachable!("non-text multi-valued target"),
+        }
+    }
 }
 
 fn cast_multi_valued_index_element(value: Value, target: &str) -> Result<Value, QueryError> {
-    let target = target.to_ascii_uppercase();
-    let base = target
-        .split_once('(')
-        .map_or(target.as_str(), |(base, _)| base.trim());
-    match base {
-        "SIGNED" => cast_mvi_int(&value, false),
-        "UNSIGNED" => cast_mvi_int(&value, true),
-        "CHAR" => {
-            let text = match value {
-                Value::Json(bytes) => crate::engine::json::unquote_text(&bytes),
-                other => other.to_display_string(),
-            };
-            let length = target
-                .split_once('(')
-                .and_then(|(_, rest)| rest.strip_suffix(')'))
-                .and_then(|text| text.trim().parse::<usize>().ok());
-            if length.is_some_and(|length| text.chars().count() > length) {
-                return Err(error(
-                    crate::error::catalog::ER_FUNCTIONAL_INDEX_DATA_IS_TOO_LONG,
-                    "Data too long for functional index",
-                ));
-            }
-            Ok(Value::String(text))
-        }
-        "BINARY" => Ok(Value::Bytes(match value {
-            Value::Bytes(bytes) => bytes,
-            Value::Json(bytes) => crate::engine::json::unquote_text(&bytes).into_bytes(),
-            other => other.to_display_string().into_bytes(),
-        })),
-        "JSON" => Ok(value),
-        "DATE" | "DATETIME" | "TIME" | "DECIMAL" => {
-            let text = multi_valued_index_element_text(value);
-            if text.trim().is_empty() {
-                return Err(mvi_cast_error(base));
-            }
-            match base {
-                "DATE" => crate::storage::parse_date_to_days_bytes(text.as_bytes())
-                    .map(Value::Date)
-                    .map_err(|_| mvi_cast_error(base)),
-                "TIME" => crate::storage::parse_time_to_micros(&text)
-                    .map(Value::Time)
-                    .map_err(|_| mvi_cast_error(base)),
-                "DATETIME" => crate::storage::parse_datetime_to_micros(&text)
-                    .map(Value::DateTime)
-                    .map_err(|_| mvi_cast_error(base)),
-                "DECIMAL" => {
-                    let params = target
-                        .split_once('(')
-                        .and_then(|(_, rest)| rest.strip_suffix(')'))
-                        .map(|rest| {
-                            rest.split(',')
-                                .filter_map(|v| v.trim().parse::<u8>().ok())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let precision = params.first().copied().unwrap_or(65);
-                    let scale = params.get(1).copied().unwrap_or(0);
-                    let (magnitude, source_scale) =
-                        crate::util::decimal::parse_exact_decimal_big(&text)
-                            .ok_or_else(|| mvi_cast_error(base))?;
-                    let rounded = crate::util::decimal::rescale_exact(
-                        crate::util::decimal::ExactDecimal::from_big(magnitude, source_scale),
-                        scale,
-                        true,
-                    );
-                    let (magnitude, _) = rounded.into_big_parts();
-                    let digits = magnitude
-                        .to_str_radix(10)
-                        .trim_start_matches('-')
-                        .trim_start_matches('0')
-                        .len();
-                    if digits > usize::from(precision) {
-                        return Err(mvi_cast_error(base));
-                    }
-                    crate::engine::expr::cast_to_decimal(&Value::String(text), precision, scale)
-                        .map_err(|_| mvi_cast_error(base))
-                }
-                _ => unreachable!(),
-            }
-        }
-        _ => Ok(value),
+    let target = MviCast::parse(target);
+    if let Value::Json(bytes) = &value {
+        return target.cast_node(crate::engine::json::JsonbRef::new(bytes)?);
+    }
+    match target {
+        MviCast::Integer { unsigned } => cast_mvi_int(&value, unsigned),
+        MviCast::Json => Ok(value),
+        MviCast::Binary if matches!(value, Value::Bytes(_)) => Ok(value),
+        _ => target.cast_text(std::borrow::Cow::Owned(value.to_display_string())),
     }
 }
 
@@ -6642,39 +6725,9 @@ fn mvi_cast_error(target: &str) -> QueryError {
     )
 }
 
-/// Strict integer cast of one multi-valued-index element. Silently
-/// substituting `0` here (the previous `.unwrap_or(0)` / `.max(0)`
-/// behaviour) would insert wrong keys into the index — a subsequent
-/// `MEMBER OF(0)` would match rows that never actually contained 0.
-/// MySQL raises ER_INVALID_JSON_VALUE_FOR_FUNC_INDEX (3903) for any
-/// element that cannot be losslessly cast; do the same.
+// Non-JSON SQL lookup values retain their own error code for overflow.
 fn cast_mvi_int(value: &Value, unsigned: bool) -> Result<Value, QueryError> {
     let target = if unsigned { "UNSIGNED" } else { "SIGNED" };
-    // For JSON inputs, inspect the tag to reject arrays / objects / strings
-    // that don't parse. `coerce_i64` used to swallow all of these as 0.
-    if let Value::Json(bytes) = value {
-        let r = crate::engine::json::JsonbRef::new(bytes)?;
-        if r.is_number() {
-            // number_text gives the canonical decimal (integer literal for
-            // I64/U64, canonical decimal text for DECIMAL, shortest
-            // round-trip decimal for DOUBLE). Parse it as the requested
-            // signedness; fractional / out-of-range parses fail cleanly.
-            let Some(txt) = r.number_text() else {
-                return Err(mvi_cast_error(target));
-            };
-            return parse_mvi_int(&txt, unsigned).ok_or_else(|| mvi_integer_error(&txt, target));
-        }
-        if let Some(b) = r.as_bool() {
-            let i = i64::from(b);
-            return int_to_mvi(i, unsigned).ok_or_else(|| mvi_cast_error(target));
-        }
-        if let Some(s) = r.as_str() {
-            return parse_mvi_int(s, unsigned).ok_or_else(|| mvi_integer_error(s, target));
-        }
-        // Arrays / objects / null reach here — no numeric interpretation.
-        return Err(mvi_cast_error(target));
-    }
-    // Non-JSON SQL values (e.g. an expression that already yielded a scalar).
     match value {
         Value::Int(v) => int_to_mvi(*v, unsigned).ok_or_else(|| mvi_cast_error(target)),
         Value::UInt(v) => {
@@ -6760,13 +6813,6 @@ fn decimal_target_params(target: &str) -> Vec<u8> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn multi_valued_index_element_text(value: Value) -> String {
-    match value {
-        Value::Json(bytes) => crate::engine::json::unquote_text(&bytes),
-        other => other.to_display_string(),
-    }
 }
 
 pub(crate) fn compact_char_storage_str(value: &str) -> &str {

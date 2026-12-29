@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "json_lob_tests.rs"]
+mod json_lob;
+
 include!("storage_handle_memo_tests.rs");
 include!("audit_five_storage_tests.rs");
 include!("replication_switchover_tests.rs");
@@ -7732,7 +7735,7 @@ fn stale_lob_descriptor_cannot_free_reused_page_generation() {
             overflow.allocate_chain_compressible(b"old generation", false)
         })
         .unwrap();
-    db.with_overflow_mut(table_id, |overflow| overflow.free_chain(old))
+    db.with_overflow_mut(table_id, |overflow| overflow.free_chain(&old))
         .unwrap();
     db.checkpoint().unwrap();
     db.flush_dirty_data().unwrap();
@@ -7749,10 +7752,10 @@ fn stale_lob_descriptor_cannot_free_reused_page_generation() {
 
     // A delayed undo cleanup still carrying `old` must be an idempotent
     // no-op, not put the current generation back on the free list.
-    db.with_overflow_mut(table_id, |overflow| overflow.free_chain(old))
+    db.with_overflow_mut(table_id, |overflow| overflow.free_chain(&old))
         .unwrap();
     let bytes = db
-        .with_overflow_read(table_id, |overflow| overflow.read_chain(current))
+        .with_overflow_read(table_id, |overflow| overflow.read_chain(&current))
         .unwrap();
     assert_eq!(bytes, b"current generation remains live");
     assert!(!db
@@ -20710,7 +20713,7 @@ fn m2_partial_materialization_benchmark() {
                     .row_column_external_ref(table_id, row_id, 2)
                     .unwrap()
                     .unwrap();
-                ovf.read_chain(lob)
+                ovf.read_chain(&lob)
             })
             .unwrap();
         sink2 += v.len() as u64;
@@ -21285,10 +21288,10 @@ fn overflow_bulk_free_does_not_rescan_previously_verified_free_pages() {
         .unwrap();
     let before = db.storage_status();
     db.with_overflow_mut(table_id, |overflow| {
-        for &chain in chains.iter().rev() {
+        for chain in chains.iter().rev() {
             overflow.free_chain(chain)?;
         }
-        for &chain in &chains {
+        for chain in &chains {
             overflow.free_chain(chain)?;
         }
         assert_eq!(overflow.free_count, count * 2);
@@ -21312,20 +21315,20 @@ fn overflow_free_membership_remains_exact_after_reuse_and_shrink() {
         let payload = vec![43; OVFL_PAGE_PAYLOAD * 5];
         let first = overflow.allocate_chain_compressible(&payload, false)?;
         let second = overflow.allocate_chain_compressible(&payload, false)?;
-        overflow.free_chain(first)?;
-        overflow.free_chain(second)?;
-        overflow.free_chain(first)?;
+        overflow.free_chain(&first)?;
+        overflow.free_chain(&second)?;
+        overflow.free_chain(&first)?;
         let reused = overflow.allocate_chain_compressible(&payload, false)?;
         assert_eq!(reused.first_page_id, second.first_page_id);
-        assert_eq!(overflow.read_chain(reused)?, payload);
-        overflow.free_chain(second)?;
+        assert_eq!(overflow.read_chain(&reused)?, payload);
+        overflow.free_chain(&second)?;
         assert_eq!(overflow.free_count, 5);
-        overflow.free_chain(reused)?;
+        overflow.free_chain(&reused)?;
         assert_eq!(overflow.count_free_list()?, 10);
         assert_eq!(overflow.shrink_to_fit(1)?, 10);
         let grown = overflow.allocate_chain_compressible(&payload, false)?;
-        overflow.free_chain(grown)?;
-        overflow.free_chain(grown)?;
+        overflow.free_chain(&grown)?;
+        overflow.free_chain(&grown)?;
         assert_eq!(overflow.count_free_list()?, 5);
         overflow.validate_structure()?;
         Ok(())
@@ -21343,8 +21346,8 @@ fn overflow_free_membership_does_not_cache_a_corrupt_prefix() {
     db.with_overflow_mut(table_id, |overflow| {
         let first = overflow.allocate_chain_compressible(b"first", false)?;
         let second = overflow.allocate_chain_compressible(b"second", false)?;
-        overflow.free_chain(first)?;
-        overflow.free_chain(second)?;
+        overflow.free_chain(&first)?;
+        overflow.free_chain(&second)?;
         let valid = overflow.read_raw_page(second.first_page_id)?;
         let mut cycle = valid.clone();
         write_u64(&mut cycle, OVFL_OFF_NEXT, second.first_page_id);
@@ -21378,8 +21381,8 @@ fn overflow_chain_double_free_is_idempotent_and_does_not_create_cycle() {
     assert_eq!(lob.first_page_id, lob.last_page_id);
 
     db.with_overflow_mut(table_id, |overflow| {
-        overflow.free_chain(lob)?;
-        overflow.free_chain(lob)?;
+        overflow.free_chain(&lob)?;
+        overflow.free_chain(&lob)?;
         assert_eq!(overflow.free_head, lob.first_page_id);
         assert_eq!(overflow.free_count, 1);
         assert_eq!(overflow.count_free_list()?, 1);
@@ -21960,14 +21963,14 @@ fn lob_multi_page_reservation_preserves_bytes_and_reuses_pages() {
         let data = vec![19; batch + 1];
         let lob = overflow.allocate_chain_compressible(&data, false)?;
         assert_eq!(
-            overflow.read_chain_range(lob, batch as u64 - 2, 3)?,
+            overflow.read_chain_range(&lob, batch as u64 - 2, 3)?,
             vec![19; 3]
         );
-        overflow.free_chain(lob)?;
+        overflow.free_chain(&lob)?;
         let reused = overflow.allocate_chain_compressible(&data, false)?;
         assert_eq!(reused.first_page_id, lob.first_page_id);
         assert_ne!(reused.generation, lob.generation);
-        overflow.free_chain(reused)
+        overflow.free_chain(&reused)
     })
     .unwrap();
     db.buffer_pool.shutdown_flusher();
@@ -26303,9 +26306,11 @@ fn release_audit_lob_reader_survives_external_file_growth() {
     let lob = db
         .with_overflow_mut(id, |file| file.allocate_chain_compressible(&bytes, false))
         .unwrap();
-    assert_eq!(reader.read_chain(lob).unwrap(), bytes);
+    assert_eq!(reader.read_chain(&lob).unwrap(), bytes);
     assert_eq!(
-        reader.read_chain_range(lob, 0, bytes.len() as u64).unwrap(),
+        reader
+            .read_chain_range(&lob, 0, bytes.len() as u64)
+            .unwrap(),
         bytes
     );
 }
@@ -26353,9 +26358,9 @@ fn audit14_replayed_lob_cache_retirement_prevents_promotion_truncation() {
         })
         .unwrap();
     assert!(next.first_page_id > lob.last_page_id);
-    assert_eq!(stale.read().read_chain(lob).unwrap(), bytes);
+    assert_eq!(stale.read().read_chain(&lob).unwrap(), bytes);
     assert_eq!(
-        db.with_overflow_read(id, |file| file.read_chain(next))
+        db.with_overflow_read(id, |file| file.read_chain(&next))
             .unwrap(),
         b"promoted write"
     );

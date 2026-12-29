@@ -247,7 +247,7 @@ impl Database {
                     ),
                 ));
             }
-            let bytes = self.with_overflow_read(table_id, |ovf| ovf.read_chain(*lob))?;
+            let bytes = self.with_overflow_read(table_id, |ovf| ovf.read_chain(lob))?;
             let kind = codec
                 .as_ref()
                 .and_then(|c| c.columns.get(*col))
@@ -394,7 +394,7 @@ impl Database {
         // Allocation/queue pressure must not itself abandon a reclaimable
         // chain. Persistent instances normally use the durable spool above.
         if self
-            .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(entry.lob))
+            .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(&entry.lob))
             .is_err()
         {
             self.dml_stats.record_lob_leak_unrecovered(1);
@@ -422,7 +422,7 @@ impl Database {
                 break;
             };
             if self
-                .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(entry.lob))
+                .with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(&entry.lob))
                 .is_err()
             {
                 entry.attempts = entry.attempts.saturating_add(1);
@@ -472,7 +472,7 @@ impl Database {
                     return Err(io_err(std::io::Error::other("invalid LOB reclaim intent")));
                 }
                 if self.table_by_id(entry.table_id).is_some() {
-                    self.with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(entry.lob))?;
+                    self.with_overflow_mut(entry.table_id, |ovf| ovf.free_chain(&entry.lob))?;
                 }
                 // Persist the freed pages before deleting their last owner.
                 let lsn = self.append_wal(
@@ -501,14 +501,14 @@ impl Database {
     /// rollback). A transient failure is queued for bounded retry; rollback
     /// correctness never depends on space reclamation succeeding inline.
     fn free_external_refs(&self, table_id: u64, refs: &[(usize, LobRef)]) {
-        for (_, lob) in refs {
+        for lob in refs.iter().flat_map(|(_, lob)| lob.owned_chains()) {
             if self
-                .with_overflow_mut(table_id, |ovf| ovf.free_chain(*lob))
+                .with_overflow_mut(table_id, |ovf| ovf.free_chain(lob))
                 .is_err()
             {
                 self.enqueue_lob_reclaim(LobReclaimEntry {
                     table_id,
-                    lob: *lob,
+                    lob: lob.base(),
                     attempts: 1,
                 });
             }
@@ -1839,11 +1839,14 @@ impl Database {
                     }
                     let old_pages = old_external
                         .iter()
-                        .map(|(_, r)| (r.first_page_id, r.generation))
+                        .flat_map(|(_, r)| r.chains())
+                        .map(|r| (r.first_page_id, r.generation))
                         .collect::<HashSet<_>>();
                     let to_free = current_external
-                        .into_iter()
+                        .iter()
+                        .flat_map(|(col, r)| r.chains().map(move |chain| (*col, chain)))
                         .filter(|(_, r)| !old_pages.contains(&(r.first_page_id, r.generation)))
+                        .map(|(col, r)| (col, r.base()))
                         .collect::<Vec<_>>();
                     let mask = self.rebuild_external_for_rollback(
                         record.table_id,
@@ -1997,7 +2000,7 @@ impl Database {
                     // row, and their descriptors remain on the current row.
                     // Retain those chains when restoring the old version;
                     // otherwise rollback writes NULL and frees a live LOB.
-                    for &(column, reference) in &current_external {
+                    for &(column, ref reference) in &current_external {
                         if !before_cols
                             .iter()
                             .any(|&changed| usize::from(changed) == column)
@@ -2005,7 +2008,7 @@ impl Database {
                                 .iter()
                                 .any(|(old_column, _)| *old_column == column)
                         {
-                            old_external.push((column, reference));
+                            old_external.push((column, reference.clone()));
                         }
                     }
                     if let Some(table) = self.table_by_id(record.table_id) {
@@ -2047,11 +2050,14 @@ impl Database {
                     }
                     let old_pages = old_external
                         .iter()
-                        .map(|(_, r)| (r.first_page_id, r.generation))
+                        .flat_map(|(_, r)| r.chains())
+                        .map(|r| (r.first_page_id, r.generation))
                         .collect::<HashSet<_>>();
                     let to_free = current_external
-                        .into_iter()
+                        .iter()
+                        .flat_map(|(col, r)| r.chains().map(move |chain| (*col, chain)))
                         .filter(|(_, r)| !old_pages.contains(&(r.first_page_id, r.generation)))
+                        .map(|(col, r)| (col, r.base()))
                         .collect::<Vec<_>>();
                     let mask = external_mask_from(&old_external, reverted.len());
                     self.with_heap_mut(record.table_id, |heap| {

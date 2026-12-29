@@ -30,7 +30,7 @@
 | [`JSON_TYPE`](json_type.md) | Returns the type name of a JSON value. |
 | [`JSON_UNQUOTE`](json_unquote.md) | Removes JSON string quoting and processes escape sequences. |
 | [`JSON_VALID`](json_valid.md) | Determines whether the input is a valid JSON document. |
-| [`JSON_VALUE`](json_value.md) | Extracts and converts a scalar value from a JSON path. |
+| [`JSON_VALUE`](json_value.md) | Extracts one value and converts it to the requested type. |
 
 
 ## JSON values and paths
@@ -52,16 +52,25 @@ text. Typed SQL numeric/temporal values in constructors keep their JSON scalar t
 | Array range | $[1 to 3] |
 
 Extraction can return multiple matches and wraps them as an array. Mutation paths
-must identify an eligible single location and reject wildcard/range forms. Function
-restrictions are independent of whether a path is syntactically valid: CONTAINS,
-KEYS and LENGTH do not accept every multi-match extraction path. JSON_VALUE requires
-a constant scalar-selection path. A missing path is distinct from an invalid path.
+must identify an eligible single location and reject wildcard/range forms.
+JSON_CONTAINS and JSON_KEYS also require single-location paths. JSON_LENGTH
+counts wildcard or range matches and returns SQL NULL for no match. JSON_VALUE
+requires a constant path and applies ON ERROR to multiple matches.
+Quoted and unquoted member names support JSON Unicode escapes. An unquoted
+name must still be a valid identifier after decoding. Quote names containing
+spaces or punctuation and use quoted Chinese names for portability to MySQL.
 
 Multiple mutation path/value pairs are applied left to right; an earlier array
 insertion/removal can change later positions. Inserting into a missing parent does
 not create an entire object chain. SQL string values are JSON strings unless they
 are parsed as JSON explicitly. JSON text parsing and result construction enforce
 nesting and governed-memory limits; oversized/deep input raises a diagnostic.
+
+The single-location modifiers reuse a private binary document buffer.
+Equal-size replacements overwrite only the selected value. Changes in size
+can shift later bytes and resize enclosing headers. Other expressions in
+the same row still read the original document. This optimization leaves
+the storage format and the logging of row updates unchanged.
 
 | Operation | Missing path / special value |
 | --- | --- |

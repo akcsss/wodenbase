@@ -36,6 +36,7 @@ fn refactor_undo_full_and_metadata_share_headers_lobs_and_reject_truncated_tail(
     record.before_external = vec![(
         1,
         LobRef {
+            delta: Default::default(),
             first_page_id: 3,
             last_page_id: 4,
             total_len: 8192,
@@ -574,6 +575,7 @@ fn undo_review_failed_retirement_preserves_compensation_after_restart() {
         record.before_external = vec![(
             0,
             LobRef {
+                delta: Default::default(),
                 first_page_id: 3,
                 last_page_id: 4,
                 total_len: 8192,

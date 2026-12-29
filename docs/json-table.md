@@ -24,6 +24,20 @@ Both default to NULL. Defaults are JSON literals inside SQL strings, for example
 ON ERROR is not a catch-all for malformed SQL or paths. Value conversion follows
 the declared SQL type and SQL mode; conversion diagnostics can still be emitted.
 
+For integer, YEAR, FLOAT and DOUBLE columns, leading whitespace in a JSON
+string is accepted but trailing whitespace triggers ON ERROR. DECIMAL uses
+its own conversion rules. When converting to an integer, a JSON DOUBLE
+rounds ties to even before the column range check. For example, `-128.5`
+becomes `-128` in a signed TINYINT column. An exact DECIMAL rounds ties
+away from zero.
+
+An EXISTS PATH column converts the presence indicator to its declared
+SQL type. A present JSON null counts as a match. A YEAR column therefore
+returns 2001 for a match and 0000 for a missing path. Assigning the
+indicator to a JSON column raises 3140 when a row is produced. A container
+default can be used for a JSON column. Using an array or object default
+for a scalar column raises 1067 when the default is reached.
+
 Character columns can specify `CHARACTER SET` and `COLLATE` before
 `PATH` or `EXISTS PATH`, including inside `NESTED` clauses. A character
 set without a collation uses its default collation. An incompatible pair

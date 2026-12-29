@@ -3,7 +3,7 @@ use crate::util::decimal::wide_to_f64 as value_to_wide_f64;
 // Heap row encoding/decoding.
 //
 // On-disk heap row payload (current MVCC_ROW_VERSION):
-//   [u8: MVCC_ROW_VERSION = 9]      (0xFF means heap-forwarding stub)
+//   [u8: MVCC_ROW_VERSION = 13]      (0xFF means heap-forwarding stub)
 //   [u8: flags]
 //       bit 0  MVCC_FLAG_DELETED        (public, set by caller)
 //       bit 1  MVCC_FLAG_ROW_PIECE      (public, set by caller)
@@ -25,7 +25,7 @@ use crate::util::decimal::wide_to_f64 as value_to_wide_f64;
 //   [varlen payload bytes]
 //   [for each non-NULL column in the row layout:
 //       if external bitmap bit i is set:
-//           [20-byte LobRef descriptor]
+//           [20-byte LobRef, optional bounded JSON delta]
 //       else:
 //           [payload encoded by schema-derived ColumnKind]
 //   ]
@@ -49,7 +49,7 @@ use crate::util::decimal::wide_to_f64 as value_to_wide_f64;
 const FLAG_HAS_LAST_TXN_ID: u8 = 1 << 2;
 const FLAG_HAS_UNDO_PTR: u8 = 1 << 3;
 /// Codec-internal: set when the value section is followed-by/preceded
-/// by an "external bitmap" marking columns whose payload is a 20-byte
+/// by an "external bitmap" marking columns whose payload is a
 /// `LobRef` descriptor pointing at an off-page BLOB/TEXT chain rather
 /// than inline bytes. Like `FLAG_HAS_LAST_TXN_ID`, it never reaches
 /// `RowHeader.flags` (stripped by `PUBLIC_FLAG_MASK`).
@@ -2609,7 +2609,7 @@ fn dir_entry_offset(dir_start: usize, ord: usize) -> usize {
 }
 
 /// Encode the value section, externalizing the columns for which
-/// `external[idx]` is `Some(LobRef)` (their payload becomes a 20-byte
+/// `external[idx]` is `Some(LobRef)` (their payload becomes a LOB
 /// descriptor and the external bitmap bit is set). `external` may be
 /// shorter than `values` (missing entries are treated as inline). When
 /// no column is externalized the output is byte-for-byte identical to
@@ -2672,7 +2672,7 @@ fn encode_row_for_layout(
             out[ext_bitmap_start + (var_ord >> 3)] |= 1u8 << (var_ord & 7);
             let offset = (out.len() - payload_base) as u32;
             lob.write_to(out)?;
-            write_dir_entry(out, dir_start, var_ord, offset, LOB_DESCRIPTOR_LEN as u32)?;
+            write_dir_entry(out, dir_start, var_ord, offset, lob.encoded_len() as u32)?;
             continue;
         }
         if matches!(value, Value::Null) {
@@ -2776,7 +2776,7 @@ pub(crate) fn encoded_row_schema_len(
 
 /// Estimate the encoded value-section length (plus a worst-case MVCC
 /// header) for a row, treating columns flagged in `externalized` as
-/// 20-byte descriptors. Used by the write path to decide which columns
+/// 20-byte descriptors. Callers add any JSON delta bytes before deciding which columns
 /// to push off-page so the inline row fits one heap page. Approximate:
 /// errors from `value_len_for_kind` count as 0 (estimation only).
 pub(crate) fn estimate_value_section_len(
@@ -4074,7 +4074,7 @@ fn materialize_external_for_sink<S: RowDecodeSink>(
     {
         if let Some(projection) = sink.json_array_projection().filter(|p| p.column == col_pos) {
             let value = LOB_MATERIALIZER.with(|cell| match cell.borrow().as_ref() {
-                Some(reader) => reader.project_json_array(lob, projection),
+                Some(reader) => reader.project_json_array(lob.clone(), projection),
                 None => Ok(None),
             })?;
             if let Some(value) = value {
@@ -7373,6 +7373,7 @@ mod row_codec_tests {
                 for external in [false, true] {
                     let mut input = Vec::new();
                     let lob = external.then_some(LobRef {
+                        delta: Default::default(),
                         first_page_id: 7,
                         last_page_id: 9,
                         total_len: 300,
@@ -7635,6 +7636,7 @@ mod row_codec_tests {
     fn external_bitmap_round_trip_full() {
         let codec = ext_codec();
         let lob = LobRef {
+            delta: Default::default(),
             first_page_id: 7,
             last_page_id: 9,
             total_len: 5,
@@ -7659,6 +7661,7 @@ mod row_codec_tests {
     fn external_unprojected_needs_no_reader() {
         let codec = ext_codec();
         let lob = LobRef {
+            delta: Default::default(),
             first_page_id: 1,
             last_page_id: 1,
             total_len: 16,
@@ -7706,6 +7709,7 @@ mod row_codec_tests {
         codec.layouts.push(second);
         codec.active_layout_id = 2;
         let lob = LobRef {
+            delta: Default::default(),
             first_page_id: 1,
             last_page_id: 1,
             total_len: 8,
@@ -7726,7 +7730,7 @@ mod row_codec_tests {
                     encode_row_schema_into_ext(
                         &values,
                         &codec,
-                        &[None, external.then_some(lob), None],
+                        &[None, external.then_some(lob.clone()), None],
                         &mut buf,
                     )
                     .unwrap();
@@ -8780,6 +8784,7 @@ mod row_codec_tests {
             &[Value::Null],
             &codec,
             &[Some(LobRef {
+                delta: Default::default(),
                 first_page_id: 1,
                 last_page_id: 1,
                 total_len: 15000,

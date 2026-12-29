@@ -310,7 +310,9 @@ fn compare_objects(a: JsonbRef<'_>, b: JsonbRef<'_>) -> Ordering {
     loop {
         match (ia.next(), ib.next()) {
             (Some((ka, va)), Some((kb, vb))) => {
-                let kord = super::jsonb::key_order(ka.as_bytes(), kb.as_bytes());
+                // Storage visits short keys first. Across objects MySQL compares
+                // the corresponding names lexically, even when their lengths differ.
+                let kord = ka.cmp(kb);
                 if kord != Ordering::Equal {
                     return kord;
                 }

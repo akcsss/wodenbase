@@ -715,7 +715,7 @@ pub(crate) fn register(reg: &mut Registry) {
         ),
         (
             "wb_lob_reuse_unchanged",
-            "Reuse byte-identical old LOB chains on UPDATE (0/1).",
+            "Reuse LOB chains for unchanged values and bounded JSON changes on UPDATE (0/1).",
             crate::storage::sysvar_lob_reuse_unchanged_get,
             crate::storage::sysvar_lob_reuse_unchanged_set,
             0,

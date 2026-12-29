@@ -31,6 +31,12 @@ Result: ["a", "b"]
 
 ## Notes
 
+- An empty object returns `[]`. Keys follow JSONB order by UTF-8 byte
+  length, then byte value. A path cannot contain a wildcard, recursive
+  descent or an array range. An object has no implicit array element at
+  index zero for this function.
+- Native JSON columns supply the key bytes directly. A nested object
+  remains borrowed while the result array is built.
 - See [JSON values and paths](README.md#json-values-and-paths) for conversion, path support and invalid-input diagnostics.
 
 ## Related Functions

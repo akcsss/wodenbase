@@ -10435,6 +10435,17 @@ fn eval_legacy_by_name(
             }
         }
     }
+    if name == "JSON_KEYS" && source_collation.is_none() && (1..=2).contains(&args.len()) {
+        let doc = args[0].eval_ref(row, scratch)?;
+        let path = args
+            .get(1)
+            .map(|arg| arg.eval_ref(row, scratch))
+            .transpose()?;
+        return crate::engine::expr::json_keys_value(
+            doc.as_value(),
+            path.as_ref().map(ValueRef::as_value),
+        );
+    }
     // These kernels consume a single value and never inspect argument syntax.
     // Keep arity errors and collation wrappers on the original path.
     if let ([arg], None) = (args, source_collation) {
@@ -10443,6 +10454,7 @@ fn eval_legacy_by_name(
             "BIT_COUNT" => Some(scalar::eval_bit_count),
             "FROM_BASE64" => Some(scalar::eval_from_base64),
             "JSON_QUOTE" => Some(scalar::eval_json_quote),
+            "JSON_STORAGE_FREE" => Some(scalar::json_storage_free_value),
             "COMPRESS" => Some(scalar::eval_compress),
             "UNCOMPRESS" => Some(scalar::eval_uncompress),
             "UNCOMPRESSED_LENGTH" => Some(scalar::eval_uncompressed_length),

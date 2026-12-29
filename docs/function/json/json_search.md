@@ -34,6 +34,12 @@ Result: "$.a"
 
 ## Notes
 
+A concrete search scope preserves relative array indices. For example,
+`JSON_SEARCH('["a","b"]','all','b',NULL,'$[last]','$[1]')` returns
+`["$[last]", "$[1]"]`. Both paths address the same value. A repeated
+path appears only once, and `last-0` normalizes to `last`. Wildcards and
+ranges produce paths with absolute indices.
+
 - See [JSON values and paths](README.md#json-values-and-paths) for conversion, path support and invalid-input diagnostics.
 
 ## Related Functions

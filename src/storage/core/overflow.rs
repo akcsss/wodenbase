@@ -3,8 +3,8 @@
 // A large variable-length value that does not fit comfortably inline in
 // a heap row is "externalized": its bytes are written to a per-table
 // overflow file `tables/<table_id>.lob` as a singly-linked chain of
-// 16KB pages, and the heap row stores only a fixed 20-byte `LobRef`
-// descriptor pointing at the chain (see `row_codec.rs`).
+// 16KB pages, and the heap row stores a 20-byte `LobRef` (plus any bounded JSON
+// delta) pointing at the chain (see `row_codec.rs`).
 //
 // Page format (16KB; LSN @8 and checksum @16 deliberately match the
 // heap/index page convention so `set_page_lsn` / `page_lsn` /
@@ -104,16 +104,49 @@ fn lob_inline_max() -> usize {
     lob_inline_max_runtime()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct LobRef {
     pub(crate) first_page_id: u64,
     pub(crate) last_page_id: u64,
     pub(crate) total_len: u64,
     pub(crate) generation: u64,
+    // Serde is used only for the reclaim spool, which needs chain identity.
+    // Both durable row images and undo use the checked binary codec below.
+    #[serde(skip)]
+    pub(crate) delta: JsonDelta,
 }
 
 impl LobRef {
-    fn write_to(&self, out: &mut Vec<u8>) -> Result<(), QueryError> {
+    pub(crate) fn encoded_len(&self) -> usize {
+        LOB_DESCRIPTOR_LEN + self.delta.row_bytes()
+    }
+
+    pub(crate) fn base(&self) -> Self {
+        Self {
+            total_len: self.delta.base_len(self.total_len as usize) as u64,
+            delta: JsonDelta::default(),
+            ..*self
+        }
+    }
+
+    fn restored(&self) -> Self {
+        let mut restored = self.clone();
+        if let JsonDelta::Spilled { borrowed_base, .. } = &mut restored.delta {
+            *borrowed_base = false;
+        }
+        restored
+    }
+
+    fn chains(&self) -> impl Iterator<Item=&LobRef> {
+        std::iter::once(self).chain(self.delta.spill())
+    }
+
+    fn owned_chains(&self) -> impl Iterator<Item=&LobRef> {
+        let borrowed = matches!(self.delta, JsonDelta::Spilled { borrowed_base: true, .. });
+        (!borrowed).then_some(self).into_iter().chain(self.delta.spill())
+    }
+
+    pub(crate) fn write_to(&self, out: &mut Vec<u8>) -> Result<(), QueryError> {
         let first = u32::try_from(self.first_page_id).map_err(|_| {
             error(
                 crate::error::catalog::ER_TOO_BIG_ROWSIZE,
@@ -136,20 +169,27 @@ impl LobRef {
         out.extend_from_slice(&last.to_le_bytes());
         out.extend_from_slice(&total.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
-        Ok(())
+        self.delta.write_to(out)
     }
 
-    fn read_from(buf: &[u8]) -> Result<LobRef, QueryError> {
+    pub(crate) fn read_from(buf: &[u8]) -> Result<LobRef, QueryError> {
+        Self::decode_descriptor(buf, false)
+    }
+
+    pub(crate) fn decode_descriptor(buf: &[u8], owned_undo: bool) -> Result<LobRef, QueryError> {
         if buf.len() < LOB_DESCRIPTOR_LEN {
             return Err(error(
                 crate::error::catalog::ER_GET_ERRNO,
                 "corrupt LOB descriptor",
             ));
         }
+        let total_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as u64;
+        let first_page_id = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as u64;
         Ok(LobRef {
-            first_page_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()) as u64,
+            first_page_id,
             last_page_id: u32::from_le_bytes(buf[4..8].try_into().unwrap()) as u64,
-            total_len: u32::from_le_bytes(buf[8..12].try_into().unwrap()) as u64,
+            total_len,
+            delta: JsonDelta::read_descriptor(&buf[LOB_DESCRIPTOR_LEN..], total_len as usize, first_page_id, owned_undo)?,
             generation: u64::from_le_bytes(buf[12..20].try_into().unwrap()),
         })
     }
@@ -162,7 +202,7 @@ fn external_mask_from(refs: &[(usize, LobRef)], len: usize) -> Vec<Option<LobRef
     let mut mask = vec![None; len];
     for (i, lob) in refs {
         if *i < len {
-            mask[*i] = Some(*lob);
+            mask[*i] = Some(lob.restored());
         }
     }
     mask
@@ -792,6 +832,7 @@ impl OverflowFile {
             last_page_id: allocated[n_pages - 1],
             total_len, // original length, not the compressed one
             generation,
+            delta: JsonDelta::default(),
         };
         // Once reservation metadata is published, finish initializing every
         // page so cancellation can reclaim the complete private chain.
@@ -819,7 +860,7 @@ impl OverflowFile {
     }
 
     fn reclaim_unpublished_lob(&mut self, lob: LobRef, error: QueryError) -> QueryError {
-        match self.free_chain(lob) {
+        match self.free_chain(&lob) {
             Ok(()) => error,
             Err(cleanup) => error.map_message(|message| {
                 format!(
@@ -876,7 +917,7 @@ impl OverflowFile {
     /// Return a freed chain to the free list in two page writes (relink
     /// the chain tail to the current free_head, then point free_head at
     /// the chain head). No-op for a null/empty descriptor.
-    fn free_chain(&mut self, lob: LobRef) -> Result<(), QueryError> {
+    fn free_chain(&mut self, lob: &LobRef) -> Result<(), QueryError> {
         if lob.first_page_id == 0 {
             return Ok(());
         }
@@ -1366,7 +1407,7 @@ impl OverflowFile {
     /// — but they are all valid overflow pages, merely warming the cache, **not affecting correctness** (the actual read
     /// still follows the next pointers). `WB_LOB_PREFETCH_DISABLE` / Memory mode /
     /// a zero prefetch window make the whole thing a no-op.
-    fn prefetch_chain(&self, lob: LobRef, flags: u16) {
+    fn prefetch_chain(&self, lob: &LobRef, flags: u16) {
         if lob.first_page_id == 0 || lob.total_len == 0 || lob_prefetch_disabled() {
             return;
         }
@@ -1394,7 +1435,7 @@ impl OverflowFile {
 
     /// M5 — reads the head page flags to tell whether the chain is lz4-compressed (for read_chain_range's
     /// compressed fallback branch). A null chain returns false.
-    fn chain_flags(&self, lob: LobRef) -> Result<u16, QueryError> {
+    fn chain_flags(&self, lob: &LobRef) -> Result<u16, QueryError> {
         if lob.first_page_id == 0 {
             return Ok(0);
         }
@@ -1423,9 +1464,12 @@ impl OverflowFile {
 
     fn visit_chain(
         &self,
-        lob: LobRef,
+        lob: &LobRef,
         mut visit: impl FnMut(&[u8]) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
+        if !lob.delta.is_empty() {
+            return visit(&self.read_chain(lob)?);
+        }
         let flags = self.chain_flags(lob)?;
         let mut stream = OverflowStream::new(self, lob, flags)?;
         if flags & OVFL_FLAG_COMPRESSED != 0 {
@@ -1441,12 +1485,65 @@ impl OverflowFile {
         Ok(())
     }
 
+    fn resolve_delta<'a>(&self, lob: &'a LobRef) -> Result<std::borrow::Cow<'a, JsonDelta>, QueryError> {
+        let JsonDelta::Spilled { physical, chain, .. } = &lob.delta else {
+            return Ok(std::borrow::Cow::Borrowed(&lob.delta));
+        };
+        let bytes = self.read_base_chain(chain, chain.total_len as usize)?;
+        let delta = JsonDelta::decode_stream(bytes, lob.total_len as usize)?;
+        if delta.base_len(lob.total_len as usize) != *physical as usize {
+            return Err(invalid_lob_stream());
+        }
+        Ok(std::borrow::Cow::Owned(delta))
+    }
+
+    // The locking read already materialized the previous logical value.
+    // Verify its unchanged prefix and suffix, then fetch just the original
+    // edit window. A small margin covers changes to adjacent scalar bytes.
+    fn update_json_delta(
+        &self,
+        lob: &LobRef,
+        old: Option<&[u8]>,
+        new: &[u8],
+    ) -> Result<Option<JsonDelta>, QueryError> {
+        let base = lob.base();
+        if let Some(old) = old.filter(|old| old.len() as u64 == lob.total_len) {
+            if lob.delta.is_empty() {
+                return Ok(JsonDelta::between(old, new));
+            }
+            let physical = base.total_len as usize;
+            let delta = self.resolve_delta(lob)?;
+            if let Some(next) = delta.reuse_gap(physical,old,new) {
+                return Ok(Some(next));
+            }
+            let (first, last) = delta.edit_span()?;
+            let start = first.saturating_sub(64);
+            let end = last.saturating_add(64).min(physical);
+            let suffix = physical - end;
+            if end - start < physical / 2
+                && old.len().min(new.len()) >= start + suffix
+                && old[..start] == new[..start]
+                && old[old.len() - suffix..] == new[new.len() - suffix..]
+            {
+                let window = self.read_chain_range(&base, start as u64, (end - start) as u64)?;
+                return Ok(JsonDelta::between_window(start, &window, &new[start..new.len() - suffix]));
+            }
+        }
+        Ok(JsonDelta::between(&self.read_chain(&base)?, new))
+    }
+
     /// Read a full chain back into a contiguous byte buffer. Each page
     /// is borrowed from the buffer pool (`with_raw_page`) rather than
     /// cloned — copying a 1 MiB LOB used to cost 64 extra 16 KiB
     /// alloc+memcpy round trips just to throw each page away after
     /// extracting its payload slice.
-    fn read_chain(&self, lob: LobRef) -> Result<Vec<u8>, QueryError> {
+    fn read_chain(&self, lob: &LobRef) -> Result<Vec<u8>, QueryError> {
+        let mut bytes = self.read_base_chain(&lob.base(), lob.total_len as usize)?;
+        self.resolve_delta(lob)?.apply(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_base_chain(&self, lob: &LobRef, logical_len: usize) -> Result<Vec<u8>, QueryError> {
         let total = lob.total_len as usize;
         let flags = self.chain_flags(lob)?;
         // M4: batch-prefetch the whole chain (under extents the contiguous run is read ahead in one go).
@@ -1465,7 +1562,7 @@ impl OverflowFile {
                 total.min(OVFL_PAGE_PAYLOAD)
             }
         } else {
-            total
+            total.max(logical_len)
         };
         let mut scratch_charge =
             crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
@@ -1601,11 +1698,18 @@ impl OverflowFile {
     // Legacy compressed chains are decoded sequentially, retaining only a
     // bounded history window and the requested slice in memory.
     #[allow(dead_code)]
-    fn read_chain_range(&self, lob: LobRef, offset: u64, len: u64) -> Result<Vec<u8>, QueryError> {
+    fn read_chain_range(&self, lob: &LobRef, offset: u64, len: u64) -> Result<Vec<u8>, QueryError> {
         let total = lob.total_len;
         // Range clamp: offset out of bounds or len==0 → empty.
         if offset >= total || len == 0 {
             return Ok(Vec::new());
+        }
+        if !lob.delta.is_empty() {
+            let end = offset.saturating_add(len).min(total);
+            let base = lob.base();
+            return self.resolve_delta(lob)?.range(offset as usize, end as usize, |start, count| {
+                self.read_chain_range(&base, start as u64, count as u64)
+            });
         }
         let flags = self.chain_flags(lob)?;
         if flags & OVFL_FLAG_COMPRESSED != 0 {
@@ -1638,7 +1742,7 @@ impl OverflowFile {
 
     fn read_uncompressed_range(
         &self,
-        lob: LobRef,
+        lob: &LobRef,
         flags: u16,
         offset: u64,
         len: u64,
@@ -1748,7 +1852,7 @@ impl OverflowFile {
 /// in scratch, and callers consume bytes after releasing the cache latch.
 struct OverflowStream<'a> {
     file: &'a OverflowFile,
-    lob: LobRef,
+    lob: &'a LobRef,
     next: u64,
     prefetch_at: Option<u64>,
     page: Vec<u8>,
@@ -1759,7 +1863,7 @@ struct OverflowStream<'a> {
 }
 
 impl<'a> OverflowStream<'a> {
-    fn new(file: &'a OverflowFile, lob: LobRef, flags: u16) -> Result<Self, QueryError> {
+    fn new(file: &'a OverflowFile, lob: &'a LobRef, flags: u16) -> Result<Self, QueryError> {
         use crate::engine::executor::mem_budget::{
             ControlledMemoryCategory, ControlledMemoryCharge,
         };
@@ -1974,7 +2078,7 @@ impl LobMaterializer for OverflowReader {
     ) -> Result<Value, QueryError> {
         #[cfg(test)]
         LOB_FULL_MATERIALIZATIONS_FOR_TEST.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.overflow.read().read_chain(lob)?;
+        let bytes = self.overflow.read().read_chain(&lob)?;
         overflow_bytes_to_value(kind, bytes)
     }
 
@@ -1984,25 +2088,29 @@ impl LobMaterializer for OverflowReader {
         projection: &crate::engine::json::JsonArrayProjection,
     ) -> Result<Option<Value>, QueryError> {
         let file = self.overflow.read();
-        let flags = file.chain_flags(lob)?;
+        let flags = file.chain_flags(&lob)?;
         let total = lob.total_len as usize;
         if flags & (OVFL_FLAG_CONTIGUOUS | OVFL_FLAG_COMPRESSED) == OVFL_FLAG_CONTIGUOUS {
+            let base = lob.base();
             if lob
                 .first_page_id
-                .checked_add(lob.total_len.div_ceil(OVFL_PAGE_PAYLOAD as u64) - 1)
+                .checked_add(base.total_len.div_ceil(OVFL_PAGE_PAYLOAD as u64) - 1)
                 != Some(lob.last_page_id)
             {
                 return Err(invalid_lob_stream());
             }
+            let delta = file.resolve_delta(&lob)?;
             return projection
                 .project(total, OVFL_PAGE_PAYLOAD, &mut |offset, len| {
-                    file.read_uncompressed_range(lob, flags, offset as u64, len as u64)
+                    delta.range(offset, offset + len, |start, count| {
+                        file.read_uncompressed_range(&base, flags, start as u64, count as u64)
+                    })
                 })
                 .map(|v| v.map(Value::Json));
         }
         // Seeking a fragmented chain repeatedly would be quadratic. Read it
         // once and prune before building any batch or join intermediates.
-        let full = file.read_chain(lob)?;
+        let full = file.read_chain(&lob)?;
         let narrow = projection.project(total, OVFL_PAGE_PAYLOAD, &mut |offset, len| {
             Ok(full[offset..offset + len].to_vec())
         })?;
@@ -2020,7 +2128,7 @@ impl LobMaterializer for OverflowReader {
         len: u64,
     ) -> Result<Value, QueryError> {
         // M2: read only the pages covering the range (skipping the pages outside it), saving IO.
-        let bytes = self.overflow.read().read_chain_range(lob, offset, len)?;
+        let bytes = self.overflow.read().read_chain_range(&lob, offset, len)?;
         // Slicing VarString bytes may cut a multi-byte character in half; the sliced-out substring goes
         // through lossy here (the pushdown side is responsible for byte semantics; the oracle goes through slice_value_bytes,
         // likewise lossy, keeping the two consistent).

@@ -101,7 +101,7 @@ pub(crate) fn fuzz_schema_rows(bytes: &[u8]) {
         layouts: vec![identity_layout_for_columns(&[ColumnCodec { kind: ColumnKind::VarBytes }], 1)],
         defaults: vec![Value::Null], active_layout_id: 1, graph_layout_start: None,
     };
-    let lob = LobRef { first_page_id: 1, last_page_id: 2, total_len: 20_000, generation: 1 };
+    let lob = LobRef { delta: Default::default(), first_page_id: 1, last_page_id: 2, total_len: 20_000, generation: 1 };
     let encoded = encode_mvcc_row(header, &[Value::Bytes(Vec::new())], &lob_codec, &[Some(lob)]).unwrap();
     assert!(decode_mvcc_row(&encoded, &lob_codec).is_err());
     let _ = decode_mvcc_external_refs(&encoded, &lob_codec);
@@ -116,9 +116,9 @@ impl Database {
         let data = (0..OVFL_PAGE_PAYLOAD * 2 + 37).map(|i| bytes.get(i % bytes.len().max(1)).copied().unwrap_or(0) ^ i as u8).collect::<Vec<_>>();
         let lob = overflow.allocate_chain_compressible(&data, false).unwrap();
         assert_ne!(lob.first_page_id, lob.last_page_id);
-        assert_eq!(overflow.read_chain(lob).unwrap(), data);
+        assert_eq!(overflow.read_chain(&lob).unwrap(), data);
         let start = OVFL_PAGE_PAYLOAD - 13;
-        assert_eq!(overflow.read_chain_range(lob, start as u64, 71).unwrap(), data[start..start+71]);
+        assert_eq!(overflow.read_chain_range(&lob, start as u64, 71).unwrap(), data[start..start+71]);
         let key = overflow.page_key(lob.first_page_id);
         let original = self.buffer_pool.read_page_bytes(&key).unwrap().unwrap();
         for fault in 0..4 {
@@ -131,25 +131,25 @@ impl Database {
                 }
                 Ok(())
             }).unwrap();
-            assert!(overflow.read_chain(lob).is_err(), "accepted LOB corruption {fault}");
+            assert!(overflow.read_chain(&lob).is_err(), "accepted LOB corruption {fault}");
             self.buffer_pool.with_raw_page_mut(key.clone(), 0, |page| { page.copy_from_slice(&original); Ok(()) }).unwrap();
         }
-        assert_eq!(overflow.read_chain(lob).unwrap(), data);
+        assert_eq!(overflow.read_chain(&lob).unwrap(), data);
         drop(overflow);
         let codec = RowCodec { columns: vec![ColumnCodec { kind: ColumnKind::VarBytes }],
             layouts: vec![identity_layout_for_columns(&[ColumnCodec { kind: ColumnKind::VarBytes }], 1)],
             defaults: vec![Value::Null], active_layout_id: 1, graph_layout_start: None };
-        let encoded = encode_mvcc_row(RowHeader::visible(0), &[Value::Bytes(Vec::new())], &codec, &[Some(lob)]).unwrap();
+        let encoded = encode_mvcc_row(RowHeader::visible(0), &[Value::Bytes(Vec::new())], &codec, &[Some(lob.clone())]).unwrap();
         with_lob_materializer(Some(std::sync::Arc::new(OverflowReader::new(handle.clone()))), || {
             assert_eq!(decode_mvcc_row(&encoded, &codec).unwrap().1, vec![Value::Bytes(data.clone())]);
             assert_eq!(decode_mvcc_row_columns(&encoded, &[0, 0], &codec).unwrap().1, vec![Value::Bytes(data.clone()), Value::Bytes(data.clone())]);
         });
         let mut overflow = handle.write();
-        overflow.free_chain(lob).unwrap();
+        overflow.free_chain(&lob).unwrap();
         let replacement = overflow.allocate_chain_compressible(&data, false).unwrap();
         assert_ne!(replacement.generation, lob.generation);
-        assert!(overflow.read_chain(lob).is_err(), "stale descriptor read a reused chain");
-        assert_eq!(overflow.read_chain(replacement).unwrap(), data);
-        overflow.free_chain(replacement).unwrap();
+        assert!(overflow.read_chain(&lob).is_err(), "stale descriptor read a reused chain");
+        assert_eq!(overflow.read_chain(&replacement).unwrap(), data);
+        overflow.free_chain(&replacement).unwrap();
     }
 }

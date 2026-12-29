@@ -602,7 +602,7 @@ struct DmlDelete {
     retain_index_entries: bool,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LobReclaimEntry {
     table_id: u64,
@@ -1741,8 +1741,7 @@ pub(crate) struct DmlStats {
     /// Combined with `load_data_active` and elapsed wall time this lets
     /// the operator estimate throughput.
     pub load_data_rows_loaded: AtomicU64,
-    /// M1 (LOB) — on a full-row UPDATE, when a column already externalized in the old version has new bytes exactly
-    /// equal to the old bytes, the new version reuses the old chain instead of rewriting it. Accumulates "chains reused".
+    /// Chains reused by UPDATE for identical values or bounded JSON deltas.
     pub lob_chains_reused: AtomicU64,
     /// M1 (LOB) — externalized write bytes saved by chain reuse (= the sum of those
     /// chains' `total_len`), i.e. the write-amplification bytes avoided — a direct measure of the optimization.
@@ -5353,6 +5352,8 @@ include!("core/zone_map.rs");
 mod zone_map_membership_limit_tests;
 mod zone_map_page;
 include!("core/heap.rs");
+mod json_delta;
+use json_delta::JsonDelta;
 include!("core/overflow.rs");
 include!("core/btree.rs");
 mod exact_probes;

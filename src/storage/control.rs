@@ -261,6 +261,34 @@ mod tests {
     }
 
     #[test]
+    fn json_lob_v12_row_v18_undo_directory_is_rejected_before_recovery_writes() {
+        let old =
+            include_bytes!("../../tests/fixtures/storage-format-v1/mvcc-v12-undo-v18-control.bin");
+        assert_rejected_before_recovery(old, "incompatible data-directory format fingerprint");
+    }
+
+    #[test]
+    fn json_lob_v11_row_v17_undo_directory_is_rejected_before_recovery_writes() {
+        let old =
+            include_bytes!("../../tests/fixtures/storage-format-v1/mvcc-v11-undo-v17-control.bin");
+        assert_rejected_before_recovery(old, "incompatible data-directory format fingerprint");
+    }
+
+    #[test]
+    fn json_lob_v10_row_v16_undo_directory_is_rejected_before_recovery_writes() {
+        let old =
+            include_bytes!("../../tests/fixtures/storage-format-v1/mvcc-v10-undo-v16-control.bin");
+        assert_rejected_before_recovery(old, "incompatible data-directory format fingerprint");
+    }
+
+    #[test]
+    fn json_lob_v9_row_v15_undo_directory_is_rejected_before_recovery_writes() {
+        let old =
+            include_bytes!("../../tests/fixtures/storage-format-v1/mvcc-v9-undo-v15-control.bin");
+        assert_rejected_before_recovery(old, "incompatible data-directory format fingerprint");
+    }
+
+    #[test]
     fn fulltext_catalog_v77_directory_is_rejected_before_recovery_writes() {
         let old = include_bytes!("../../tests/fixtures/storage-format-v1/catalog-v77-control.bin");
         assert_rejected_before_recovery(old, "unsupported catalog/view format 77/3");

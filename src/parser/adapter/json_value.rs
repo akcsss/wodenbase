@@ -152,5 +152,27 @@ fn parse_returning_type(parser: &mut Parser) -> Result<String, ParserError> {
         parser.expect_token(&Token::RParen)?;
         name.push(')');
     }
+    if word.value.eq_ignore_ascii_case("CHAR") {
+        // Preserve the seven-field AST and a printable RETURNING clause.
+        // BINARY is a collation attribute, distinct from CHARACTER SET binary.
+        let binary_first = parser.parse_keyword(Keyword::BINARY);
+        let has_charset = parser.parse_keywords(&[Keyword::CHARACTER, Keyword::SET])
+            || parser.parse_keyword(Keyword::CHARSET);
+        if has_charset {
+            let charset = parser.parse_identifier()?.value;
+            if charset.is_empty()
+                || !charset
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                return parser.expected("character set name", parser.peek_token());
+            }
+            name.push_str(" CHARACTER SET ");
+            name.push_str(&charset.to_ascii_lowercase());
+        }
+        if binary_first || (has_charset && parser.parse_keyword(Keyword::BINARY)) {
+            name.push_str(" BINARY");
+        }
+    }
     Ok(name)
 }

@@ -13,9 +13,9 @@ These versions define physical compatibility for this source revision. When a so
 | row codec specification | 1 |
 | collation key semantics | 7 |
 | catalog / WAL | 80 / 45 |
-| heap page / MVCC row | 15 / 9 |
+| heap page / MVCC row | 15 / 13 |
 | B-tree index file / page | 27 / 18 |
-| undo binary / tablespace | 15 / 3 |
+| undo binary / tablespace | 19 / 3 |
 | overflow | 4 |
 | paged vector container (HNSW / IVF) index / page | 9 / 4 |
 | Zone Map file / page | 8 / 3 |

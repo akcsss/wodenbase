@@ -672,7 +672,7 @@ relation	214	214
 topic	215	JSON_VALID	9	Determines whether the input is a valid JSON document.	SELECT JSON_VALID('{"a":1}');	docs/function/json/json_valid.md
 keyword	215	JSON_VALID
 relation	215	215
-topic	216	JSON_VALUE	9	Extracts and converts a scalar value from a JSON path.	SELECT JSON_VALUE('{"a":1}', '$.a' RETURNING UNSIGNED);	docs/function/json/json_value.md
+topic	216	JSON_VALUE	9	Extracts one value at a JSON path and converts it to the requested type.	SELECT JSON_VALUE('{"a":1}', '$.a' RETURNING UNSIGNED);	docs/function/json/json_value.md
 keyword	216	JSON_VALUE
 relation	216	216
 topic	217	GET_LOCK	10	Acquires a user-level named lock within the given timeout.	SELECT GET_LOCK('function-doc-example',0);\nSELECT RELEASE_LOCK('function-doc-example');	docs/function/locking/get_lock.md

@@ -9923,6 +9923,7 @@ fn eval_function_inner(
                 ));
             }
             let doc_bytes = json_doc_bytes(&doc_val, 1, "json_length")?;
+            let root = crate::engine::json::JsonbRef::new(&doc_bytes)?;
             let target = if args.len() == 2 {
                 let path_val = eval_arg(&args[1])?;
                 if matches!(path_val, Value::Null) {
@@ -9930,32 +9931,19 @@ fn eval_function_inner(
                 }
                 let path =
                     crate::engine::func_cache::cached_json_path(&json_path_text(&path_val)?)?;
-                let root = crate::engine::json::JsonbRef::new(&doc_bytes)?;
-                let matches = path.eval(root)?;
-                if matches.is_empty() {
-                    None
-                } else if path.has_wildcard {
-                    // Since MySQL 8.0.26 JSON_LENGTH accepts paths that may
-                    // return multiple values. The matches are autowrapped,
-                    // so its length is the number of matched locations.
-                    return Ok(Value::Int(matches.len() as i64));
-                } else {
-                    matches
-                        .into_iter()
-                        .next()
-                        .map(|n| std::borrow::Cow::Owned(n.to_owned_bytes()))
+                if path.has_wildcard {
+                    return Ok(match path.count_matches(root)? {
+                        0 => Value::Null,
+                        count => Value::Int(count as i64),
+                    });
                 }
+                path.eval_one(root)
             } else {
-                Some(doc_bytes)
+                Some(root)
             };
-            match target {
-                None => Ok(Value::Null),
-                // container_len is None for scalars → length 1, matching MySQL.
-                Some(bytes) => {
-                    let r = crate::engine::json::JsonbRef::new(&bytes)?;
-                    Ok(Value::Int(r.container_len().unwrap_or(1) as i64))
-                }
-            }
+            Ok(target.map_or(Value::Null, |node| {
+                Value::Int(node.container_len().unwrap_or(1) as i64)
+            }))
         }
         "JSON_KEYS" => {
             expect_arg_range(name, args, 1, 2)?;
@@ -9964,35 +9952,8 @@ fn eval_function_inner(
                 return Ok(Value::Null);
             }
             let doc_bytes = json_doc_bytes(&doc_val, 1, "json_keys")?;
-            let target = if args.len() == 2 {
-                let path_val = eval_arg(&args[1])?;
-                if matches!(path_val, Value::Null) {
-                    return Ok(Value::Null);
-                }
-                // JSON_KEYS's path arg is single-value context (see JSON_LENGTH).
-                json_keys_path_target(&doc_bytes, &json_path_text(&path_val)?)?
-                    .map(std::borrow::Cow::Owned)
-            } else {
-                Some(doc_bytes)
-            };
-            match target {
-                Some(bytes) => {
-                    let r = crate::engine::json::JsonbRef::new(&bytes)?;
-                    if r.is_object() {
-                        // object_iter yields keys in the on-disk (len, bytes)
-                        // order — exactly MySQL's JSON_KEYS ordering. (The old
-                        // serde path returned alphabetical order.)
-                        let keys: Vec<serde_json::Value> = r
-                            .object_iter()
-                            .map(|(k, _)| serde_json::Value::String(k.to_string()))
-                            .collect();
-                        Ok(json_value_from_dom(&serde_json::Value::Array(keys)))
-                    } else {
-                        Ok(Value::Null)
-                    }
-                }
-                None => Ok(Value::Null),
-            }
+            let path = args.get(1).map(&mut eval_arg).transpose()?;
+            json_keys_binary(&doc_bytes, path.as_ref())
         }
         "JSON_OBJECT" => {
             if args.len() % 2 != 0 {
@@ -10094,56 +10055,8 @@ fn eval_function_inner(
             }
         }
         "__MEMBER_OF" => eval_json_member_of(name, args, eval_arg),
-        "JSON_SET" | "JSON_INSERT" | "JSON_REPLACE" => {
-            if args.len() < 3 || args.len() % 2 != 1 {
-                return Err(error(
-                    crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
-                    format!("Incorrect parameter count in the call to native function '{name}'"),
-                ));
-            }
-            let doc_val = eval_arg(&args[0])?;
-            if matches!(doc_val, Value::Null) {
-                return Ok(Value::Null);
-            }
-            let mut doc = json_doc_owned(&doc_val, 1, name)?;
-            let mode = upper;
-            for pair in args[1..].chunks(2) {
-                let path_val = eval_arg(&pair[0])?;
-                // MySQL: a NULL path makes the whole function return NULL.
-                if matches!(path_val, Value::Null) {
-                    return Ok(Value::Null);
-                }
-                let new_val = eval_arg(&pair[1])?;
-                let path = json_path_text(&path_val)?;
-                let json_val = OwnedJsonb::decode(&value_to_jsonb_typed(
-                    &new_val,
-                    expr_is_boolean_typed(&pair[1]),
-                ))?;
-                json_path_set(&mut doc, &path, json_val, mode)?;
-            }
-            checked_json_value(doc.encode())
-        }
-        "JSON_REMOVE" => {
-            expect_min_args(name, args, 2)?;
-            let doc_val = eval_arg(&args[0])?;
-            if matches!(doc_val, Value::Null) {
-                return Ok(Value::Null);
-            }
-            let mut doc = json_doc_owned(&doc_val, 1, "json_remove")?;
-            for arg in &args[1..] {
-                let path_val = eval_arg(arg)?;
-                if matches!(path_val, Value::Null) {
-                    return Ok(Value::Null);
-                }
-                let path = json_path_text(&path_val)?;
-                if path == "$" {
-                    return Err(crate::error::catalog::ER_JSON_VACUOUS_PATH
-                        .error("The path expression '$' is not allowed in this context."));
-                }
-                json_path_remove(&mut doc, &path)?;
-            }
-            checked_json_value(doc.encode())
-        }
+        "JSON_SET" | "JSON_INSERT" | "JSON_REPLACE" | "JSON_REMOVE" | "JSON_ARRAY_APPEND"
+        | "JSON_ARRAY_INSERT" => eval_json_modification(upper, name, args, &mut eval_arg),
         _ => eval_mysql80_extra_function(upper, name, args, &mut eval_arg),
     }
 }
@@ -10681,7 +10594,6 @@ where
             };
             Ok(Value::DateTime(local))
         }
-        "JSON_ARRAY_APPEND" => eval_json_array_append(name, args, eval_arg),
         "JSON_CONTAINS_PATH" => eval_json_contains_path(name, args, eval_arg),
         "JSON_DEPTH" => eval_json_depth(name, args, eval_arg),
         "JSON_MERGE_PATCH" | "JSON_MERGE_PRESERVE" => eval_json_merge(upper, name, args, eval_arg),
@@ -11058,7 +10970,6 @@ where
             })
         }
         // -- JSON extensions --
-        "JSON_ARRAY_INSERT" => eval_json_array_insert(name, args, eval_arg),
         "JSON_MERGE" => {
             // MySQL 8.0.3+ deprecates `JSON_MERGE` in favour of the explicit
             // `JSON_MERGE_PRESERVE` (semantics-preserving) or
@@ -11084,10 +10995,7 @@ where
         }
         "JSON_STORAGE_FREE" => {
             let value = eval_one(name, args, eval_arg)?;
-            null_or(value, |value| {
-                let _ = json_doc_arg(&value, 1, name)?;
-                Ok(Value::Int(0))
-            })
+            json_storage_free_value(&value)
         }
         // -- comparison / misc --
         "INTERVAL" | "__INTERVAL_LIST" => {
@@ -19723,103 +19631,6 @@ pub(crate) fn checked_json_value(bytes: Vec<u8>) -> Result<Value, QueryError> {
     Ok(Value::Json(bytes))
 }
 
-/// Lossless transient JSON tree used by structural mutators. Container nodes
-/// are editable while scalar nodes retain their original JSONB bytes, including
-/// DECIMAL/DATE/TIME/DATETIME tags that a `serde_json::Value` cannot represent.
-#[derive(Clone)]
-enum OwnedJsonb {
-    Scalar(Vec<u8>),
-    Array(Vec<OwnedJsonb>),
-    Object(Vec<(String, OwnedJsonb)>),
-}
-
-impl OwnedJsonb {
-    fn decode(bytes: &[u8]) -> Result<Self, QueryError> {
-        Self::decode_ref(crate::engine::json::JsonbRef::new(bytes)?)
-    }
-
-    fn decode_ref(node: crate::engine::json::JsonbRef<'_>) -> Result<Self, QueryError> {
-        if node.is_array() {
-            return node
-                .array_iter()
-                .map(Self::decode_ref)
-                .collect::<Result<Vec<_>, _>>()
-                .map(Self::Array);
-        }
-        if node.is_object() {
-            return node
-                .object_iter()
-                .map(|(key, value)| Ok((key.to_string(), Self::decode_ref(value)?)))
-                .collect::<Result<Vec<_>, QueryError>>()
-                .map(Self::Object);
-        }
-        Ok(Self::Scalar(node.to_owned_bytes()))
-    }
-
-    fn encode(self) -> Vec<u8> {
-        match self {
-            Self::Scalar(bytes) => bytes,
-            Self::Array(values) => {
-                let values = values.into_iter().map(Self::encode).collect::<Vec<_>>();
-                crate::engine::json::build_array(&values)
-            }
-            Self::Object(values) => {
-                let values = values
-                    .into_iter()
-                    .map(|(key, value)| (key, value.encode()))
-                    .collect::<Vec<_>>();
-                crate::engine::json::build_object(&values)
-            }
-        }
-    }
-
-    fn null() -> Self {
-        Self::Scalar(crate::engine::json::scalar_from_value(&Value::Null))
-    }
-
-    fn is_null(&self) -> bool {
-        matches!(self, Self::Scalar(bytes) if crate::engine::json::JsonbRef::new(bytes).is_ok_and(|node| node.is_null()))
-    }
-
-    fn object_get(&self, key: &str) -> Option<&Self> {
-        let Self::Object(values) = self else {
-            return None;
-        };
-        values
-            .iter()
-            .find(|(candidate, _)| candidate == key)
-            .map(|(_, value)| value)
-    }
-
-    fn object_get_mut(&mut self, key: &str) -> Option<&mut Self> {
-        let Self::Object(values) = self else {
-            return None;
-        };
-        values
-            .iter_mut()
-            .find(|(candidate, _)| candidate == key)
-            .map(|(_, value)| value)
-    }
-}
-
-fn json_doc_owned(value: &Value, arg: usize, function: &str) -> Result<OwnedJsonb, QueryError> {
-    OwnedJsonb::decode(&json_doc_strict_bytes(value, arg, function)?)
-}
-
-fn json_doc_strict_bytes(value: &Value, arg: usize, function: &str) -> Result<Vec<u8>, QueryError> {
-    match value {
-        Value::Json(bytes) => Ok(bytes.clone()),
-        Value::String(_) | Value::SmallString(_) => {
-            crate::engine::json::parse_text(&str_value(value), arg, function)
-        }
-        Value::Bytes(_) => Err(crate::engine::json::binary_charset_error()),
-        _ => Err(error(
-            crate::error::catalog::ER_INVALID_TYPE_FOR_JSON,
-            format!("Invalid data type for JSON data in argument {arg} to function {function}"),
-        )),
-    }
-}
-
 /// Get the binary `jsonb` bytes of a JSON-document argument. A
 /// `Value::Json` is used directly; text is parsed once (MySQL error 3141
 /// on invalid input).
@@ -19830,7 +19641,15 @@ fn json_doc_bytes<'a>(
 ) -> Result<std::borrow::Cow<'a, [u8]>, QueryError> {
     match value {
         Value::Json(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
-        _ => json_doc_strict_bytes(value, arg, function).map(std::borrow::Cow::Owned),
+        Value::String(_) | Value::SmallString(_) => {
+            crate::engine::json::parse_text(&str_value(value), arg, function)
+                .map(std::borrow::Cow::Owned)
+        }
+        Value::Bytes(_) => Err(crate::engine::json::binary_charset_error()),
+        _ => Err(error(
+            crate::error::catalog::ER_INVALID_TYPE_FOR_JSON,
+            format!("Invalid data type for JSON data in argument {arg} to function {function}"),
+        )),
     }
 }
 
@@ -19872,11 +19691,8 @@ fn json_extract_binary<P: AsRef<str>>(doc_bytes: &[u8], paths: &[P]) -> Result<V
                 .map_or(Value::Null, |node| Value::Json(node.to_owned_bytes())));
         }
     }
-    let mut matched = smallvec::SmallVec::<[JsonbRef<'_>; 8]>::new();
-    let mut previous: Option<
-        std::sync::Arc<crate::engine::func_cache::Governed<crate::engine::json::JsonPath>>,
-    > = None;
-    let mut parent = None;
+    let mut matched = smallvec::SmallVec::<[Option<JsonbRef<'_>>; 8]>::new();
+    let mut concrete = smallvec::SmallVec::<[_; 8]>::new();
     let mut match_memory = string_allocation(0)?;
     for p in paths {
         let path = match single.take() {
@@ -19890,24 +19706,27 @@ fn json_extract_binary<P: AsRef<str>>(doc_bytes: &[u8], paths: &[P]) -> Result<V
                     .len()
                     .saturating_mul(3 * std::mem::size_of::<JsonbRef>()),
             )?;
-            matched.extend(nodes.iter().copied());
-            previous = None;
+            matched.extend(nodes.iter().copied().map(Some));
         } else {
-            let (prefix, node) =
-                path.eval_sibling(root, previous.as_deref().map(|p| (&**p, parent)));
-            if let Some(node) = node {
-                match_memory.try_grow(3 * std::mem::size_of::<JsonbRef>())?;
-                matched.push(node);
-            }
-            previous = Some(path);
-            parent = prefix;
+            match_memory.try_grow(
+                3 * (std::mem::size_of::<JsonbRef>() + std::mem::size_of::<(usize, usize)>()),
+            )?;
+            concrete.push((matched.len(), path));
+            matched.push(None);
         }
     }
-    if matched.is_empty() {
+    crate::engine::json::JsonPath::eval_many(
+        root,
+        concrete
+            .iter()
+            .map(|(slot, path)| -> (usize, &crate::engine::json::JsonPath) { (*slot, path) }),
+        &mut matched,
+    )?;
+    if matched.iter().all(Option::is_none) {
         return Ok(Value::Null);
     }
     let mut bytes = Vec::new();
-    crate::engine::json::append_borrowed_array(&matched, &mut bytes)?;
+    crate::engine::json::append_borrowed_array(matched.iter().flatten().copied(), &mut bytes)?;
     checked_json_value(bytes)
 }
 
@@ -19928,23 +19747,55 @@ pub(crate) fn json_extract_value_refs(doc: &Value, paths: &[&Value]) -> Result<V
     json_extract_binary(&bytes, &texts)
 }
 
-/// JSON_KEYS accepts one concrete path and never auto-wraps non-arrays.
-/// Keep this policy distinct from JSON_LENGTH and JSON_VALUE navigation.
-fn json_keys_path_target(doc_bytes: &[u8], path: &str) -> Result<Option<Vec<u8>>, QueryError> {
-    let jp = crate::engine::func_cache::cached_json_path(path)?;
-    if jp.has_wildcard {
-        return Err(crate::error::catalog::ER_INVALID_JSON_PATH_WILDCARD.error(
-            "In this situation, path expressions may not contain the * and ** \
-             tokens or an array range.",
-        ));
+/// The compiled scalar path can borrow both operands. Legacy expressions
+/// still validate the document before evaluating a dynamic path.
+pub(crate) fn json_keys_value(doc: &Value, path: Option<&Value>) -> Result<Value, QueryError> {
+    if matches!(doc, Value::Null) {
+        return Ok(Value::Null);
     }
-    let root = crate::engine::json::JsonbRef::new(doc_bytes)?;
-    Ok(jp
-        .eval_one_without_auto_wrap(root)
-        .map(|n| n.to_owned_bytes()))
+    json_keys_binary(&json_doc_bytes(doc, 1, "json_keys")?, path)
 }
 
-fn eval_json_array_append<F>(
+fn json_keys_binary(bytes: &[u8], path: Option<&Value>) -> Result<Value, QueryError> {
+    use crate::engine::json::{object_keys, JsonbRef};
+    let root = JsonbRef::new(bytes)?;
+    let node = match path {
+        None => root,
+        Some(Value::Null) => return Ok(Value::Null),
+        Some(path) => {
+            let jp = crate::engine::func_cache::cached_json_path(&json_path_text(path)?)?;
+            if jp.has_wildcard {
+                return Err(crate::error::catalog::ER_INVALID_JSON_PATH_WILDCARD.error(
+                    "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                ));
+            }
+            // JSON_KEYS never treats a scalar or object as a singleton array.
+            let Some(node) = jp.eval_one_without_auto_wrap(root) else {
+                return Ok(Value::Null);
+            };
+            node
+        }
+    };
+    if !node.is_object() {
+        return Ok(Value::Null);
+    }
+    object_keys(node).map(Value::Json)
+}
+
+pub(crate) fn json_storage_free_value(value: &Value) -> Result<Value, QueryError> {
+    use crate::engine::json;
+    match value {
+        Value::Null => return Ok(Value::Null),
+        Value::String(_) | Value::SmallString(_) => {
+            json::validate_text(&str_value(value), 1, "json_storage_free")?
+        }
+        _ => json::JsonbRef::new(&json_doc_bytes(value, 1, "json_storage_free")?)?.validate()?,
+    }
+    Ok(Value::Int(0))
+}
+
+fn eval_json_modification<F>(
+    upper: &str,
     name: &str,
     args: &[Expr],
     eval_arg: &mut F,
@@ -19952,73 +19803,54 @@ fn eval_json_array_append<F>(
 where
     F: FnMut(&Expr) -> Result<Value, QueryError>,
 {
-    if args.len() < 3 || args.len() % 2 != 1 {
-        return Err(error(
-            crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
-            format!("Incorrect parameter count in the call to native function '{name}'"),
-        ));
-    }
-    let doc_value = eval_arg(&args[0])?;
-    if matches!(doc_value, Value::Null) {
-        return Ok(Value::Null);
-    }
-    let mut doc = json_doc_owned(&doc_value, 1, name)?;
-    for pair in args[1..].chunks(2) {
-        let path_value = eval_arg(&pair[0])?;
-        if matches!(path_value, Value::Null) {
+    use crate::engine::json::{Editor, Mutation};
+    let mode = match upper {
+        "JSON_SET" => Mutation::Set,
+        "JSON_REPLACE" => Mutation::Replace,
+        "JSON_INSERT" => Mutation::Insert,
+        "JSON_REMOVE" => Mutation::Remove,
+        "JSON_ARRAY_APPEND" => Mutation::ArrayAppend,
+        "JSON_ARRAY_INSERT" => Mutation::ArrayInsert,
+        _ => unreachable!("JSON modifier"),
+    };
+    let stride = if mode == Mutation::Remove {
+        expect_min_args(name, args, 2)?;
+        1
+    } else {
+        if args.len() < 3 || args.len() % 2 != 1 {
+            return Err(error(
+                crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
+                format!("Incorrect parameter count in the call to native function '{name}'"),
+            ));
+        }
+        2
+    };
+    // eval_arg returns a private value. Move native bytes straight into the
+    // editor. Parsing a text document likewise supplies the working buffer.
+    let bytes = match eval_arg(&args[0])? {
+        Value::Null => return Ok(Value::Null),
+        Value::Json(bytes) => bytes,
+        other => json_doc_bytes(&other, 1, name)?.into_owned(),
+    };
+    let mut doc = Editor::new(bytes)?;
+    for pair in args[1..].chunks_exact(stride) {
+        let path = eval_arg(&pair[0])?;
+        if matches!(path, Value::Null) {
             return Ok(Value::Null);
         }
-        let append_value = eval_arg(&pair[1])?;
-        let path = json_path_text(&path_value)?;
-        let append_val = OwnedJsonb::decode(&value_to_jsonb_typed(
-            &append_value,
-            expr_is_boolean_typed(&pair[1]),
-        ))?;
-        let parsed = crate::engine::func_cache::cached_json_path(&path)?;
-        let segments = parsed.concrete_legs()?;
-        json_array_append_at_path(&mut doc, &segments, append_val);
-    }
-    checked_json_value(doc.encode())
-}
-
-fn json_array_append_at_path(
-    value: &mut OwnedJsonb,
-    segments: &[JsonPathSegment],
-    append_value: OwnedJsonb,
-) -> bool {
-    let Some((first, rest)) = segments.split_first() else {
-        match value {
-            OwnedJsonb::Array(arr) => arr.push(append_value),
-            other => {
-                let old = std::mem::replace(other, OwnedJsonb::null());
-                *other = OwnedJsonb::Array(vec![old, append_value]);
+        // Preserve evaluation order, including value expressions for paths
+        // that will turn out not to exist. A NULL value becomes JSON null.
+        let value = if let Some(expr) = pair.get(1) {
+            match eval_arg(expr)? {
+                Value::Json(bytes) => bytes,
+                other => value_to_jsonb_typed(&other, expr_is_boolean_typed(expr)),
             }
-        }
-        return true;
-    };
-    match first {
-        JsonPathSegment::Member(key) => value
-            .object_get_mut(key)
-            .is_some_and(|next| json_array_append_at_path(next, rest, append_value)),
-        _ if matches!(value, OwnedJsonb::Array(_)) => {
-            let Some(next) = json_owned_array_get_mut(value, first) else {
-                return false;
-            };
-            json_array_append_at_path(next, rest, append_value)
-        }
-        JsonPathSegment::Index(0) | JsonPathSegment::IndexFromLast(0) if rest.is_empty() => {
-            // A scalar is a virtual singleton array only at index zero.
-            let old = std::mem::replace(value, OwnedJsonb::null());
-            *value = OwnedJsonb::Array(vec![old, append_value]);
-            true
-        }
-        _ => {
-            let Some(next) = json_owned_array_get_mut(value, first) else {
-                return false;
-            };
-            json_array_append_at_path(next, rest, append_value)
-        }
+        } else {
+            Vec::new()
+        };
+        doc.apply(&json_path_text(&path)?, mode, &value)?;
     }
+    checked_json_value(doc.finish())
 }
 
 fn eval_json_contains_path<F>(
@@ -20107,94 +19939,37 @@ where
     if mode != "JSON_MERGE_PATCH" && values.iter().any(|v| matches!(v, Value::Null)) {
         return Ok(Value::Null);
     }
-    let mut merged: Option<OwnedJsonb> = None;
+    use crate::engine::json::{merge, JsonbRef, MergeMode};
+    use std::borrow::Cow;
+    let mode = if mode == "JSON_MERGE_PATCH" {
+        MergeMode::Patch
+    } else {
+        MergeMode::Preserve
+    };
+    let mut memory = crate::engine::executor::mem_budget::ScopedCharge::tracked();
+    let mut merged: Option<Cow<'_, [u8]>> = None;
     for (idx, value) in values.iter().enumerate() {
         if matches!(value, Value::Null) {
             merged = None;
+            memory = memory.sibling();
             continue;
         }
-        let rhs = json_doc_owned(value, idx + 1, name)?;
-        if idx == 0 {
+        let rhs = json_doc_bytes(value, idx + 1, name)?;
+        let right = JsonbRef::new(&rhs)?;
+        if idx == 0 || (mode == MergeMode::Patch && !right.is_object()) {
+            // A non-object patch replaces even an unknown (SQL NULL) target.
             merged = Some(rhs);
-        } else if mode == "JSON_MERGE_PATCH" {
-            if !matches!(rhs, OwnedJsonb::Object(_)) {
-                merged = Some(rhs);
-            } else if let Some(left) = merged.as_mut() {
-                json_merge_patch(left, rhs);
-            }
-        } else {
-            merged = Some(json_merge_preserve(merged.unwrap(), rhs));
+            memory = memory.sibling();
+        } else if let Some(left) = merged.as_deref() {
+            let mut output = memory.sibling();
+            let bytes = merge(JsonbRef::new(left)?, right, mode, &mut output)?;
+            merged = Some(Cow::Owned(bytes));
+            memory = output;
         }
     }
     match merged {
-        Some(merged) => checked_json_value(merged.encode()),
+        Some(merged) => checked_json_value(merged.into_owned()),
         None => Ok(Value::Null),
-    }
-}
-
-fn json_merge_patch(target: &mut OwnedJsonb, patch: OwnedJsonb) {
-    // RFC 7396: when the patch is an object, a non-object target is first
-    // replaced by an empty object, *then* the patch is applied member-wise
-    // (recursively, with a null value deleting the key). The previous code
-    // only recursed when *both* were objects, so a patch like
-    // `{"a":{"b":null}}` applied to `{}` produced `{"a":{"b":null}}`
-    // instead of MySQL's `{"a":{}}` (the nested null was not stripped).
-    if let OwnedJsonb::Object(patch) = patch {
-        if !matches!(target, OwnedJsonb::Object(_)) {
-            *target = OwnedJsonb::Object(Vec::new());
-        }
-        let OwnedJsonb::Object(target_map) = target else {
-            unreachable!("target coerced to object above")
-        };
-        for (key, value) in patch {
-            if value.is_null() {
-                target_map.retain(|(candidate, _)| candidate != &key);
-            } else {
-                if let Some((_, target_value)) = target_map
-                    .iter_mut()
-                    .find(|(candidate, _)| candidate == &key)
-                {
-                    json_merge_patch(target_value, value);
-                } else {
-                    let mut target_value = OwnedJsonb::null();
-                    json_merge_patch(&mut target_value, value);
-                    target_map.push((key, target_value));
-                }
-            }
-        }
-    } else {
-        *target = patch;
-    }
-}
-
-fn json_merge_preserve(left: OwnedJsonb, right: OwnedJsonb) -> OwnedJsonb {
-    match (left, right) {
-        (OwnedJsonb::Array(mut l), OwnedJsonb::Array(r)) => {
-            l.extend(r);
-            OwnedJsonb::Array(l)
-        }
-        (OwnedJsonb::Object(mut l), OwnedJsonb::Object(r)) => {
-            for (key, rv) in r {
-                if let Some((_, lv)) = l.iter_mut().find(|(candidate, _)| candidate == &key) {
-                    let previous = std::mem::replace(lv, OwnedJsonb::null());
-                    *lv = json_merge_preserve(previous, rv);
-                } else {
-                    l.push((key, rv));
-                }
-            }
-            OwnedJsonb::Object(l)
-        }
-        (OwnedJsonb::Array(mut arr), other) => {
-            arr.push(other);
-            OwnedJsonb::Array(arr)
-        }
-        (other, OwnedJsonb::Array(mut arr)) => {
-            let mut merged = Vec::with_capacity(arr.len() + 1);
-            merged.push(other);
-            merged.append(&mut arr);
-            OwnedJsonb::Array(merged)
-        }
-        (l, r) => OwnedJsonb::Array(vec![l, r]),
     }
 }
 
@@ -20333,6 +20108,10 @@ where
     };
     let mut scope_memory = string_allocation(0)?;
     let mut scopes = smallvec::SmallVec::<[(usize, usize); 8]>::new();
+    // Absolute scopes can still share one document traversal. A concrete
+    // last-relative scope has a different output prefix even when it points
+    // to the same node, so keep that spelling alongside its subtree.
+    let mut relative = Vec::new();
     if values.len() > 4 {
         for (priority, pv) in values[4..].iter().enumerate() {
             if matches!(pv, Value::Null) {
@@ -20340,6 +20119,13 @@ where
             }
             let path = crate::engine::func_cache::cached_json_path(&json_path_text(pv)?)?;
             if !null_search {
+                if let Some(prefix) = path.relative_search_prefix() {
+                    if let Some(node) = path.eval_one_without_auto_wrap(root) {
+                        scope_memory.try_grow(prefix.capacity().saturating_add(128))?;
+                        relative.push((priority, node, prefix));
+                    }
+                    continue;
+                }
                 let nodes = path.eval_without_auto_wrap(root)?;
                 scope_memory.try_grow(
                     nodes
@@ -20355,9 +20141,6 @@ where
         scopes.push((root.identity(), 0));
     }
     if null_search {
-        return Ok(Value::Null);
-    }
-    if scopes.is_empty() {
         return Ok(Value::Null);
     }
     scopes.sort_unstable();
@@ -20377,12 +20160,50 @@ where
         matches: smallvec::SmallVec::new(),
         visited: 1,
     };
-    search.visit(root, None)?;
-    let mut matches = search.matches;
-    // A single document traversal de-duplicates overlapping scopes. Restore
-    // path-argument priority with a stable order inside each scope.
+    if !scopes.is_empty() {
+        search.visit(root, None)?;
+    }
+    let mut matches = std::mem::take(&mut search.matches);
+    // A last-relative path cannot be identical to an absolute path. Only
+    // overlapping relative scopes can create duplicates after rendering.
+    let dedup_paths = !one && relative.len() > 1;
+    let mut prefixes = std::collections::HashSet::new();
+    for (priority, node, prefix) in &relative {
+        let priority = *priority;
+        if relative.len() > 1 && !prefixes.insert(prefix.as_str()) {
+            continue;
+        }
+        if one && matches.first().is_some_and(|(p, _)| *p < priority) {
+            break;
+        }
+        search.path.clone_from(prefix);
+        search.first_priority = priority;
+        search.visit(*node, Some(priority))?;
+        if one && !search.matches.is_empty() {
+            matches = search.matches;
+            break;
+        }
+        matches.extend(search.matches.drain(..));
+    }
+    // Keep the earliest occurrence of each rendered path, including when
+    // one scope names a parent and another names a descendant.
     if !one && matches.windows(2).any(|pair| pair[0].0 > pair[1].0) {
         matches.sort_by_key(|(priority, _)| *priority);
+    }
+    if dedup_paths {
+        scope_memory.try_grow(
+            matches
+                .len()
+                .saturating_mul(3 * std::mem::size_of::<&str>()),
+        )?;
+        let mut seen = std::collections::HashSet::with_capacity(matches.len());
+        let mut unique = Vec::with_capacity(matches.len());
+        for (_, path) in &matches {
+            unique.push(seen.insert(path.as_str()));
+        }
+        drop(seen);
+        let mut keep = unique.into_iter();
+        matches.retain(|_| keep.next().unwrap());
     }
     if matches.is_empty() {
         Ok(Value::Null)
@@ -20401,43 +20222,7 @@ where
     }
 }
 
-/// Render one object-key path leg the way MySQL does: `.key` for a value that
-/// is a valid ECMAScript identifier, `."key"` (escaped) otherwise. The old
-/// code quoted *every* key, so `JSON_SEARCH('{"name":"x"}','one','x')`
-/// returned `$."name"` instead of MySQL's `$.name`.
-fn append_json_path_key_leg(key: &str, out: &mut String) {
-    let mut chars = key.chars();
-    let ident = matches!(chars.next(),Some(c) if c.is_ascii_alphabetic() || c=='_' || c=='$')
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    out.push('.');
-    if ident {
-        out.push_str(key);
-    } else {
-        // Escape into the reusable traversal buffer without a temporary key.
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        out.push('"');
-        for ch in key.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\u{8}' => out.push_str("\\b"),
-                '\t' => out.push_str("\\t"),
-                '\n' => out.push_str("\\n"),
-                '\u{c}' => out.push_str("\\f"),
-                '\r' => out.push_str("\\r"),
-                ch if ch <= '\u{1f}' => {
-                    out.push_str("\\u00");
-                    out.push(HEX[(ch as usize) >> 4] as char);
-                    out.push(HEX[(ch as usize) & 15] as char);
-                }
-                ch => out.push(ch),
-            }
-        }
-        out.push('"');
-    }
-}
+use crate::engine::json::append_json_path_key_leg;
 
 struct JsonSearch<'a> {
     /// JSONB's document traversal and node addresses share preorder. A
@@ -20654,11 +20439,7 @@ where
         if matches!(value, Value::Null) {
             return Ok(Some(value));
         }
-        json_value_cast(value, &returning).map(Some).map_err(|_| {
-            crate::error::catalog::ER_DATA_OUT_OF_RANGE.error(format!(
-                "{returning} DEFAULT value is out of range in 'json_value'"
-            ))
-        })
+        json_value_default(value, &returning).map(Some)
     };
     let empty_default = default_value(&on_empty, 4)?;
     let error_default = default_value(&on_error, 6)?;
@@ -20704,31 +20485,12 @@ where
             return Err(crate::error::catalog::ER_MULTIPLE_JSON_VALUES
                 .error("More than one value was found by JSON_VALUE"));
         }
-        if args.len() == 2 {
-            return Ok(Value::Null);
-        }
         return json_value_response(&on_error, error_default, false);
     }
-    let extracted = nodes.first().map(|node| node.to_owned_bytes());
-    if args.len() == 2 {
-        let Some(value) = extracted else {
-            return Ok(Value::Null);
-        };
-        if crate::engine::json::JsonbRef::new(&value)?.is_null() {
-            return Ok(Value::Null);
-        }
-        // The implicit form is exactly RETURNING CHAR(512) NULL ON EMPTY
-        // NULL ON ERROR. Containers and truncation therefore yield NULL.
-        return json_value_convert_jsonb(&value, "CHAR(512)").or(Ok(Value::Null));
-    }
-
-    let Some(value) = extracted else {
+    let Some(node) = nodes.first() else {
         return json_value_response(&on_empty, empty_default, true);
     };
-    if crate::engine::json::JsonbRef::new(&value)?.is_null() {
-        return Ok(Value::Null);
-    }
-    match json_value_convert_jsonb(&value, &returning) {
+    match json_value_convert_jsonb(*node, &returning) {
         Ok(value) => Ok(value),
         Err(err) => {
             if on_error.eq_ignore_ascii_case("ERROR") {
@@ -20741,6 +20503,62 @@ where
             json_value_response(&on_error, error_default, false)
         }
     }
+}
+
+/// DEFAULT literals are converted before path evaluation, even when unused.
+/// A JSON default is a document, whereas an extracted JSON string is a scalar.
+fn json_value_default(value: Value, returning: &str) -> Result<Value, QueryError> {
+    let (target, params) = json_value_type(returning);
+    let text = str_value(&value);
+    let invalid = || {
+        crate::error::catalog::ER_TRUNCATED_WRONG_VALUE
+            .error(format!("Truncated incorrect {target} value: '{text}'"))
+    };
+    let out_of_range = || {
+        crate::error::catalog::ER_DATA_OUT_OF_RANGE.error(format!(
+            "{returning} DEFAULT value is out of range in 'json_value'"
+        ))
+    };
+    // The parser normalizes RETURNING names to uppercase.
+    match target {
+        "JSON" => {
+            if matches!(value, Value::Bytes(_)) {
+                return Err(crate::engine::json::binary_charset_error());
+            }
+            return crate::engine::json::parse_text(&text, 1, "json_value").map(Value::Json);
+        }
+        "SIGNED" | "UNSIGNED" | "YEAR" => {
+            let literal = text.trim_start();
+            let digits = literal.strip_prefix(['+', '-']).unwrap_or(literal);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            if target == "UNSIGNED" {
+                return literal
+                    .parse::<u64>()
+                    .map(Value::UInt)
+                    .map_err(|_| out_of_range());
+            }
+            let number = literal.parse::<i64>().map_err(|_| out_of_range())?;
+            return json_value_cast(Value::Int(number), returning).map_err(|_| out_of_range());
+        }
+        "DECIMAL" => {
+            let (_, scale) =
+                crate::util::decimal::parse_exact_decimal_big(&text).ok_or_else(invalid)?;
+            if i64::from(scale) > params.get(1).copied().unwrap_or(0) {
+                return Err(out_of_range());
+            }
+        }
+        "FLOAT" | "REAL" | "DOUBLE" => {
+            let number = text.trim().parse::<f64>().map_err(|_| invalid())?;
+            if !number.is_finite() {
+                return Err(invalid());
+            }
+            return json_value_cast(Value::Double(number), returning).map_err(|_| out_of_range());
+        }
+        _ => {}
+    }
+    json_value_cast(value, returning).map_err(|_| out_of_range())
 }
 
 fn json_value_response(
@@ -20775,15 +20593,19 @@ fn json_value_response(
     ))
 }
 
-fn json_value_convert_jsonb(jsonb: &[u8], returning: &str) -> Result<Value, QueryError> {
-    use crate::engine::json::{JsonType, JsonbRef};
-    let (target, _) = json_value_type(returning);
-    let node = JsonbRef::new(jsonb)?;
-    if target.eq_ignore_ascii_case("JSON") {
-        return Ok(Value::Json(jsonb.to_vec()));
-    }
+fn json_value_convert_jsonb(
+    node: crate::engine::json::JsonbRef<'_>,
+    returning: &str,
+) -> Result<Value, QueryError> {
+    use crate::engine::json::JsonType;
+    // An actual JSON null maps to SQL NULL even for RETURNING JSON.
     if node.is_null() {
         return Ok(Value::Null);
+    }
+    let (target, _) = json_value_type(returning);
+    let jsonb = node.as_bytes();
+    if target.eq_ignore_ascii_case("JSON") {
+        return Ok(Value::Json(node.to_owned_bytes()));
     }
     if node.is_array() || node.is_object() {
         if target.eq_ignore_ascii_case("CHAR") {
@@ -20833,8 +20655,49 @@ fn json_value_convert_jsonb(jsonb: &[u8], returning: &str) -> Result<Value, Quer
     json_value_cast(value, returning)
 }
 
+/// Resolve the normalized CHAR suffix once per metadata lookup. The implicit
+/// domain, the explicit charset default and the BINARY attribute differ.
+fn json_value_char_collation(
+    returning: &str,
+) -> Result<&'static crate::charset::CollationInfo, QueryError> {
+    let Some((_, suffix)) = returning.split_once(' ') else {
+        return crate::charset::resolve_collation("utf8mb4_0900_bin");
+    };
+    let binary = suffix == "BINARY" || suffix.ends_with(" BINARY");
+    let charset = suffix
+        .strip_prefix("CHARACTER SET ")
+        .map(|s| s.strip_suffix(" BINARY").unwrap_or(s))
+        .unwrap_or_else(|| connection_charset());
+    let cs = crate::charset::resolve_charset(charset)?;
+    if binary && cs.name != "binary" {
+        return crate::charset::resolve_collation(&format!("{}_bin", cs.name));
+    }
+    crate::charset::resolve_collation(cs.default_collation)
+}
+
+pub(super) fn json_value_character_result(
+    args: &[Expr],
+) -> Option<(u32, &'static crate::charset::CollationInfo)> {
+    let returning = match args.get(2) {
+        Some(Expr::Literal(Literal::String(target))) => target.as_str(),
+        None => "CHAR(512)",
+        _ => return None,
+    };
+    let (target, params) = json_value_type(returning);
+    if !target.eq_ignore_ascii_case("CHAR") {
+        return None;
+    }
+    let info = json_value_char_collation(returning).ok()?;
+    let width = u32::try_from(params.first().copied().unwrap_or(512)).ok()?;
+    let max_bytes = crate::charset::resolve_charset(info.charset).ok()?.max_len;
+    Some((width.saturating_mul(u32::from(max_bytes)), info))
+}
+
 pub(super) fn json_value_type(returning: &str) -> (&str, Vec<i64>) {
-    let returning = returning.trim();
+    let returning = returning
+        .trim()
+        .split_once(' ')
+        .map_or(returning.trim(), |(kind, _)| kind);
     let open = returning.find('(');
     let base = open.map_or(returning, |pos| &returning[..pos]).trim();
     let params = open
@@ -20853,15 +20716,21 @@ fn json_value_cast(value: Value, returning: &str) -> Result<Value, QueryError> {
     let (target, params) = json_value_type(returning);
     match target.to_ascii_uppercase().as_str() {
         "CHAR" => {
-            let value = string_value(&value);
+            let text = string_value(&value);
+            let charset = json_value_char_collation(returning)?.charset;
+            let binary = charset == "binary";
             if let Some(length) = params.first() {
                 let limit = (*length).max(0) as usize;
-                if value.chars().count() > limit {
+                if text.len() > limit && (binary || text.chars().count() > limit) {
                     return Err(crate::error::catalog::ER_DATA_TOO_LONG
                         .error("Data too long for JSON_VALUE return type"));
                 }
             }
-            Ok(Value::String(value))
+            if binary {
+                return Ok(Value::Bytes(text.into_bytes()));
+            }
+            crate::charset::validate_text_for_charset(charset, &text)?;
+            Ok(Value::String(text))
         }
         "SIGNED" | "SIGNED INTEGER" | "INTEGER" => json_value_integer(value, false),
         "UNSIGNED" | "UNSIGNED INTEGER" => json_value_integer(value, true),
@@ -22035,6 +21904,7 @@ fn derive_coercibility(expr: &Expr) -> i64 {
                 "__TYPED_CONST" => crate::engine::expr_type::typed_constant_descriptor(args)
                     .map_or(4, |ty| i64::from(ty.coercibility)),
                 "JSON_UNQUOTE" | "JSON_TYPE" => i64::from(JSON_UNQUOTE_COLLATION.coercibility),
+                "JSON_VALUE" if json_value_character_result(args).is_some() => 4,
                 "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE"
                 | "SCHEMA" | "VERSION" | "CURRENT_ROLE" | "ICU_VERSION" => 3,
                 "CAST" | "CONVERT" => 2,
@@ -22324,16 +22194,7 @@ pub(crate) fn expression_metadata_length(expr: &Expr) -> Option<u32> {
     };
     let upper = name.to_ascii_uppercase();
     if upper == "JSON_VALUE" {
-        let returning = match args.get(2) {
-            Some(Expr::Literal(Literal::String(returning))) => returning.as_str(),
-            _ => "CHAR",
-        };
-        let (target, params) = json_value_type(returning);
-        if target.eq_ignore_ascii_case("CHAR") {
-            return u32::try_from(params.first().copied().unwrap_or(512))
-                .ok()
-                .map(|length| length.saturating_mul(4));
-        }
+        return json_value_character_result(args).map(|(length, _)| length);
     }
     if upper == "CAST"
         && cast_target_name(args).is_some_and(|target| target.eq_ignore_ascii_case("BINARY"))
@@ -22898,6 +22759,15 @@ fn expr_collation_checked(
     if let Expr::Function { name, args, .. } = expr {
         if name.eq_ignore_ascii_case("JSON_UNQUOTE") || name.eq_ignore_ascii_case("JSON_TYPE") {
             return Some(JSON_UNQUOTE_COLLATION);
+        }
+        if name.eq_ignore_ascii_case("JSON_VALUE") {
+            if let Some((_, info)) = json_value_character_result(args) {
+                return Some(ExprCollation {
+                    charset: info.charset,
+                    collation_id: info.id,
+                    coercibility: 4,
+                });
+            }
         }
         if let Some(ty) = resolved_stored_function_type(name) {
             if let Some(info) = ty
@@ -25838,7 +25708,8 @@ fn fold_constant_subexprs_inner_checked(expr: &mut Expr) {
                 true
             }
             Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("JSON_VALUE") => {
-                matches!(args.get(2), Some(Expr::Literal(Literal::String(target)))
+                json_value_character_result(args).is_some()
+                    || matches!(args.get(2), Some(Expr::Literal(Literal::String(target)))
                     if target.eq_ignore_ascii_case("JSON")
                         || target.trim().to_ascii_uppercase().starts_with("SIGNED")
                         || target.trim().to_ascii_uppercase().starts_with("UNSIGNED")
@@ -33100,31 +32971,6 @@ pub(crate) fn eval_json_arrow(doc: Value, path: Value, unquote: bool) -> Result<
 
 // -- JSON helper functions --
 
-// Keep the parsed path alive while mutating a document. Only insertion
-// of a new object member needs to copy a key into the owned result.
-use crate::engine::json::ConcreteLeg as JsonPathSegment;
-
-/// Resolve an array index leg against an array of `len` elements. `Key` legs
-/// (object members) yield `None`.
-fn resolve_dom_index(seg: &JsonPathSegment, len: usize) -> Option<usize> {
-    match seg {
-        JsonPathSegment::Index(i) => Some(*i),
-        JsonPathSegment::IndexFromLast(off) => len.checked_sub(1)?.checked_sub(*off),
-        JsonPathSegment::Member(_) => None,
-    }
-}
-
-fn json_owned_array_get_mut<'a>(
-    value: &'a mut OwnedJsonb,
-    seg: &JsonPathSegment,
-) -> Option<&'a mut OwnedJsonb> {
-    if let OwnedJsonb::Array(values) = value {
-        let resolved = resolve_dom_index(seg, values.len())?;
-        return values.get_mut(resolved);
-    }
-    (resolve_dom_index(seg, 1) == Some(0)).then_some(value)
-}
-
 /// Like [`value_to_json`], but when `is_bool` is set (the source expression
 /// is boolean-typed — a TRUE/FALSE literal, a comparison, IS/logical op,
 /// etc.) an integer 0/1 becomes a JSON boolean rather than a JSON number, so
@@ -33400,176 +33246,6 @@ pub(crate) fn eval_json_member_of_values(
     Ok(Value::Int(found as i64))
 }
 
-fn json_path_set(
-    doc: &mut OwnedJsonb,
-    path: &str,
-    new_val: OwnedJsonb,
-    mode: &str,
-) -> Result<(), QueryError> {
-    let parsed = crate::engine::func_cache::cached_json_path(path)?;
-    let segments = parsed.concrete_legs()?;
-    if segments.is_empty() {
-        if mode != "JSON_INSERT" {
-            *doc = new_val;
-        }
-        return Ok(());
-    }
-    let mut current = doc;
-    for (i, segment) in segments.iter().enumerate() {
-        let is_last = i == segments.len() - 1;
-        if is_last {
-            match segment {
-                JsonPathSegment::Member(key) => {
-                    if let OwnedJsonb::Object(map) = current {
-                        let position = map.iter().position(|(candidate, _)| candidate == *key);
-                        match mode {
-                            "JSON_INSERT" => {
-                                if position.is_none() {
-                                    map.push(((*key).to_owned(), new_val));
-                                }
-                            }
-                            "JSON_REPLACE" => {
-                                if let Some(position) = position {
-                                    map[position].1 = new_val;
-                                }
-                            }
-                            _ => {
-                                if let Some(position) = position {
-                                    map[position].1 = new_val;
-                                } else {
-                                    map.push(((*key).to_owned(), new_val));
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    if let OwnedJsonb::Array(arr) = current {
-                        match resolve_dom_index(segment, arr.len()) {
-                            Some(resolved) if resolved < arr.len() => {
-                                if mode != "JSON_INSERT" {
-                                    arr[resolved] = new_val;
-                                }
-                            }
-                            // Out-of-range / `[last]` on empty array: SET and
-                            // INSERT append, REPLACE is a no-op (MySQL).
-                            _ => {
-                                if mode != "JSON_REPLACE" {
-                                    if matches!(segment, JsonPathSegment::IndexFromLast(_)) {
-                                        arr.insert(0, new_val);
-                                    } else {
-                                        arr.push(new_val);
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let addresses_wrapped_value = resolve_dom_index(segment, 1) == Some(0);
-                        match (mode, addresses_wrapped_value) {
-                            ("JSON_INSERT", true) => {}
-                            ("JSON_REPLACE", false) => {}
-                            (_, true) => *current = new_val,
-                            (_, false) => {
-                                let old = std::mem::replace(current, OwnedJsonb::null());
-                                *current = OwnedJsonb::Array(
-                                    if matches!(segment, JsonPathSegment::IndexFromLast(_)) {
-                                        vec![new_val, old]
-                                    } else {
-                                        vec![old, new_val]
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            return Ok(());
-        }
-        match segment {
-            JsonPathSegment::Member(key) => {
-                if !matches!(current, OwnedJsonb::Object(_)) {
-                    return Ok(());
-                }
-                // MySQL does not auto-create missing intermediate objects:
-                // if the parent key is absent the whole set is a no-op for
-                // this path. A bare `.unwrap()` here panicked the server
-                // (e.g. `JSON_SET('{"a":1}', '$.x.y', 5)`).
-                let Some(next) = current.object_get_mut(key) else {
-                    return Ok(());
-                };
-                current = next;
-            }
-            _ => {
-                let Some(next) = json_owned_array_get_mut(current, segment) else {
-                    return Ok(());
-                };
-                current = next;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn json_path_remove(doc: &mut OwnedJsonb, path: &str) -> Result<(), QueryError> {
-    let parsed = crate::engine::func_cache::cached_json_path(path)?;
-    let segments = parsed.concrete_legs()?;
-    if segments.is_empty() {
-        return Err(crate::error::catalog::ER_JSON_VACUOUS_PATH
-            .error("The path expression '$' is not allowed in this context."));
-    }
-    // Resolve auto-wrapped scalar indices without inventing parent containers.
-    // The physical path can then delete the target from its actual parent.
-    let mut physical =
-        smallvec::SmallVec::<[&JsonPathSegment<'_>; 8]>::with_capacity(segments.len());
-    let mut current = &*doc;
-    for segment in &segments {
-        match segment {
-            JsonPathSegment::Member(key) => {
-                let Some(next) = current.object_get(key) else {
-                    return Ok(());
-                };
-                physical.push(segment);
-                current = next;
-            }
-            _ => {
-                if let OwnedJsonb::Array(array) = current {
-                    let Some(index) = resolve_dom_index(segment, array.len())
-                        .filter(|&index| index < array.len())
-                    else {
-                        return Ok(());
-                    };
-                    physical.push(segment);
-                    current = &array[index];
-                } else if resolve_dom_index(segment, 1) != Some(0) {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    let Some((last, parents)) = physical.split_last() else {
-        return Ok(());
-    };
-    let mut parent = doc;
-    for segment in parents {
-        parent = match segment {
-            JsonPathSegment::Member(key) => parent.object_get_mut(key).expect("resolved member"),
-            _ => json_owned_array_get_mut(parent, segment).expect("resolved array element"),
-        };
-    }
-    match (last, parent) {
-        (JsonPathSegment::Member(key), OwnedJsonb::Object(map)) => {
-            map.retain(|(candidate, _)| candidate != *key)
-        }
-        (segment, OwnedJsonb::Array(array)) => {
-            if let Some(index) = resolve_dom_index(segment, array.len()) {
-                array.remove(index);
-            }
-        }
-        _ => unreachable!("resolved physical JSON path"),
-    }
-    Ok(())
-}
-
 /// Apply the logical operations carried by a MySQL PARTIAL_JSON row event to
 /// a full before-image. The caller owns row-image pairing; this helper owns
 /// MySQL JSON path and mutation semantics.
@@ -33583,30 +33259,27 @@ pub(crate) fn apply_replication_json_diffs(
             "PARTIAL_JSON requires a full JSON before-image",
         ));
     };
-    let mut doc = OwnedJsonb::decode(bytes)?;
+    use crate::engine::json::{Editor, Mutation};
+    // Unlike SQL argument evaluation the before-image is borrowed. Copy
+    // it once, then apply all event changes to the same buffer in order.
+    let mut doc = Editor::new(bytes.clone())?;
     for (operation, path, value) in diffs {
         match *operation {
-            0 => {
-                let value = value.clone().ok_or_else(|| {
+            0 | 1 => {
+                let (mode, label) = if *operation == 0 {
+                    (Mutation::Replace, "REPLACE")
+                } else {
+                    (Mutation::Insert, "INSERT")
+                };
+                let value = value.as_deref().ok_or_else(|| {
                     error(
                         crate::error::catalog::ER_INVALID_JSON_TEXT_IN_PARAM,
-                        "PARTIAL_JSON REPLACE operation has no value",
+                        format!("PARTIAL_JSON {label} operation has no value"),
                     )
                 })?;
-                let value = OwnedJsonb::decode(&value)?;
-                json_path_set(&mut doc, path, value, "JSON_REPLACE")?;
+                doc.apply(path, mode, value)?;
             }
-            1 => {
-                let value = value.clone().ok_or_else(|| {
-                    error(
-                        crate::error::catalog::ER_INVALID_JSON_TEXT_IN_PARAM,
-                        "PARTIAL_JSON INSERT operation has no value",
-                    )
-                })?;
-                let value = OwnedJsonb::decode(&value)?;
-                json_path_set(&mut doc, path, value, "JSON_INSERT")?;
-            }
-            2 => json_path_remove(&mut doc, path)?,
+            2 => doc.apply(path, Mutation::Remove, &[])?,
             other => {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -33615,7 +33288,7 @@ pub(crate) fn apply_replication_json_diffs(
             }
         }
     }
-    checked_json_value(doc.encode())
+    checked_json_value(doc.finish())
 }
 
 // ============================================================
@@ -34098,97 +33771,6 @@ pub(crate) fn format_mysql_time(
         }
     }
     out
-}
-
-/// JSON_ARRAY_INSERT(json, path, val [, path, val]...) — inserts new values at the given array index.
-/// The last path segment must be an array index; non-array targets are ignored per MySQL semantics.
-pub(crate) fn eval_json_array_insert<F>(
-    name: &str,
-    args: &[Expr],
-    eval_arg: &mut F,
-) -> Result<Value, QueryError>
-where
-    F: FnMut(&Expr) -> Result<Value, QueryError>,
-{
-    if args.len() < 3 || args.len() % 2 != 1 {
-        return Err(error(
-            crate::error::catalog::ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT,
-            format!("Incorrect parameter count in the call to native function '{name}'"),
-        ));
-    }
-    let doc_value = eval_arg(&args[0])?;
-    if matches!(doc_value, Value::Null) {
-        return Ok(Value::Null);
-    }
-    let mut doc = json_doc_owned(&doc_value, 1, name)?;
-    for pair in args[1..].chunks(2) {
-        let path_value = eval_arg(&pair[0])?;
-        if matches!(path_value, Value::Null) {
-            return Ok(Value::Null);
-        }
-        let inserted_value = eval_arg(&pair[1])?;
-        let path = json_path_text(&path_value)?;
-        let insert_val = OwnedJsonb::decode(&value_to_jsonb_typed(
-            &inserted_value,
-            expr_is_boolean_typed(&pair[1]),
-        ))?;
-        let parsed = crate::engine::func_cache::cached_json_path(&path)?;
-        let mut segments = parsed.concrete_legs()?;
-        // JSON_ARRAY_INSERT requires the path to end in an array cell `[N]`;
-        // a path to the root or an object member raises 3165 (never a silent
-        // no-op, which the old weak-parser path produced).
-        let last = match segments.pop() {
-            Some(seg @ (JsonPathSegment::Index(_) | JsonPathSegment::IndexFromLast(_))) => seg,
-            _ => return Err(json_array_cell_required(&path)),
-        };
-        if let Some(parent) = json_path_lookup_array_parent_mut(&mut doc, &segments) {
-            if let OwnedJsonb::Array(arr) = parent {
-                // Insert *before* the addressed index (shifting it right),
-                // clamped to append when the index is past the end — matching
-                // MySQL's `$[100]` → append and `$[last]` → before last.
-                let pos = resolve_dom_index(&last, arr.len()).map_or_else(
-                    || {
-                        if matches!(last, JsonPathSegment::IndexFromLast(_)) {
-                            0
-                        } else {
-                            arr.len()
-                        }
-                    },
-                    |p| p.min(arr.len()),
-                );
-                arr.insert(pos, insert_val);
-            }
-        }
-    }
-    checked_json_value(doc.encode())
-}
-
-/// MySQL error 3165 (ER_INVALID_JSON_PATH_ARRAY_CELL): a JSON_ARRAY_INSERT path
-/// that does not end in an array cell.
-fn json_array_cell_required(path: &str) -> QueryError {
-    crate::engine::json::json_err(
-        crate::error::catalog::ER_INVALID_JSON_PATH_ARRAY_CELL,
-        format!("A path expression is not a path to a cell in an array in '{path}'."),
-    )
-}
-
-fn json_path_lookup_array_parent_mut<'a>(
-    value: &'a mut OwnedJsonb,
-    segments: &[JsonPathSegment],
-) -> Option<&'a mut OwnedJsonb> {
-    let mut current = value;
-    for segment in segments {
-        current = match segment {
-            JsonPathSegment::Member(key) => current.object_get_mut(key)?,
-            _ => {
-                if !matches!(current, OwnedJsonb::Array(_)) {
-                    return None;
-                }
-                json_owned_array_get_mut(current, segment)?
-            }
-        };
-    }
-    Some(current)
 }
 
 /// FORMAT_BYTES(n) — converts a byte count into a Performance Schema style human-readable string.

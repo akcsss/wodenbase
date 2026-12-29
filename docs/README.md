@@ -53,6 +53,7 @@ matching Git tag. Before upgrading an existing instance, review
 | [Analytical queries](analytical-queries.md) | Grouping extensions, ordered aggregates, window filtering and pagination |
 | [SQL ROWID](rowid.md) | Physical addresses, direct access, lifetime, and reuse |
 | [generate_series](generate-series.md) | Table function syntax, types, and boundaries |
+| [JSON audit and benchmarks (Chinese)](json-audit.md) | MySQL 8.0.46 comparisons, JSONB operations, incremental updates and storage measurements |
 | [JSON_TABLE](json-table.md) | Row sources from JSON arrays, nesting, and column mapping |
 | [Time Travel Queries](time-travel.md) | Historical query examples, retention, diagnostics, and schema boundaries |
 | [Partial Indexes](partial-indexes.md) | Predicate membership, unique enforcement, planning, and special indexes |

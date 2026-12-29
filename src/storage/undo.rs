@@ -551,111 +551,31 @@ pub(crate) fn encode_undo_record(record: &UndoRecord) -> Result<Vec<u8>, QueryEr
             encode_row_into(values, &mut out)?;
         }
     }
-    out.extend_from_slice(
-        &u32::try_from(record.before_external.len())
-            .map_err(|_| {
+    for refs in [&record.before_external, &record.borrowed_external] {
+        let count = u32::try_from(refs.len()).map_err(|_| {
+            error(
+                crate::error::catalog::ER_TOO_BIG_ROWSIZE,
+                "too many undo LOB descriptors",
+            )
+        })?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for (col, lob) in refs {
+            let column = u32::try_from(*col).map_err(|_| {
                 error(
                     crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                    "too many undo LOB descriptors",
+                    "undo LOB column out of range",
                 )
-            })?
-            .to_le_bytes(),
-    );
-    for (col, lob) in &record.before_external {
-        out.extend_from_slice(
-            &u32::try_from(*col)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "undo LOB column index exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(
-            &u32::try_from(lob.first_page_id)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "LOB first page id exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(
-            &u32::try_from(lob.last_page_id)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "LOB last page id exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(
-            &u32::try_from(lob.total_len)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "LOB total length exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&lob.generation.to_le_bytes());
-    }
-    out.extend_from_slice(
-        &u32::try_from(record.borrowed_external.len())
-            .map_err(|_| {
-                error(
-                    crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                    "too many borrowed undo LOB descriptors",
-                )
-            })?
-            .to_le_bytes(),
-    );
-    for (col, lob) in &record.borrowed_external {
-        out.extend_from_slice(
-            &u32::try_from(*col)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "borrowed undo LOB column index exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(
-            &u32::try_from(lob.first_page_id)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "borrowed LOB first page id exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(
-            &u32::try_from(lob.last_page_id)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "borrowed LOB last page id exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(
-            &u32::try_from(lob.total_len)
-                .map_err(|_| {
-                    error(
-                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                        "borrowed LOB length exceeds descriptor range",
-                    )
-                })?
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&lob.generation.to_le_bytes());
+            })?;
+            out.extend_from_slice(&column.to_le_bytes());
+            let len = lob.encoded_len();
+            if len < u8::MAX as usize {
+                out.push(len as u8);
+            } else {
+                out.push(u8::MAX);
+                out.extend_from_slice(&(len as u16).to_le_bytes());
+            }
+            lob.write_to(&mut out)?;
+        }
     }
     out.extend_from_slice(&record.chain_depth.to_le_bytes());
     validate_undo_payload_len(out.len())?;
@@ -720,9 +640,13 @@ pub(crate) fn decode_undo_record(input: &[u8]) -> Result<UndoRecord, QueryError>
             Some(values)
         }
     };
-    let before_external = decode_undo_lob_refs(input, &mut pos, "corrupt undo record")?;
-    let borrowed_external =
-        decode_undo_lob_refs(input, &mut pos, "corrupt undo borrowed LOB descriptors")?;
+    let before_external = decode_undo_lob_refs(input, &mut pos, true, "corrupt undo record")?;
+    let borrowed_external = decode_undo_lob_refs(
+        input,
+        &mut pos,
+        false,
+        "corrupt undo borrowed LOB descriptors",
+    )?;
     let chain_depth = undo_read_u32(input, &mut pos)?;
     if pos != input.len() {
         return Err(error(
@@ -815,9 +739,13 @@ pub(crate) fn decode_undo_record_metadata(input: &[u8]) -> Result<UndoRecord, Qu
         value_bytes = logical;
         skip(input, &mut pos, row_len)?;
     }
-    let before_external = decode_undo_lob_refs(input, &mut pos, "corrupt undo record")?;
-    let borrowed_external =
-        decode_undo_lob_refs(input, &mut pos, "corrupt undo borrowed LOB descriptors")?;
+    let before_external = decode_undo_lob_refs(input, &mut pos, true, "corrupt undo record")?;
+    let borrowed_external = decode_undo_lob_refs(
+        input,
+        &mut pos,
+        false,
+        "corrupt undo borrowed LOB descriptors",
+    )?;
     let chain_depth = undo_read_u32(input, &mut pos)?;
     if pos != input.len() {
         return Err(error(
@@ -850,6 +778,7 @@ pub(crate) fn decode_undo_record_metadata(input: &[u8]) -> Result<UndoRecord, Qu
             .saturating_add(value_bytes),
     )
     .unwrap_or(u32::MAX);
+    discard_lob_deltas(&mut record);
     Ok(record)
 }
 
@@ -1785,7 +1714,7 @@ fn record_size(record: &UndoRecord) -> u64 {
 /// been evicted. The fixed overhead conservatively covers the B-tree node and
 /// creation/transaction side-index entries associated with the record.
 pub(crate) fn estimate_undo_resident_bytes(record: &UndoRecord) -> u64 {
-    let mut size = HEADER_RESIDENT_BYTES as u64;
+    let mut size = HEADER_RESIDENT_BYTES as u64 + spilled_descriptor_bytes(record);
     size = size.saturating_add(match &record.kind {
         UndoKind::InsertBatch { row_ids } => {
             (row_ids.capacity() * std::mem::size_of::<RowId>()) as u64
@@ -1815,6 +1744,16 @@ pub(crate) fn estimate_undo_resident_bytes(record: &UndoRecord) -> u64 {
             size = size.saturating_add(heap_capacity as u64);
         }
     }
+    for (_, lob) in record
+        .before_external
+        .iter()
+        .chain(&record.borrowed_external)
+    {
+        let len = lob.delta.bytes().len();
+        if len != 0 {
+            size = size.saturating_add((len + 2 * std::mem::size_of::<usize>()) as u64);
+        }
+    }
     size = size.saturating_add(
         (record.before_external.capacity() * std::mem::size_of::<(usize, LobRef)>()) as u64,
     );
@@ -1831,10 +1770,36 @@ fn resident_size(record: &UndoRecord) -> u64 {
     }
 }
 
+// Purge only needs allocation identity. Snapshot reads and rollback page
+// in the complete descriptors from the frame for nonresident records.
+fn discard_lob_deltas(record: &mut UndoRecord) {
+    for (_, lob) in record
+        .before_external
+        .iter_mut()
+        .chain(&mut record.borrowed_external)
+    {
+        // A spilled edit chain is itself reclaimable metadata.
+        if !lob.delta.bytes().is_empty() {
+            *lob = lob.base();
+        }
+    }
+}
+
+fn spilled_descriptor_bytes(record: &UndoRecord) -> u64 {
+    record
+        .before_external
+        .iter()
+        .chain(&record.borrowed_external)
+        .filter(|(_, lob)| lob.delta.spill().is_some())
+        .count() as u64
+        * (std::mem::size_of::<LobRef>() + 2 * std::mem::size_of::<usize>()) as u64
+}
+
 fn metadata_resident_bytes(record: &UndoRecord) -> u64 {
     const DIRECTORY_AND_INDEX_OVERHEAD: u64 = 128;
     (std::mem::size_of::<UndoRecord>() as u64)
         .saturating_add(DIRECTORY_AND_INDEX_OVERHEAD)
+        .saturating_add(spilled_descriptor_bytes(record))
         .saturating_add(
             (record.before_external.capacity() * std::mem::size_of::<(usize, LobRef)>()) as u64,
         )
@@ -1894,11 +1859,16 @@ pub(crate) fn estimate_undo_record_bytes(record: &UndoRecord) -> u64 {
             };
         }
     }
-    // Externalized columns cost a fixed 4 (count) + 24 each (col + 20B
-    // generation-bearing descriptor) — the multi-GB bytes live off-page.
-    size += 8
-        + (record.before_external.len() as u64) * 24
-        + (record.borrowed_external.len() as u64) * 24;
+    // Two counts, then column index + descriptor length + descriptor.
+    size += 8;
+    for (_, lob) in record
+        .before_external
+        .iter()
+        .chain(&record.borrowed_external)
+    {
+        let len = lob.encoded_len();
+        size += 5 + len as u64 + if len >= u8::MAX as usize { 2 } else { 0 };
+    }
     size
 }
 
@@ -4820,6 +4790,7 @@ impl UndoManager {
                     // Keep only directory and physical-cleanup metadata.
                     // `before_external` stays resident so `apply_purge` can
                     // free off-page chains without paging the row image in.
+                    discard_lob_deltas(rec);
                     rec.before_values = None;
                     match &mut rec.kind {
                         UndoKind::InsertBatch { row_ids } => *row_ids = Vec::new(),
@@ -7182,6 +7153,7 @@ mod purge_tests {
             external_update.before_external = vec![(
                 2,
                 LobRef {
+                    delta: Default::default(),
                     first_page_id: 100,
                     last_page_id: 101,
                     total_len: 4096,
@@ -8443,6 +8415,7 @@ mod update_delta_codec_tests {
         record.before_external = vec![(
             1,
             LobRef {
+                delta: Default::default(),
                 first_page_id: 10,
                 last_page_id: 12,
                 total_len: 32_000,
@@ -8452,6 +8425,7 @@ mod update_delta_codec_tests {
         record.borrowed_external = vec![(
             2,
             LobRef {
+                delta: Default::default(),
                 first_page_id: 20,
                 last_page_id: 24,
                 total_len: 64_000,
@@ -8467,6 +8441,62 @@ mod update_delta_codec_tests {
         assert_eq!(decoded.before_external, record.before_external);
         assert_eq!(decoded.borrowed_external, record.borrowed_external);
         assert_eq!(decoded.before_values, record.before_values);
+    }
+
+    #[test]
+    fn json_lob_extended_lengths_and_eviction_accounting() {
+        let mut record = record_with_kind(UndoKind::Update, Some(vec![Value::Null, Value::Null]));
+        let empty_len = encode_undo_record(&record).unwrap().len();
+        let empty_size = estimate_undo_record_bytes(&record);
+        for inserted in [228usize, 229, 254, 255, 4096] {
+            let mut raw = Vec::new();
+            let base = LobRef {
+                first_page_id: 1,
+                last_page_id: 7,
+                generation: 8,
+                total_len: 98304,
+                delta: Default::default(),
+            };
+            let mut edited = base.clone();
+            edited.total_len += inserted as u64;
+            edited.write_to(&mut raw).unwrap();
+            raw.extend_from_slice(&100u32.to_le_bytes());
+            if inserted < 255 {
+                raw.extend_from_slice(&[0, inserted as u8]);
+            } else {
+                raw.extend_from_slice(&[255, 255, 0, 0]);
+                raw.extend_from_slice(&(inserted as u16).to_le_bytes());
+            }
+            raw.resize(raw.len() + inserted, 7);
+            let lob = LobRef::read_from(&raw).unwrap();
+            record.before_external = vec![(0, lob.clone())];
+            record.borrowed_external = vec![(1, lob)];
+            let mut bytes = encode_undo_record(&record).unwrap();
+            let prefix = if raw.len() < 255 { 1 } else { 3 };
+            let added = 2 * (4 + prefix + raw.len());
+            assert_eq!(bytes.len(), empty_len + added);
+            assert_eq!(
+                estimate_undo_record_bytes(&record),
+                empty_size + added as u64
+            );
+            let decoded = decode_undo_record(&bytes).unwrap();
+            assert_eq!(decoded.before_external, record.before_external);
+            assert_eq!(decoded.borrowed_external, record.borrowed_external);
+            let cold = decode_undo_record_metadata(&bytes).unwrap();
+            assert_eq!(cold.before_external[0].1, base);
+            assert_eq!(cold.borrowed_external[0].1, base);
+            assert_eq!(cold.cached_size as u64, estimate_undo_record_bytes(&record));
+            assert!(
+                estimate_undo_resident_bytes(&decoded)
+                    >= estimate_undo_resident_bytes(&cold) + 2 * inserted as u64
+            );
+            if prefix == 3 {
+                let len_offset = bytes.len() - 4 - raw.len() - 2;
+                bytes[len_offset..len_offset + 2].copy_from_slice(&254u16.to_le_bytes());
+                assert!(decode_undo_record(&bytes).is_err());
+                assert!(decode_undo_record_metadata(&bytes).is_err());
+            }
+        }
     }
 
     #[test]
@@ -10194,6 +10224,7 @@ mod buffer_tests {
         a.before_external = vec![(
             1,
             LobRef {
+                delta: Default::default(),
                 first_page_id: 10,
                 last_page_id: 12,
                 total_len: 2048,
@@ -10472,23 +10503,31 @@ fn decode_undo_before_header(
 fn decode_undo_lob_refs(
     input: &[u8],
     pos: &mut usize,
+    owned: bool,
     message: &str,
 ) -> Result<Vec<(usize, LobRef)>, QueryError> {
     let count = undo_read_u32(input, pos)? as usize;
-    if count > input.len().saturating_sub(*pos) / 24 {
+    if count > input.len().saturating_sub(*pos) / 25 {
         return Err(error(crate::error::catalog::ER_GET_ERRNO, message));
     }
     let mut descriptors = Vec::with_capacity(count);
     for _ in 0..count {
-        descriptors.push((
-            undo_read_u32(input, pos)? as usize,
-            LobRef {
-                first_page_id: undo_read_u32(input, pos)? as u64,
-                last_page_id: undo_read_u32(input, pos)? as u64,
-                total_len: undo_read_u32(input, pos)? as u64,
-                generation: undo_read_u64(input, pos)?,
-            },
-        ));
+        let col = undo_read_u32(input, pos)? as usize;
+        let len = match undo_read_u8(input, pos)? {
+            u8::MAX => {
+                let n = undo_read_u16(input, pos)? as usize;
+                if n < u8::MAX as usize {
+                    return Err(error(crate::error::catalog::ER_GET_ERRNO, message));
+                }
+                n
+            }
+            n => n as usize,
+        };
+        let descriptor = input
+            .get(*pos..*pos + len)
+            .ok_or_else(|| error(crate::error::catalog::ER_GET_ERRNO, message))?;
+        descriptors.push((col, LobRef::decode_descriptor(descriptor, owned)?));
+        *pos += len;
     }
     Ok(descriptors)
 }
@@ -10513,6 +10552,7 @@ mod undo_compaction_crash_window_tests {
         record.before_external = vec![(
             2,
             LobRef {
+                delta: Default::default(),
                 first_page_id: 100,
                 last_page_id: 101,
                 total_len: 4096,

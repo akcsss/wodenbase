@@ -26,7 +26,18 @@ be rejected before recovery. Current version 7 combines JSON_UNQUOTE/`->>`
 result derivation with exact mainstream native/ASCII weights and virtual
 PAD SPACE ordering, including functional keys and partial-index membership.
 
-The current control file records catalog 80. The previous control fixture,
+The current control file records catalog 80, MVCC row 13 and undo binary 19.
+`mvcc-v12-undo-v18-control.bin` covers readers limited to 60 KiB edit
+streams and 16-bit edit lengths. It must be rejected before recovery.
+`mvcc-v11-undo-v17-control.bin` predates external edit streams and their
+independent ownership in undo. It must be rejected before recovery.
+`mvcc-v10-undo-v16-control.bin` preserves the earlier fingerprint for
+the original 32-byte JSON overlays. It must be rejected before recovery.
+`mvcc-v9-undo-v15-control.bin` preserves the older fingerprint without
+bounded JSON deltas. It must be rejected before recovery even though the
+catalog version matches.
+
+The earlier catalog fixture,
 `catalog-v79-control.bin`, predates functional key evaluation settings.
 The `catalog-v77-control.bin` and `catalog-v78-control.bin` fixtures
 cover older FULLTEXT counter keys or posting formats. All three must be

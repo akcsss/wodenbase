@@ -11,8 +11,8 @@
 //!   * The read / scan / compare hot paths ([`extract`], [`compare`],
 //!     [`type_of`], length, keys, contains) walk the binary directly with
 //!     no intermediate DOM.
-//!   * Structural mutators edit a transient lossless tree whose scalar leaves
-//!     remain encoded JSONB, so rich DECIMAL and temporal tags survive changes.
+//!   * Structural mutators edit an owned binary buffer. Unaffected subtrees
+//!     stay encoded, so DECIMAL and temporal tags survive changes.
 //!
 //! Text is parsed exactly once, at write time (input is text); everything
 //! afterwards operates on bytes. This is the core "high-performance JSON
@@ -20,11 +20,17 @@
 //! function call" approach.
 
 mod compare;
+mod edit;
+pub(crate) use edit::{Editor, Mutation};
 mod jsonb;
+mod merge;
+pub(crate) use merge::{merge, MergeMode};
 pub(crate) mod mysql_binary;
 mod path;
 mod projection;
+mod text;
 pub use projection::JsonArrayProjection;
+use text::has_wide_integer;
 /// Above this size, prefer range reads / late binding over document-sized memo keys.
 pub(crate) const PROJECTION_MIN_BYTES: usize = 64 * 1024;
 pub(crate) mod schema_numbers;
@@ -44,7 +50,7 @@ pub(crate) fn quote_text(text: &str) -> String {
     append_quoted_text(text, &mut output);
     output
 }
-pub(crate) use path::{ConcreteLeg, JsonPath};
+pub(crate) use path::{append_json_path_key_leg, ConcreteLeg, JsonPath};
 
 use crate::types::QueryError;
 
@@ -201,52 +207,23 @@ fn read_uvarint_slow(b: &[u8], pos: &mut usize) -> Result<u64, QueryError> {
 /// Parse JSON text into a `jsonb` byte string. Returns a MySQL-style
 /// `error 3141` (mentioning `func` / `arg_pos`) on invalid input.
 pub(crate) fn parse_text(text: &str, arg_pos: usize, func: &str) -> Result<Vec<u8>, QueryError> {
-    let _scratch = document_memory(text)?;
-    let dom = parse_dom(text, |_| invalid_json_text(arg_pos, func))?;
-    if func.eq_ignore_ascii_case("cast") && crate::engine::expr::mysql80_expression_compat() {
-        return Ok(jsonb::encode_text_dom(&dom));
-    }
-    encode_document(text, &dom)
+    let compat =
+        func.eq_ignore_ascii_case("cast") && crate::engine::expr::mysql80_expression_compat();
+    encode_document(text, compat, |_| invalid_json_text(arg_pos, func))
 }
 
-fn has_wide_integer(text: &str) -> bool {
-    if text.len() < 20 {
-        return false;
+/// Text validation must still reject invalid escapes, non-finite numbers,
+/// trailing input and excessive nesting. IgnoredAny skips some of these.
+pub(crate) fn validate_text(text: &str, arg: usize, func: &str) -> Result<(), QueryError> {
+    let _scratch = document_memory(text)?;
+    let (_, depth) =
+        text::read::<false>(text).map_err(|e| parse_error(e, |_| invalid_json_text(arg, func)))?;
+    if depth >= MAX_JSON_DEPTH {
+        // An over-deep member may have been shadowed by a duplicate key.
+        // Only this exceptional case needs to resolve last-key-wins.
+        parse_dom(text, |_| invalid_json_text(arg, func))?;
     }
-    let bytes = text.as_bytes();
-    let (mut i, mut quoted, mut escaped) = (0, false, false);
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                quoted = false;
-            }
-        } else if byte == b'"' {
-            quoted = true;
-        } else if byte == b'-' || byte.is_ascii_digit() {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-            {
-                i += 1;
-            }
-            let token = &text[start..i];
-            if !token.contains(['.', 'e', 'E'])
-                && token.parse::<i64>().is_err()
-                && token.parse::<u64>().is_err()
-            {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
+    Ok(())
 }
 
 fn document_memory(
@@ -278,57 +255,30 @@ fn document_memory(
     )
 }
 
-/// Keep wide integer tokens exact instead of staging them through serde's
-/// f64 fallback. Ordinary JSON keeps the existing single-parse fast path.
-fn encode_document(text: &str, dom: &serde_json::Value) -> Result<Vec<u8>, QueryError> {
-    fn encode_raw(text: &str) -> Result<Vec<u8>, QueryError> {
-        let text = text.trim();
-        let invalid = |_| invalid_json_text(1, "JSON");
-        match text.as_bytes().first() {
-            Some(b'[') => {
-                let values: Vec<Box<serde_json::value::RawValue>> =
-                    serde_json::from_str(text).map_err(invalid)?;
-                let nodes = values
-                    .iter()
-                    .map(|v| encode_raw(v.get()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(build_array(&nodes))
-            }
-            Some(b'{') => {
-                let values: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
-                    serde_json::from_str(text).map_err(invalid)?;
-                let pairs = values
-                    .into_iter()
-                    .map(|(key, value)| Ok((key, encode_raw(value.get())?)))
-                    .collect::<Result<Vec<_>, QueryError>>()?;
-                Ok(build_object(&pairs))
-            }
-            Some(b'-' | b'0'..=b'9')
-                if !text.contains(['.', 'e', 'E'])
-                    && text.parse::<i64>().is_err()
-                    && text.parse::<u64>().is_err() =>
-            {
-                if text.trim_start_matches('-').len() > 65 {
-                    let value: f64 = text.parse().map_err(|_| invalid_json_text(1, "JSON"))?;
-                    if !value.is_finite() {
-                        return Err(invalid_json_text(1, "JSON"));
-                    }
-                    return Ok(jsonb::encode_text_dom(&serde_json::Value::Number(
-                        serde_json::Number::from_f64(value)
-                            .ok_or_else(|| invalid_json_text(1, "JSON"))?,
-                    )));
-                }
-                let mut out = Vec::with_capacity(text.len() + 6);
-                jsonb::write_text_scalar(jsonb::T_DECIMAL, text, &mut out);
-                Ok(out)
-            }
-            _ => Ok(jsonb::encode_text_dom(&parse_dom(text, invalid)?)),
+fn encode_document(
+    text: &str,
+    compat: bool,
+    invalid: impl FnOnce(serde_json::Error) -> QueryError,
+) -> Result<Vec<u8>, QueryError> {
+    let _scratch = document_memory(text)?;
+    if !compat && has_wide_integer(text) {
+        let (bytes, depth) = text::read::<true>(text).map_err(|err| parse_error(err, invalid))?;
+        if depth >= MAX_JSON_DEPTH {
+            return Err(json_too_deep());
         }
+        return Ok(bytes);
     }
-    if has_wide_integer(text) {
-        encode_raw(text)
+    Ok(jsonb::encode_text_dom(&parse_dom(text, invalid)?))
+}
+
+fn parse_error(
+    err: serde_json::Error,
+    invalid: impl FnOnce(serde_json::Error) -> QueryError,
+) -> QueryError {
+    if err.to_string().starts_with("recursion limit exceeded") {
+        json_too_deep()
     } else {
-        Ok(jsonb::encode_text_dom(dom))
+        invalid(err)
     }
 }
 
@@ -374,13 +324,7 @@ fn parse_dom(
     invalid: impl FnOnce(serde_json::Error) -> QueryError,
 ) -> Result<serde_json::Value, QueryError> {
     let normalized = normalize_integer_negative_zero(text);
-    let dom = serde_json::from_str(&normalized).map_err(|err| {
-        if err.to_string().starts_with("recursion limit exceeded") {
-            json_too_deep()
-        } else {
-            invalid(err)
-        }
-    })?;
+    let dom = serde_json::from_str(&normalized).map_err(|err| parse_error(err, invalid))?;
     if serde_max_depth(&dom) > MAX_JSON_DEPTH {
         return Err(json_too_deep());
     }
@@ -450,13 +394,11 @@ pub(crate) fn column_value<'a>(
             )))
         }
     };
-    let _scratch = document_memory(text)?;
-    let dom = parse_dom(text, |err| {
+    let encoded = encode_document(text, false, |err| {
         crate::error::catalog::ER_INVALID_JSON_TEXT.error(format!(
             "Invalid JSON text: {err} in value for column '{column}'"
         ))
     })?;
-    let encoded = encode_document(text, &dom)?;
     validate_column_keys(&encoded)?;
     Ok(Cow::Owned(encoded))
 }
@@ -871,21 +813,43 @@ pub(crate) fn append_object_keys(node: JsonbRef<'_>, output: &mut Vec<u8>) -> Op
     if !node.is_object() {
         return None;
     }
-    let (mut count, mut bytes) = (0usize, 0usize);
+    let (count, payload) = object_keys_layout(node)?;
+    write_object_keys(node, output, count, payload);
+    Some(())
+}
+
+fn object_keys_layout(node: JsonbRef<'_>) -> Option<(usize, usize)> {
+    let count = node.container_len()?;
+    let mut payload = uvarint_len(count as u64);
     for (key, _) in node.object_iter() {
-        count = count.checked_add(1)?;
-        bytes = bytes
+        payload = payload
             .checked_add(1 + uvarint_len(key.len() as u64))?
             .checked_add(key.len())?;
     }
-    let payload = bytes.checked_add(uvarint_len(count as u64))?;
+    Some((count, payload))
+}
+
+/// Admit only the result, even when the values behind the keys are large.
+pub(crate) fn object_keys(node: JsonbRef<'_>) -> Result<Vec<u8>, QueryError> {
+    use crate::engine::executor::mem_budget::{
+        try_vec_with_capacity, ControlledMemoryCategory, ControlledMemoryCharge,
+    };
+    let (count, payload) =
+        object_keys_layout(node).ok_or_else(|| invalid_json_text(1, "json_keys"))?;
+    let len = 1 + uvarint_len(payload as u64) + payload;
+    let _charge = ControlledMemoryCharge::try_new(ControlledMemoryCategory::Executor, len)?;
+    let mut out = try_vec_with_capacity(len, "JSON_KEYS result")?;
+    write_object_keys(node, &mut out, count, payload);
+    Ok(out)
+}
+
+fn write_object_keys(node: JsonbRef<'_>, output: &mut Vec<u8>, count: usize, payload: usize) {
     output.push(jsonb::T_ARRAY);
     write_uvarint(output, payload as u64);
     write_uvarint(output, count as u64);
     for (key, _) in node.object_iter() {
         append_string_node(key, output);
     }
-    Some(())
 }
 
 /// Scalar JSON producers can borrow primitive SQL columns. Booleans and
@@ -961,15 +925,23 @@ pub(crate) fn append_primitive_object(
 }
 
 /// Concatenate borrowed nodes without allocating an owned buffer per match.
-pub(crate) fn append_borrowed_array(
-    values: &[JsonbRef<'_>],
+pub(crate) fn append_borrowed_array<'a>(
+    values: impl Iterator<Item = JsonbRef<'a>> + Clone,
     out: &mut Vec<u8>,
 ) -> Result<(), QueryError> {
-    let payload = values
-        .iter()
-        .try_fold(uvarint_len(values.len() as u64), |n, v| {
-            n.checked_add(v.as_bytes().len())
+    let (count, bytes) = values
+        .clone()
+        .try_fold((0usize, 0usize), |(n, bytes), v| {
+            Some((n + 1, bytes.checked_add(v.as_bytes().len())?))
         })
+        .ok_or_else(|| {
+            json_err(
+                crate::error::catalog::ER_JSON_VALUE_TOO_BIG,
+                "JSON value is too large",
+            )
+        })?;
+    let payload = bytes
+        .checked_add(uvarint_len(count as u64))
         .ok_or_else(|| {
             json_err(
                 crate::error::catalog::ER_JSON_VALUE_TOO_BIG,
@@ -985,7 +957,7 @@ pub(crate) fn append_borrowed_array(
         .map_err(|_| crate::engine::executor::mem_budget::allocation_error("JSON array output"))?;
     out.push(jsonb::T_ARRAY);
     write_uvarint(out, payload as u64);
-    write_uvarint(out, values.len() as u64);
+    write_uvarint(out, count as u64);
     for value in values {
         out.extend_from_slice(value.as_bytes());
     }

@@ -490,28 +490,29 @@ impl Database {
         Ok(mask)
     }
 
+    fn lob_byte_len(value: &Value) -> usize {
+        match value {
+            Value::Bytes(b) | Value::Json(b) | Value::Geometry(b) => b.len(),
+            Value::Vector(b) => b.len(),
+            Value::SmallString(b) => b.len(),
+            Value::String(s) => s.len(),
+            _ => 0,
+        }
+    }
+
     /// Same conservative admission test for ordinary externalization and
     /// sparse-undo full-row rewrites. A true result cannot create LOB owners.
     fn row_lobs_stay_inline(codec: &RowCodec, values: &[Value]) -> bool {
-        let mut maximum = 0usize;
-        for value in values.iter().take(codec.columns.len()) {
-            let len = match value {
-                Value::Bytes(bytes) | Value::Json(bytes) | Value::Geometry(bytes) => bytes.len(),
-                Value::Vector(bytes) => bytes.len(),
-                Value::SmallString(bytes) => bytes.len(),
-                Value::String(text) => text.len(),
-                _ => 0,
-            };
-            maximum = maximum.max(len);
-        }
+        let maximum = values.iter().take(codec.columns.len())
+            .map(Self::lob_byte_len).max().unwrap_or(0);
         maximum <= lob_inline_max()
             && estimate_value_section_len(values, codec, &[])
                 <= PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE
     }
 
     /// M1(LOB) — reuse-aware variant of `externalize_row_lobs`: for every column judged
-    /// to need externalization, if `reuse[col]` carries an old chain (the caller has proven
-    /// the column's new bytes equal the old chain's bytes byte for byte), reuse that chain
+    /// to need externalization, if `reuse[col]` describes the new bytes using an old
+    /// chain (possibly with a row-local JSON delta), reuse that chain
     /// directly — no re-allocation, no overflow-page rewrite — and record one reuse
     /// statistic; otherwise allocate a new chain as usual. `reuse` may be shorter than
     /// `values` (missing slots count as no reuse); an empty slice degrades to the original rewrite behavior — the `WB_LOB_REUSE_UNCHANGED=off` differential-oracle path.
@@ -539,14 +540,7 @@ impl Database {
             return Ok((Vec::new(), Vec::new()));
         }
         let is_lob_col = |i: usize| column_kind_can_externalize(&codec.columns[i].kind);
-        let lob_byte_len = |i: usize| match &values[i] {
-            Value::Bytes(b) => b.len(),
-            Value::String(s) => s.len(),
-            Value::Json(b) | Value::Geometry(b) => b.len(),
-            Value::Vector(b) => b.len(),
-            Value::SmallString(b) => b.len(),
-            _ => 0,
-        };
+        let lob_byte_len = |i: usize| Self::lob_byte_len(&values[i]);
         let mut externalized = vec![false; values.len()];
         // M1(LOB) — columns whose reuse slot carries an old chain are always treated as
         // "already externalized": their slot in values may be a Null placeholder (the kept
@@ -564,8 +558,9 @@ impl Database {
         }
         // Rule (b): externalize the largest remaining LOB column until
         // the row fits one page (or none remain — heap then rejects it).
+        let extra: usize = reuse.iter().flatten().map(|lob| lob.delta.row_bytes()).sum();
         loop {
-            let est = estimate_value_section_len(values, codec, &externalized);
+            let est = estimate_value_section_len(values, codec, &externalized) + extra;
             if est + PAGE_HEADER_SIZE + SLOT_SIZE <= PAGE_SIZE {
                 break;
             }
@@ -586,13 +581,25 @@ impl Database {
         let allocation = (|| -> Result<(), QueryError> {
             for i in 0..n {
                 if externalized[i] {
-                    // M1(LOB) — attach the kept/reused old chain: the caller (UPDATE reuse
-                    // or rollback kept-chain) has already ensured the chain matches the column's
-                    // bytes, so reuse it directly, skipping allocation + overflow-page rewrite.
-                    // The reuse count is recorded where `compute_lob_reuse` decides (rollback's
-                    // kept-chain retention must not count as reuse), not counted again here.
                     if let Some(Some(old_lob)) = reuse.get(i) {
-                        mask[i] = Some(*old_lob);
+                        // Allocate only after undo admission. The failure path
+                        // owns the fresh edit chain, never the shared base.
+                        let mut lob = old_lob.clone();
+                        let edits = lob.delta.bytes();
+                        if edits.len() > json_delta::INLINE {
+                            let physical = lob.base().total_len as u32;
+                            let chain = self.with_overflow_mut(table_id, |ovf| {
+                                ovf.allocate_chain_compressible(edits, true)
+                            })?;
+                            self.dml_stats.record_lob_chain_externalized(chain.total_len);
+                            newly_allocated.push(chain.clone());
+                            lob.delta = JsonDelta::Spilled {
+                                physical,
+                                chain: Arc::new(chain),
+                                borrowed_base: false,
+                            };
+                        }
+                        mask[i] = Some(lob);
                         continue;
                     }
                     let bytes = match codec.columns[i].kind {
@@ -613,7 +620,7 @@ impl Database {
                     // M6(LOB) — record the bytes allocated for one externalized chain (raw bytes).
                     self.dml_stats
                         .record_lob_chain_externalized(bytes.len() as u64);
-                    mask[i] = Some(lob);
+                    mask[i] = Some(lob.clone());
                     newly_allocated.push(lob);
                 }
             }
@@ -634,7 +641,7 @@ impl Database {
         for mask in masks {
             for lob in mask.iter().flatten() {
                 if self
-                    .with_overflow_mut(table_id, |ovf| ovf.free_chain(*lob))
+                    .with_overflow_mut(table_id, |ovf| ovf.free_chain(lob))
                     .is_ok()
                 {
                     freed = freed.saturating_add(1);
@@ -653,7 +660,7 @@ impl Database {
         let mut freed: u64 = 0;
         for lob in chains {
             if self
-                .with_overflow_mut(table_id, |ovf| ovf.free_chain(*lob))
+                .with_overflow_mut(table_id, |ovf| ovf.free_chain(lob))
                 .is_ok()
             {
                 freed = freed.saturating_add(1);
@@ -712,18 +719,10 @@ impl Database {
                 }
             }
         }
-        // M1(LOB) — compute the "reuse-if-unchanged" plan: for columns externalized in the
-        // old version whose new bytes are byte-for-byte equal to the old chain, the new
-        // version reuses the old chain (reuse_mask carries the old LobRef) and the column
-        // moves from owned before_external to borrowed_external. Historical versions still
-        // read the same immutable chain, but purge never frees borrowed chains; rollback transfers chain ownership from the current row back to the old row — no payload copy, double free, or leak.
-        let (reuse_mask, kept_before_external) =
-            self.compute_lob_reuse(storage_id, codec, &before_external, new_values)?;
-        let borrowed_external: Vec<(usize, LobRef)> = before_external
-            .iter()
-            .filter(|(column, _)| reuse_mask.get(*column).is_some_and(Option::is_some))
-            .copied()
-            .collect();
+        // Undo borrows the *old* descriptor, including its own JSON delta.
+        // The new row owns the same immutable chain until rewrite or delete.
+        let (reuse_mask, kept_before_external, borrowed_external) =
+            self.compute_lob_reuse(storage_id, codec, &before_external, old_values, new_values)?;
         // Both owned and borrowed descriptors reconstruct the old version;
         // neither needs a payload-sized inline copy in undo.
         let null_cols: std::collections::HashSet<usize> = kept_before_external
@@ -761,68 +760,128 @@ impl Database {
         Ok((undo_id, new_external, newly_allocated))
     }
 
-    /// M1(LOB) — compares the old version's externalized chain bytes against the new value
-    /// bytes, producing:
-    ///   * `reuse_mask` (parallel to values): byte-equal columns carry their old `LobRef`,
-    ///     so `externalize_row_lobs_with_reuse` reuses them directly without rewriting;
-    ///   * `kept_before_external`: the chains remaining in `before_external` after dropping
-    ///     reused columns — still owned by undo (freed at purge); the reused columns'
-    ///     chains are owned by the new row version instead and must never go into undo, or
-    ///     purge would wrongly free chains the current row still references. With GUC
-    /// `WB_LOB_REUSE_UNCHANGED=off`, returns empty reuse + the original `before_external` — fully equivalent to the old "always rewrite" path (differential oracle).
+    /// Keep the lifetime of immutable data and its optional edit chain
+    /// independent. Undo owns only chains displaced by this update.
     fn compute_lob_reuse(
         &self,
         storage_id: u64,
         codec: &RowCodec,
         before_external: &[(usize, LobRef)],
+        old_values: &[Value],
         new_values: &[Value],
-    ) -> Result<(Vec<Option<LobRef>>, Vec<(usize, LobRef)>), QueryError> {
+    ) -> Result<(Vec<Option<LobRef>>, Vec<(usize, LobRef)>, Vec<(usize,LobRef)>), QueryError> {
         if before_external.is_empty() || !lob_reuse_unchanged_enabled() {
-            return Ok((Vec::new(), before_external.to_vec()));
+            return Ok((Vec::new(), before_external.to_vec(), Vec::new()));
         }
         let mut reuse_mask: Vec<Option<LobRef>> = vec![None; new_values.len()];
-        let mut kept: Vec<(usize, LobRef)> = Vec::with_capacity(before_external.len());
+        let mut extra = 0;
         for (col, old_lob) in before_external {
             let col = *col;
             // The column's new-value bytes (same coercion set as the externalization path, keeping the comparison consistent).
-            let new_bytes = match new_values.get(col) {
-                Some(value) => match codec.columns.get(col).map(|c| &c.kind) {
-                    Some(ColumnKind::VarString) => value_to_string_bytes(value).into(),
-                    Some(ColumnKind::Json) => json_coerce_to_jsonb(value)?,
-                    Some(ColumnKind::Geometry) => geometry_coerce_to_internal(value)?.into(),
-                    Some(ColumnKind::Vector { dim, datatype }) => {
-                        vector_coerce_to_internal(value, *datatype, *dim)?.into()
-                    }
-                    Some(ColumnKind::VarBytes) => value_to_bytes(value).into(),
-                    // Column type not externalizable (theoretically never appears in
-                    // before_external) — conservatively skip reuse.
-                    _ => {
-                        kept.push((col, *old_lob));
-                        continue;
-                    }
-                },
-                None => {
-                    kept.push((col, *old_lob));
-                    continue;
-                }
-            };
-            // Short-circuit on length mismatch to avoid a pointless full-chain read. A NULL
-            // coercion stops the column being externalized; the new bytes are empty (or change length) and naturally fall into "no reuse".
-            if new_bytes.len() as u64 != old_lob.total_len {
-                kept.push((col, *old_lob));
+            let Some(value) = new_values.get(col) else { continue };
+            if matches!(value, Value::Null) {
                 continue;
             }
-            // Byte-for-byte comparison: read the old chain (read-only, no write lock). Reuse only if equal.
-            let old_bytes = self.with_overflow_read(storage_id, |ovf| ovf.read_chain(*old_lob))?;
-            if old_bytes.as_slice() == new_bytes.as_ref() {
-                // M1(LOB) — decided to reuse: record one reuse statistic (saves writing the whole chain).
-                self.dml_stats.record_lob_chain_reused(old_lob.total_len);
-                reuse_mask[col] = Some(*old_lob);
+            let Some(column) = codec.columns.get(col) else { continue };
+            let new_bytes = match &column.kind {
+                ColumnKind::VarString => value_to_string_bytes(value).into(),
+                ColumnKind::Json => json_coerce_to_jsonb(value)?,
+                ColumnKind::Geometry => geometry_coerce_to_internal(value)?.into(),
+                ColumnKind::Vector { dim, datatype } => {
+                    vector_coerce_to_internal(value, *datatype, *dim)?.into()
+                }
+                ColumnKind::VarBytes => value_to_bytes(value).into(),
+                _ => continue,
+            };
+            let base = old_lob.base();
+            let len = new_bytes.len();
+            let can_patch = matches!(column.kind, ColumnKind::Json)
+                && JsonDelta::eligible(base.total_len as usize, len);
+            if len as u64 != base.total_len && !can_patch {
+                continue;
+            }
+            if can_patch {
+                let old = match old_values.get(col) {
+                    Some(Value::Json(bytes)) if bytes.len() as u64 == old_lob.total_len => Some(bytes.as_slice()),
+                    _ => None,
+                };
+                if old == Some(new_bytes.as_ref()) {
+                    extra += old_lob.delta.row_bytes();
+                    reuse_mask[col] = Some(old_lob.clone());
+                    continue;
+                }
+                let delta = self.with_overflow_read(storage_id, |ovf| {
+                    ovf.update_json_delta(old_lob, old, &new_bytes)
+                })?;
+                if let Some(delta) = delta {
+                    // Compare against the new value that a full rewrite would
+                    // actually allocate. A large insertion can keep the whole
+                    // original chain even when it exceeds the old value's size.
+                    if delta.bytes().len() <= json_delta::INLINE
+                        || delta.bytes().len() + OVFL_PAGE_PAYLOAD <= len
+                    {
+                        extra += delta.row_bytes();
+                        reuse_mask[col] = Some(LobRef { total_len: len as u64, delta, ..base });
+                    }
+                }
             } else {
-                kept.push((col, *old_lob));
+                let original = self.with_overflow_read(storage_id, |ovf| ovf.read_chain(&base))?;
+                if original.as_slice() == new_bytes.as_ref() {
+                    reuse_mask[col] = Some(base);
+                }
             }
         }
-        Ok((reuse_mask, kept))
+        // Make this decision before transferring ownership to undo. A fresh
+        // descriptor must remain usable even in a row with no spare bytes.
+        if extra != 0 {
+            // A fresh large LOB will itself use a descriptor. Count those
+            // columns here too, so rewriting one does not evict all overlays.
+            let threshold = lob_inline_max();
+            let external: Vec<_> = new_values.iter().enumerate().map(|(i, value)| {
+                reuse_mask[i].is_some()
+                    || (Self::lob_byte_len(value) > threshold
+                        && codec.columns.get(i).is_some_and(|c| column_kind_can_externalize(&c.kind)))
+            }).collect();
+            let mut room = (PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE)
+                .saturating_sub(estimate_value_section_len(new_values, codec, &external));
+            if extra > room {
+                // Prefer saving the most overflow bytes when multiple
+                // descriptors compete for space on the same heap page.
+                let mut candidates: Vec<_> = reuse_mask.iter_mut()
+                    .filter(|slot| slot.as_ref().is_some_and(|lob| !lob.delta.is_empty()))
+                    .collect();
+                candidates.sort_by_key(|slot| std::cmp::Reverse(slot.as_ref().unwrap().total_len));
+                for slot in candidates {
+                    let len = slot.as_ref().unwrap().delta.row_bytes();
+                    if len <= room {
+                        room -= len;
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let mut kept = Vec::new();
+        let mut borrowed = Vec::new();
+        for (col, old) in before_external {
+            if let Some(Some(lob)) = reuse_mask.get(*col) {
+                self.dml_stats.record_lob_chain_reused(lob.total_len);
+                if old.delta.spill().is_some() && lob.delta.spill().is_none() {
+                    // The new row takes the base. Keep the previous edit chain
+                    // alive for history and reclaim just that chain at purge.
+                    let mut retired = old.clone();
+                    if let JsonDelta::Spilled { borrowed_base, .. } = &mut retired.delta {
+                        *borrowed_base = true;
+                    }
+                    kept.push((*col, retired));
+                } else {
+                    borrowed.push((*col, old.clone()));
+                }
+            } else {
+                kept.push((*col, old.clone()));
+            }
+        }
+        Ok((reuse_mask, kept, borrowed))
     }
 
     /// Capture the old version's off-page chains into a DELETE undo
@@ -4252,20 +4311,13 @@ impl Database {
                 // image (LOB columns nulled), externalize new LOBs,
                 // and re-encode the whole row through write_mvcc_ext.
                 let before_external = self.read_row_external_refs(storage_id, row_id)?;
-                // M1(LOB) — compute the "reuse-if-unchanged" plan. Reused columns move out of
-                // the owned before_external (their chains are owned by the new row version) and
-                // are kept in undo as borrowed descriptors. See the same-named comment in prepare_update_lob.
-                let (reuse_mask, kept_before_external) = self.compute_lob_reuse(
+                let (reuse_mask, kept_before_external, borrowed_external) = self.compute_lob_reuse(
                     storage_id,
                     &table.row_codec,
                     &before_external,
+                    base_values,
                     &new_values,
                 )?;
-                let borrowed_external: Vec<(usize, LobRef)> = before_external
-                    .iter()
-                    .filter(|(column, _)| reuse_mask.get(*column).is_some_and(Option::is_some))
-                    .copied()
-                    .collect();
                 // P1-3 (gated, default off): the undo FORMAT decision is
                 // independent of the heap write shape — even a full row
                 // rewrite only needs the changed columns' before-values
