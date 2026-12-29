@@ -18239,10 +18239,19 @@ fn v10_add_index_offline_bulk_150k_rows_small_int_key() {
     assert_offline_bulk_dense_integer_index(&db, 150_000);
 }
 
-/// Unsupported files must survive a failed open intact. After an explicit
-/// quarantine, recovery must reconstruct the missing tree and all eight rows.
+#[test]
+fn v10_startup_validation_rebuilds_v9_index_file() {
+    // An older, checksummed v9 header can be superseded by a newer
+    // authoritative FileCreate image without reading v9 tree pages.
+    check_v9_index_recovery(true);
+}
+
 #[test]
 fn v10_startup_validation_rejects_v9_index_file_then_rebuilds_missing_tree() {
+    check_v9_index_recovery(false);
+}
+
+fn check_v9_index_recovery(older_than_create: bool) {
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
     // Seed an empty data dir with a table + 8 rows, then close it
@@ -18272,6 +18281,12 @@ fn v10_startup_validation_rejects_v9_index_file_then_rebuilds_missing_tree() {
         write_u32(&mut v9_meta, 24, PAGE_SIZE as u32);
         write_u64(&mut v9_meta, 32, 1);
         write_u64(&mut v9_meta, 40, 2);
+        if !older_than_create {
+            let image = fs::read(&index_path).unwrap();
+            let current = page_lsn(&image[..PAGE_SIZE]);
+            assert!(current > 0);
+            set_page_lsn(&mut v9_meta, current);
+        }
         let cks = page_checksum(&v9_meta, 16);
         write_u32(&mut v9_meta, 16, cks);
         std::fs::write(&index_path, &v9_meta).unwrap();
@@ -18286,22 +18301,21 @@ fn v10_startup_validation_rejects_v9_index_file_then_rebuilds_missing_tree() {
         assert_eq!(err.code(), 1030, "stale .idx must be rejected pre-rebuild");
     }
 
-    // Both WAL replay and startup validation must fail closed for an
-    // unknown version. Only a missing or damaged current tree is repairable.
     let original = fs::read(&index_path).unwrap();
-    let err = Database::open(dir.path())
-        .err()
-        .expect("startup must reject an unsupported index");
-    assert!(
-        err.is_internal(crate::error::InternalErrorKind::UnsupportedIndexFormat),
-        "{err:?}"
-    );
-    assert!(fs::read(&index_path).unwrap() == original);
     let quarantined = index_path.with_extension("idx.unsupported");
-    fs::rename(&index_path, &quarantined).unwrap();
-
-    // Explicitly quarantining the unsupported file makes the tree missing.
-    // Reopening must now rebuild it without touching the original bytes.
+    if !older_than_create {
+        // Without a superseding image, reject the file intact. Recovery
+        // can rebuild the missing tree only after explicit quarantine.
+        let err = Database::open(dir.path())
+            .err()
+            .expect("startup must reject an unsupported index");
+        assert!(
+            err.is_internal(crate::error::InternalErrorKind::UnsupportedIndexFormat),
+            "{err:?}"
+        );
+        assert!(fs::read(&index_path).unwrap() == original);
+        fs::rename(&index_path, &quarantined).unwrap();
+    }
     let db = Database::open(dir.path()).unwrap();
     let txn = db.begin_txn().unwrap();
     let rows = db.scan_rows("test.t", txn).unwrap();
@@ -18322,7 +18336,9 @@ fn v10_startup_validation_rejects_v9_index_file_then_rebuilds_missing_tree() {
         LogManager::open(dir.path()).unwrap(),
     ));
     let _ = IndexFile::open(index_path, log).expect("rebuilt index must open");
-    assert!(fs::read(quarantined).unwrap() == original);
+    if !older_than_create {
+        assert!(fs::read(quarantined).unwrap() == original);
+    }
 }
 
 // -- rowid-6bytes M2: slot-reclaim state-machine tests ----------------------
