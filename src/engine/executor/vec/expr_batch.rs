@@ -74,7 +74,9 @@ impl PredicateKernel {
     fn select(program: &ExprProgram) -> Self {
         if program.as_substring_column_string_in_const_set().is_some() {
             Self::SubstringIn
-        } else if program.as_column_string_in_const_set().is_some() {
+        } else if program.as_column_string_in_const_set().is_some()
+            || program.string_in_binding_column().is_some()
+        {
             Self::StringIn
         } else if program.as_column_integer_in_const_set().is_some()
             || program.has_integer_in_bindings()
@@ -1078,8 +1080,24 @@ fn try_column_string_in_const_set_truth_mask(
     program: &ExprProgram,
     batch: &Batch,
 ) -> Option<TruthMask> {
-    let (column, keys, has_null, negated, collation_id) =
-        program.as_column_string_in_const_set()?;
+    let mut charge;
+    let mut bound;
+    let (column, keys, has_null, negated, collation_id) = if let Some(fixed) =
+        program.as_column_string_in_const_set()
+    {
+        fixed
+    } else {
+        let column = program.string_in_binding_column()?;
+        if batch.schema().fields().get(column)?.column_type != ColumnType::VarString
+            || !matches!(batch.columns().get(column)?, ColumnVector::Utf8 { .. })
+        {
+            return None;
+        }
+        charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
+        bound = std::collections::HashSet::new();
+        let (null, negated, collation) = program.bind_string_in_keys(&mut bound, &mut charge)?;
+        (column, &bound, null, negated, collation)
+    };
     let ColumnVector::Utf8 {
         offsets,
         data,
@@ -5358,6 +5376,59 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn prepared_text_in_rebinds_each_batch_and_declines_mixed_keys() {
+        let schema = Arc::new(BatchSchema::new(vec![BatchField {
+            table: "t".into(),
+            alias: None,
+            name: "k".into(),
+            column_type: ColumnType::VarString,
+            source: Default::default(),
+        }]));
+        let batch = Batch::new(
+            schema.clone(),
+            vec![ColumnVector::from_values(vec![
+                Value::String("abc".into()),
+                Value::String("ABC ".into()),
+                Value::String("def".into()),
+                Value::Null,
+            ])],
+        );
+        for negated in [false, true] {
+            let expr = Expr::InList {
+                expr: Box::new(Expr::Identifier("k".into())),
+                list: (0..500).map(Expr::Placeholder).collect(),
+                negated,
+            };
+            let program = ExprCompiler::compile(&expr, &batch_schema_to_input(&schema)).unwrap();
+            for key in [
+                Value::String("abc".into()),
+                Value::String("def".into()),
+                Value::Null,
+            ] {
+                let mut args = vec![Value::String("missing".into()); 500];
+                args[499] = key;
+                crate::engine::params::with_params(args, || {
+                    let mask = try_column_string_in_const_set_truth_mask(&program, &batch).unwrap();
+                    let oracle = eval_value_per_row(&program, &batch).unwrap();
+                    for (i, v) in oracle.iter().enumerate() {
+                        assert_eq!(mask.truth.get(i), crate::engine::expr::truthy(v));
+                        assert_eq!(mask.null.get(i), matches!(v, Value::Null));
+                    }
+                });
+            }
+            let oversized = vec![Value::String("x".repeat(256)); 500];
+            crate::engine::params::with_params(oversized, || {
+                assert!(try_column_string_in_const_set_truth_mask(&program, &batch).is_none());
+            });
+            let mut mixed = vec![Value::String("abc".into()); 500];
+            mixed[499] = Value::Int(0);
+            crate::engine::params::with_params(mixed, || {
+                assert!(try_column_string_in_const_set_truth_mask(&program, &batch).is_none());
+            });
         }
     }
 

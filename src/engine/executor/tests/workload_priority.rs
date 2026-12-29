@@ -1360,3 +1360,27 @@ fn phase4_sql_execute_routes_provider_waits_off_cpu_admission() {
             .unwrap();
     }
 }
+
+#[test]
+fn workload_database_listing_only_prices_plain_and_like_forms() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine.execute("CREATE DATABASE listed_example").unwrap();
+    for (sql, estimated) in [
+        ("SHOW DATABASES", true),
+        ("SHOW DATABASES LIKE 'listed%'", true),
+        ("SHOW DATABASES WHERE `Database` = 'listed_example'", false),
+    ] {
+        let prepared = engine
+            .prepare_execution(&mut session, sql, None, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.cost.is_some(), estimated, "{sql}");
+        assert_eq!(prepared.ticket.priority, Priority::High, "{sql}");
+        let rows = rows_of(engine.execute(sql).unwrap());
+        assert!(rows
+            .iter()
+            .any(|r| r[0].to_display_string() == "listed_example"));
+    }
+}

@@ -399,15 +399,16 @@ pub(crate) fn show_databases(
     filter: Option<&ShowFilter>,
 ) -> Result<QueryResponse, QueryError> {
     let mut columns = vec![col("Database", ColumnType::VarString)];
-    let mut rows = db
-        .catalog()
-        .databases
-        .keys()
+    // Release the catalog lock before checking grants. Avoid cloning
+    // unrelated tables, routine bodies and other catalog state.
+    let names: Vec<_> = db.catalog_read()?.databases.keys().cloned().collect();
+    let mut rows = names
+        .into_iter()
         // MySQL only lists schemas the account holds some privilege on.
         .filter(|name| {
             crate::engine::information_schema::object_visible_to_session(db, session, name, None)
         })
-        .map(|name| vec![Value::String(name.clone())])
+        .map(|name| vec![Value::String(name)])
         .collect();
     apply_show_filter(&mut rows, &columns, filter, "Database")?;
     append_show_like_heading(&mut columns, filter);

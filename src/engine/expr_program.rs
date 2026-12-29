@@ -1964,6 +1964,74 @@ impl ExprProgram {
         ))
     }
 
+    // Bind only a direct column and a homogeneous text list. The batch
+    // kernel also checks the physical lane before using these keys.
+    fn string_in_bindings(&self) -> Option<(usize, &[ExprNode], bool, Option<u16>)> {
+        let ExprNode::InList {
+            expr,
+            list,
+            negated,
+            integer_column: false,
+            collation_id,
+        } = &self.root
+        else {
+            return None;
+        };
+        let ExprNode::Column(column) = expr.as_ref() else {
+            return None;
+        };
+        if !(16..=4096).contains(&list.len())
+            || !list.iter().all(|x| matches!(x, ExprNode::Placeholder(_)))
+        {
+            return None;
+        }
+        Some((*column, list, *negated, *collation_id))
+    }
+
+    pub(crate) fn string_in_binding_column(&self) -> Option<usize> {
+        self.string_in_bindings().map(|(column, ..)| column)
+    }
+
+    pub(crate) fn bind_string_in_keys(
+        &self,
+        keys: &mut HashSet<ValueKey>,
+        charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
+    ) -> Option<(bool, bool, Option<u16>)> {
+        let (_, list, negated, collation) = self.string_in_bindings()?;
+        // Admit all scratch once per batch, allowing for hash table slack
+        // and collation key expansion. Never cache bound values in the program.
+        const CAP: usize = 2 * 1024 * 1024;
+        crate::engine::params::with_current_params(|params, _| {
+            let params = params?;
+            let lookup = |node: &ExprNode| match node {
+                ExprNode::Placeholder(slot) => params.get(*slot),
+                _ => None,
+            };
+            let mut bytes = list.len() * 4 * (std::mem::size_of::<ValueKey>() + 1);
+            let mut has_null = false;
+            for node in list {
+                match lookup(node)? {
+                    Value::Null => has_null = true,
+                    value @ (Value::String(_) | Value::SmallString(_)) => {
+                        let len = crate::types::value_str(value)?.len();
+                        bytes = bytes.checked_add(len.checked_mul(32)?)?;
+                    }
+                    _ => return None,
+                }
+            }
+            if !charge.add_within(bytes, CAP) {
+                return None;
+            }
+            keys.try_reserve(list.len()).ok()?;
+            for node in list {
+                if let Some(text) = crate::types::value_str(lookup(node)?) {
+                    keys.insert(ValueKey::string_from_str_with_collation(text, collation));
+                }
+            }
+            Some((has_null, negated, collation))
+        })
+    }
+
     /// Cached IN programs must retain placeholders across executions. Bind
     /// only exact, diagnostic-free integer keys in the current batch scope.
     fn integer_in_bindings(&self) -> Option<(usize, &[ExprNode], bool)> {

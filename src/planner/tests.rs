@@ -2354,6 +2354,35 @@ fn selective_composite_join_considers_multi_lookup_inner() {
 }
 
 #[test]
+fn multi_lookup_shared_prefix_cost_before_analyze() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE lookup_cost (id INT PRIMARY KEY, a INT, b INT, c INT, KEY k(a,b,c))")
+        .unwrap();
+    let schema = engine.db_for_tests().table("lookup_cost").unwrap();
+    let index = schema.indexes.iter().find(|i| i.name == "k").unwrap();
+    let cost = |fixed: bool| {
+        let keys = (0..500)
+            .map(|v| {
+                IndexKey::from(vec![
+                    KeyPart::Int(1),
+                    KeyPart::Int(if fixed { 2 } else { v }),
+                    KeyPart::Int(v),
+                ])
+            })
+            .collect::<Vec<_>>();
+        estimate_constant_index_multi_lookup_rows(&schema, index, &keys, true, 100_000.0)
+    };
+    let shared = cost(true);
+    assert!(
+        (500.0..5000.0).contains(&shared),
+        "shared prefix cost: {shared}"
+    );
+    assert!(cost(false) > shared);
+}
+
+#[test]
 fn low_frequency_constant_lookup_cost_uses_each_key_frequency() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
