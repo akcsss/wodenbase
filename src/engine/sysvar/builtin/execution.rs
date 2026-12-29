@@ -162,9 +162,19 @@ pub(crate) fn candidate(changes: &[(&str, &SysVarValue)]) -> Result<Policy, Quer
 // Persistence acquires its entries lock before calling this function.
 // No I/O or session locks are taken while publishing a new snapshot.
 pub(crate) fn apply(changes: &[(&str, &SysVarValue)]) -> Result<(), QueryError> {
+    apply_after(changes, || Ok(()))
+}
+pub(crate) fn apply_after(
+    changes: &[(&str, &SysVarValue)],
+    prepare: impl FnOnce() -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    if changes.is_empty() {
+        return prepare();
+    }
     static WRITER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _guard = WRITER.lock();
     let next = candidate(changes)?;
+    prepare()?;
     ACTIVE
         .get_or_init(|| arc_swap::ArcSwap::from_pointee(Policy::startup()))
         .store(Arc::new(next));

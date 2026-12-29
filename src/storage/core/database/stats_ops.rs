@@ -3110,7 +3110,7 @@ fn collect_stats_parallel_degree(sampled_page_count: u64) -> u32 {
 /// multiplied `WB_PARALLEL_DEGREE=4` into dozens of scan workers. The
 /// ANALYZE-specific setting remains an explicit override.
 fn analyze_parallel_degree() -> u32 {
-    if std::env::var("WB_PARALLEL_DISABLE")
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
         .ok()
         .is_some_and(|value| matches!(value.trim(), "1" | "on" | "true" | "yes"))
     {

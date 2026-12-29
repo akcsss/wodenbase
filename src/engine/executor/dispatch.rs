@@ -1196,7 +1196,7 @@ fn index_build_options_from_hints(
             crate::parser::QueryHint::Parallel { .. } | crate::parser::QueryHint::NoParallel
         )
     });
-    let disabled = crate::util::env::var("WB_PARALLEL_DISABLE")
+    let disabled = crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
         .ok()
         .is_some_and(|value| {
             value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on")
@@ -1222,7 +1222,7 @@ fn index_build_options_from_hints(
         return crate::storage::IndexBuildOptions::serial();
     }
     let environment_degree = || {
-        crate::util::env::var("WB_PARALLEL_DEGREE")
+        crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|degree| *degree >= 1)

@@ -395,16 +395,27 @@ pub(crate) fn register(reg: &mut Registry) {
         },
     ));
 
-    reg.register(SysVar::const_read_only(
-        SysVarDef::new(
-            "replica_parallel_workers",
-            Scope::Global,
-            DataType::UInt { min: 1, max: 16 },
+    reg.register(
+        SysVar::const_read_only(
+            SysVarDef::new(
+                "replica_parallel_workers",
+                Scope::Global,
+                DataType::UInt { min: 1, max: 16 },
+            )
+            .without_persistence()
+            .with_doc("Live logical replica worker limit per channel."),
+            SysVarValue::UInt(crate::replication::configured_workers() as u64),
         )
-        .without_persistence()
-        .with_doc("Logical replica worker limit per channel at startup."),
-        SysVarValue::UInt(crate::replication::configured_workers() as u64),
-    ));
+        .with_fallible_read(|ctx| {
+            let p = ctx
+                .systems
+                .cloned()
+                .unwrap_or_else(super::systems::snapshot);
+            Ok(SysVarValue::UInt(
+                p.configured(super::systems::Key::ApplyWorkers),
+            ))
+        }),
+    );
     for name in &[
         "replica_pending_jobs_size_max",
         "replica_max_allowed_packet",

@@ -600,7 +600,11 @@ where
         } else {
             last_known_lsn
         };
-        while inflight_bytes < max_inflight_bytes {
+        while inflight_bytes
+            < crate::engine::sysvar::builtin::systems::Key::Window
+                .get(max_inflight_bytes)
+                .max(requested_chunk_bytes as u64)
+        {
             if slot.status() != crate::repl::SlotStatus::Active {
                 let new_start_lsn = env.log.lock().min_available_lsn();
                 protocol::write_frame_async(

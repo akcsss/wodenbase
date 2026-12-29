@@ -81,6 +81,7 @@ impl TestBucket {
             .clients
             .lock()
             .unwrap()
+            .get_or_insert_with(HashMap::new)
             .insert((service, location.bucket.clone()), bucket);
         Self {
             state,
@@ -143,6 +144,7 @@ impl Drop for TestBucket {
             .clients
             .lock()
             .unwrap()
+            .get_or_insert_with(HashMap::new)
             .remove(&(self.location.service, self.location.bucket.clone()));
         self.stopped.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);

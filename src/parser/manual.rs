@@ -823,7 +823,11 @@ impl Drop for BulkParseWorkerPermits {
 /// phase is CPU-bound and embarrassingly parallel (float text → `f32`), and is
 /// governed independently of the query-execution `WB_PARALLEL_DEGREE`.
 fn bulk_insert_parse_degree(active: usize) -> usize {
-    if crate::util::env::var("WB_PARALLEL_DISABLE").ok().as_deref() == Some("1") {
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
         return 1;
     }
     let cap = crate::util::env::var("WB_BULK_INSERT_PARALLELISM")

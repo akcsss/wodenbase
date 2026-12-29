@@ -193,21 +193,7 @@ pub(crate) fn apply(changes: &[(&str, &SysVarValue)]) {
 }
 
 fn validate_replica_limit(db: Option<&crate::storage::Database>, n: u64) -> Result<(), QueryError> {
-    use crate::repl::config::{ReplConfig, ReplMode};
-    // Replay precedes init_global. Use the same normalized startup settings.
     let manager = crate::repl::global_manager();
-    let startup;
-    let config = if let Some(manager) = manager.as_ref() {
-        manager.config()
-    } else {
-        startup = ReplConfig::from_env();
-        &startup
-    };
-    if config.mode == ReplMode::SemiSync && n < u64::from(config.semi_sync_wait_count) {
-        return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR.error(
-            "wb_repl_max_connections cannot be lower than the native semi-sync wait count",
-        ));
-    }
     if let Some(db) = db {
         let sync = db.sequence_sync_config();
         if sync.remote_apply && n < sync.replicas.len() as u64 {

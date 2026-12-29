@@ -500,7 +500,7 @@ impl BufferPool {
         } else {
             base.min(
                 ((self.capacity_pages.load(Ordering::Relaxed) as usize)
-                    / (8 * self.io_threads.max(1)))
+                    / (8 * self.thread_count().max(1)))
                 .clamp(1, MAX_BUFFER_POOL_PREFETCH_PAGES),
             )
         };
@@ -673,7 +673,14 @@ impl BufferPool {
             log,
             durability,
             lock_wait,
-            io_threads,
+            io_threads:AtomicUsize::new(io_threads),
+            io_layout: parking_lot::RwLock::new(()),
+            pages_explicit: AtomicBool::new(
+                crate::util::env::var("WB_BUFFER_POOL_PAGES")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0),
+            ),
             ordered_read_helpers: AtomicUsize::new(0),
             prefetch_pages: AtomicUsize::new(prefetch_pages),
             effective_prefetch_pages: AtomicUsize::new(effective_prefetch_pages),
@@ -758,90 +765,157 @@ impl BufferPool {
         pool
     }
 
+    fn thread_count(&self) -> usize {
+        self.io_threads.load(Ordering::Acquire)
+    }
     fn start_workers(self: &Arc<Self>) {
-        let mut handles = Vec::new();
-        let stride = self.io_threads.max(1);
-        for worker_id in 0..self.io_threads {
-            let weak = Arc::downgrade(self);
-            let handle = thread::Builder::new()
-                .name(format!("wodenbase-buffer-pool-io-{worker_id}"))
-                .spawn(move || {
-                    crate::engine::memory_reclaimer::mark_allocator_thread_pool_worker();
-                    #[cfg(feature = "fast-alloc")]
-                    let mut allocator_epoch = 0;
-                    let mut next_clean = Instant::now();
-                    loop {
-                        let Some(pool) = weak.upgrade() else {
-                            break;
-                        };
-                        if pool.shutdown.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if let Err(err) = pool.drain_prefetch_queue() {
-                            pool.record_background_io_error("prefetch", &err);
-                        }
-                        let bulk_work = match pool.flush_queued_bulk_range() {
-                            Ok(work) => work,
-                            Err(err) => {
-                                pool.record_background_io_error("bulk flush", &err);
-                                false
-                            }
-                        };
-                        // D-2 - a foreground evictor found no clean victim.
-                        // Respond with a headroom flush before the regular
-                        // watermark check so the evictor's bounded wait ends
-                        // with a clean victim instead of a synchronous
-                        // foreground page write.
-                        if pool.capacity_pressure.swap(false, Ordering::AcqRel) {
-                            if let Err(err) = pool.maintain_free_headroom() {
-                                pool.record_background_io_error("headroom flush", &err);
-                            }
-                        }
-                        // PERF-4 - each worker flushes only its shard stripe
-                        // so the io fleet partitions the dirty backlog instead
-                        // of every worker rebuilding + sorting the whole list.
-                        if periodic_cleaner_tick_due(&mut next_clean, Instant::now()) {
-                            if let Err(err) = pool.background_flush_once(worker_id, stride) {
-                                pool.record_background_io_error("page cleaner", &err);
-                            }
-                            // B1 - bound the oldest-dirty heaps here (no frame lock is
-                            // held in the worker loop, unlike the `note_dirty` callers).
-                            pool.compact_oversized_dirty_oldest(worker_id, stride);
-                        }
-                        #[cfg(feature = "fast-alloc")]
-                        {
-                            let epoch = pool.allocator_reclaim_epoch.load(Ordering::Acquire);
-                            if epoch != allocator_epoch {
-                                // Drain remote frees on their allocation owner,
-                                // after page/flush latches have been released.
-                                crate::engine::memory_reclaimer::reclaim_current_thread_allocator();
-                                allocator_epoch = epoch;
-                                pool.allocator_reclaim_completed
-                                    .fetch_add(1, Ordering::Release);
-                            }
-                        }
-                        if bulk_work {
-                            continue;
-                        }
-                        // D-4 - park on the worker condvar; foreground frame
-                        // releases no longer wake the IO fleet.
-                        let Ok(guard) = pool.worker_lock.lock() else {
-                            break;
-                        };
-                        if pool.shutdown.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let timeout = pool.io_worker_timeout(next_clean);
-                        let _ = pool.worker_cv.wait_timeout(guard, timeout);
-                    }
-                });
-            if let Ok(handle) = handle {
-                handles.push(handle);
+        let count = self.thread_count();
+        let mut handles = self.flusher.lock().unwrap_or_else(|e| e.into_inner());
+        for id in 0..count {
+            match self.spawn_io(id, None) {
+                Ok(h) => handles.push(h),
+                Err(_) => break,
             }
         }
-        if let Ok(mut slot) = self.flusher.lock() {
-            slot.extend(handles);
+        self.io_threads
+            .store(handles.len().max(1), Ordering::Release);
+    }
+
+    fn resize_workers(
+        self: &Arc<Self>,
+        requested: usize,
+        resize: impl FnOnce() -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let n = if requested == 0 {
+            default_buffer_pool_io_threads()
+        } else {
+            requested
+        };
+        let n = n.clamp(1, MAX_BUFFER_POOL_IO_THREADS.min(self.shards.len()));
+        let mut handles = self.flusher.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(error(
+                crate::error::catalog::ER_GET_ERRNO,
+                "buffer pool is shutting down",
+            ));
         }
+        if self.durability == DurabilityMode::Memory {
+            resize()?;
+            self.io_threads.store(n, Ordering::Release);
+            return Ok(());
+        }
+        if n == handles.len() {
+            return resize();
+        }
+        // Keep the current stripes running during fallible page eviction.
+        // Dropping a sender before activation cancels its parked thread.
+        let mut staged = Vec::new();
+        for id in handles.len()..n {
+            let (start, ready) = std::sync::mpsc::channel();
+            let worker = self.spawn_io(id, Some(ready)).map_err(io_err)?;
+            staged.push((start, worker));
+        }
+        resize()?;
+        let layout = self.io_layout.write();
+        for (start, worker) in staged {
+            handles.push(worker);
+            let _ = start.send(());
+        }
+        let retired = handles.split_off(n);
+        self.io_threads.store(n, Ordering::Release);
+        drop(layout);
+        self.wake_workers();
+        drop(handles);
+        for worker in retired {
+            let _ = worker.join();
+        }
+        Ok(())
+    }
+
+    fn spawn_io(
+        self: &Arc<Self>,
+        worker_id: usize,
+        ready: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
+        let weak = Arc::downgrade(self);
+        thread::Builder::new()
+            .name(format!("wodenbase-buffer-pool-io-{worker_id}"))
+            .spawn(move || {
+                if ready.is_some_and(|rx| rx.recv().is_err()) {
+                    return;
+                }
+                crate::engine::memory_reclaimer::mark_allocator_thread_pool_worker();
+                #[cfg(feature = "fast-alloc")]
+                let mut allocator_epoch = 0;
+                let mut next_clean = Instant::now();
+                loop {
+                    let Some(pool) = weak.upgrade() else {
+                        break;
+                    };
+                    let layout = pool.io_layout.read();
+                    let stride = pool.thread_count();
+                    if worker_id >= stride || pool.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(err) = pool.drain_prefetch_queue() {
+                        pool.record_background_io_error("prefetch", &err);
+                    }
+                    let bulk_work = match pool.flush_queued_bulk_range() {
+                        Ok(work) => work,
+                        Err(err) => {
+                            pool.record_background_io_error("bulk flush", &err);
+                            false
+                        }
+                    };
+                    // D-2 - a foreground evictor found no clean victim.
+                    // Respond with a headroom flush before the regular
+                    // watermark check so the evictor's bounded wait ends
+                    // with a clean victim instead of a synchronous
+                    // foreground page write.
+                    if pool.capacity_pressure.swap(false, Ordering::AcqRel) {
+                        if let Err(err) = pool.maintain_free_headroom() {
+                            pool.record_background_io_error("headroom flush", &err);
+                        }
+                    }
+                    // PERF-4 - each worker flushes only its shard stripe
+                    // so the io fleet partitions the dirty backlog instead
+                    // of every worker rebuilding + sorting the whole list.
+                    if periodic_cleaner_tick_due(&mut next_clean, Instant::now()) {
+                        if let Err(err) = pool.background_flush_once(worker_id, stride) {
+                            pool.record_background_io_error("page cleaner", &err);
+                        }
+                        // B1 - bound the oldest-dirty heaps here (no frame lock is
+                        // held in the worker loop, unlike the `note_dirty` callers).
+                        pool.compact_oversized_dirty_oldest(worker_id, stride);
+                    }
+                    #[cfg(feature = "fast-alloc")]
+                    {
+                        let epoch = pool.allocator_reclaim_epoch.load(Ordering::Acquire);
+                        if epoch != allocator_epoch {
+                            // Drain remote frees on their allocation owner,
+                            // after page/flush latches have been released.
+                            crate::engine::memory_reclaimer::reclaim_current_thread_allocator();
+                            allocator_epoch = epoch;
+                            pool.allocator_reclaim_completed
+                                .fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    drop(layout);
+                    if bulk_work {
+                        continue;
+                    }
+                    // D-4 - park on the worker condvar; foreground frame
+                    // releases no longer wake the IO fleet.
+                    let Ok(guard) = pool.worker_lock.lock() else {
+                        break;
+                    };
+                    if worker_id >= pool.thread_count() || pool.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let timeout = pool.io_worker_timeout(next_clean);
+                    let _ = pool.worker_cv.wait_timeout(guard, timeout);
+                }
+            })
     }
 
     fn io_worker_timeout(&self, next_clean: Instant) -> Duration {
@@ -1132,6 +1206,7 @@ impl BufferPool {
         required: bool,
     ) -> Result<RawPageLease, QueryError> {
         let started = Instant::now();
+        let timeout=crate::engine::sysvar::builtin::systems::wait(self.lock_wait);
         loop {
             if let Some(lease) = self.pop_recycled_raw_page(preferred_shard) {
                 use crate::engine::executor::mem_budget;
@@ -1159,12 +1234,12 @@ impl BufferPool {
             {
                 continue;
             }
-            if started.elapsed() >= self.lock_wait {
+            if started.elapsed() >= timeout {
                 return Err(self.capacity_exhausted_error().map_message(|message| {
                     format!("{message}; raw page reservation unavailable after waiting for reuse")
                 }));
             }
-            let remaining = self.lock_wait.saturating_sub(started.elapsed());
+            let remaining = timeout.saturating_sub(started.elapsed());
             self.waits.fetch_add(1, Ordering::Relaxed);
             self.wait_for_frame_release(remaining.min(BUFFER_POOL_WAIT_CEILING));
         }
@@ -2577,7 +2652,7 @@ impl BufferPool {
             }
 
             let scan_file = scan_recycle_file(key.file, intent);
-            self.ensure_capacity_for_insert(self.lock_wait, scan_file)?;
+            self.ensure_capacity_for_insert(crate::engine::sysvar::builtin::systems::wait(self.lock_wait), scan_file)?;
             let key = key.into_owned();
             // One map lookup serves both the pre-load generation stamp
             // and the post-load re-check below.
@@ -2706,7 +2781,7 @@ impl BufferPool {
                     .fetch_add(1, Ordering::Relaxed);
             }
             self.notify_frame_waiters();
-            if let Err(err) = self.ensure_capacity(self.lock_wait, scan_file) {
+            if let Err(err) = self.ensure_capacity(crate::engine::sysvar::builtin::systems::wait(self.lock_wait), scan_file) {
                 frame.unpin();
                 self.remove_frame_if_same(&frame)?;
                 self.notify_frame_waiters();
@@ -2861,11 +2936,10 @@ impl BufferPool {
         });
         let mut active = self.ordered_read_helpers.load(Ordering::Acquire);
         let helpers = loop {
-            let count = self
-                .io_threads
+            let count = self.thread_count()
                 .saturating_sub(1)
                 .min(pages.len() - 1)
-                .min(self.io_threads.saturating_sub(active));
+                .min(self.thread_count().saturating_sub(active));
             match self.ordered_read_helpers.compare_exchange_weak(
                 active,
                 active + count,
@@ -3406,7 +3480,7 @@ impl BufferPool {
                 return result;
             }
 
-            self.ensure_capacity_for_insert(self.lock_wait, None)?;
+            self.ensure_capacity_for_insert(crate::engine::sysvar::builtin::systems::wait(self.lock_wait), None)?;
             let generation = self.file_generation(&key.file)?;
             let shard_idx = self.shard_index(&key);
             // Reuse the allocation as well as its memory charge. On Linux,
@@ -3449,7 +3523,7 @@ impl BufferPool {
             }
             drop(shard);
             self.push_clock_frame(shard_idx, &frame)?;
-            if let Err(err) = self.ensure_capacity(self.lock_wait, None) {
+            if let Err(err) = self.ensure_capacity(crate::engine::sysvar::builtin::systems::wait(self.lock_wait), None) {
                 frame.unpin();
                 self.remove_frame_if_same(&frame)?;
                 self.notify_frame_waiters();
@@ -3563,7 +3637,7 @@ impl BufferPool {
                 .iter()
                 .flat_map(|group| group.chunks(BUFFER_POOL_FLUSH_BATCH_PAGES.max(1)))
                 .collect::<Vec<_>>();
-            let workers = self.io_threads.clamp(1, work.len().max(1));
+            let workers = self.thread_count().clamp(1, work.len().max(1));
             if workers <= 1 || work.len() <= 1 {
                 for chunk in &work {
                     if let Err(err) = self.flush_frame_batch(chunk) {
@@ -3804,9 +3878,9 @@ impl BufferPool {
         let shard_count = self.shards.len();
         let start = self
             .flush_cursor
-            .fetch_add(self.io_threads, Ordering::Relaxed);
+            .fetch_add(self.thread_count(), Ordering::Relaxed);
         let mut frames = Vec::new();
-        for offset in 0..self.io_threads.min(shard_count) {
+        for offset in 0..self.thread_count().min(shard_count) {
             let shard_idx = (start + offset) % shard_count;
             let sampled = self.collect_dirty_clock_window(
                 shard_idx,
@@ -4457,7 +4531,7 @@ impl BufferPool {
             prefetch_wasted: self.prefetch_wasted.load(Ordering::Relaxed),
             prefetch_demand_waits: self.prefetch_demand_waits.load(Ordering::Relaxed),
             eviction_scans: self.eviction_scans.load(Ordering::Relaxed),
-            io_threads: self.io_threads as u64,
+            io_threads: self.thread_count() as u64,
             prefetch_pages: self.prefetch_pages.load(Ordering::Relaxed) as u64,
             small_scan_pct: self.small_scan_pct(),
             small_scan_threshold_pages: self.small_scan_threshold_pages(),
@@ -7101,7 +7175,7 @@ impl BufferPool {
                             Some(deadline_started),
                         )
                     });
-                    if deadline_started.elapsed() > self.lock_wait {
+                    if deadline_started.elapsed() > crate::engine::sysvar::builtin::systems::wait(self.lock_wait) {
                         return Err(error(
                             crate::error::catalog::ER_GET_ERRNO,
                             "buffer frame load timed out",
@@ -7121,7 +7195,7 @@ impl BufferPool {
                         continue;
                     }
                     frame.io_waiters.fetch_add(1, Ordering::Relaxed);
-                    let remaining = self.lock_wait.saturating_sub(deadline_started.elapsed());
+                    let remaining = crate::engine::sysvar::builtin::systems::wait(self.lock_wait).saturating_sub(deadline_started.elapsed());
                     let _ = frame
                         .io_wait_cv
                         .wait_timeout(guard, remaining.min(BUFFER_POOL_WAIT_CEILING));
@@ -7400,13 +7474,13 @@ impl BufferPool {
         let base_floor = self
             .prefetch_pages
             .load(Ordering::Relaxed)
-            .saturating_mul(self.io_threads)
+            .saturating_mul(self.thread_count())
             .saturating_mul(2);
         let queue_budget = (self.capacity_pages.load(Ordering::Relaxed) as usize / 4)
-            .max(self.io_threads)
+            .max(self.thread_count())
             .max(1);
         let cap = window
-            .saturating_mul(self.io_threads)
+            .saturating_mul(self.thread_count())
             .saturating_mul(2)
             .max(base_floor)
             .min(queue_budget)
@@ -7768,7 +7842,7 @@ impl BufferPool {
         self.prefetch_hit_ema_bp.store(new_ema, Ordering::Relaxed);
         let current = self.effective_prefetch_pages.load(Ordering::Relaxed);
         let capacity_cap = (self.capacity_pages.load(Ordering::Relaxed) as usize)
-            .checked_div(8usize.saturating_mul(self.io_threads.max(1)))
+            .checked_div(8usize.saturating_mul(self.thread_count().max(1)))
             .unwrap_or(0)
             .clamp(1, MAX_BUFFER_POOL_PREFETCH_PAGES);
         let clamped = adapted_prefetch_window(
@@ -7857,7 +7931,7 @@ impl BufferPool {
                 self.load_page_run_with_timeout(
                     requests,
                     AccessIntent::Prefetch,
-                    self.lock_wait,
+                    crate::engine::sysvar::builtin::systems::wait(self.lock_wait),
                     None,
                 )?;
                 start = end;
@@ -7886,7 +7960,7 @@ impl BufferPool {
         self.load_page_run_with_timeout(
             keys.iter().map(|key| (key.borrowed(), None)),
             intent,
-            self.lock_wait,
+            crate::engine::sysvar::builtin::systems::wait(self.lock_wait),
             None,
         )
     }
@@ -8389,18 +8463,18 @@ impl BufferPool {
         // depth without raising the reservation during concurrent work.
         let read_parallelism = if coalesce_gaps
             && active_covering_commands == 1
-            && runs.len() > self.io_threads
-            && self.io_threads > 1
+            && runs.len() > self.thread_count()
+            && self.thread_count() > 1
             && crate::util::env::var("WB_BUFFER_POOL_IO_THREADS").is_err()
         {
             let parallelism = if runs.len() >= 64 {
-                self.io_threads.saturating_mul(3).saturating_add(1)
+                self.thread_count().saturating_mul(3).saturating_add(1)
             } else {
-                self.io_threads.saturating_mul(2)
+                self.thread_count().saturating_mul(2)
             };
             parallelism.min(MAX_BUFFER_POOL_IO_THREADS)
         } else {
-            self.io_threads
+            self.thread_count()
         };
         let workers = read_parallelism.max(1).min(runs.len());
         // The overwhelmingly common OLTP MRR miss is one sparse page (or one
@@ -10135,7 +10209,7 @@ mod oldest_dirty_tests {
             pool.shutdown_flusher();
             if helpers_busy {
                 pool.ordered_read_helpers
-                    .store(pool.io_threads, Ordering::Release);
+                    .store(pool.thread_count(), Ordering::Release);
             }
             let file = Arc::new(BufferPool::heap_file_key(path, 1));
             let pages = (0..16u64).step_by(2).collect::<Vec<_>>();
@@ -10149,7 +10223,7 @@ mod oldest_dirty_tests {
                     .unwrap();
                 assert!(image.iter().all(|byte| *byte == page_id as u8));
             }
-            assert!(pool.ordered_read_helpers.load(Ordering::Acquire) <= pool.io_threads);
+            assert!(pool.ordered_read_helpers.load(Ordering::Acquire) <= pool.thread_count());
         }
     }
 

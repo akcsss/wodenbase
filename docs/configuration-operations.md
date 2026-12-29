@@ -28,8 +28,7 @@ logs keep their own settings and destinations.
 ## Backup Resource Budgets
 
 The following startup options also accept the corresponding `WB_` environment
-variable (uppercase option name, for example `WB_BACKUP_COPY_THREADS`). All except `backup_workers` and
-`backup_queue_capacity` accept [online GLOBAL changes](configuration.md#dynamic-storage-and-service-limits). Use `SET GLOBAL wb_backup_freeze_budget_ms`
+variable (uppercase option name, for example `WB_BACKUP_COPY_THREADS`). All accept [online GLOBAL changes](configuration.md#dynamic-storage-and-service-limits). Use `SET GLOBAL wb_backup_freeze_budget_ms`
 to change the final barrier budget, including for backups still in pre-copy.
 A barrier already in progress retains its budget through handoff. The initial
 drain and native replication drain use separate timeouts. Startup options accept unsigned decimal integers. Use raw byte counts for byte limits.

@@ -174,6 +174,12 @@ pub(crate) struct Change<'a> {
 }
 
 impl Change<'_> {
+    pub(crate) fn finish_native(mut self, remote: bool) -> Result<(), QueryError> {
+        if self.native_remote_confirmation.is_some() {
+            self.native_remote_confirmation = Some(remote);
+        }
+        self.finish()
+    }
     pub(crate) fn finish(self) -> Result<(), QueryError> {
         if let Some(remote) = self.native_remote_confirmation {
             save(self.db.data_dir(), Some(snapshot(self.db, remote)?))?;
@@ -188,7 +194,8 @@ pub(crate) fn before_change<'a>(
     db: Option<&'a Database>,
     name: &str,
 ) -> Result<Option<Change<'a>>, QueryError> {
-    let relevant = POLICY_NAMES.contains(&name)
+    let relevant = name == "wb_repl_mode"
+        || POLICY_NAMES.contains(&name)
         || name.starts_with("rpl_semi_sync_")
         || matches!(
             name,

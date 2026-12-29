@@ -961,7 +961,7 @@ optimizer coefficients, physical plans, transaction isolation, or durability.
 
 Use these options in the `[wodenbase]` section of the explicit startup option file.
 The thresholds must be finite, non-negative, and strictly increasing. Invalid
-values fail startup. Only `workload_priority_enabled` is startup-only.
+values fail startup. `SET GLOBAL wb_workload_priority_enabled` changes scheduling for new work while old queues drain.
 The two `wb_workload_*_cost_limit` variables are dynamic GLOBAL defaults.
 New admissions use a single pair, including executions reusing a cached
 cost. Queued and running tickets retain their assigned class. The progress

@@ -278,6 +278,7 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     // Reserve the socket before bootstrap or recovery can modify the directory.
     let listener = wodenbase::mysql::server::bind_listener(addr)?;
     let addr = listener.local_addr()?;
+    wodenbase::repl::tls::initialize()?;
     let rest_config = wodenbase::rest::RestConfig::from_startup()?;
     let mcp_config = wodenbase::mcp::McpConfig::from_startup()?;
     let http_enabled = rest_config.enabled || mcp_config.enabled;
@@ -427,7 +428,7 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         wodenbase::replication::maybe_start_from_env(&repl).map_err(startup_error)?;
         let _wb_repl =
             wodenbase::repl::init_global(data_dir, Arc::clone(&engine)).map_err(startup_error)?;
-        let remote = _wb_repl.config().mode == wodenbase::repl::config::ReplMode::SemiSync;
+        let remote = _wb_repl.effective_mode() == wodenbase::repl::config::ReplMode::SemiSync;
         wodenbase::admin::context::finish_startup(engine.db_handle(), remote)
             .map_err(startup_error)?;
     }

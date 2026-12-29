@@ -250,6 +250,7 @@ async fn run_reconnect_loop(
     // forward progress; past the threshold, flag a resync and stop so the
     // next boot re-seeds instead of looping. Transient failures
     // (connect/timeout/read) don't count — they reset on any progress.
+    let mut retry_base = backoff;
     let mut retry_delay = backoff;
     let mut poison_failures = 0u32;
     let mut apply_failures = 0u32;
@@ -268,11 +269,13 @@ async fn run_reconnect_loop(
             }
         }
         crate::repl::replica::progress::reconcile_applied(&mut initial_progress, &db, &log);
+        let (connection_config, _link) =
+            crate::engine::sysvar::builtin::systems::negotiate(&config);
         let receiver = Receiver {
             master_host: host.clone(),
             master_port: port,
             replica_uuid: replica_uuid.clone(),
-            config: config.clone(),
+            config: connection_config,
             data_dir: data_dir.clone(),
             log: Arc::clone(&log),
             db: Some(Arc::clone(&db)),
@@ -351,7 +354,7 @@ async fn run_reconnect_loop(
             last_applied_seen = current_applied;
             poison_failures = 0;
             apply_failures = 0;
-            retry_delay = backoff;
+            retry_delay = retry_base;
         }
         if let Err(err) = &outcome {
             if err.is_internal(crate::error::InternalErrorKind::ReplicaHandshakeRejected) {
@@ -411,6 +414,14 @@ async fn run_reconnect_loop(
             // reason. Exit gracefully; START WB REPLICATION restarts
             // us after the operator clears state.
             return;
+        }
+        let base = Duration::from_millis(
+            crate::engine::sysvar::builtin::systems::Key::Reconnect.get(backoff.as_millis() as u64),
+        );
+        drop(_link);
+        if base != retry_base {
+            retry_delay = base;
+            retry_base = base;
         }
         // Reconnect backoff. Bail early if shutdown fires while we
         // sleep so STOP WB REPLICATION is snappy.

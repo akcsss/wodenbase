@@ -1627,7 +1627,7 @@ fn insert_select_parallel_gate(
     }
     // Ceiling on worker count. Default follows the general parallel-query
     // degree; WB_INSERT_SELECT_PARALLEL_MIN_DEGREE overrides if set.
-    let base = crate::util::env::var("WB_PARALLEL_DEGREE")
+    let base = crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(2)

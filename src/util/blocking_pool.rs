@@ -82,13 +82,19 @@ impl WorkQueue {
         }
     }
     fn push_priority(&self, priority: crate::util::workload::Priority, task: Task) {
-        self.queues[priority as usize].push(task);
+        let target = if crate::util::workload::enabled() {
+            priority
+        } else {
+            crate::util::workload::Priority::High
+        };
+        self.queues[target as usize].push(task);
     }
     fn is_empty(&self) -> bool {
         self.queues.iter().all(Injector::is_empty)
     }
     fn steal(&self) -> Steal<Task> {
-        if !crate::util::workload::startup_config().enabled {
+        // A disabled scheduler still has to drain old NORMAL/LOW work.
+        if !crate::util::workload::enabled() && self.queues[1..].iter().all(Injector::is_empty) {
             return self.queues[crate::util::workload::Priority::High as usize].steal();
         }
         let order = crate::util::workload::DISPATCH_ORDER;

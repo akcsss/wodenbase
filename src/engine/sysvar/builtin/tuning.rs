@@ -214,11 +214,13 @@ pub(crate) fn apply(changes: &[(&str, &SysVarValue)], db: Option<&crate::storage
     }
 }
 
-// The generation and the five plan-affecting overrides travel together.
+// The generation and the plan-affecting overrides travel together.
 // An old lookup or publication cannot be mistaken for a new plan.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Planning {
     pub version: u64,
+    pub degree: Option<u64>,
+    pub disable: Option<bool>,
     pub rows: Option<u64>,
     pub pages: Option<u64>,
     pub join: Option<u64>,
@@ -230,8 +232,11 @@ pub(crate) fn planning() -> Planning {
     PLANNING.with(|cell| cell.get()).unwrap_or_else(|| {
         let p = read();
         let get = |key: Key| p.overrides[key as usize];
+        let systems = super::systems::current();
         Planning {
-            version: p.plan_version,
+            degree: systems.raw(super::systems::Key::Degree),
+            disable: systems.raw(super::systems::Key::Disable).map(|n| n != 0),
+            version: p.plan_version.wrapping_add(systems.plan_version),
             rows: get(Key::Rows),
             pages: get(Key::Pages),
             join: get(Key::Join),
@@ -254,6 +259,9 @@ impl Planning {
         )
     }
     pub fn parallelism(self, initial: u32) -> u32 {
+        if self.disable == Some(true) {
+            return 1;
+        }
         match self.join {
             None => initial,
             Some(0) => crate::planner::default_parallel_degree().min(8),
@@ -391,4 +399,10 @@ mod tests {
             assert!(coordinator(key, 128, workers).is_some());
         }
     }
+}
+
+pub(crate) fn live_plan_version() -> u64 {
+    read()
+        .plan_version
+        .wrapping_add(super::systems::current().plan_version)
 }

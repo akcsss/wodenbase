@@ -70,7 +70,7 @@ fn snapshot(dir: &Path, name: &str, runtime: &ChannelRuntime) -> Result<Vec<Valu
         Value::UInt(status.relay_starts[0]),
     ]);
     row.extend([
-        Value::UInt(runtime.flush_policy.workers as u64),
+        Value::UInt(runtime.workers() as u64),
         Value::UInt(status.parallel_waves),
         Value::UInt(status.parallel_transactions),
         Value::UInt(status.parallel_width),

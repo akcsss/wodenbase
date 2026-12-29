@@ -599,6 +599,15 @@ struct PendingRelayCommit {
     commit_ts: u64,
 }
 
+impl ChannelRuntime {
+    fn workers(&self) -> usize {
+        crate::engine::sysvar::builtin::systems::Key::ApplyWorkers
+            .get(self.flush_policy.workers as u64) as usize
+    }
+    fn segment_bytes(&self) -> u64 {
+        crate::engine::sysvar::builtin::systems::Key::Segment.get(self.flush_policy.segment_bytes)
+    }
+}
 struct ChannelRuntime {
     config: Mutex<ReplicationChannelConfig>,
     status: Arc<Mutex<ReplicationStatus>>,
@@ -2286,7 +2295,7 @@ impl ChannelRunner {
         // before tailing live IO writes. An error here stops the SQL thread.
         if let Err(err) = self
             .replay_relay_tail()
-            .and_then(|_| self.reclaim_applied_relay(self.runtime.flush_policy.segment_bytes))
+            .and_then(|_| self.reclaim_applied_relay(self.runtime.segment_bytes()))
         {
             self.set_sql_error(&err);
             self.runtime.sql_stop.store(true, Ordering::Release);
@@ -2321,9 +2330,7 @@ impl ChannelRunner {
                     self.mark_sql_stopped("stopped on error");
                     return;
                 }
-                if let Err(err) =
-                    self.reclaim_applied_relay(self.runtime.flush_policy.segment_bytes)
-                {
+                if let Err(err) = self.reclaim_applied_relay(self.runtime.segment_bytes()) {
                     self.runtime.stop.store(true, Ordering::Release);
                     self.set_sql_error(&err);
                     self.mark_sql_stopped("relay reclaim failed; restart required");
@@ -2450,8 +2457,7 @@ impl ChannelRunner {
         let mut batch_limits = BatchLimits::default();
         let mut pending_bytes = 0u64;
         let mut txn_bytes = 0u64;
-        let allow_parallel = self.runtime.flush_policy.workers > 1
-            && !self.source_delay_enabled()
+        let allow_parallel = !self.source_delay_enabled()
             && self
                 .runtime
                 .until
@@ -2471,6 +2477,8 @@ impl ChannelRunner {
                 txn_bytes = txn_bytes.saturating_add(read);
                 let boundary = record.boundary();
                 if allow_parallel
+                    && pending_commits.is_empty()
+                    && (batch.active() || self.runtime.workers() > 1)
                     && matches!(record.op, RelayOp::TxnCommit { .. })
                     && !txn_records
                         .iter()
@@ -3148,6 +3156,12 @@ impl ChannelRunner {
             )
         })?;
 
+        // Recheck a concurrent tightening before starting the dump.
+        if !cfg.ssl_mode.requires_tls() && require_secure_transport_for_replication() {
+            mark_io_error_fatal();
+            return Err(crate::error::catalog::ER_SECURE_TRANSPORT_REQUIRED
+                .error("replication requires secure transport"));
+        }
         let algorithm = conn.negotiated_compression();
         if !allowed(algorithm) {
             mark_io_error_fatal();
@@ -4335,6 +4349,7 @@ impl ChannelRunner {
         }
         let (writer, context) = slot.as_mut().unwrap();
         context.write(&mut *writer, &record)?;
+        let segment_bytes = self.runtime.segment_bytes();
         let mut durable_batch = None;
         if durable_boundary {
             let mut sync = self
@@ -4360,8 +4375,7 @@ impl ChannelRunner {
             if let Some(gtid) = record.gtid {
                 sync.pending_gtids.push(gtid.to_owned());
             }
-            let sync_now = sync.latest_boundary_offset - prefix
-                >= self.runtime.flush_policy.segment_bytes
+            let sync_now = sync.latest_boundary_offset - prefix >= segment_bytes
                 || ddl_barrier
                 || sync.remaining(target) == Some(Duration::ZERO);
             if sync_now {
@@ -4389,7 +4403,7 @@ impl ChannelRunner {
         });
         if let Some((relay_pos, source_file, source_pos, gtids)) = durable_batch {
             self.publish_relay_durable(relay_pos, source_file, source_pos, gtids);
-            if relay_pos - prefix >= self.runtime.flush_policy.segment_bytes {
+            if relay_pos - prefix >= segment_bytes {
                 self.seal_relay(&mut slot, relay_pos)?;
             }
         }
@@ -7448,7 +7462,23 @@ pub(crate) fn like_match(pattern: &str, input: &str) -> bool {
     crate::engine::expr::match_like_pattern(input, pattern, Some('\\'))
 }
 
+pub(crate) fn validate_secure_channels() -> Result<(), QueryError> {
+    if let Some(manager) = global_manager() {
+        if manager
+            .snapshot_all_channels()
+            .iter()
+            .any(|(cfg, state)| state.running && !cfg.ssl_mode.requires_tls())
+        {
+            return Err(crate::error::catalog::ER_SECURE_TRANSPORT_REQUIRED
+                .error("stop or secure active plaintext replication channels first"));
+        }
+    }
+    Ok(())
+}
 fn require_secure_transport_for_replication() -> bool {
+    if let Some(secure) = crate::engine::sysvar::builtin::systems::secure_transport() {
+        return secure;
+    }
     matches!(
         crate::util::env::var("WB_REPL_REQUIRE_SECURE_TRANSPORT")
             .ok()

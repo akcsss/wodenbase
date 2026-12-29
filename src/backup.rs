@@ -2061,3 +2061,30 @@ fn wal_pin_target(root: &Path) -> Result<PathBuf, QueryError> {
 fn micros(duration: Duration) -> u64 {
     duration.as_micros().min(u128::from(u64::MAX)) as u64
 }
+
+static SPOOL: parking_lot::RwLock<Option<Option<PathBuf>>> = parking_lot::RwLock::new(None);
+fn spool_directory() -> Option<PathBuf> {
+    SPOOL.read().clone().unwrap_or_else(|| {
+        crate::startup_config::var_os("WB_BACKUP_REMOTE_SPOOL_DIR").map(PathBuf::from)
+    })
+}
+pub(crate) fn switch_spool(path: Option<PathBuf>) -> Result<(), QueryError> {
+    let checked = if let Some(path) = path {
+        if !path.is_absolute() {
+            return Err(backup_err("remote spool requires an absolute path"));
+        }
+        let dest = safety::resolved_destination(&path)?;
+        let data = crate::startup_config::var_os("WB_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./data"));
+        safety::reject_overlap(&data, &dest)?;
+        safety::create_directory_durable(&dest)?;
+        let probe = DirectoryOperation::new(&dest.join("probe"), "spool-check")?;
+        drop(probe);
+        Some(dest)
+    } else {
+        None
+    };
+    *SPOOL.write() = Some(checked);
+    Ok(())
+}

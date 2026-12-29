@@ -96,6 +96,34 @@ static EFFECTIVE_MEMORY_LIMIT_BYTES: CachePadded<AtomicUsize> =
     CachePadded::new(AtomicUsize::new(0));
 static EXECUTOR_MEMORY_TARGET_BYTES: AtomicUsize = AtomicUsize::new(0);
 static QUERY_MEM_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static IGNORE_EXECUTOR_STARTUP: AtomicBool = AtomicBool::new(false);
+static IGNORE_QUERY_STARTUP: AtomicBool = AtomicBool::new(false);
+fn executor_override() -> Option<usize> {
+    if IGNORE_EXECUTOR_STARTUP.load(Ordering::Acquire) {
+        None
+    } else {
+        parse_mb_env("WB_EXECUTOR_MEMORY_TARGET")
+    }
+}
+fn query_override() -> Option<usize> {
+    if IGNORE_QUERY_STARTUP.load(Ordering::Acquire) {
+        None
+    } else {
+        parse_mb_env("WB_QUERY_MEM_LIMIT_MB")
+    }
+}
+pub(crate) fn derive_executor_target() {
+    let _update = BUDGET_UPDATE.lock();
+    IGNORE_EXECUTOR_STARTUP.store(true, Ordering::Release);
+    EXECUTOR_TARGET_RUNTIME.store(0, Ordering::Release);
+    invalidate_derived_limits();
+}
+pub(crate) fn derive_query_limit() {
+    let _update = BUDGET_UPDATE.lock();
+    IGNORE_QUERY_STARTUP.store(true, Ordering::Release);
+    QUERY_LIMIT_RUNTIME.store(0, Ordering::Release);
+    invalidate_derived_limits();
+}
 static EXECUTOR_TARGET_RUNTIME: AtomicUsize = AtomicUsize::new(0);
 static QUERY_LIMIT_RUNTIME: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_LIMIT_RUNTIME: AtomicUsize = AtomicUsize::new(0);
@@ -1685,8 +1713,10 @@ fn validate_controlled_memory_values(
 }
 
 fn executor_target_for_memory_target(target_bytes: usize) -> usize {
-    parse_mb_env("WB_EXECUTOR_MEMORY_TARGET").unwrap_or_else(|| {
-        let pct = parse_pct_env("WB_EXECUTOR_MEMORY_PCT", DEFAULT_EXECUTOR_MEMORY_PCT) as usize;
+    executor_override().unwrap_or_else(|| {
+        let pct = crate::engine::sysvar::builtin::systems::Key::ExecutorPct
+            .get(parse_pct_env("WB_EXECUTOR_MEMORY_PCT", DEFAULT_EXECUTOR_MEMORY_PCT) as u64)
+            as usize;
         target_bytes
             .saturating_mul(pct)
             .saturating_div(100)
@@ -1787,6 +1817,16 @@ pub(crate) fn publish_effective_limit(detected: usize) -> usize {
     detected
 }
 
+pub(crate) fn refresh_percentages() {
+    let _update = BUDGET_UPDATE.lock();
+    invalidate_derived_limits();
+}
+pub(crate) fn explicit_targets() -> (bool, bool) {
+    (
+        EXECUTOR_TARGET_RUNTIME.load(Ordering::Acquire) > 0 || executor_override().is_some(),
+        QUERY_LIMIT_RUNTIME.load(Ordering::Acquire) > 0 || query_override().is_some(),
+    )
+}
 fn invalidate_derived_limits() {
     EXECUTOR_MEMORY_TARGET_BYTES.store(0, Ordering::Release);
     QUERY_MEM_LIMIT_BYTES.store(0, Ordering::Release);
@@ -2038,8 +2078,10 @@ pub fn query_mem_limit_bytes() -> usize {
         return cur;
     }
     let _update = BUDGET_UPDATE.lock();
-    let init = parse_mb_env("WB_QUERY_MEM_LIMIT_MB").unwrap_or_else(|| {
-        let pct = parse_pct_env("WB_QUERY_MEM_QUOTA_PCT", DEFAULT_QUERY_MEM_QUOTA_PCT) as usize;
+    let init = query_override().unwrap_or_else(|| {
+        let pct = crate::engine::sysvar::builtin::systems::Key::QueryPct
+            .get(parse_pct_env("WB_QUERY_MEM_QUOTA_PCT", DEFAULT_QUERY_MEM_QUOTA_PCT) as u64)
+            as usize;
         derived_query_mem_limit_bytes(executor_memory_target_bytes(), pct)
     });
     QUERY_MEM_LIMIT_BYTES

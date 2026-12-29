@@ -272,7 +272,7 @@ struct Runtime {
     http: Client,
     credential_context: reqsign::Context,
     slots: Arc<tokio::sync::Semaphore>,
-    clients: Mutex<Clients>,
+    clients: Mutex<Option<Clients>>,
 }
 #[derive(Debug)]
 struct CredentialHttp(Client);
@@ -357,7 +357,7 @@ fn runtime() -> Result<&'static Runtime, Error> {
                             .map_err(|_| Error::Configuration)?,
                     )),
                 slots: Arc::new(tokio::sync::Semaphore::new(16)),
-                clients: Mutex::new(HashMap::new()),
+                clients: Mutex::new(None),
             })
         })
         .as_ref()
@@ -533,6 +533,20 @@ pub fn validate_config(config_path: Option<&Path>) -> Result<(), Error> {
     load_clients(runtime, &mut clients, config_path)
 }
 
+/// Build a complete replacement before changing the shared bucket map.
+/// Existing Store handles retain their authorized bucket until dropped.
+pub fn reload_config(config_path: Option<&Path>) -> Result<(), Error> {
+    let mut next = None;
+    let runtime = runtime()?;
+    if config_path.is_some() {
+        load_clients(runtime, &mut next, config_path)?;
+    }
+    // An operator can explicitly revoke all future opens. In that case
+    // even a caller holding the old configuration path must stay denied.
+    *runtime.clients.lock().unwrap_or_else(|e| e.into_inner()) = Some(next.unwrap_or_default());
+    Ok(())
+}
+
 fn open_regular_file(path: &Path, limit: u64, error: Error) -> Result<(File, Metadata), Error> {
     if !path.is_absolute() {
         return Err(error);
@@ -580,10 +594,10 @@ fn read_config(path: &Path) -> Result<Config, Error> {
 
 fn load_clients(
     runtime: &Runtime,
-    clients: &mut Clients,
+    clients: &mut Option<Clients>,
     config_path: Option<&Path>,
 ) -> Result<(), Error> {
-    if !clients.is_empty() {
+    if clients.is_some() {
         return Ok(());
     }
     let path = config_path.ok_or(Error::Configuration)?;
@@ -607,18 +621,21 @@ fn load_clients(
             return Err(Error::Configuration);
         }
     }
-    *clients = configured;
+    // Initial validation historically permits a later nonempty load.
+    *clients = (!configured.is_empty()).then_some(configured);
     Ok(())
 }
 
 impl Store {
     /// Open an allowed bucket/prefix using the process-wide client cache.
-    /// The path is required only until a nonempty configuration is loaded.
+    /// An explicitly reloaded empty allow-list stays empty until reloaded.
     pub fn open(location: &Location, config_path: Option<&Path>) -> Result<Self, Error> {
         let runtime = runtime()?;
         let mut clients = runtime.clients.lock().unwrap_or_else(|e| e.into_inner());
         load_clients(runtime, &mut clients, config_path)?;
         let bucket = clients
+            .as_ref()
+            .ok_or(Error::Configuration)?
             .get(&(location.service, location.bucket.clone()))
             .filter(|bucket| {
                 bucket.allowed_prefixes.iter().any(|allowed| {
