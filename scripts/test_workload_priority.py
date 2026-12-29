@@ -124,7 +124,9 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     rejected = rejected_startup_options(args.binary.resolve(), root)
     server = Server(args.binary.resolve(), root / "data", root / "server.log", True,
-                    overrides={"WB_PARALLEL_DEGREE": "64", "WB_WORKLOAD_HIGH_COST_LIMIT": "50",
+                    overrides={"WB_BLOCKING_POOL_SIZE": "4", "WB_BLOCKING_POOL_MAX": "4",
+                               "WB_TXN_ADMISSION": "1", "WB_PARALLEL_DEGREE": "64",
+                               "WB_WORKLOAD_HIGH_COST_LIMIT": "50",
                                "WB_WORKLOAD_NORMAL_COST_LIMIT": "100"})
     connections = []
     active = []
@@ -142,13 +144,53 @@ def main():
             explain = json.loads(statement(cur, "EXPLAIN FORMAT=JSON " + scan)[0][0])
             assert explain["query_block"]["workload"]["priority"] == "LOW", explain
             report["cursor_explain"] = explain["query_block"]["workload"]
-        # Keep the single LOW slot occupied with a costed, slow table scan.
-        first, _ = execute_async(owner, "SELECT /*+ NO_PARALLEL */ SUM(SLEEP(0.01)) FROM wl_cursor")
-        active.append((first, owner_id))
-        wait_for(lambda: status(admin)["wb_workload_low_active"] == 1, "first LOW did not acquire admission")
+        # A large startup degree used to serialize even NO_PARALLEL scans.
+        # Hold two LOW queries open, then finish a third before either releases.
+        slow = "SELECT /*+ NO_PARALLEL */ SUM(SLEEP(0.01)) FROM wl_cursor"
 
+        def start_holder(holder):
+            holder_id = connection_id(holder)
+            thread, _ = execute_async(holder, slow)
+            active.append((thread, holder_id))
+            wait_for(lambda: status(admin)["wb_workload_low_active"] == len(active),
+                     f"LOW scan {len(active)} stalled despite available workers")
+
+        more = [connect(server.port) for _ in range(2)]
+        connections.extend(more)
+        start_holder(owner)
+        start_holder(more[0])
+        completed = status(admin)["wb_workload_low_completed"]
+        with queued.cursor() as cur:
+            started = time.monotonic()
+            probe = scan.replace("NO_PARALLEL", "NO_PARALLEL MAX_EXECUTION_TIME(5000)")
+            assert len(statement(cur, probe)) == 20000
+            report["overlapping_low_seconds"] = time.monotonic() - started
+        binary = mysql.connector.connect(host="127.0.0.1", port=server.port, user="root", password="root",
+                                         database="test", autocommit=True, use_pure=True)
+        try:
+            with binary.cursor(prepared=True) as cur:
+                cur.execute(probe)
+                assert len(cur.fetchall()) == 20000
+        finally:
+            binary.close()
+        assert all(thread.is_alive() for thread, _ in active)
+        overlap = status(admin)
+        assert overlap["wb_workload_low_active"] == 2, overlap
+        assert overlap["wb_workload_low_completed"] == completed + 2, overlap
+        # Neither nonlocking worker read may pin the only writer permit.
+        with queued.cursor() as cur:
+            statement(cur, "BEGIN")
+            assert statement(cur, "SELECT v FROM wl_cursor WHERE id=1 FOR UPDATE") == ((1,),)
+            statement(cur, "UPDATE wl_cursor SET v=2 WHERE id=1")
+            statement(cur, "COMMIT")
+            assert statement(cur, "SELECT v FROM wl_cursor WHERE id=1") == ((2,),)
+        assert all(thread.is_alive() for thread, _ in active)
+        start_holder(more[1])
+
+        # All three non-HIGH workers are now occupied. Exercise genuine
+        # capacity waits, including cancellation and the reserved HIGH path.
         second, outcome = execute_async(queued, scan)
-        wait_for(lambda: status(admin)["wb_workload_low_queued"] == 1, "second LOW did not queue")
+        wait_for(lambda: status(admin)["wb_workload_low_queued"] == 1, "LOW did not queue at the worker ceiling")
         with admin.cursor() as cur:
             started = time.monotonic()
             assert statement(cur, "SELECT 1") == ((1,),)
@@ -201,9 +243,10 @@ def main():
             assert not disconnected.is_alive()
             report["queued_buffered_disconnect_tls" if tls else "queued_buffered_disconnect_plain"] = outcome
 
-        kill(admin, owner_id)
-        first.join(3)
-        assert not first.is_alive()
+        for thread, query_id in active:
+            kill(admin, query_id)
+            thread.join(3)
+            assert not thread.is_alive()
         active.clear()
         wait_for(lambda: status(admin)["wb_workload_low_active"] == 0, "active cancellation leaked admission")
 

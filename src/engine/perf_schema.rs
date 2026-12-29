@@ -1663,6 +1663,10 @@ pub(crate) fn global_status_pairs(
         exec_permit.parallel_read_pressure_active as u64,
     );
     push(
+        "Wb_parallel_read_serial_fallbacks",
+        exec_permit.parallel_read_serial_fallbacks,
+    );
+    push(
         "Wb_parallel_read_gate_waits",
         exec_permit.parallel_read_gate_waits,
     );

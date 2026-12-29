@@ -2949,6 +2949,7 @@ fn aggregate_scan_work_steals_without_repeating_pages() {
         .unwrap(),
     );
     let work = AggregateScanWork {
+        _pressure: None,
         queues: vec![
             parking_lot::Mutex::new(std::collections::VecDeque::from([
                 super::super::parallel::ScanTask {

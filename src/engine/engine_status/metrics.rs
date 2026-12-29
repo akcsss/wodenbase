@@ -546,6 +546,7 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         "parallel_read_pressure_suppressed_rw_txn" =>
             exec_permit .parallel_read_pressure_suppressed_rw_txn .to_string(),
         "parallel_read_pressure_active" => exec_permit.parallel_read_pressure_active.to_string(),
+        "parallel_read_serial_fallbacks" => exec_permit.parallel_read_serial_fallbacks.to_string(),
         "parallel_read_gate_waits" => exec_permit.parallel_read_gate_waits.to_string(),
         "parallel_read_gate_wait_us" => exec_permit.parallel_read_gate_wait_us.to_string(),
         "select_parse_cache_hits" => status.select_parse_cache_hits.to_string(),

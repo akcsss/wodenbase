@@ -152,21 +152,16 @@ mod tests {
         let cancelled = context.clone();
         let code = crate::util::thread_spawn::spawn(move || {
             assert!(crate::engine::cancel::current_token().is_none());
-            cancelled
-                .enter_parallel_read_pressure()
-                .err()
-                .unwrap()
-                .code()
+            cancelled.admit_scan(2).err().unwrap().code()
         })
         .join()
         .unwrap();
         assert_eq!(code, 1317);
         budget.latch_terminal_oom(crate::error::catalog::ER_OUTOFMEMORY.error("test OOM"));
-        let code = crate::util::thread_spawn::spawn(move || {
-            context.enter_parallel_read_pressure().err().unwrap().code()
-        })
-        .join()
-        .unwrap();
+        let code =
+            crate::util::thread_spawn::spawn(move || context.admit_scan(2).err().unwrap().code())
+                .join()
+                .unwrap();
         assert_eq!(
             code, 1037,
             "terminal OOM must retain precedence over cancellation"
@@ -363,33 +358,55 @@ impl ExecutionContext {
         })
     }
 
-    pub(super) fn enter_parallel_read_pressure(
+    pub(super) fn check_scan(&self) -> Result<(), crate::types::QueryError> {
+        // A cursor can open on another thread after the caller's TLS scope ended.
+        if let Some(error) = self.budget.terminal_oom() {
+            return Err(error);
+        }
+        self.cancellation.check()
+    }
+
+    /// Reduce the number of concurrent workers before assigning ranges.
+    /// The physical plan and the set of tasks to execute stay unchanged.
+    pub(super) fn admit_scan(
         &self,
-    ) -> Result<Option<crate::util::exec_permit::ParallelReadPressureGuard>, crate::types::QueryError>
-    {
-        crate::util::exec_permit::enter_parallel_read_pressure(
+        degree: usize,
+    ) -> Result<
+        (
+            usize,
+            Option<crate::util::exec_permit::ParallelReadPressureGuard>,
+        ),
+        crate::types::QueryError,
+    > {
+        let eligible = self.parallel_read_pressure_eligible();
+        let guard = crate::util::exec_permit::enter_parallel_read_pressure(
             self.budget.query_id(),
-            self.parallel_read_pressure_eligible(),
-            || {
-                // Use the captured context: a cursor can be opened on a
-                // different thread or after its caller's TLS scope ended.
-                if let Some(error) = self.budget.terminal_oom() {
-                    return Err(error);
-                }
-                self.cancellation.check()
+            eligible,
+            || self.check_scan(),
+        )?;
+        Ok((
+            if eligible && guard.is_none() {
+                1
+            } else {
+                degree
             },
-        )
+            guard,
+        ))
     }
 
     /// Only fresh native helper threads may apply an irreversible OS hint.
+    pub(super) fn initialize_native_priority(&self) {
+        if let Some(ticket) = &self.workload {
+            crate::util::thread_priority::initialize_native_query_priority(ticket.priority);
+        }
+    }
+
     pub(in crate::engine::executor) fn run_native<R>(
         &self,
         db: &Arc<Database>,
         f: impl FnOnce() -> R,
     ) -> R {
-        if let Some(ticket) = &self.workload {
-            crate::util::thread_priority::set_native_query_priority(ticket.priority);
-        }
+        self.initialize_native_priority();
         self.run(db, f)
     }
 

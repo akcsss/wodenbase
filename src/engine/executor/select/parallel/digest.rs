@@ -132,13 +132,17 @@ impl Scan<'_> {
             crate::planner::cpu_bound_parallel_degree(crate::planner::default_parallel_degree()),
             pages.div_ceil(BATCH_PAGES),
         );
-        digest.workers = digest.workers.max(degree);
         if degree == 1 {
             return digest.merge(self.range(storage, 0, pages)?);
         }
 
         let context = ExecutionContext::capture(self.txn);
-        let _admission = context.enter_parallel_read_pressure()?;
+        let (degree, _admission) = context.admit_scan(degree as usize)?;
+        let degree = degree as u32;
+        digest.workers = digest.workers.max(degree);
+        if degree == 1 {
+            return digest.merge(self.range(storage, 0, pages)?);
+        }
         let ranges = page_partition(pages, degree);
         crate::util::thread_spawn::scope(|scope| {
             let mut handles = Vec::with_capacity(ranges.len());

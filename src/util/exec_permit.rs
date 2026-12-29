@@ -89,6 +89,7 @@ static TXN_ADMISSION_WAITS: AtomicU64 = AtomicU64::new(0);
 static TXN_ADMISSION_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static MIXED_ADMISSION_WAITS: AtomicU64 = AtomicU64::new(0);
 static MIXED_ADMISSION_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static PARALLEL_READ_SERIAL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_READ_GATE_WAITS: AtomicU64 = AtomicU64::new(0);
 static PARALLEL_READ_GATE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -113,6 +114,7 @@ pub struct ExecPermitStatus {
     pub parallel_read_pressure_entries: u64,
     pub parallel_read_pressure_suppressed_rw_txn: u64,
     pub parallel_read_pressure_active: usize,
+    pub parallel_read_serial_fallbacks: u64,
     pub parallel_read_gate_waits: u64,
     pub parallel_read_gate_wait_us: u64,
 }
@@ -127,6 +129,7 @@ pub fn status_snapshot() -> ExecPermitStatus {
         parallel_read_pressure_suppressed_rw_txn: PARALLEL_READ_PRESSURE_SUPPRESSED_RW_TXN
             .load(Ordering::Relaxed),
         parallel_read_pressure_active: PARALLEL_READ_PRESSURE.load(Ordering::Acquire),
+        parallel_read_serial_fallbacks: PARALLEL_READ_SERIAL_FALLBACKS.load(Ordering::Relaxed),
         parallel_read_gate_waits: PARALLEL_READ_GATE_WAITS.load(Ordering::Relaxed),
         parallel_read_gate_wait_us: PARALLEL_READ_GATE_WAIT_NS.load(Ordering::Relaxed) / 1_000,
     }
@@ -192,6 +195,7 @@ struct ParallelReadGate {
     active: std::sync::Mutex<ActiveParallelReads>,
     available: std::sync::Condvar,
     limit: usize,
+    allow_serial: bool,
 }
 
 #[derive(Default)]
@@ -214,9 +218,9 @@ fn parallel_read_gate() -> &'static Arc<ParallelReadGate> {
         Arc::new(ParallelReadGate {
             active: std::sync::Mutex::new(ActiveParallelReads::default()),
             available: std::sync::Condvar::new(),
-            // Bound independent analytical statements. Physical topology
-            // and the planned degree of every scan remain unchanged; nested
-            // and sibling operators share their statement's admission.
+            // Bound independent statements using multi-worker scans. Nested
+            // and sibling operators may reuse their statement's admission.
+            allow_serial: crate::util::workload::startup_config().enabled,
             limit: cpus.div_ceil(degree).max(1),
         })
     })
@@ -252,6 +256,8 @@ impl Drop for ParallelReadPressureGuard {
     }
 }
 
+/// An eligible scan without a lease must use one lane. Ineligible scans
+/// (existing write transactions) keep their independent progress path.
 pub fn enter_parallel_read_pressure(
     query_id: u64,
     eligible: bool,
@@ -261,9 +267,7 @@ pub fn enter_parallel_read_pressure(
         PARALLEL_READ_PRESSURE_SUPPRESSED_RW_TXN.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     }
-    parallel_read_gate()
-        .enter(query_id, check_cancelled)
-        .map(Some)
+    parallel_read_gate().enter(query_id, check_cancelled)
 }
 
 /// Include interrupted waits in telemetry instead of recording only the
@@ -282,7 +286,7 @@ impl ParallelReadGate {
         self: &Arc<Self>,
         query_id: u64,
         check_cancelled: impl Fn() -> Result<(), crate::types::QueryError>,
-    ) -> Result<ParallelReadPressureGuard, crate::types::QueryError> {
+    ) -> Result<Option<ParallelReadPressureGuard>, crate::types::QueryError> {
         let mut active = self
             .active
             .lock()
@@ -293,6 +297,10 @@ impl ParallelReadGate {
             check_cancelled()?;
             if active.by_query.contains_key(&query_id) || active.by_query.len() < self.limit {
                 break;
+            }
+            if self.allow_serial {
+                PARALLEL_READ_SERIAL_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
             }
             process_wait.get_or_insert_with(|| {
                 crate::engine::cancel::enter_wait(
@@ -321,10 +329,10 @@ impl ParallelReadGate {
         PARALLEL_READ_PRESSURE.fetch_add(1, Ordering::Release);
         drop(active);
         PARALLEL_READ_PRESSURE_ENTRIES.fetch_add(1, Ordering::Relaxed);
-        Ok(ParallelReadPressureGuard {
+        Ok(Some(ParallelReadPressureGuard {
             gate: Arc::clone(self),
             query_id,
-        })
+        }))
     }
 }
 
@@ -584,6 +592,7 @@ mod tests {
             active: std::sync::Mutex::new(super::ActiveParallelReads::default()),
             available: std::sync::Condvar::new(),
             limit: 1,
+            allow_serial: false,
         })
     }
 

@@ -855,6 +855,13 @@ impl RefScan {
         let degree = degree
             .min(usize::try_from(total).unwrap_or(usize::MAX))
             .max(1);
+        let degree = if degree > 1 && !zero {
+            let (degree, pressure) = scan.context.admit_scan(degree)?;
+            scan._pressure = pressure;
+            degree
+        } else {
+            degree
+        };
         if degree > 1
             && sample.method == SampleMethod::Bernoulli
             && super::vec_bridge::scan_batch_rows() == DEFAULT_BATCH_ROWS
@@ -876,7 +883,6 @@ impl RefScan {
             );
         }
         if degree > 1 && !zero {
-            scan._pressure = scan.context.enter_parallel_read_pressure()?;
             for _ in 0..degree {
                 let Some(task) = scan.next_work()? else { break };
                 let (send, receive_task) = mpsc::sync_channel::<Work>(1);
