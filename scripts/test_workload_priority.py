@@ -100,11 +100,13 @@ def check_upsert_fallback(admin, writer, writer_id):
             raise AssertionError(f"upsert stalled during admission: {snapshot}")
         assert result and result[0][0] == "ok", result
     after = status(admin)
+    # The two uncosted upserts and the status probe itself all use HIGH.
     for key in ("classified", "completed"):
-        counter = "wb_workload_low_" + key
-        assert after[counter] - before[counter] == 2, (before, after)
-    assert after["wb_workload_low_active"] == after["wb_workload_low_queued"] == 0, after
-    assert after["wb_workload_low_cancelled"] == before["wb_workload_low_cancelled"], after
+        counter = "wb_workload_high_" + key
+        assert after[counter] - before[counter] == 3, (before, after)
+    for key in ("active", "queued", "cancelled"):
+        counter = "wb_workload_high_" + key
+        assert after[counter] == before[counter], (before, after)
     with admin.cursor() as cur:
         assert ("test",) in statement(cur, "SHOW DATABASES")
         assert ("test",) in statement(cur, "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA")
@@ -132,15 +134,26 @@ def main():
         connections += [admin, owner, queued]
         owner_id, queued_id = connection_id(owner), connection_id(queued)
         report["upsert_fallback"] = check_upsert_fallback(admin, owner, owner_id)
-        first, _ = execute_async(owner, "SELECT SLEEP(30)")
+        with admin.cursor() as cur:
+            statement(cur, "CREATE TABLE wl_cursor(id INT PRIMARY KEY, v INT, payload VARCHAR(64))")
+            statement(cur, "INSERT INTO wl_cursor SELECT n,IF(MOD(n,7)=0,NULL,n),'cursor payload' FROM generate_series(1,20000) g(n)")
+            statement(cur, "ANALYZE TABLE wl_cursor")
+            scan = "SELECT /*+ NO_PARALLEL */ * FROM wl_cursor"
+            explain = json.loads(statement(cur, "EXPLAIN FORMAT=JSON " + scan)[0][0])
+            assert explain["query_block"]["workload"]["priority"] == "LOW", explain
+            report["cursor_explain"] = explain["query_block"]["workload"]
+        # Keep the single LOW slot occupied with a costed, slow table scan.
+        first, _ = execute_async(owner, "SELECT /*+ NO_PARALLEL */ SUM(SLEEP(0.01)) FROM wl_cursor")
         active.append((first, owner_id))
         wait_for(lambda: status(admin)["wb_workload_low_active"] == 1, "first LOW did not acquire admission")
 
-        second, outcome = execute_async(queued, "SELECT SLEEP(30)")
+        second, outcome = execute_async(queued, scan)
         wait_for(lambda: status(admin)["wb_workload_low_queued"] == 1, "second LOW did not queue")
         with admin.cursor() as cur:
             started = time.monotonic()
             assert statement(cur, "SELECT 1") == ((1,),)
+            assert ("wl_cursor",) in statement(cur, "SHOW TABLES")
+            assert statement(cur, "SELECT SLEEP(0.01)") == ((0,),)
             report["high_probe_seconds"] = time.monotonic() - started
         assert report["high_probe_seconds"] < 2
         kill(admin, queued_id)
@@ -152,7 +165,7 @@ def main():
         started = time.monotonic()
         with queued.cursor() as cur:
             try:
-                statement(cur, "SELECT /*+ MAX_EXECUTION_TIME(100) */ SLEEP(10)")
+                statement(cur, "SELECT /*+ MAX_EXECUTION_TIME(100) NO_PARALLEL */ * FROM wl_cursor")
                 raise AssertionError("queued timeout did not fail")
             except pymysql.MySQLError as error:
                 assert error.args[0] == 3024, error
@@ -162,7 +175,7 @@ def main():
 
         lost = connect(server.port)
         connections.append(lost)
-        disconnected, outcome = execute_async(lost, "SELECT SLEEP(30)")
+        disconnected, outcome = execute_async(lost, scan)
         wait_for(lambda: status(admin)["wb_workload_low_queued"] == 1, "disconnect request did not queue")
         lost._sock.shutdown(socket.SHUT_RDWR)
         wait_for(lambda: status(admin)["wb_workload_low_queued"] == 0, "lost peer retained queued admission")
@@ -177,7 +190,7 @@ def main():
                                    ssl_disabled=not tls)
             connections.append(lost)
             assert isinstance(lost._sock, ssl.SSLSocket) == tls
-            disconnected, outcome = execute_async(lost, "SELECT SLEEP(30)")
+            disconnected, outcome = execute_async(lost, scan)
             wait_for(lambda: status(admin)["wb_workload_low_queued"] == 1, "buffered disconnect did not queue")
             # A queued client can send QUIT before FIN. TLS encrypts these
             # bytes; EOF detection must work without reading either protocol.
@@ -194,24 +207,17 @@ def main():
         active.clear()
         wait_for(lambda: status(admin)["wb_workload_low_active"] == 0, "active cancellation leaked admission")
 
-        with admin.cursor() as cur:
-            statement(cur, "CREATE TABLE wl_cursor(id INT PRIMARY KEY, v INT, payload VARCHAR(64))")
-            statement(cur, "INSERT INTO wl_cursor SELECT n,IF(MOD(n,7)=0,NULL,n),'cursor payload' FROM generate_series(1,20000) g(n)")
-            statement(cur, "ANALYZE TABLE wl_cursor")
-            explain = json.loads(statement(cur, "EXPLAIN FORMAT=JSON SELECT /*+ NO_PARALLEL */ * FROM wl_cursor")[0][0])
-            assert explain["query_block"]["workload"]["priority"] == "LOW", explain
-            report["cursor_explain"] = explain["query_block"]["workload"]
         binary = mysql.connector.connect(host="127.0.0.1", port=server.port, user="root", password="root",
                                          database="test", autocommit=True, use_pure=True)
         try:
-            prepared = binary.cmd_stmt_prepare(b"SELECT /*+ NO_PARALLEL */ * FROM wl_cursor")
+            prepared = binary.cmd_stmt_prepare(scan.encode())
             result = binary.cmd_stmt_execute(prepared["statement_id"], flags=1)
             columns = result["columns"] if isinstance(result, dict) else result[1]
             eof = result["eof"] if isinstance(result, dict) else result[2]
             assert eof["status_flag"] & 0x40, result
             wait_for(lambda: status(admin)["wb_workload_low_active"] == 0, "idle cursor pinned active admission")
             with admin.cursor() as cur:
-                assert statement(cur, "SELECT SLEEP(0.01)") == ((0,),)
+                assert len(statement(cur, scan)) == 20000
             binary.cmd_stmt_fetch(prepared["statement_id"], rows=3)
             fetched, _ = binary.get_rows(binary=True, columns=columns)
             assert len(fetched) == 3, fetched

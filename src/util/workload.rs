@@ -97,7 +97,9 @@ impl Config {
     }
 
     pub fn classify(self, cost: Option<f64>) -> Priority {
-        match cost.filter(|cost| cost.is_finite() && *cost >= 0.0) {
+        match cost {
+            None => Priority::High,
+            Some(cost) if !cost.is_finite() || cost < 0.0 => Priority::Low,
             Some(cost) if cost <= self.high_limit => Priority::High,
             Some(cost) if cost <= self.normal_limit => Priority::Normal,
             _ => Priority::Low,
@@ -675,7 +677,7 @@ mod tests {
     use std::future::Future;
 
     #[test]
-    fn thresholds_include_boundaries_and_reject_unknown_costs() {
+    fn thresholds_include_boundaries_and_distinguish_missing_from_invalid_costs() {
         let config = Config {
             enabled: true,
             high_limit: 100.0,
@@ -687,7 +689,7 @@ mod tests {
             (Some(100.01), Priority::Normal),
             (Some(10_000.0), Priority::Normal),
             (Some(10_000.01), Priority::Low),
-            (None, Priority::Low),
+            (None, Priority::High),
             (Some(f64::NAN), Priority::Low),
             (Some(f64::INFINITY), Priority::Low),
             (Some(-1.0), Priority::Low),

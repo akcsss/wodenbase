@@ -6125,7 +6125,7 @@ impl QueryEngine for StorageQueryEngine {
         // Classify the matching artifact before requesting a HIGH slot.
         if !Arc::ptr_eq(memo, &matched) {
             *memo = matched;
-            if config.classify(memo.workload_cost) != crate::util::workload::Priority::High {
+            if config.classify(Some(memo.workload_cost?)) != crate::util::workload::Priority::High {
                 return None;
             }
         }

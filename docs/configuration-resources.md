@@ -967,8 +967,10 @@ New admissions use a single pair, including executions reusing a cached
 cost. Queued and running tickets retain their assigned class. The progress
 bypass is unchanged. If priority scheduling is disabled, the thresholds
 are stored but do not activate it. See [dynamic limits](configuration.md#dynamic-storage-and-service-limits). Cost at or below the first threshold is `HIGH`; cost above
-it and at or below the second threshold is `NORMAL`; larger or unavailable
-complete cost is `LOW`. Cost units are optimizer units, not milliseconds.
+it and at or below the second threshold is `NORMAL`. Larger costs are `LOW`.
+Statements without a complete cost estimate use `HIGH`. This fallback
+does not itself bypass admission or enable inline execution. Cost units
+are optimizer units, not milliseconds.
 
 Eligible SELECTs reuse their executable compiled artifact, including a binary
 prepared handle's current plan when its catalog and parameter domains still
@@ -980,12 +982,12 @@ point-access proof to estimate the lookup and post-lock recheck.
 INSERT VALUES scales with its row count; eligible INSERT SELECT adds source
 plan and mutation cost. Special statements without a complete reusable cost,
 including unsupported whole-graph envelopes, stored-function bodies, triggers,
-and blocking scalar calls, use an explicit LOW fallback. No user rows or
+and blocking scalar calls, use the HIGH fallback. No user rows or
 routine bodies are evaluated to classify a request.
 Short, simple session SET statements that qualify for inline execution use HIGH.
 Simple identity projections of `information_schema.COLUMNS` can use the known
 width of an exact system relation, or a bounded column-name filter on the
-MySQL catalog, to estimate work. Unbounded metadata scans keep the fallback.
+MySQL catalog, to estimate work. Uncosted metadata scans use HIGH.
 The original filters and privilege checks still apply.
 
 The blocking execution queues use weighted HIGH:NORMAL:LOW dispatch of 8:3:1,
@@ -1003,9 +1005,9 @@ blocking workers and connection reactors are never permanently demoted.
 Under competing higher-class demand, reused workers apply a reversible OS
 scheduling hint for the duration of the task. With idle capacity, lower classes
 borrow ordinary CPU priority. These hints are best effort and do not preempt a
-running statement. Network AI/HTTP calls retain their LOW fallback identity
-and use the existing provider/coordinator concurrency budgets independently of
-the CPU execution gate.
+running statement. Network AI/HTTP calls without a cost estimate use HIGH.
+Their provider and coordinator concurrency budgets remain independent of the
+CPU execution gate.
 
 On macOS, query hints use `USER_INITIATED` QoS for HIGH and `DEFAULT` for
 NORMAL/LOW. Under higher-class demand, LOW uses a negative relative CPU
