@@ -722,7 +722,13 @@ fn build_exists_semi_join_derived(
 ) -> Option<(crate::parser::Join, Option<Expr>)> {
     let branch = exists_subquery_to_keyset_branch(db, outer, subquery)?;
     let pairs = branch.key_pairs;
-    if !keyset_domains_match(db, outer, &branch.inner_select, &pairs) {
+    if !keyset_domains_match(
+        db,
+        outer,
+        &branch.inner_select,
+        &pairs,
+        join_type == JoinType::Anti,
+    ) {
         return None;
     }
     // Build derived: SELECT DISTINCT inner_side AS __sj_k_i FROM ... WHERE residue
@@ -853,7 +859,13 @@ fn build_or_exists_union_join(
             return None;
         };
         let key_branch = exists_subquery_to_keyset_branch(db, outer, &subquery)?;
-        if !keyset_domains_match(db, outer, &key_branch.inner_select, &key_branch.key_pairs) {
+        if !keyset_domains_match(
+            db,
+            outer,
+            &key_branch.inner_select,
+            &key_branch.key_pairs,
+            false,
+        ) {
             return None;
         }
         key_branches.push(key_branch);
@@ -1482,6 +1494,7 @@ fn keyset_domains_match(
     outer: &Select,
     inner: &Select,
     pairs: &[(Expr, Expr)],
+    allow_integer_text_probe: bool,
 ) -> bool {
     let sources = |select: &Select| {
         select
@@ -1502,10 +1515,38 @@ fn keyset_domains_match(
     let outer_sources = sources(outer);
     let inner_sources = sources(inner);
     pairs.iter().all(|(outer, inner)| {
-        let domain =
-            crate::planner_decorrelate::column_comparison_domain(db, &inner_sources, inner);
-        domain.is_some()
-            && domain
-                == crate::planner_decorrelate::column_comparison_domain(db, &outer_sources, outer)
+        use crate::planner_decorrelate::column_comparison_domain;
+        use crate::storage::ParamTarget;
+        let Some(domain) = column_comparison_domain(db, &inner_sources, inner) else {
+            return false;
+        };
+        if let Some(probe) = column_comparison_domain(db, &outer_sources, outer) {
+            return domain == probe;
+        }
+        // A full-width decimal rendering of an integer cannot truncate or
+        // raise conversion warnings. Keep the CAST on the probe side: numeric
+        // coercion of the inner keys would incorrectly match '09' with 9.
+        // DISTINCT must use the same collation as the text comparison.
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = outer
+        else {
+            return false;
+        };
+        let [source, Expr::Literal(crate::parser::Literal::String(target))] = args.as_slice()
+        else {
+            return false;
+        };
+        allow_integer_text_probe
+            && name.eq_ignore_ascii_case("CAST")
+            && target.eq_ignore_ascii_case("CHAR")
+            && matches!(domain, ParamTarget::CollatedString { collation_id }
+                if collation_id == crate::engine::expr::connection_collation_id())
+            && matches!(
+                column_comparison_domain(db, &outer_sources, source),
+                Some(ParamTarget::Int | ParamTarget::UInt)
+            )
     })
 }

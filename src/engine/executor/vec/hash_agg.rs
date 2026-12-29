@@ -3307,13 +3307,6 @@ impl DictionaryCountArena {
     ) -> Result<(), QueryError> {
         let single_utf8 = encoder.is_single_utf8();
         let decimal_sum = self.has_numeric_sum();
-        if single_utf8
-            && aggs
-                .iter()
-                .all(|spec| matches!(spec.func, AggregateKind::CountStar))
-        {
-            return self.consume_single_utf8_count_star_batch(encoder, aggs, batch, canonical_key);
-        }
         let reuse_adjacent = *self.adjacent_reuse.get_or_insert_with(|| {
             let mut rows = batch.visible_indices().take(2048);
             let Some(mut previous) = rows.next() else {
@@ -3328,6 +3321,13 @@ impl DictionaryCountArena {
             }
             pairs != 0 && equal.saturating_mul(4) >= pairs
         });
+        if single_utf8
+            && aggs
+                .iter()
+                .all(|spec| matches!(spec.func, AggregateKind::CountStar))
+        {
+            return self.consume_single_utf8_count_star_batch(encoder, aggs, batch, canonical_key);
+        }
         let mut previous: Option<(usize, usize, usize)> = None;
         for row in batch.visible_indices() {
             // Ordered/clustered inputs commonly contain short runs of the
@@ -3464,6 +3464,26 @@ impl DictionaryCountArena {
                 "compact dictionary aggregate key layout changed while consuming input",
             ));
         };
+        // Ordered inputs can have long runs of the same spelling. Count
+        // only visible positions, and send each run through the normal
+        // encoder so other spellings still merge under the SQL collation.
+        if self.adjacent_reuse == Some(true) {
+            let mut rows = batch.visible_indices().peekable();
+            while let Some(row) = rows.next() {
+                let mut frequency = 1u32;
+                while rows
+                    .next_if(|&next| column_rows_physically_equal(column, row, next))
+                    .is_some()
+                {
+                    frequency = frequency.saturating_add(1);
+                }
+                let (key, hash, token) = encoder
+                    .encode_single_utf8_count_row(batch, row, canonical_key, None)
+                    .expect("single UTF-8 layout remains stable");
+                self.add_direct_count_frequency(key, hash, token, aggs.len(), frequency)?;
+            }
+            return Ok(());
+        }
         let mut frequencies = self
             .batch_frequencies
             .take()
@@ -4112,7 +4132,17 @@ fn build_row_bucket_scratch_dictionary(
     row_key_buf: &mut Vec<u8>,
 ) -> Result<Option<usize>, QueryError> {
     let mut new_buckets = 0usize;
+    let mut previous = None;
     for row in batch.visible_indices() {
+        // A repeated visible key already has a resolved bucket. Different
+        // spellings still go through the collation-aware dictionary.
+        if let Some(prev) = previous.replace(row) {
+            if encoder.rows_physically_equal(batch, prev, row) {
+                let bucket = *row_bucket_scratch.last().expect("preceding visible row");
+                row_bucket_scratch.push(bucket);
+                continue;
+            }
+        }
         let Some((key, _stable_hash)) = encoder.encode_row(batch, row, row_key_buf) else {
             return Ok(None);
         };
@@ -8121,6 +8151,21 @@ impl HashAggregateCore {
         }
 
         debug_assert_eq!(self.row_bucket_scratch.len(), visible_rows);
+
+        // Bucket handles are final only after dictionary admission succeeds.
+        // Count contiguous runs here, so a dictionary fallback cannot double
+        // count the prefix and no per-group selection vectors are needed.
+        if dictionary_succeeded
+            && matches!(self.aggs.as_slice(), [spec] if matches!(spec.func, AggregateKind::CountStar))
+        {
+            for run in self.row_bucket_scratch.chunk_by(|a, b| a == b) {
+                let key = run[0];
+                let partition = &mut self.partitions[(key >> 24) as usize];
+                let bucket = &mut partition.buckets[(key & 0x00FF_FFFF) as usize];
+                bucket.aggs[0].count = bucket.aggs[0].count.saturating_add(run.len() as u64);
+            }
+            return self.update_peak_and_maybe_spill();
+        }
 
         // Kernel routing is based solely on the resolved batch cardinality
         // and typed-lane capability.  Query/aggregate shapes do not own

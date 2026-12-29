@@ -71,15 +71,15 @@ pub(super) fn source(derived: &SubQuery) -> Option<&JsonTableSource> {
     .then_some(source)
 }
 
-/// Move whole AND terms only. The left input survives INNER/CROSS/LEFT
-/// without null-extension. Keep volatile expressions and mixed scopes on
-/// the ordinary path, and never split a disjunction across the join.
+/// Move whole AND terms only when the base side is never null-extended.
+/// A decorrelated EXISTS or NOT EXISTS can add a semi/anti join after
+/// JSON_TABLE. Neither join publishes columns from its right input.
 pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr> {
     let filter = stmt.selection.as_ref()?;
     let [table] = stmt.from.as_slice() else {
         return None;
     };
-    if !stmt.joins.first().is_some_and(|join| join.lateral)
+    if !stmt.joins.iter().any(|join| join.lateral)
         || stmt.derived.is_some()
         || stmt.pruned_join_wildcard
         || stmt.rls_security_context.is_some()
@@ -89,7 +89,6 @@ pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr>
         || table.sample.is_some()
         || is_system_table_query(&table.name)
         || super::super::cte::has_cte(&table.name)
-        || !planner::expr_is_deterministic(filter)
     {
         return None;
     }
@@ -100,11 +99,12 @@ pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr>
         .unwrap_or_else(|| table.name.rsplit('.').next().unwrap_or(&table.name));
     let mut right_names = Vec::new();
     for join in &stmt.joins {
-        if !join.lateral
-            || !matches!(
-                join.join_type,
-                JoinType::Inner | JoinType::Cross | JoinType::Left
-            )
+        let preserves_base = matches!(
+            join.join_type,
+            JoinType::Inner | JoinType::Cross | JoinType::Left
+        ) || (!join.lateral
+            && matches!(join.join_type, JoinType::Semi | JoinType::Anti));
+        if !preserves_base
             || join.natural
             || !join.using_columns.is_empty()
             || join
@@ -120,6 +120,31 @@ pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr>
         {
             return None;
         }
+        if !join.lateral {
+            // A plain join before JSON_TABLE also preserves the base side.
+            // Include its columns when checking unqualified names below.
+            let right = &join.table;
+            if join.derived.is_some()
+                || right.has_table_function()
+                || right.system_time.is_some()
+                || right.sample.is_some()
+                || is_system_table_query(&right.name)
+                || super::super::cte::has_cte(&right.name)
+                || right
+                    .alias
+                    .as_deref()
+                    .unwrap_or_else(|| right.name.rsplit('.').next().unwrap_or(&right.name))
+                    .eq_ignore_ascii_case(alias)
+            {
+                return None;
+            }
+            let table = db.table(&right.name).ok()?;
+            if crate::engine::rls::might_require_binding(db, &table) {
+                return None;
+            }
+            right_names.extend(table.columns.iter().map(|column| column.name.clone()));
+            continue;
+        }
         let json = source(join.derived.as_ref()?)?;
         if json.flatgeobuf_args().is_some() {
             right_names.extend(
@@ -134,7 +159,57 @@ pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr>
     }
     let mut terms = Vec::new();
     collect_top_level_and(filter, &mut terms);
-    let (pushed, residual): (Vec<_>, Vec<_>) = terms.into_iter().cloned().partition(|term| {
+    // Keep a read-only EXISTS and its suffix in the original joined scope.
+    // Never reorder the scan across a volatile condition or a lock.
+    let mut trailing = Vec::new();
+    if let Some(position) = terms
+        .iter()
+        .position(|term| !planner::expr_is_deterministic(term))
+    {
+        let Expr::Exists { subquery: q, .. } = terms[position] else {
+            return None;
+        };
+        let [source] = q.from.as_slice() else {
+            return None;
+        };
+        if !q.joins.is_empty()
+            || q.derived.is_some()
+            || q.json_table.is_some()
+            || q.values.is_some()
+            || !q.group_by.is_empty()
+            || q.having.is_some()
+            || !q.order_by.is_empty()
+            || q.limit.is_some()
+            || q.offset.is_some()
+            || q.lock_clause.is_some()
+            || q.for_update
+            || q.sql_calc_found_rows
+            || source.has_table_function()
+            || source.sample.is_some()
+            || source.system_time.is_some()
+            || !matches!(
+                q.projection.as_slice(),
+                [SelectItem::Expr {
+                    expr: Expr::Literal(_),
+                    ..
+                }]
+            )
+            || !q
+                .selection
+                .as_ref()
+                .is_some_and(planner::expr_is_deterministic)
+        {
+            return None;
+        }
+        if terms[position + 1..]
+            .iter()
+            .any(|term| !planner::expr_is_deterministic(term))
+        {
+            return None;
+        }
+        trailing = terms.split_off(position);
+    }
+    let (pushed, mut residual): (Vec<_>, Vec<_>) = terms.into_iter().cloned().partition(|term| {
         crate::parser::visit::try_inspect_value_expr(term, |node| {
             let ok = match node {
                 Expr::Identifier(name) => {
@@ -162,6 +237,7 @@ pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr>
         .is_ok()
     });
     let pushed = planner::combine_conjuncts(pushed)?;
+    residual.extend(trailing.into_iter().cloned());
     stmt.selection = planner::combine_conjuncts(residual);
     Some(pushed)
 }

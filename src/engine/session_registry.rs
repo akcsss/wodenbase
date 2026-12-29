@@ -2193,6 +2193,10 @@ impl SessionHandle {
     /// a scope-specific variable.
     pub fn publish_pfs_variable(&self, name: &'static str, value: String) {
         let mut entry = self.entry.lock();
+        // The transaction view and variables_by_thread must change together.
+        if name == "autocommit" {
+            entry.pfs_autocommit = value == "ON";
+        }
         match entry
             .session_variables
             .binary_search_by(|(candidate, _)| candidate.as_str().cmp(name))

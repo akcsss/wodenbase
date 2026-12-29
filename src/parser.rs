@@ -49,6 +49,7 @@ pub(crate) fn twkb_array_sql(args: &[String]) -> Option<String> {
         args[2 * n..].join(", ")
     ))
 }
+const PARSER_NODE_LIMIT: usize = 1_048_576;
 mod entry;
 mod extensions;
 mod function_names;

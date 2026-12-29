@@ -327,3 +327,62 @@ fn parenthesised_setop_cte_limit_takes_effect() {
     assert_eq!(offset.len(), 5, "LIMIT 5 OFFSET 3 must return 5 rows");
     assert_ne!(head, offset, "OFFSET must shift the window");
 }
+
+#[test]
+fn json_table_input_dependencies_survive_union_all_pruning() {
+    for input in [
+        "t.payload",
+        "payload",
+        "COALESCE(t.payload, t.fallback_doc)",
+    ] {
+        let sql = format!(
+            "WITH u AS (
+                SELECT id, payload, fallback_doc, unused FROM a
+                UNION ALL SELECT k, doc, backup_doc, padding FROM b
+             ) SELECT t.id, j.v FROM u t JOIN JSON_TABLE(
+                {input}, '$[*]' COLUMNS(v INT PATH '$')) j ON TRUE"
+        );
+        let kept = if input.contains("fallback_doc") { 3 } else { 2 };
+        assert_eq!(
+            branch_arities(&prune_ctes(&sql), "u"),
+            [kept, kept],
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn json_table_input_in_sibling_cte_matches_unpruned_results() {
+    let _guard = test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE docs(id INT, parent_id INT, payload LONGTEXT, unused INT)")
+        .unwrap();
+    engine
+        .execute(
+            r#"INSERT INTO docs VALUES
+        (1,NULL,'{"refs":[7,8,8]}',10),(2,1,'{"refs":[9]}',20),
+        (3,1,NULL,30),(4,1,'{}',40),(5,1,'{"refs":[]}',50)"#,
+        )
+        .unwrap();
+    let sql = "WITH u AS (
+        SELECT id AS root_id, id, payload, unused FROM docs WHERE id=1
+        UNION ALL SELECT parent_id, id, payload, unused FROM docs WHERE parent_id=1
+    ), items AS (
+        SELECT t.root_id, t.id AS v FROM u t
+        UNION SELECT t.root_id, j.v FROM u t JOIN JSON_TABLE(
+            COALESCE(JSON_EXTRACT(t.payload,'$.refs'),JSON_ARRAY()),
+            '$[*]' COLUMNS(v INT PATH '$')) j ON TRUE
+    ) SELECT root_id,v FROM items ORDER BY v";
+    let expected = [1, 2, 3, 4, 5, 7, 8, 9]
+        .into_iter()
+        .map(|v| vec![Value::Int(1), Value::Int(v)])
+        .collect::<Vec<_>>();
+    let actual = rows_of(&engine, sql);
+    assert_eq!(actual, expected);
+    let unpruned = with_test_env(&[("WB_CTE_PUSHDOWN", Some("off"))], || {
+        rows_of(&engine, sql)
+    });
+    assert_eq!(actual, unpruned);
+}

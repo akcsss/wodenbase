@@ -85,6 +85,11 @@ JSON_TABLE(d.payload, '$[*]' COLUMNS(v INT PATH '$')) AS j
 ORDER BY d.id, j.v;
 ```
 
+A preceding CTE can supply the document even when the only reference to
+that column is inside the `JSON_TABLE` input expression. This also works
+when the CTE combines rows with `UNION ALL`. An explicit CTE column list
+is optional when the first branch already names the columns.
+
 Only preceding sources are available to the lateral input. Do not infer arbitrary
 LATERAL join shapes or recursive references from this capability. Duplicate column
 names, invalid paths/types and unsupported column options fail explicitly. JSON

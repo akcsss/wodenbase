@@ -3820,3 +3820,56 @@ fn unique_write_probe_waits_and_rechecks_current_state() {
         vec![vec![Value::Int(1)], vec![Value::Int(0)]]
     );
 }
+
+#[test]
+fn prepared_string_in_partition_dml_rebinds_candidates_and_preserves_numeric_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE t(id INT PRIMARY KEY, k VARCHAR(64) COLLATE utf8mb4_general_ci, v INT, KEY ix(k)) PARTITION BY HASH(id) PARTITIONS 4").unwrap();
+    engine.execute("INSERT INTO t VALUES (1,'Abc',1),(2,'abc',0),(3,'xyz',1),(4,NULL,1),(5,'1',1),(6,'01',1)").unwrap();
+    let mut session = SessionContext::default();
+    let sql = "UPDATE t SET v=v+1 WHERE k IN (?,?,?) AND v>0";
+    let explain = format!("EXPLAIN {sql}");
+    let stmt = engine.prepare_cached(&mut session, sql, 3).unwrap();
+    let plan = engine.prepare_cached(&mut session, &explain, 3).unwrap();
+    let text = |s: &str| Value::String(s.into());
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    for (params, expected, indexed) in [
+        ([text("aBc"), text("ABC"), Value::Null], 1, true),
+        ([text("xyz"), text("missing"), text("abc")], 2, true),
+        ([Value::Int(1), Value::Null, Value::Int(1)], 2, false),
+        ([text("01"), text("01"), Value::Null], 1, true),
+    ] {
+        let rows = result_rows(legacy(&engine, &mut session, &plan, &explain, &params).unwrap());
+        assert_eq!(rows[0][6].to_display_string() == "ix", indexed, "{rows:?}");
+        if !indexed {
+            // Numeric comparisons with non-numeric text must still report
+            // the strict DML conversion error. With numeric text, both '1'
+            // and '01' match the same integer parameter.
+            let error = legacy(&engine, &mut session, &stmt, sql, &params).unwrap_err();
+            assert_eq!(error.code(), 1292);
+            engine
+                .execute_with_session(&mut session, "UPDATE t SET k='44' WHERE id<=3")
+                .unwrap();
+        }
+        assert_eq!(
+            affected(legacy(&engine, &mut session, &stmt, sql, &params).unwrap()),
+            expected
+        );
+    }
+    let values = |session: &mut SessionContext| {
+        result_rows(
+            engine
+                .execute_with_session(session, "SELECT v FROM t ORDER BY id")
+                .unwrap(),
+        )
+        .into_iter()
+        .map(|r| r[0].to_display_string())
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(values(&mut session), ["3", "0", "2", "1", "2", "3"]);
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+    assert_eq!(values(&mut session), ["1", "0", "1", "1", "1", "1"]);
+}

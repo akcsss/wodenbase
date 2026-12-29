@@ -2067,6 +2067,18 @@ pub(super) fn estimate_scalar_index_range_access_rows(
     let high_part = high
         .as_ref()
         .and_then(|b| b.key.0.get(range_pos).map(|p| (p, b.inclusive)));
+    if range_pos == 0 && matches!(low_part, Some((KeyPart::Null, false))) && high.is_none() {
+        return table
+            .stats
+            .columns
+            .get(&normalize_expr_column(range_column))
+            .map(|stats| {
+                table.stats.row_count.saturating_sub(stats.null_count) as f64
+                    * stats_scale(table, total_rows)
+            })
+            .unwrap_or(total_rows * 0.9)
+            .clamp(0.0, total_rows);
+    }
     if low_part
         .iter()
         .chain(high_part.iter())

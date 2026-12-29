@@ -2138,6 +2138,79 @@ pub(crate) fn plan_prepared_physical_select(
     }
 }
 
+/// Only the domain-keyed physical memo may specialize these comparisons.
+/// Leave the reusable semantic template intact: the next execution may
+/// supply a numeric ordinal, or NULL, for the same placeholder.
+pub(crate) fn plan_typed_physical_select(
+    db: &Database,
+    select: &Select,
+) -> Result<PhysicalPlan, QueryError> {
+    let Some(filter) = &select.selection else {
+        return plan_prepared_physical_select(db, select);
+    };
+    fn textual_equality(expr: &Expr) -> bool {
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = expr
+        else {
+            return false;
+        };
+        if name != "__ENUM_CMP" {
+            return false;
+        }
+        let [column, Expr::Placeholder(i), Expr::Literal(crate::parser::Literal::String(op)), Expr::Literal(crate::parser::Literal::UInt(_)), ..] =
+            args.as_slice()
+        else {
+            return false;
+        };
+        op == "="
+            && expr_column_name(column).is_some()
+            && with_planning_param(*i, |v| {
+                matches!(
+                    v,
+                    Some(Value::String(_) | Value::SmallString(_) | Value::Bytes(_))
+                )
+            })
+    }
+    let boolean = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                ..
+            }
+        )
+    };
+    if !select.joins.is_empty()
+        || select.derived.is_some()
+        || select.from.len() != 1
+        || !crate::parser::visit::any_expr_matching(filter, textual_equality, boolean)
+    {
+        return plan_prepared_physical_select(db, select);
+    }
+    let mut typed = select.clone();
+    let mut expr = typed.selection.take().unwrap();
+    crate::parser::visit::rewrite_value_expr(&mut expr, |e| {
+        if textual_equality(e) {
+            let Expr::Function { args, .. } = e else {
+                unreachable!()
+            };
+            *e = Expr::Binary {
+                left: Box::new(args[0].clone()),
+                op: BinaryOp::Eq,
+                right: Box::new(args[1].clone()),
+            };
+            return false;
+        }
+        boolean(e)
+    });
+    // OR-to-IN folding and B-tree key construction retain all parameter slots.
+    typed.selection = Some(normalize_expr(expr));
+    plan_prepared_physical_select(db, &typed)
+}
+
 /// Both EXPLAIN and executable/prepared planning must apply the same security
 /// lowering. Applying this only to the display plan hides execution regressions.
 fn finish_row_security_plan(
@@ -11396,7 +11469,10 @@ fn index_order_covers_order_by(
     )
 }
 
-fn validate_table_index_hints(table: &TableRef, schema: &TableSchema) -> Result<(), QueryError> {
+pub(crate) fn validate_table_index_hints(
+    table: &TableRef,
+    schema: &TableSchema,
+) -> Result<(), QueryError> {
     for name in table.index_hints.iter().flat_map(|hint| &hint.index_names) {
         if !schema.index_hint_name_available(name) {
             return Err(error(
@@ -18749,6 +18825,7 @@ fn index_access_candidates(
     hints: &ScanHints<'_>,
     global: bool,
 ) -> Vec<IndexAccess> {
+    let mut not_null = Vec::new();
     let mut eq_values = HashMap::new();
     let mut ranges = HashMap::new();
     let mut in_values = HashMap::new();
@@ -18758,6 +18835,13 @@ fn index_access_candidates(
     let mut multi_valued_values_by_expr = HashMap::new();
     collect_index_constraints(table, expr, &mut eq_values, &mut ranges);
     for conjunct in expr_conjuncts(expr) {
+        // SQL IS NOT NULL is a strict lower bound in an ascending
+        // nullable B-tree. Keep it separate from SQL comparisons with NULL.
+        if let Expr::IsNotNull(input) = conjunct {
+            if let Some(name) = expr_column_name(input) {
+                not_null.push(name);
+            }
+        }
         let Some(bounds) = index_bounds::calendar_day_bounds(table, conjunct) else {
             continue;
         };
@@ -19031,6 +19115,27 @@ fn index_access_candidates(
                     kind: IndexAccessKind::MultiLookup { keys, exact },
                 });
             }
+        } else if range_pos == 0
+            && !range_part_is_expression
+            && index.column_direction(0) == crate::storage::IndexColumnDirection::Asc
+            && index.column_prefix_len(0).is_none()
+            && not_null
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&index.columns[0]))
+            && table
+                .find_column_index(&index.columns[0])
+                .is_some_and(|i| table.columns[i].nullable)
+        {
+            candidates.push(IndexAccess {
+                index: index.clone(),
+                kind: IndexAccessKind::Range {
+                    low: Some(IndexBound {
+                        key: IndexKey::from(vec![KeyPart::Null]),
+                        inclusive: false,
+                    }),
+                    high: None,
+                },
+            });
         } else if !parts.is_empty() {
             candidates.push(IndexAccess {
                 index: index.clone(),
@@ -19479,17 +19584,13 @@ fn bind_cost_parameters(predicate: &mut Expr) {
 }
 
 fn index_comparison_param_is_string_domain(index: usize) -> bool {
-    PLANNING_PARAMS.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(|params| params.get(index))
-            .map(|value| {
-                matches!(
-                    value,
-                    Value::String(_) | Value::SmallString(_) | Value::Bytes(_) | Value::Null
-                )
-            })
-            .unwrap_or(false)
+    // Partitioned writes can build candidates outside a SELECT planning
+    // scope. Check the current binding without baking it into a cached plan.
+    with_planning_param(index, |value| {
+        matches!(
+            value,
+            Some(Value::String(_) | Value::SmallString(_) | Value::Bytes(_) | Value::Null)
+        )
     })
 }
 
@@ -20771,6 +20872,94 @@ fn write_in_lookup_preserves_comparison(
             _ => true,
         }
     })
+}
+
+/// A mandatory, qualified equality on every part of a unique key can
+/// restrict a multi-writer's input before materialization. Do not propagate
+/// across join equalities: the two column domains need not be identical.
+pub(crate) fn multi_write_probe<'a>(
+    table: &'a TableSchema,
+    alias: &str,
+    (selection, joins): (&Expr, &[crate::parser::Join]),
+) -> Option<(&'a IndexSchema, IndexKey)> {
+    if table.is_partitioned() || table.system || table.id == 0 {
+        return None;
+    }
+    let mut terms = Vec::new();
+    collect_expr_conjuncts(selection, &mut terms);
+    // For inner joins every ON clause must also hold. Use only a
+    // column's direct equality with a scalar, never a transitive equality.
+    for condition in joins.iter().filter_map(|join| join.condition.as_ref()) {
+        collect_expr_conjuncts(condition, &mut terms);
+    }
+    table
+        .iter_queryable_indexes()
+        .filter(|index| {
+            index.unique
+                && !index.expanded_unique()
+                && index.supports_scalar_access()
+                && index.predicate.is_none()
+                && !index.columns.is_empty()
+                && !index.column_prefix_lengths.iter().any(Option::is_some)
+                && !index.key_expressions.iter().any(Option::is_some)
+        })
+        .find_map(|index| {
+            let mut parts = Vec::with_capacity(index.columns.len());
+            for (pos, column) in index.columns.iter().enumerate() {
+                // ENUM/SET, CHAR padding and BIT need distinct comparison
+                // proofs even when their lookup target is string/integer.
+                use crate::storage::DataTypeKind;
+                if !matches!(
+                    table.columns[table.find_column_index(column)?].data_type,
+                    DataTypeKind::TinyInt
+                        | DataTypeKind::SmallInt
+                        | DataTypeKind::MediumInt
+                        | DataTypeKind::Int
+                        | DataTypeKind::BigInt
+                        | DataTypeKind::VarChar { .. }
+                ) {
+                    return None;
+                }
+                let target = target_for_index_column(table, index, pos);
+                let part = terms.iter().find_map(|term| {
+                    let Expr::Binary {
+                        left,
+                        op: BinaryOp::Eq,
+                        right,
+                    } = term
+                    else {
+                        return None;
+                    };
+                    let (path, value) = match (&**left, &**right) {
+                        (Expr::CompoundIdentifier(path), value)
+                        | (value, Expr::CompoundIdentifier(path)) => (path, value),
+                        _ => return None,
+                    };
+                    let [qualifier, name] = path.as_slice() else {
+                        return None;
+                    };
+                    if !qualifier.eq_ignore_ascii_case(alias)
+                        || !name.eq_ignore_ascii_case(column)
+                        || !matches!(
+                            value,
+                            Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_)
+                        )
+                    {
+                        return None;
+                    }
+                    let value = expr_to_plan_constraint(value)?;
+                    if !write_in_lookup_preserves_comparison(target, std::slice::from_ref(&value)) {
+                        return None;
+                    }
+                    let part = constraint_key_part_for_index(&value, target, index, pos)?
+                        .resolve_param()
+                        .ok()?;
+                    (!matches!(part, KeyPart::Null)).then_some(part)
+                })?;
+                parts.push(part);
+            }
+            Some((index, IndexKey::from(parts)))
+        })
 }
 
 /// Enumerate a finite IN domain for a write without changing its predicate.

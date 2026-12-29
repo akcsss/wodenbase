@@ -705,3 +705,225 @@ fn monitoring_native_index_tracks_rename_and_reused_names() {
         assert_eq!(observed.len(), 1, "{name}");
     }
 }
+
+#[test]
+fn empty_in_subquery_dml_skips_target_scan() {
+    let dir = fixture();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE mon_src(k VARCHAR(64), grp INT, KEY(grp))",
+        "CREATE TABLE mon_dst(id INT PRIMARY KEY, k VARCHAR(64), v INT)",
+        "INSERT INTO mon_dst VALUES(1,'a',0),(2,'b',0),(3,NULL,0)",
+        "INSERT INTO mon_src VALUES(NULL,1),('a',2),('a',2),(NULL,2)",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    for verb in ["UPDATE mon_dst SET v=1", "DELETE FROM mon_dst"] {
+        for group in [0, 1] {
+            let sql = format!("{verb} WHERE k IN (SELECT k FROM mon_src WHERE grp={group})");
+            let response = engine.execute_with_session(&mut session, &sql).unwrap();
+            assert!(matches!(
+                response,
+                QueryResponse::OkAffected { affected_rows: 0 }
+            ));
+            let summary = rows(&engine, &mut session, &format!(
+                "SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='test' AND DIGEST_TEXT LIKE '{}%mon_dst%mon_src%'",
+                verb.split_whitespace().next().unwrap()
+            ));
+            assert_eq!(summary.len(), 1);
+            // The two subqueries read zero and one row respectively.
+            assert_eq!(
+                summary[0][0].to_display_string(),
+                group.to_string(),
+                "{sql}"
+            );
+        }
+    }
+    for (sql, expected) in [
+        (
+            "UPDATE mon_dst SET v=1 WHERE k IN (SELECT k FROM mon_src WHERE grp=2)",
+            1,
+        ),
+        (
+            "UPDATE mon_dst SET v=2 WHERE k IN (SELECT k FROM mon_src WHERE grp=0) OR id=2",
+            1,
+        ),
+        (
+            "DELETE FROM mon_dst WHERE k NOT IN (SELECT k FROM mon_src WHERE grp=1)",
+            0,
+        ),
+        (
+            "DELETE FROM mon_dst WHERE id NOT IN (SELECT grp FROM mon_src WHERE grp=0)",
+            3,
+        ),
+    ] {
+        let response = engine.execute_with_session(&mut session, sql).unwrap();
+        assert!(
+            matches!(response, QueryResponse::OkAffected { affected_rows } if affected_rows == expected),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn update_in_with_outer_only_guard_uses_materialized_keys_and_rechecks_rows() {
+    let dir = fixture();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE mon_jobs(id VARCHAR(64) PRIMARY KEY, batch VARCHAR(64), flag BIGINT, v INT) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TABLE mon_keys(id VARCHAR(64), batch VARCHAR(64), deleted VARCHAR(64), KEY(batch,deleted)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "INSERT INTO mon_jobs SELECT CONCAT('K',n),'other',n%2,0 FROM generate_series(1,100) g(n)",
+        "UPDATE mon_jobs SET flag=NULL WHERE id='K4'",
+        "INSERT INTO mon_keys VALUES('k1','a',''),('k2','a',''),('k2','a',''),('k4','a',''),('k6','a','x'),('k8','b','')",
+        "BEGIN",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    for (batch, expected) in [("missing", 0), ("a", 1)] {
+        let sql=format!("UPDATE mon_jobs SET v=v+1 WHERE id IN (SELECT id FROM mon_keys WHERE batch='{batch}' AND flag=0 AND deleted='')");
+        let response = engine.execute_with_session(&mut session, &sql).unwrap();
+        assert!(
+            matches!(response,QueryResponse::OkAffected {affected_rows} if affected_rows==expected)
+        );
+        let summary=rows(&engine,&mut session,"SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST_TEXT LIKE 'UPDATE%mon_jobs%mon_keys%'");
+        assert_eq!(summary.len(), 1);
+        assert!(
+            summary[0][0].to_display_string().parse::<usize>().unwrap() < 20,
+            "{summary:?}"
+        );
+    }
+    let response=engine.execute_with_session(&mut session,"UPDATE mon_jobs j SET v=v+1 WHERE j.id IN (SELECT k.id FROM mon_keys k WHERE k.batch='a' AND j.flag=1 AND k.deleted='')").unwrap();
+    assert!(matches!(
+        response,
+        QueryResponse::OkAffected { affected_rows: 1 }
+    ));
+    let changed = rows(
+        &engine,
+        &mut session,
+        "SELECT id,v FROM mon_jobs WHERE v<>0 ORDER BY id",
+    );
+    assert_eq!(changed.len(), 2);
+    assert_eq!(changed[0][0].to_display_string(), "K1");
+    assert_eq!(changed[1][0].to_display_string(), "K2");
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+    assert!(rows(&engine, &mut session, "SELECT id FROM mon_jobs WHERE v<>0").is_empty());
+}
+
+#[test]
+fn left_join_write_probes_preserve_unmatched_rows_and_residuals() {
+    let dir = fixture();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE lprobe(id VARCHAR(32) PRIMARY KEY, org VARCHAR(20), rid INT, v INT) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TABLE rprobe(id BIGINT PRIMARY KEY, v INT)",
+        "INSERT INTO lprobe VALUES ('a','x',7,0),('b','x',99,0),('c','x',NULL,0)",
+        "INSERT INTO rprobe VALUES (6,0),(7,0),(8,0)",
+        "INSERT INTO lprobe SELECT CONCAT('z',n),'y',n,0 FROM generate_series(20,119) g(n)",
+        "INSERT INTO rprobe SELECT n,0 FROM generate_series(20,119) g(n)",
+        "BEGIN",
+        "UPDATE lprobe l LEFT JOIN rprobe r ON l.rid=r.id SET l.v=1,r.v=2 WHERE l.org='x' AND l.id='A'",
+    ] { engine.execute_with_session(&mut session,sql).unwrap(); }
+    let examined=rows(&engine,&mut session,"SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='test' AND DIGEST_TEXT LIKE 'UPDATE %lprobe%'");
+    assert_eq!(examined.len(), 1);
+    // Per participant: one index candidate, one snapshot heap read and
+    // one locked current-row read. Neither 103-row table is scanned.
+    assert_eq!(examined[0][0].to_display_string(), "6");
+    for sql in [
+        "UPDATE lprobe l LEFT JOIN rprobe r ON r.id=l.rid SET l.v=3,r.v=9 WHERE l.id='b'",
+        "UPDATE lprobe l LEFT JOIN rprobe r ON r.id=l.rid SET l.v=4,r.v=9 WHERE l.id='c'",
+        "UPDATE lprobe l LEFT JOIN rprobe r ON l.rid=r.id SET l.v=9,r.v=9 WHERE l.id='a' AND l.org='wrong'",
+        "UPDATE lprobe l LEFT JOIN rprobe r ON l.rid=r.id AND l.id='b' SET l.v=5 WHERE l.id='a' AND r.id IS NULL",
+    ] {engine.execute_with_session(&mut session,sql).unwrap();}
+    let vals = |nums: [i64; 3]| nums.map(|n| vec![Value::Int(n)]).to_vec();
+    for (left, right) in [([5, 3, 4], [0, 2, 0]), ([0; 3], [0; 3])] {
+        assert_eq!(
+            rows(
+                &engine,
+                &mut session,
+                "SELECT v FROM lprobe WHERE org='x' ORDER BY id"
+            ),
+            vals(left)
+        );
+        assert_eq!(
+            rows(
+                &engine,
+                &mut session,
+                "SELECT v FROM rprobe WHERE id<20 ORDER BY id"
+            ),
+            vals(right)
+        );
+        if left[0] != 0 {
+            engine
+                .execute_with_session(&mut session, "ROLLBACK")
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn covering_text_group_count_tracks_visible_runs_and_index_work() {
+    let dir = fixture();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE mon_runs(id BIGINT PRIMARY KEY,k VARCHAR(64),ts BIGINT,pad VARCHAR(128),KEY kt(k,ts)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "INSERT INTO mon_runs SELECT n,CASE WHEN n<=500 THEN NULL WHEN n<=2500 THEN 'a' WHEN n<=3500 THEN 'A' ELSE 'b' END,n,'x' FROM generate_series(1,5000) g(n)",
+        "ANALYZE TABLE mon_runs",
+    ] {engine.execute_with_session(&mut session, sql).unwrap();}
+    let sql = "SELECT k, COUNT(*) FROM mon_runs GROUP BY k HAVING COUNT(*)>499";
+    let mut got = rows(&engine, &mut session, sql);
+    got.sort_by_key(|r| r[1].to_display_string().parse::<usize>().unwrap());
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0], vec![Value::Null, Value::Int(500)]);
+    assert_eq!(got[1][0].to_display_string(), "b");
+    assert_eq!(got[1][1], Value::Int(1500));
+    assert_eq!(got[2][0].to_display_string().to_ascii_lowercase(), "a");
+    assert_eq!(got[2][1], Value::Int(3000));
+    let summary=rows(&engine,&mut session,"SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='test' AND DIGEST_TEXT LIKE 'SELECT %FROM %mon_runs%GROUP%'");
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0][0].to_display_string(), "5000");
+}
+
+#[test]
+fn covering_repeated_prefix_count_respects_snapshot_and_having() {
+    let dir = fixture();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE prefix_runs(id INT PRIMARY KEY,k VARCHAR(64),v BIGINT,KEY kv(k,v)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "INSERT INTO prefix_runs SELECT n,CASE WHEN n<=35000 THEN 'Å' WHEN n<=35500 THEN 'a' WHEN n<=36000 THEN '' WHEN n<=36500 THEN NULL ELSE '测试🙂' END,IF(n%2=0,n,NULL) FROM generate_series(1,37000) g(n)",
+        "ANALYZE TABLE prefix_runs",
+    ] { engine.execute_with_session(&mut session, sql).unwrap(); }
+    let counts = |s: &mut SessionContext| {
+        let mut result = rows(
+            &engine,
+            s,
+            "SELECT COUNT(*) FROM prefix_runs FORCE INDEX(kv) GROUP BY k HAVING COUNT(*)>499",
+        );
+        result.sort_by_key(|r| r[0].to_display_string().parse::<i64>().unwrap());
+        result
+    };
+    let expected = [500, 500, 500, 35500].map(|n| vec![Value::Int(n)]).to_vec();
+    assert_eq!(counts(&mut session), expected);
+    engine.execute_with_session(&mut session, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut session, "UPDATE prefix_runs SET k=NULL WHERE id=1")
+        .unwrap();
+    engine
+        .execute_with_session(&mut session, "DELETE FROM prefix_runs WHERE id=37000")
+        .unwrap();
+    assert_eq!(
+        counts(&mut session),
+        [500, 501, 35499].map(|n| vec![Value::Int(n)]).to_vec()
+    );
+    assert_eq!(counts(&mut SessionContext::default()), expected);
+    engine
+        .execute_with_session(&mut session, "ROLLBACK")
+        .unwrap();
+    assert_eq!(counts(&mut session), expected);
+}

@@ -1118,12 +1118,14 @@ fn parse_bulk_value_tuples_from_source(
 /// `col=VALUES(col)` is parsed directly and checked against sqlparser in the
 /// differential tests.
 /// Allocation-free preflight for the literal-only INSERT route. Nested calls,
-/// expressions, tails and differing row widths stay on the canonical budget.
+/// expressions and differing row widths stay on the canonical budget.
 /// The existing decoder still decides eligibility; this only bounds the
 /// allocations it may attempt before returning a complete AST or falling back.
 pub(super) struct LiteralBulkLayout {
     pub source_start: usize,
     pub header_units: usize,
+    pub extra_nodes: usize,
+    pub first_width: usize,
     pub rows: usize,
     pub values: usize,
 }
@@ -1143,6 +1145,8 @@ pub(super) fn literal_bulk_layout(sql: &str) -> Option<LiteralBulkLayout> {
     let mut layout = LiteralBulkLayout {
         source_start: first.span.start,
         header_units: 1,
+        extra_nodes: 0,
+        first_width: 0,
         rows: 0,
         values: 0,
     };
@@ -1169,7 +1173,6 @@ pub(super) fn literal_bulk_layout(sql: &str) -> Option<LiteralBulkLayout> {
         }
     };
     let bytes = sql.as_bytes();
-    let mut first_width = None;
     loop {
         while bytes.get(offset).is_some_and(u8::is_ascii_whitespace) {
             offset += 1;
@@ -1194,25 +1197,31 @@ pub(super) fn literal_bulk_layout(sql: &str) -> Option<LiteralBulkLayout> {
                 }
                 b'(' | b'"' | b'`' | b'/' | b'#' => return None,
                 b'-' if bytes.get(offset + 1) == Some(&b'-') => return None,
+                // Unary minus boxes its operand. The _binary introducer
+                // produces a conversion with three literal arguments.
+                b'-' | b'_' => {
+                    layout.extra_nodes = layout
+                        .extra_nodes
+                        .checked_add(if bytes[offset] == b'-' { 1 } else { 3 })?;
+                    offset += 1;
+                }
                 _ => offset += 1,
             }
         }
-        if first_width.is_some_and(|first| first != width) {
+        if layout.first_width != 0 && layout.first_width != width {
             return None;
         }
-        first_width = Some(width);
+        layout.first_width = width;
         layout.rows += 1;
         layout.values = layout.values.checked_add(width)?;
-        // Every admitted scalar needs at most a sign/prefix and literal
-        // token, plus delimiters. Let the exact general lexer handle the cap
-        // when this conservative token bound is too large.
-        if layout
+        // The flat decoder produces no comma, parenthesis or token nodes.
+        // Count the actual row containers and scalar nodes against the same
+        // limit. A failed decoding attempt still requires full admission.
+        let row_nodes = layout
             .values
-            .saturating_mul(3)
-            .saturating_add(layout.rows * 2)
-            .saturating_add(layout.header_units)
-            > 1_048_576
-        {
+            .checked_add(layout.extra_nodes)?
+            .checked_add(layout.rows)?;
+        if row_nodes.checked_add(layout.header_units)? > super::PARSER_NODE_LIMIT {
             return None;
         }
         while bytes.get(offset).is_some_and(u8::is_ascii_whitespace) {
@@ -1221,6 +1230,28 @@ pub(super) fn literal_bulk_layout(sql: &str) -> Option<LiteralBulkLayout> {
         match bytes.get(offset) {
             None => return Some(layout),
             Some(b',') => offset += 1,
+            Some(b'o' | b'O') => {
+                // Charge the tail before allocating any assignments. The
+                // decoder only accepts a complete list of col=VALUES(col).
+                let mut tail = SqlTokenCursor::new(&sql[offset..], mode, MYSQL_VERSION_ID);
+                for keyword in ["ON", "DUPLICATE", "KEY", "UPDATE"] {
+                    let token = tail.next().ok()??;
+                    if token.kind != SqlTokenKind::Word
+                        || !tail.token_text(&token).eq_ignore_ascii_case(keyword)
+                    {
+                        return None;
+                    }
+                }
+                layout.header_units = layout.header_units.checked_add(4)?;
+                while tail.next().ok()?.is_some() {
+                    layout.header_units = layout.header_units.checked_add(1)?;
+                    if layout.header_units.checked_add(row_nodes)? > super::PARSER_NODE_LIMIT {
+                        return None;
+                    }
+                }
+                return (layout.header_units.checked_add(row_nodes)? <= super::PARSER_NODE_LIMIT)
+                    .then_some(layout);
+            }
             _ => return None,
         }
     }

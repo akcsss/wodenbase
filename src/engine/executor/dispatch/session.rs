@@ -323,7 +323,7 @@ pub(super) fn apply_autocommit(
             commit_session_txn(db, session)?;
         }
         session.autocommit = value;
-        session.mark_pfs_variables_dirty();
+        session.mark_pfs_variable_dirty("autocommit");
     }
     Ok(())
 }

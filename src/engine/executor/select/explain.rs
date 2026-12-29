@@ -7375,8 +7375,66 @@ enum DmlExplainInput {
     Values(usize),
     Plan(Box<planner::PhysicalPlan>),
     Candidates(DmlCandidates),
-    /// The multi-table writer currently materializes full sources and enumerates nested loops.
-    MultiTable(Select),
+    /// Source-local unique keys in nested-loop enumeration order.
+    MultiTable(Select, Vec<Option<String>>),
+}
+
+fn left_join_write_keys(db: &Database, select: &Select) -> Option<Vec<Option<String>>> {
+    let [join] = select.joins.as_slice() else {
+        return None;
+    };
+    if join.join_type != crate::parser::JoinType::Left {
+        return None;
+    }
+    let first = select.from.first()?;
+    let left = db.table(&first.name).ok()?;
+    let right = db.table(&join.table.name).ok()?;
+    let a = first.alias.as_deref().unwrap_or(&left.name);
+    let b = join.table.alias.as_deref().unwrap_or(&right.name);
+    let selection = select.selection.as_ref()?;
+    let (_, target) = super::super::multi_table::left_probe_columns(
+        (a, &left),
+        (b, &right),
+        &select.joins,
+        Some(selection),
+    )?;
+    let (key, _) = crate::planner::multi_write_probe(&left, a, (selection, &[]))?;
+    // Test eligibility with an in-range integer. Execution substitutes the
+    // actual left value and checks the index snapshot before each lookup.
+    let equality = Expr::Binary {
+        left: Box::new(target.clone()),
+        op: crate::parser::BinaryOp::Eq,
+        right: Box::new(Expr::BoundValue(Value::Int(0))),
+    };
+    let lookup = crate::planner::multi_write_probe(&right, b, (&equality, &[]));
+    Some(vec![
+        Some(key.name.clone()),
+        lookup.map(|(idx, _)| idx.name.clone()),
+    ])
+}
+
+fn multi_dml_input(db: &Database, select: &Select) -> DmlExplainInput {
+    if let Some(keys) = left_join_write_keys(db, select) {
+        return DmlExplainInput::MultiTable(select.clone(), keys);
+    }
+    let filter = super::super::multi_table::probe_filter(&select.joins, select.selection.as_ref());
+    let keys = select
+        .from
+        .iter()
+        .take(1)
+        .chain(select.joins.iter().map(|j| &j.table))
+        .map(|source| {
+            let filter = filter?;
+            let table = db.table(&source.name).ok()?;
+            if crate::engine::rls::might_require_binding(db, &table) {
+                return None;
+            }
+            let alias = source.alias.as_deref().unwrap_or(&table.name);
+            crate::planner::multi_write_probe(&table, alias, filter)
+                .map(|(index, _)| index.name.clone())
+        })
+        .collect();
+    DmlExplainInput::MultiTable(select.clone(), keys)
 }
 
 struct DmlCandidates {
@@ -7777,7 +7835,7 @@ impl DmlExplainPlan {
             DmlExplainInput::Values(rows) => *rows as u64,
             DmlExplainInput::Plan(_)
             | DmlExplainInput::Candidates(_)
-            | DmlExplainInput::MultiTable(_) => examined,
+            | DmlExplainInput::MultiTable(..) => examined,
         }
     }
 
@@ -7920,7 +7978,7 @@ impl DmlExplainPlan {
                         dml_partition_names(db, &stmt.table, &stmt.partitions)?
                     },
                     input: if super::super::multi_table::is_multi_table_update(&stmt) {
-                        DmlExplainInput::MultiTable(select.clone())
+                        multi_dml_input(db, &select)
                     } else {
                         partition_dml_explain_input(
                             db,
@@ -7999,7 +8057,7 @@ impl DmlExplainPlan {
                         dml_partition_names(db, &stmt.table, &stmt.partitions)?
                     },
                     input: if super::super::multi_table::is_multi_table_delete(&stmt) {
-                        DmlExplainInput::MultiTable(select.clone())
+                        multi_dml_input(db, &select)
                     } else {
                         partition_dml_explain_input(
                             db,
@@ -8139,7 +8197,7 @@ impl DmlExplainPlan {
 
     fn traditional_rows(&self, stats: Option<&DmlAnalyzeStats>) -> Vec<Vec<Value>> {
         let mut rows = match &self.input {
-            DmlExplainInput::MultiTable(select) => select
+            DmlExplainInput::MultiTable(select, keys) => select
                 .from
                 .iter()
                 .take(1)
@@ -8169,8 +8227,15 @@ impl DmlExplainPlan {
                         .checked_sub(1)
                         .and_then(|i| select.joins.get(i))
                         .and_then(|join| join.condition.as_ref());
-                    let mut extra =
-                        "Materialized full scan; nested loop multi-table DML".to_string();
+                    let mut extra = if let Some(key) = &keys[index] {
+                        row[4] = Value::String("const".into());
+                        row[5] = Value::String(key.clone());
+                        row[6] = Value::String(key.clone());
+                        row[9] = Value::UInt(1);
+                        "Unique lookup; nested loop multi-table DML; predicate recheck".to_string()
+                    } else {
+                        "Materialized full scan; nested loop multi-table DML".to_string()
+                    };
                     if let Some(condition) = condition {
                         extra.push_str(&format!("; ON {}", explain_expr(condition)));
                     }
@@ -8305,16 +8370,21 @@ impl DmlExplainPlan {
         }
         out.push('\n');
         match &self.input {
-            DmlExplainInput::MultiTable(select) => {
+            DmlExplainInput::MultiTable(select, keys) => {
                 out.push_str("    -> Nested loop multi-table DML (materialize sources; deduplicate targets by storage_id,row_id)\n");
-                for source in select
+                for (source, key) in select
                     .from
                     .iter()
                     .take(1)
                     .chain(select.joins.iter().map(|join| &join.table))
+                    .zip(keys)
                 {
+                    let access = key
+                        .as_ref()
+                        .map(|k| format!("Unique lookup using {k}"))
+                        .unwrap_or_else(|| "Full scan".into());
                     out.push_str(&format!(
-                        "        -> Full scan {} (partitions={})\n",
+                        "        -> {access} {} (partitions={})\n",
                         source.alias.as_deref().unwrap_or(&source.name),
                         source.partitions.join(",")
                     ));
@@ -8401,12 +8471,12 @@ impl DmlExplainPlan {
 
     fn json(&self, stats: Option<&DmlAnalyzeStats>) -> String {
         let input = match &self.input {
-            DmlExplainInput::MultiTable(select) => serde_json::json!({
+            DmlExplainInput::MultiTable(select, keys) => serde_json::json!({
                 "multi_table_dml": {
                     "algorithm": "nested_loop", "materialize_sources": true,
                     "target_identity": ["storage_id", "row_id"],
-                    "sources": select.from.iter().take(1).chain(select.joins.iter().map(|join| &join.table)).map(|source| serde_json::json!({
-                        "table": source.name, "alias": source.alias, "access_type": "ALL", "partitions": source.partitions,
+                    "sources": select.from.iter().take(1).chain(select.joins.iter().map(|join| &join.table)).zip(keys).map(|(source,key)| serde_json::json!({
+                        "table": source.name, "alias": source.alias, "access_type": if key.is_some() {"const"} else {"ALL"}, "key": key, "partitions": source.partitions,
                     })).collect::<Vec<_>>(),
                     "joins": select.joins.iter().map(|join| serde_json::json!({"join_type": format!("{:?}", join.join_type), "condition": join.condition.as_ref().map(explain_expr)})).collect::<Vec<_>>(),
                     "attached_condition": select.selection.as_ref().map(explain_expr),

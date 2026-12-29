@@ -8577,7 +8577,32 @@ fn eval_function_inner(
         // args: [column_value, operand, op_token, v1, v2, …].
         "__ENUM_CMP" | "__SET_CMP" | "__SET_CMP_BINARY" => {
             expect_min_args(name, args, 4)?;
-            let values = eval_args(args, &mut eval_arg)?;
+            // The planner appends a collation id and literal members.
+            // Text equality needs only the first four values. Keep late
+            // binding for numeric ordinals and evaluate every nonliteral
+            // argument exactly once, in its original order.
+            let head = [
+                eval_arg(&args[0])?,
+                eval_arg(&args[1])?,
+                eval_arg(&args[2])?,
+                eval_arg(&args[3])?,
+            ];
+            if matches!(head[3], Value::UInt(_))
+                && matches!(
+                    head[1],
+                    Value::String(_) | Value::SmallString(_) | Value::Bytes(_) | Value::Null
+                )
+                && args[4..]
+                    .iter()
+                    .all(|expr| matches!(expr, Expr::Literal(Literal::String(_))))
+            {
+                return eval_enum_set_comparison_values(upper, &head);
+            }
+            let mut values = Vec::with_capacity(args.len());
+            values.extend(head);
+            for arg in &args[4..] {
+                values.push(eval_arg(arg)?);
+            }
             eval_enum_set_comparison_values(&upper, &values)
         }
         "ELT" => {
