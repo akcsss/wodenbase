@@ -31,6 +31,17 @@ Result: 1
 
 ## Notes
 
+Multiple paths contribute their matches in argument order. A missing path
+contributes no element. Repeated paths contribute repeated values, including
+JSON null. For example, the following query returns `[2, 1, 2]`.
+
+```sql
+SELECT JSON_EXTRACT('{"a":1,"b":2}', '$.b', '$.missing', '$.a', '$.b');
+```
+
+Concrete paths in the same call share navigation through common parents.
+Wildcards and ranges keep their own match order.
+
 - See [JSON values and paths](README.md#json-values-and-paths) for conversion, path support and invalid-input diagnostics.
 
 ## Related Functions

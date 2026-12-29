@@ -19,7 +19,11 @@ JSON_MERGE_PATCH(json_doc, json_doc [, json_doc] ...)
 
 ## Return Value
 
-Returns JSON after applying documents left to right using merge-patch rules. Object keys with JSON null in a patch are deleted; arrays/scalars replace the target rather than concatenating it. A SQL NULL document argument returns SQL NULL.
+Applies patches from left to right. A JSON null in an object patch deletes
+the corresponding key, including in nested object patches. A SQL NULL
+argument makes the intermediate result unknown. Subsequent object patches
+leave it unknown. An array or scalar patch replaces the entire result,
+even when it was unknown.
 
 ## Examples
 

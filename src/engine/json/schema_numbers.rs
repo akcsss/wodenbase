@@ -27,23 +27,54 @@ fn large(node: JsonbRef<'_>) -> bool {
     node.as_f64().is_some_and(|v| v.abs() >= BASE as f64)
 }
 
+// Draft 4 embeds instance data (notably enum/default) under a schema.
+// Keep collecting its numbers, but interpret keywords only in schema positions.
+#[derive(Clone, Copy)]
+enum Position {
+    Schema,
+    SchemaMap,
+    Data,
+}
+
+impl Position {
+    fn member(self, key: &str) -> Self {
+        match self {
+            Self::Data => Self::Data,
+            Self::SchemaMap => Self::Schema,
+            Self::Schema => match key {
+                "properties" | "patternProperties" | "definitions" | "dependencies" => {
+                    Self::SchemaMap
+                }
+                "items"
+                | "additionalItems"
+                | "additionalProperties"
+                | "not"
+                | "allOf"
+                | "anyOf"
+                | "oneOf" => Self::Schema,
+                _ => Self::Data,
+            },
+        }
+    }
+}
+
 fn collect<'a>(
     node: JsonbRef<'a>,
-    schema: bool,
+    position: Position,
     ranks: &mut Vec<JsonbRef<'a>>,
     charge: &mut crate::engine::executor::mem_budget::ScopedCharge,
 ) -> Result<(), QueryError> {
     if node.is_array() {
         for child in node.array_iter() {
-            collect(child, schema, ranks, charge)?;
+            collect(child, position, ranks, charge)?;
         }
     } else if node.is_object() {
         for (key, child) in node.object_iter() {
-            if schema && key == "multipleOf" && child.is_number() {
+            if matches!(position, Position::Schema) && key == "multipleOf" && child.is_number() {
                 return Err(crate::error::catalog::ER_NOT_SUPPORTED_YET
                     .error("JSON Schema multipleOf with high precision numbers is unsupported"));
             }
-            collect(child, schema, ranks, charge)?;
+            collect(child, position.member(key), ranks, charge)?;
         }
     } else if large(node) {
         if node.json_type() == JsonType::Decimal
@@ -104,8 +135,8 @@ pub(crate) fn project(schema: &[u8], document: &[u8]) -> Result<(Json, Json), Qu
     b.validate()?;
     let mut charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
     let mut ranks = vec![];
-    collect(a, true, &mut ranks, &mut charge)?;
-    collect(b, false, &mut ranks, &mut charge)?;
+    collect(a, Position::Schema, &mut ranks, &mut charge)?;
+    collect(b, Position::Data, &mut ranks, &mut charge)?;
     ranks.sort_unstable_by(|a, b| compare_nodes(*a, *b));
     ranks.dedup_by(|a, b| compare_nodes(*a, *b).is_eq());
     Ok((convert(a, &ranks)?, convert(b, &ranks)?))

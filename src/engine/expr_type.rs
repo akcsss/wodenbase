@@ -2677,6 +2677,20 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     args.iter().any(|a| infer_expr_type(a, context).nullable),
                 );
             }
+            if normalized.as_str() == "JSON_VALUE" {
+                if let Some((length, info)) = crate::engine::expr::json_value_character_result(args)
+                {
+                    let mut result = fixed_string_result(Some(length), true);
+                    if info.charset == "binary" {
+                        result.kind = String {
+                            kind: StringKind::Binary,
+                        };
+                    }
+                    result.collation_id = Some(info.id);
+                    result.coercibility = 4;
+                    return result;
+                }
+            }
             match normalized.as_str() {
                 "JSON_UNQUOTE" if args.len() == 1 => json_unquote_result_type(),
                 "JSON_TYPE" if args.len() == 1 => {
@@ -3637,9 +3651,6 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             .saturating_add(2 * u32::from(context.connection_mbmaxlen))
                     });
                     result
-                }
-                "JSON_VALUE" if crate::engine::expr::expression_metadata_length(expr).is_some() => {
-                    fixed_string_result(crate::engine::expr::expression_metadata_length(expr), true)
                 }
                 "JSON_VALUE"
                     if matches!(args.get(2), Some(Expr::Literal(Literal::String(target)))

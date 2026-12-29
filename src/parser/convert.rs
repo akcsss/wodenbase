@@ -6899,6 +6899,16 @@ fn validate_function_syntax(
 
 fn validate_json_value_target(target: &str) -> Result<(), ParseError> {
     use crate::error::catalog::{ER_M_BIGGER_THAN_D, ER_TOO_BIG_PRECISION, ER_TOO_BIG_SCALE};
+    let (target, attributes) = target.split_once(' ').unwrap_or((target, ""));
+    if let Some(charset) = attributes.strip_prefix("CHARACTER SET ") {
+        let charset = charset.strip_suffix(" BINARY").unwrap_or(charset);
+        crate::charset::resolve_charset(charset).map_err(|err| {
+            parse_error_with_spec_at_zero(
+                crate::error::catalog::ER_UNKNOWN_CHARACTER_SET,
+                err.message(),
+            )
+        })?;
+    }
     let Some((name, params)) = target.split_once('(') else {
         return Ok(());
     };

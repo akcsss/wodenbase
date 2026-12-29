@@ -116,10 +116,11 @@ def registered_names() -> set[str]:
         )
     ]
     scalar: set[str] = set()
-    for line in body.splitlines():
-        match = re.match(r'^        ((?:"[A-Z0-9_]+"(?: \| )?)+) =>', line)
-        if match:
-            scalar.update(re.findall(r'"([A-Z0-9_]+)"', match.group(1)))
+    # rustfmt splits long match arms across several lines. Collect all
+    # alternatives up to the arrow, including those on continuation lines.
+    arms = re.finditer(r'^        ("[A-Z0-9_]+"(?:\s+\|\s+"[A-Z0-9_]+")*) =>', body, re.M)
+    for match in arms:
+        scalar.update(re.findall(r'"([A-Z0-9_]+)"', match.group(1)))
     scalar = {
         name for name in scalar if not name.startswith("__")
     } - INTERNAL_SCALAR_NAMES

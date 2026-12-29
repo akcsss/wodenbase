@@ -6574,19 +6574,48 @@ fn push_json_table_columns(columns: &[JsonTableColumnDef], out: &mut Vec<Column>
                     }
                     _ => None,
                 };
-                let column_type = if *exists && length.is_none() {
-                    ColumnType::LongLong
-                } else {
-                    crate::storage::schema::DataTypeKind::from(data_type.clone()).column_type()
-                };
+                // EXISTS supplies 0 or 1 to the declared field. Its wire
+                // type is the field type, even before the first row arrives.
+                use crate::mysql::protocol::{UNSIGNED_FLAG, ZEROFILL_FLAG};
+                use crate::parser::DataType;
+                let column_type =
+                    crate::storage::schema::DataTypeKind::from(data_type.clone()).column_type();
+                let mut flags = if *unsigned { UNSIGNED_FLAG } else { 0 };
+                let mut decimals = None;
+                let mut length = length;
+                if *exists {
+                    match data_type {
+                        DataType::Year => {
+                            flags |= UNSIGNED_FLAG | ZEROFILL_FLAG;
+                            length = Some(4);
+                        }
+                        DataType::Decimal(Some((precision, scale))) => {
+                            decimals = Some(*scale);
+                            length = Some(
+                                u32::from(*precision)
+                                    + u32::from(!*unsigned)
+                                    + u32::from(*scale != 0),
+                            );
+                        }
+                        DataType::Time { fsp }
+                        | DataType::DateTime { fsp }
+                        | DataType::Timestamp { fsp } => {
+                            decimals = Some(*fsp);
+                            let width = if matches!(data_type, DataType::Time { .. }) {
+                                10
+                            } else {
+                                19
+                            };
+                            length = Some(width + u32::from(*fsp) + u32::from(*fsp > 0));
+                        }
+                        _ => {}
+                    }
+                }
                 out.push(Column {
                     source: crate::types::ColumnSource {
                         length,
-                        flags: if *unsigned {
-                            crate::mysql::protocol::UNSIGNED_FLAG
-                        } else {
-                            0
-                        },
+                        flags,
+                        decimals,
                         ..Default::default()
                     },
                     name: name.clone(),
@@ -6851,19 +6880,8 @@ fn json_table_base(
             JsonTableColumnDef::Ordinality { .. } => {
                 base.push(Value::UInt(ordinality));
             }
-            JsonTableColumnDef::Named {
-                data_type,
-                unsigned,
-                path,
-                exists,
-                on_empty,
-                on_error,
-                ..
-            } => {
-                let value = json_table_column_value(
-                    context, data_type, *unsigned, path, *exists, on_empty, on_error,
-                )?;
-                base.push(value);
+            JsonTableColumnDef::Named { .. } => {
+                base.push(json_table_column_value(context, column)?);
             }
             JsonTableColumnDef::Nested {
                 columns: nested_columns,
@@ -6890,13 +6908,22 @@ fn json_table_column_width(column: &JsonTableColumnDef) -> usize {
 
 fn json_table_column_value(
     context: &[u8],
-    data_type: &crate::parser::DataType,
-    unsigned: bool,
-    path: &str,
-    exists: bool,
-    on_empty: &JsonTableOnResponse,
-    on_error: &JsonTableOnResponse,
+    column: &JsonTableColumnDef,
 ) -> Result<Value, QueryError> {
+    let JsonTableColumnDef::Named {
+        name,
+        data_type,
+        unsigned,
+        path,
+        exists,
+        on_empty,
+        on_error,
+        ..
+    } = column
+    else {
+        unreachable!("named JSON_TABLE column")
+    };
+    let (unsigned, exists) = (*unsigned, *exists);
     let path = crate::engine::func_cache::cached_json_path(path)?;
     let root = crate::engine::json::JsonbRef::new(context)?;
     let first = if !path.has_wildcard {
@@ -6911,40 +6938,87 @@ fn json_table_column_value(
         if matches.len() > 1 {
             if json {
                 let mut out = Vec::new();
-                crate::engine::json::append_borrowed_array(&matches, &mut out)?;
+                crate::engine::json::append_borrowed_array(matches.iter().copied(), &mut out)?;
                 return crate::engine::expr::checked_json_value(out);
             }
-            return json_table_on_response(on_error, data_type, unsigned, false, None);
+            return json_table_on_response(name, on_error, data_type, unsigned, false, None);
         }
         matches.first().copied()
     };
     if exists {
+        use crate::parser::DataType;
         let present = i64::from(first.is_some());
         return match data_type {
-            crate::parser::DataType::Char(_) | crate::parser::DataType::VarChar(_) => {
-                Ok(Value::String(present.to_string()))
+            DataType::Json => Err(crate::error::catalog::ER_INVALID_JSON_TEXT
+                .error(format!("Invalid JSON text in value for column '{name}'"))),
+            DataType::Time { .. } => Ok(Value::Time(present * 1_000_000)),
+            DataType::Date | DataType::DateTime { .. } | DataType::Timestamp { .. } => {
+                let (kind, zero) = match data_type {
+                    DataType::Date => ("date", Value::Date(crate::types::ZERO_DATE)),
+                    DataType::Timestamp { .. } => {
+                        ("datetime", Value::Timestamp(crate::types::ZERO_DATETIME))
+                    }
+                    _ => ("datetime", Value::DateTime(crate::types::ZERO_DATETIME)),
+                };
+                if present != 0
+                    || crate::engine::expr::session_temporal_sql_mode_bits()
+                        & crate::engine::api::TEMPORAL_MODE_NO_ZERO_DATE
+                        != 0
+                {
+                    crate::engine::api::push_statement_warning(
+                        crate::error::ConditionLevel::Warning,
+                        crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
+                        format!("Incorrect {kind} value: '{present}' for column '{name}' at row 1"),
+                    );
+                }
+                Ok(zero)
             }
-            crate::parser::DataType::Binary(_) | crate::parser::DataType::VarBinary(_) => {
-                Ok(Value::Bytes(present.to_string().into_bytes()))
+            DataType::Enum(values) | DataType::Set(values) => Ok(Value::String(if present == 1 {
+                values.first().cloned().unwrap_or_default()
+            } else {
+                String::new()
+            })),
+            // Field assignment for EXISTS clips a 1 when the declared
+            // DECIMAL has no integral digits. No ON ERROR action applies.
+            DataType::Decimal(Some((precision, scale))) if present == 1 && precision == scale => {
+                let unit = crate::util::decimal::pow10_i128(u32::from(*scale))
+                    .ok_or_else(json_table_out_of_range)?;
+                Ok(crate::engine::expr::make_exact_decimal_value(
+                    unit - 1,
+                    *scale,
+                ))
             }
-            _ => Ok(Value::Int(present)),
+            DataType::Char(Some(0)) | DataType::VarChar(Some(0)) => {
+                Ok(Value::String(String::new()))
+            }
+            DataType::Binary(Some(0)) | DataType::VarBinary(Some(0)) => {
+                Ok(Value::Bytes(Vec::new()))
+            }
+            DataType::Float(_) => Ok(Value::Float(present as f32)),
+            _ => json_table_scalar_to_value(Value::Int(present), data_type, unsigned),
         };
     }
     let Some(first) = first else {
-        return json_table_on_response(on_empty, data_type, unsigned, true, None);
+        return json_table_on_response(name, on_empty, data_type, unsigned, true, None);
     };
     if first.is_null() {
         return Ok(Value::Null);
     }
     match json_table_jsonb_to_value(first, data_type, unsigned) {
         Ok(value) => Ok(value),
-        Err(conversion_error) => {
-            json_table_on_response(on_error, data_type, unsigned, false, Some(conversion_error))
-        }
+        Err(conversion_error) => json_table_on_response(
+            name,
+            on_error,
+            data_type,
+            unsigned,
+            false,
+            Some(conversion_error),
+        ),
     }
 }
 
 fn json_table_on_response(
+    name: &str,
     response: &JsonTableOnResponse,
     data_type: &crate::parser::DataType,
     unsigned: bool,
@@ -6960,6 +7034,12 @@ fn json_table_on_response(
                 _ => crate::engine::expr::value_to_jsonb_typed(&value, false),
             };
             let node = crate::engine::json::JsonbRef::new(&jsonb)?;
+            if (node.is_array() || node.is_object())
+                && !matches!(data_type, crate::parser::DataType::Json)
+            {
+                return Err(crate::error::catalog::ER_INVALID_DEFAULT
+                    .error(format!("Invalid default value for '{name}'")));
+            }
             let text_target = matches!(
                 data_type,
                 crate::parser::DataType::Char(_)
@@ -6994,11 +7074,42 @@ fn json_table_on_response(
                 node.write_text(&mut text);
                 jsonb = crate::engine::expr::value_to_jsonb_typed(&Value::String(text), false);
             }
-            json_table_jsonb_to_value(
-                crate::engine::json::JsonbRef::new(&jsonb)?,
-                data_type,
-                unsigned,
-            )
+            let node = crate::engine::json::JsonbRef::new(&jsonb)?;
+            json_table_jsonb_to_value(node, data_type, unsigned).map_err(|error| {
+                use crate::error::catalog::*;
+                if !error.is(ER_NUMERIC_JSON_VALUE_OUT_OF_RANGE) {
+                    return error;
+                }
+                // Invalid default literals have their own diagnostics, distinct
+                // from a conversion failure on an ordinary input row.
+                if node.json_type() == crate::engine::json::JsonType::String {
+                    let text = node.as_str().unwrap_or_default().trim_start();
+                    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+                    use crate::parser::DataType;
+                    let invalid = match data_type {
+                        DataType::TinyInt
+                        | DataType::SmallInt
+                        | DataType::MediumInt
+                        | DataType::Int
+                        | DataType::BigInt
+                        | DataType::Year
+                        | DataType::Bool => {
+                            digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit())
+                        }
+                        DataType::Double(_) | DataType::Float(_) | DataType::Decimal(_) => {
+                            text.parse::<f64>().is_err()
+                        }
+                        _ => false,
+                    };
+                    if invalid {
+                        return ER_INVALID_JSON_VALUE_FOR_CAST
+                            .error(format!("Invalid JSON default for column '{name}'"));
+                    }
+                }
+                ER_JT_VALUE_OUT_OF_RANGE.error(format!(
+                    "Value is out of range for JSON_TABLE's column '{name}'"
+                ))
+            })
         }
         JsonTableOnResponse::Error => Err(if let Some(err) = conversion_error {
             err
@@ -7023,21 +7134,25 @@ fn json_table_jsonb_to_value(
     if matches!(data_type, DataType::Json) {
         return Ok(Value::Json(jsonb.to_vec()));
     }
-    if node.json_type() == JsonType::String
-        && matches!(
-            data_type,
-            DataType::TinyInt
-                | DataType::SmallInt
-                | DataType::MediumInt
-                | DataType::Int
-                | DataType::BigInt
-                | DataType::Year
-                | DataType::Bool
-        )
-    {
-        let s = node.as_str().unwrap_or_default().trim();
-        if s.parse::<i64>().is_err() && s.parse::<u64>().is_err() {
-            return Err(json_table_out_of_range());
+    if node.json_type() == JsonType::String {
+        // Integer and floating targets consume the entire string after
+        // leading space. DECIMAL has its own whitespace and scale rules.
+        let text = node.as_str().unwrap_or_default().trim_start();
+        match data_type {
+            DataType::Year | DataType::Bool => {
+                if text.parse::<i64>().is_err() && text.parse::<u64>().is_err() {
+                    return Err(json_table_out_of_range());
+                }
+            }
+            DataType::Float(_) | DataType::Double(_) => {
+                return text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(Value::Double)
+                    .ok_or_else(json_table_out_of_range);
+            }
+            _ => {}
         }
     }
     let scalar = match node.json_type() {
@@ -7089,12 +7204,7 @@ fn json_table_jsonb_to_value(
     if let Value::String(text) = &scalar {
         if matches!(
             data_type,
-            DataType::TinyInt
-                | DataType::SmallInt
-                | DataType::MediumInt
-                | DataType::Int
-                | DataType::BigInt
-                | DataType::Bool
+            DataType::Bool
                 | DataType::Year
                 | DataType::Float(_)
                 | DataType::Double(_)
@@ -7110,6 +7220,15 @@ fn json_table_jsonb_to_value(
             return Err(json_table_out_of_range());
         }
     }
+    json_table_scalar_to_value(scalar, data_type, unsigned)
+}
+
+fn json_table_scalar_to_value(
+    scalar: Value,
+    data_type: &crate::parser::DataType,
+    unsigned: bool,
+) -> Result<Value, QueryError> {
+    use crate::parser::DataType;
     match data_type {
         DataType::TinyInt
         | DataType::SmallInt
@@ -7229,42 +7348,44 @@ fn json_table_integer_to_value(
         _ => unreachable!("non-integer JSON_TABLE type"),
     };
     let signed_max = (unsigned_max / 2) as i64;
-    // JSONB integers are already exact, including the upper half of BIGINT UNSIGNED.
-    let integer = match scalar {
-        Value::Int(n) => Some(i128::from(*n)),
-        Value::UInt(n) => Some(i128::from(*n)),
-        _ => None,
+    // Keep exact integers intact. A DOUBLE must round to even before
+    // checking the column width; a DECIMAL instead rounds away from zero.
+    // Use the converted value for both the check and the returned cell.
+    let n = match scalar {
+        Value::Int(n) => i128::from(*n),
+        Value::UInt(n) => i128::from(*n),
+        Value::String(text) => {
+            let n = text
+                .trim_start()
+                .parse::<i128>()
+                .map_err(|_| json_table_out_of_range())?;
+            if unsigned && n < 0 {
+                i128::from(i64::try_from(n).map_err(|_| json_table_out_of_range())? as u64)
+            } else {
+                n
+            }
+        }
+        _ => {
+            let converted = match scalar {
+                Value::Decimal(text) => crate::util::decimal::checked_integer_text(text, unsigned)
+                    .ok_or_else(json_table_out_of_range)?,
+                _ => crate::engine::expr::cast_to_integer(scalar, unsigned)
+                    .map_err(|_| json_table_out_of_range())?,
+            };
+            match converted {
+                Value::Int(n) => i128::from(n),
+                Value::UInt(n) => i128::from(n),
+                _ => return Err(json_table_out_of_range()),
+            }
+        }
     };
-    if let Some(n) = integer {
-        let in_range = if unsigned {
-            (0..=i128::from(unsigned_max)).contains(&n)
-        } else {
-            (i128::from(signed_min)..=i128::from(signed_max)).contains(&n)
-        };
-        if !in_range {
-            return Err(json_table_out_of_range());
-        }
-    } else if let Some((magnitude, scale)) =
-        crate::util::decimal::parse_exact_decimal_big(&crate::engine::expr::string_value(scalar))
-    {
-        let rounded = crate::util::decimal::rescale_exact(
-            crate::util::decimal::ExactDecimal::from_big(magnitude, scale),
-            0,
-            true,
-        );
-        let (rounded, _) = rounded.into_big_parts();
-        let in_range = if unsigned {
-            rounded >= num_bigint::BigInt::from(0_u8)
-                && rounded <= num_bigint::BigInt::from(unsigned_max)
-        } else {
-            rounded >= num_bigint::BigInt::from(signed_min)
-                && rounded <= num_bigint::BigInt::from(signed_max)
-        };
-        if !in_range {
-            return Err(json_table_out_of_range());
-        }
+    if unsigned && (0..=i128::from(unsigned_max)).contains(&n) {
+        Ok(Value::UInt(n as u64))
+    } else if !unsigned && (i128::from(signed_min)..=i128::from(signed_max)).contains(&n) {
+        Ok(Value::Int(n as i64))
+    } else {
+        Err(json_table_out_of_range())
     }
-    crate::engine::expr::cast_to_integer(scalar, unsigned).map_err(|_| json_table_out_of_range())
 }
 
 fn json_table_decimal_to_value(

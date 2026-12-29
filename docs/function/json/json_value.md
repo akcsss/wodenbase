@@ -2,7 +2,7 @@
 
 ## Description
 
-Extracts and converts a scalar value from a JSON path.
+Extracts one value at a JSON path and converts it to the requested type.
 
 ## Syntax
 
@@ -15,14 +15,22 @@ JSON_VALUE(json_doc, path [RETURNING type] [on_empty] [on_error])
 | Parameter | Required | Accepted Types | Description |
 | --- | --- | --- | --- |
 | `json_doc` | Yes | JSON document | The source document |
-| `path` | Yes | constant JSON path | Must locate a single scalar |
+| `path` | Yes | constant JSON path | Multiple matches use ON ERROR |
 | `RETURNING type` | No | supported return types | Defaults to CHAR(512) |
 | `ON EMPTY` | No | NULL, ERROR, or DEFAULT | Handling when the path does not match |
 | `ON ERROR` | No | NULL, ERROR, or DEFAULT | Handling when the conversion fails |
 
 ## Return Value
 
-Returns the selected scalar converted to RETURNING type, default CHAR(512). No match uses ON EMPTY (default NULL); non-scalar/conversion failures use ON ERROR (default NULL). SQL NULL document returns NULL. Invalid document/path and SQL errors are not all caught by ON ERROR.
+The default return type is CHAR(512). A single array or object can be
+returned as JSON or rendered as CHAR if it fits. No match uses ON EMPTY.
+Multiple matches and failed conversions use ON ERROR. Both clauses default
+to SQL NULL. A SQL NULL document or a matched JSON null yields SQL NULL.
+
+The evaluator checks both DEFAULT literals before reading the document.
+With RETURNING JSON, each default is parsed as a JSON document, including
+when the path matches. Invalid JSON in a default raises 3141. A default
+of `'null'` supplies a JSON null when the clause is used.
 
 A malformed literal path raises error 3143 before document evaluation,
 including for SQL NULL, an invalid document or a query that returns no rows.
@@ -34,7 +42,11 @@ The `ON ERROR` clause cannot suppress this syntax error.
 SELECT JSON_VALUE('{"a":1}', '$.a' RETURNING UNSIGNED);
 ```
 
-Result: 1
+This returns 1. The following query returns the JSON boolean true.
+
+```sql
+SELECT JSON_VALUE('{}', '$.enabled' RETURNING JSON DEFAULT 'true' ON EMPTY);
+```
 
 ## Notes
 
@@ -54,6 +66,13 @@ without a conversion warning.
 - RETURNING JSON preserves JSON result metadata even for SQL NULL or missing
   values. JSON_ARRAYAGG and JSON_OBJECTAGG likewise retain JSON result metadata
   in ordinary, empty and windowed aggregates.
+
+The default character result uses `utf8mb4_0900_bin`. An explicit
+`RETURNING CHAR(n) CHARACTER SET latin1` uses the default collation of
+latin1. Characters that cannot be represented use ON ERROR.
+`CHAR(n) BINARY` selects a binary collation and measures the length in
+characters. The BINARY attribute is deprecated. `CHAR(n) CHARACTER SET binary`
+returns bytes and limits the length to n bytes.
 
 The parser validates RETURNING before evaluating the document. DECIMAL
 precision cannot exceed 65. Its scale cannot exceed 30 or the precision.

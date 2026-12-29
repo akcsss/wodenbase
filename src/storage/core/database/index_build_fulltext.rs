@@ -423,7 +423,7 @@ impl Database {
                                                         });
                                                         if let (Some((_, lob)), Some(overflow)) = (lob, overflow) {
                                                             builder.add_stream(tokenizer.as_ref(), ordinal, &mut |visit| {
-                                                                overflow.read().visit_chain(*lob, visit)
+                                                                overflow.read().visit_chain(lob, visit)
                                                             })?;
                                                         } else if let Some(text) = text {
                                                             builder.add_inline(tokenizer.as_ref(), ordinal, text)?;

@@ -464,9 +464,36 @@ fn emit_source_syntax_warnings(sql: &str, parser_mode_bits: u16) {
         if !word(token, "BINARY") {
             continue;
         }
-        let is_character_set_name =
-            index >= 2 && word(&tokens[index - 1], "SET") && word(&tokens[index - 2], "CHARACTER");
-        if is_character_set_name {
+        let charset_name_at = |i: usize| {
+            (i >= 2 && word(&tokens[i - 1], "SET") && word(&tokens[i - 2], "CHARACTER"))
+                || (i >= 1 && word(&tokens[i - 1], "CHARSET"))
+        };
+        if charset_name_at(index) {
+            continue;
+        }
+        // RETURNING CHAR[(n)] [CHARACTER SET cs] BINARY is deprecated.
+        // Check tokens here so the warning is emitted once per occurrence,
+        // independent of how many rows reach JSON_VALUE.
+        let mut end = index;
+        if end > 0 && charset_name_at(end - 1) {
+            end -= if word(&tokens[end - 2], "CHARSET") {
+                2
+            } else {
+                3
+            };
+        }
+        if end >= 3
+            && matches!(tokens[end - 1], Token::RParen)
+            && matches!(tokens[end - 3], Token::LParen)
+        {
+            end -= 3;
+        }
+        if end >= 2 && word(&tokens[end - 2], "RETURNING") && word(&tokens[end - 1], "CHAR") {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
+                "'BINARY as attribute of a type' is deprecated and will be removed in a future release. Please use a CHARACTER SET clause with _bin collation instead",
+            );
             continue;
         }
         let previous_opens_operand = match index.checked_sub(1).and_then(|i| tokens.get(i)) {

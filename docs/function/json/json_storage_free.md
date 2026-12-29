@@ -30,6 +30,10 @@ Result: 0
 
 ## Notes
 
+- JSON null is a valid document and returns 0. Invalid document text,
+  invalid character sets and excessive nesting still produce errors.
+  The scalar evaluator validates native JSONB in place and checks ordinary
+  text inputs without constructing a JSON object tree.
 - See [JSON values and paths](README.md#json-values-and-paths) for conversion, path support and invalid-input diagnostics.
 
 ## Related Functions

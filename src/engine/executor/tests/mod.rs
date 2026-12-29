@@ -461,6 +461,7 @@ mod join_derived_bridge;
 mod join_projection_fused;
 mod join_stream;
 mod json_delivery;
+mod json_regression;
 mod json_type;
 mod left_join_is_null;
 mod m1_dml;

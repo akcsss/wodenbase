@@ -35,9 +35,9 @@ fn audit_five_lob_old_generation_cannot_free_copied_chain() {
             "COPY allocation identities must not alias old undo"
         );
         db.with_overflow_mut(shadow_id, |lob| {
-            lob.free_chain(old)?;
+            lob.free_chain(&old)?;
             assert_eq!(lob.free_count(), 0);
-            assert_eq!(lob.read_chain(new)?, b"new physical generation");
+            assert_eq!(lob.read_chain(&new)?, b"new physical generation");
             Ok(())
         })
         .unwrap();
@@ -53,11 +53,11 @@ fn audit_five_lob_shrink_requires_durable_wal() {
     db.with_overflow_mut(id, |lob| {
         let live = lob.allocate_chain_compressible(b"live", false)?;
         let tail = lob.allocate_chain_compressible(&vec![7; OVFL_PAGE_PAYLOAD * 5], false)?;
-        lob.free_chain(tail)?;
+        lob.free_chain(&tail)?;
         assert_eq!(lob.shrink_to_fit(1)?, 5);
         let meta = lob.read_raw_page(0)?;
         assert!(lob.log.lock().durable_lsn() >= crate::wal::page_lsn(&meta));
-        assert_eq!(lob.read_chain(live)?, b"live");
+        assert_eq!(lob.read_chain(&live)?, b"live");
         Ok(())
     })
     .unwrap();
@@ -71,8 +71,8 @@ fn audit_five_lob_extent_meta_failure_preserves_free_chain() {
     db.with_overflow_mut(id, |lob| {
         let extent = lob.allocate_chain_compressible(&vec![8; OVFL_PAGE_PAYLOAD * 5], false)?;
         let prefix = lob.allocate_chain_compressible(b"prefix", false)?;
-        lob.free_chain(extent)?;
-        lob.free_chain(prefix)?;
+        lob.free_chain(&extent)?;
+        lob.free_chain(&prefix)?;
         let head = lob.free_head;
         FAIL_LOB_META_ONCE.with(|flag| flag.set(true));
         assert!(lob.reserve_chain_pages(5).is_err());
@@ -86,7 +86,7 @@ fn audit_five_lob_extent_meta_failure_preserves_free_chain() {
         let value = vec![9; OVFL_PAGE_PAYLOAD * 5];
         let reused = lob.allocate_chain_compressible(&value, false)?;
         assert_eq!(reused.first_page_id, extent.first_page_id);
-        assert_eq!(lob.read_chain(reused)?, value);
+        assert_eq!(lob.read_chain(&reused)?, value);
         assert_eq!(lob.count_free_list()?, 1);
         Ok(())
     })
@@ -113,13 +113,13 @@ fn audit_20261207_failed_lob_chain_returns_every_reserved_page() {
             );
             assert_eq!(lob.count_free_list()?, 5);
             assert_eq!(lob.page_count, original_pages + 5);
-            assert_eq!(lob.read_chain(live)?, b"keep live");
+            assert_eq!(lob.read_chain(&live)?, b"keep live");
         }
         let value = vec![9; OVFL_PAGE_PAYLOAD * 5];
         let reused = lob.allocate_chain_compressible(&value, false)?;
         assert_eq!(lob.page_count, original_pages + 5);
         assert_eq!(lob.free_count, 0);
-        assert_eq!(lob.read_chain(reused)?, value);
+        assert_eq!(lob.read_chain(&reused)?, value);
         Ok(())
     })
     .unwrap();
@@ -142,7 +142,7 @@ fn release_report_lob_reclaim_survives_queue_loss_and_restart() {
             .unwrap();
         db.enqueue_lob_reclaim(LobReclaimEntry {
             table_id: id,
-            lob,
+            lob: lob.clone(),
             attempts: 1,
         });
         db.lob_reclaim_queue
@@ -158,7 +158,7 @@ fn release_report_lob_reclaim_survives_queue_loss_and_restart() {
     db.retry_lob_reclaims();
     db.with_overflow_mut(id, |ovf| {
         assert!(ovf.free_list_contains(lob.first_page_id)?);
-        assert_eq!(ovf.read_chain(live)?, b"live chain");
+        assert_eq!(ovf.read_chain(&live)?, b"live chain");
         Ok(())
     })
     .unwrap();
@@ -180,6 +180,7 @@ fn release_report_lob_spool_progresses_without_memory_queue() {
     let bad = LobReclaimEntry {
         table_id: id,
         lob: LobRef {
+            delta: Default::default(),
             first_page_id: 999999,
             last_page_id: 999999,
             total_len: 1,
@@ -187,11 +188,11 @@ fn release_report_lob_spool_progresses_without_memory_queue() {
         },
         attempts: u8::MAX,
     };
-    db.enqueue_lob_reclaim(bad);
+    db.enqueue_lob_reclaim(bad.clone());
     for lob in &refs {
         db.enqueue_lob_reclaim(LobReclaimEntry {
             table_id: id,
-            lob: *lob,
+            lob: lob.clone(),
             attempts: u8::MAX,
         });
     }
@@ -212,7 +213,7 @@ fn release_report_lob_spool_progresses_without_memory_queue() {
     for lob in &refs {
         let entry = LobReclaimEntry {
             table_id: id,
-            lob: *lob,
+            lob: lob.clone(),
             attempts: 1,
         };
         assert!(
@@ -231,6 +232,7 @@ fn release_report_lob_failed_intent_publication_cannot_be_checkpointed_away() {
         let entry = LobReclaimEntry {
             table_id: id,
             lob: LobRef {
+                delta: Default::default(),
                 first_page_id: 999999,
                 last_page_id: 999999,
                 total_len: 1,
@@ -241,7 +243,7 @@ fn release_report_lob_failed_intent_publication_cannot_be_checkpointed_away() {
         let path = db.lob_reclaim_path(&entry);
         // Force publication to fail after the system FileCreate is durable.
         std::fs::create_dir_all(path.with_extension("tmp")).unwrap();
-        db.enqueue_lob_reclaim(entry);
+        db.enqueue_lob_reclaim(entry.clone());
         assert!(
             !db.is_operational(),
             "failed publication requires restart recovery"

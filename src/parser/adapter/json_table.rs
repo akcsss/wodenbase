@@ -14,6 +14,7 @@ pub(in crate::parser) struct CharacterColumn {
 enum Scope {
     Document,
     Columns(usize),
+    SetMembers,
     Other,
 }
 
@@ -48,6 +49,7 @@ pub(super) fn lower(sql: &str, tokens: &mut [TokenWithSpan]) {
                 {
                     Scope::Columns(pos + 1)
                 }
+                Keyword::SET if matches!(stack.last(), Some(Scope::Columns(start)) if pos == start + 2) => Scope::SetMembers,
                 _ => Scope::Other,
             }),
             Token::RParen => {
@@ -57,6 +59,11 @@ pub(super) fn lower(sql: &str, tokens: &mut [TokenWithSpan]) {
                 if let Some(Scope::Columns(start)) = stack.last_mut() {
                     *start = pos + 1;
                 }
+            }
+            // sqlparser's SET type only accepts single-quoted tokens.
+            // Under ANSI_QUOTES the lexer emits an identifier instead.
+            Token::DoubleQuotedString(ref value) if matches!(stack.last(),Some(Scope::SetMembers)) => {
+                tokens[idx].token = Token::SingleQuotedString(value.clone());
             }
             _ if kw == Keyword::PATH => {
                 if let Some(&Scope::Columns(start)) = stack.last() {

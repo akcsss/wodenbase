@@ -5,6 +5,15 @@ changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
 the destination build.
 
+The development build with extended JSON edit lengths requires MVCC row
+v13 and undo binary v19. An external JSON edit stream may contain up to
+1 MiB and use 32-bit splice lengths. The v12/v18 build accepts at most
+60 KiB and cannot read this extended encoding. To move from that build or
+earlier formats, export logically on the old server and import into a fresh
+directory. Create a new physical
+backup baseline and seed native replicas from the new build. Disabling
+`wb_lob_reuse_unchanged` does not change these format requirements.
+
 The [1.2.0 upgrade checklist](release-notes-1.2.0.md#moving-from-115-to-120)
 covers versioned Jieba indexes, optional GIS libraries, SQL and character-set
 corrections, streaming result errors and migration repair. The global physical

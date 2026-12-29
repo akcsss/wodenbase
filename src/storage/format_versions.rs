@@ -61,7 +61,11 @@ pub const CATALOG_VERSION: u32 = 80;
 pub const WAL_VERSION: u32 = 45;
 /// v14: reduced-redo pages require an FPI before later physiological writes.
 pub const HEAP_PAGE_VERSION: u16 = 15;
-pub const MVCC_ROW_VERSION: u8 = 9;
+/// v10: variable-length external descriptors with inline JSON deltas.
+/// v11: multiple variable-width edits in external JSON descriptors.
+/// v12: external JSON edit streams have independent allocation identities.
+/// v13: large JSON edit streams use extended 32-bit lengths.
+pub const MVCC_ROW_VERSION: u8 = 13;
 pub const INDEX_VERSION: u32 = 27;
 /// v18 adds immediate and 24-bit unsigned key parts.
 pub const INDEX_PAGE_VERSION: u16 = 18;
@@ -74,7 +78,11 @@ pub const INDEX_PAGE_VERSION: u16 = 18;
 /// v7 combines both semantics with exact mainstream and ASCII primary weights.
 pub const COLLATION_KEY_VERSION: u32 = 7;
 /// v15: header-only inline delete undo.
-pub const UNDO_BINARY_VERSION: u8 = 15;
+/// v16: length-prefixed owned and borrowed descriptors share the heap codec.
+/// v17: extended descriptor lengths for large JSON overlays.
+/// v18: undo may own an edit stream while borrowing its base.
+/// v19: history may reference the extended JSON edit streams.
+pub const UNDO_BINARY_VERSION: u8 = 19;
 pub const UNDO_TABLESPACE_VERSION: u32 = 3;
 pub const OVERFLOW_VERSION: u16 = 4;
 /// v4 records the committed heap coverage frontier.
