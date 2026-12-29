@@ -575,6 +575,7 @@ mod tests {
                     opened: false,
                     allowed: true,
                     residual: None,
+                    pending_residual: None,
                 };
                 if mode == "rollback" {
                     let engine = engine.clone();

@@ -2739,3 +2739,133 @@ fn anti_join_lifts_exact_integer_char_cast_without_numeric_coercion() {
         (1..=6).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn sorted_derived_join_appends_scalars_and_rebinds_both_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut session, sql);
+    run("CREATE TABLE revisions(id INT PRIMARY KEY, bucket INT, k INT, v INT)").unwrap();
+    run("INSERT INTO revisions VALUES(1,1,2,7),(2,1,2,8),(3,1,NULL,9),(4,2,2,7),(5,2,3,NULL)")
+        .unwrap();
+    let sql = "SELECT *, CASE WHEN v=hi THEN 1 ELSE 0 END AS latest FROM
+        (SELECT a.*,b.n,b.hi FROM (SELECT * FROM revisions WHERE bucket=1) a
+         LEFT JOIN (SELECT k,COUNT(1) AS n,MAX(v) AS hi FROM revisions WHERE bucket=2 GROUP BY k) b
+         ON a.k=b.k ORDER BY a.id) p";
+    let read = |result: QueryResponse| {
+        let QueryResponse::ResultSet(rs) = result else {
+            panic!("expected rows")
+        };
+        assert_eq!(
+            rs.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "bucket", "k", "v", "n", "hi", "latest"]
+        );
+        rs.rows
+            .into_iter()
+            .map(|r| r[4..].to_vec())
+            .collect::<Vec<_>>()
+    };
+    use Value::{Int, Null};
+    for _ in 0..3 {
+        assert_eq!(
+            read(run(sql).unwrap()),
+            vec![
+                vec![Int(1), Int(7), Int(1)],
+                vec![Int(1), Int(7), Int(0)],
+                vec![Null, Null, Int(0)]
+            ]
+        );
+    }
+    run("UPDATE revisions SET v=8 WHERE id=4").unwrap();
+    assert_eq!(read(run(sql).unwrap())[1], vec![Int(1), Int(8), Int(1)]);
+    run("UPDATE revisions SET k=3 WHERE id=2").unwrap();
+    assert_eq!(read(run(sql).unwrap())[1], vec![Int(1), Null, Int(0)]);
+    assert!(read(run(&sql.replace("bucket=1", "bucket=9")).unwrap()).is_empty());
+    assert_eq!(
+        run(&sql.replace("a.k=b.k", "a.k=b.bad"))
+            .unwrap_err()
+            .code(),
+        1054
+    );
+    run("ALTER TABLE revisions MODIFY COLUMN v BIGINT").unwrap();
+    assert_eq!(read(run(sql).unwrap())[1], vec![Int(1), Null, Int(0)]);
+}
+
+#[test]
+fn selective_self_extreme_avoids_domain_and_preserves_independent_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut session, sql).unwrap();
+    run("CREATE TABLE versions(id INT PRIMARY KEY, bucket INT, k INT, v INT, UNIQUE KEY ix(bucket,v,k))");
+    run("INSERT INTO versions VALUES(1,1,1,3),(2,1,1,5),(3,1,NULL,6),(4,2,1,3),(5,2,NULL,6),(6,2,2,NULL)");
+    run("ANALYZE TABLE versions");
+    let sql = "SELECT a.id FROM versions a WHERE a.v=(SELECT MAX(v) FROM versions WHERE bucket=2 AND k=a.k) AND a.bucket=1 AND a.v<=4 ORDER BY a.id";
+    let plan = rows_of(run(&format!("EXPLAIN ANALYZE {sql}")))[0][0].to_display_string();
+    assert!(
+        plan.contains("__decor_sub") && !plan.contains("__corr_domain"),
+        "{plan}"
+    );
+    assert_eq!(rows_of(run(sql)), vec![vec![Value::Int(1)]]);
+    assert!(rows_of(run(&sql.replace("bucket=2", "bucket=1"))).is_empty());
+    assert_eq!(
+        rows_of(run(&sql
+            .replace("bucket=2", "bucket=1")
+            .replace("<=4", "<=5"))),
+        vec![vec![Value::Int(2)]]
+    );
+}
+
+#[test]
+fn repeated_group_columns_preserve_collation_nulls_and_ordered_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut session, sql).unwrap();
+    run("CREATE TABLE labels(id INT PRIMARY KEY, k INT, s VARCHAR(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci)");
+    run("INSERT INTO labels VALUES (1,1,'A'), (2,1,'A'), (3,1,'a'), (4,1,'B'), (5,1,NULL), (6,1,NULL), (7,2,NULL), (8,1,'A')");
+    let sql = "SELECT GROUP_CONCAT(id ORDER BY id DESC) AS ids FROM labels WHERE id!=0 GROUP BY k,s ORDER BY MIN(id)";
+    for _ in 0..2 {
+        let result: Vec<_> = rows_of(run(sql))
+            .iter()
+            .map(|r| r[0].to_display_string())
+            .collect();
+        assert_eq!(result, ["8,3,2,1", "4", "6,5", "7"]);
+    }
+}
+
+#[test]
+fn derived_case_keeps_temporal_checks_on_empty_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut session, sql);
+    run("CREATE TABLE events(id INT PRIMARY KEY, dt DATE)").unwrap();
+    let sql = "SELECT CASE WHEN d.dt='2024-02-30' THEN 1 ELSE 0 END FROM (SELECT dt FROM events LIMIT 5) d";
+    assert_eq!(run(sql).unwrap_err().code(), 1525);
+    assert!(rows_of(run(&sql.replace("02-30", "02-28")).unwrap()).is_empty());
+}
+
+#[test]
+fn derived_enum_set_projection_rechecks_member_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut session, sql).unwrap();
+    run("CREATE TABLE choices(id INT PRIMARY KEY, label VARCHAR(4))");
+    run("INSERT INTO choices VALUES (1,'z'),(2,'a')");
+    let sql = "SELECT d.id FROM (SELECT c.* FROM choices c LIMIT 10) d ORDER BY d.label";
+    assert_eq!(rows_of(run(sql))[0][0], Value::Int(2));
+    run("ALTER TABLE choices MODIFY label ENUM('z','a')");
+    assert_eq!(rows_of(run(sql))[0][0], Value::Int(1));
+    assert_eq!(
+        rows_of(run(
+            "SELECT d.id FROM (SELECT id,label FROM choices LIMIT 10) d WHERE d.label=2"
+        )),
+        vec![vec![Value::Int(2)]]
+    );
+}

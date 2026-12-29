@@ -3938,3 +3938,147 @@ fn prepared_range_update_fallback_releases_only_rejected_candidates() {
         "old"
     );
 }
+
+#[test]
+fn prepared_assignments_share_one_input_schema_across_cache_misses() {
+    use crate::engine::expr_program::TABLE_SCHEMA_BUILDS;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE bind_once (id INT PRIMARY KEY, a INT, b INT, c VARCHAR(16), d INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO bind_once VALUES (1,0,0,NULL,9)")
+        .unwrap();
+    let mut session = SessionContext::default();
+    let sql = "UPDATE bind_once SET a=?, b=a+?, c=?, d=? WHERE id=?";
+    let prepared = engine.prepare_cached(&mut session, sql, 5).unwrap();
+    let mut state = PreparedDmlState::default();
+    for n in [7, 12] {
+        let params = [
+            Value::Int(n),
+            Value::Int(2),
+            Value::String("test".into()),
+            Value::Null,
+            Value::Int(1),
+        ];
+        TABLE_SCHEMA_BUILDS.set(0);
+        let response = fast(&engine, &mut session, &mut state, &prepared, sql, &params)
+            .unwrap()
+            .unwrap();
+        let builds = TABLE_SCHEMA_BUILDS.get();
+        assert_eq!(affected(response), 1);
+        assert!(builds <= 1, "built {builds} input schemas for one UPDATE");
+        assert_eq!(
+            result_rows(engine.execute("SELECT a,b,c,d FROM bind_once").unwrap()),
+            vec![vec![
+                Value::Int(n),
+                Value::Int(n + 2),
+                Value::String("test".into()),
+                Value::Null
+            ]]
+        );
+    }
+}
+
+#[test]
+fn parameter_only_updates_bind_values_without_materializing_table_input() {
+    use crate::engine::expr_program::TABLE_SCHEMA_BUILDS;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE direct_bind (id INT PRIMARY KEY, a BIGINT, b VARCHAR(16), c VARBINARY(8), KEY ix(a))").unwrap();
+    engine
+        .execute("INSERT INTO direct_bind VALUES (1,0,NULL,NULL)")
+        .unwrap();
+    let mut session = SessionContext::default();
+    let sql = "UPDATE direct_bind SET a=?, b=?, c=?, a=? WHERE id=?";
+    let prepared = engine.prepare_cached(&mut session, sql, 5).unwrap();
+    let mut state = PreparedDmlState::default();
+    for (n, text) in [
+        (7, Value::String("one".into())),
+        (8, Value::String("two".into())),
+        (9, Value::Null),
+    ] {
+        let bytes = Value::Bytes(vec![0, 255, n as u8]);
+        let params = [
+            Value::Int(0),
+            text.clone(),
+            bytes.clone(),
+            Value::Int(n),
+            Value::Int(1),
+        ];
+        TABLE_SCHEMA_BUILDS.set(0);
+        let response = fast(&engine, &mut session, &mut state, &prepared, sql, &params)
+            .unwrap()
+            .unwrap();
+        let builds = TABLE_SCHEMA_BUILDS.get();
+        assert_eq!(affected(response), 1);
+        assert_eq!(
+            result_rows(
+                engine
+                    .execute(&format!(
+                        "SELECT a,b,c FROM direct_bind FORCE INDEX(ix) WHERE a={n}"
+                    ))
+                    .unwrap()
+            ),
+            vec![vec![Value::Int(n), text, bytes]]
+        );
+        assert_eq!(builds, 0, "bare parameters do not read column descriptors");
+    }
+}
+
+#[test]
+fn point_update_survives_handle_eviction_and_rechecks_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE writes(id INT PRIMARY KEY, v INT, label VARCHAR(32), KEY ix(v))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO writes VALUES(1,0,NULL),(2,0,NULL)")
+        .unwrap();
+    let mut session = SessionContext::default();
+    let sql = "UPDATE writes SET v=?,label=? WHERE id=?";
+    let mut execute = |id, v| {
+        let parsed = engine.prepare_cached(&mut session, sql, 3).unwrap();
+        let mut state = PreparedDmlState::default();
+        let params = [
+            Value::Int(v),
+            Value::String(format!("值{id}")),
+            Value::Int(id),
+        ];
+        assert_eq!(
+            affected(
+                fast(&engine, &mut session, &mut state, &parsed, sql, &params)
+                    .unwrap()
+                    .unwrap()
+            ),
+            1
+        );
+        let PreparedDmlState::Ready(plan) = state else {
+            panic!("expected point update")
+        };
+        plan
+    };
+    let one = execute(1, 11);
+    let two = execute(2, 12);
+    assert!(std::sync::Arc::ptr_eq(&one, &two));
+    engine
+        .execute("ALTER TABLE writes MODIFY COLUMN v BIGINT")
+        .unwrap();
+    let new = execute(2, 20);
+    assert!(!std::sync::Arc::ptr_eq(&new, &two));
+    assert_eq!(
+        result_rows(
+            engine
+                .execute(
+                    "SELECT id,label FROM writes FORCE INDEX(ix) WHERE v IN (11,20) ORDER BY id"
+                )
+                .unwrap()
+        ),
+        vec![
+            vec![Value::Int(1), Value::String("值1".into())],
+            vec![Value::Int(2), Value::String("值2".into())],
+        ]
+    );
+}

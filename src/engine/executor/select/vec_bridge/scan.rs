@@ -2273,7 +2273,13 @@ pub(super) fn try_build_direct_batch_scan<'a>(
     let proj = projected_columns.as_ref().map(|v| v.as_slice());
     let morsel_pages = scan_morsel_pages(parallel_degree.is_some_and(|degree| degree > 1));
     let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
-    let template = build_scan_template(table, proj);
+    // Reuse bound metadata, but avoid building every field of a wide
+    // table just to service a narrow first projection.
+    let template = if proj.is_some() && table.column_metas.get().is_none() {
+        build_scan_template(table, proj)
+    } else {
+        super::cached_table_template(table, proj)
+    };
     if template.is_empty() {
         return Ok(None);
     }

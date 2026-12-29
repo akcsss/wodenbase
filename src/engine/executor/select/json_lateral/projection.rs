@@ -63,9 +63,14 @@ impl Projection {
         stmt: &Select,
         sample: &PlanRow,
     ) -> Option<Self> {
+        Self::bind_items(&stmt.projection, sample, 0)
+    }
+
+    fn bind_items(projection: &[SelectItem], sample: &PlanRow, passthrough: usize) -> Option<Self> {
         let schema = input_schema_for_plan_row(sample);
-        let mut items = Vec::with_capacity(stmt.projection.len());
-        for item in &stmt.projection {
+        let mut items = Vec::with_capacity(passthrough + projection.len());
+        items.extend((0..passthrough).map(Item::Field));
+        for item in projection {
             let SelectItem::Expr { expr, .. } = item else {
                 return None;
             };
@@ -212,12 +217,28 @@ pub(in crate::engine::executor::select) fn derived(
     alias: &str,
     columns: &[Column],
 ) -> Result<Option<(Projection, Vec<Column>)>, QueryError> {
-    if !derived.as_select().is_some_and(|inner| {
+    // A sorted join already owns the input rows in output order. A consumer
+    // adding scalar fields to that entire row need not spool and rescan it.
+    let append = matches!(
+        stmt.projection.as_slice(),
+        [SelectItem::Wildcard, SelectItem::Expr { .. }, ..]
+    ) && stmt.merged_output.is_none()
+        && derived.as_select().is_some_and(|inner| {
+            !inner.no_merge
+                && !inner.order_by.is_empty()
+                && !inner.joins.is_empty()
+                && inner.joins.iter().all(|join| !join.lateral)
+                && inner.query_hints.is_empty()
+                && !super::super::super::tx::select_has_locking_read(inner)
+        });
+    let lateral = derived.as_select().is_some_and(|inner| {
         !inner.no_merge
             && inner.joins.len() == 1
             && inner.joins[0].lateral
             && inner.joins[0].derived.as_ref().and_then(source).is_some()
-    }) || stmt.from.len() != 1
+    });
+    if !(append || lateral)
+        || stmt.from.len() != 1
         || !stmt.joins.is_empty()
         || stmt.selection.is_some()
         || stmt.distinct
@@ -243,7 +264,12 @@ pub(in crate::engine::executor::select) fn derived(
         rows: SourceRows::Owned(Vec::new()),
     };
     let sample = null_plan_row_for_sources(std::slice::from_ref(&input));
-    let Some(projection) = Projection::bind(stmt, &sample) else {
+    let bound = if append {
+        Projection::bind_items(&stmt.projection[1..], &sample, columns.len())
+    } else {
+        Projection::bind(stmt, &sample)
+    };
+    let Some(projection) = bound else {
         return Ok(None);
     };
     let plan = PhysicalPlan::CteScan {
@@ -255,5 +281,10 @@ pub(in crate::engine::executor::select) fn derived(
         cost: crate::engine::cbo::Cost::ZERO,
         projected_columns: None,
     };
-    Ok(Some((projection, empty_result_columns(stmt, &plan)?)))
+    let output = empty_result_columns(stmt, &plan)?;
+    // A wildcard can omit hidden fields. Only forward an exact prefix.
+    if append && (output.len() != projection.items.len() || !output.starts_with(columns)) {
+        return Ok(None);
+    }
+    Ok(Some((projection, output)))
 }

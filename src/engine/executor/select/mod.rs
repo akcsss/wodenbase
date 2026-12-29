@@ -3845,30 +3845,30 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
         {
             needs_columns.set(true);
         }
-        if crate::parser::visit::any_expr(expr, |node| {
-            !matches!(
-                node,
-                Expr::Identifier(_)
-                    | Expr::CompoundIdentifier(_)
-                    | Expr::IsNull(_)
-                    | Expr::IsNotNull(_)
-                    | Expr::Unary {
-                        op: crate::parser::UnaryOp::Not,
-                        ..
-                    }
-                    | Expr::Binary {
-                        op: BinaryOp::And
-                            | BinaryOp::Or
-                            | BinaryOp::Eq
-                            | BinaryOp::NotEq
-                            | BinaryOp::Lt
-                            | BinaryOp::LtEq
-                            | BinaryOp::Gt
-                            | BinaryOp::GtEq
-                            | BinaryOp::NullSafeEq,
-                        ..
-                    }
-            )
+        // Match the comparison sites visited by the temporal validator.
+        // Constants in a CASE result, for example, do not require the types
+        // of an unrelated join key. Keep the full walk for expression vs.
+        // column comparisons and for explicit COLLATE binding.
+        if crate::parser::visit::any_expr(expr, |node| match node {
+            Expr::Binary {
+                left,
+                right,
+                op:
+                    BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+                    | BinaryOp::NullSafeEq,
+            } => {
+                let column =
+                    |e: &Expr| matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+                !(column(left) && column(right))
+            }
+            Expr::InList { .. } | Expr::Between { .. } | Expr::QuantifiedComparison { .. } => true,
+            Expr::Function { name, .. } => name.eq_ignore_ascii_case("COLLATE"),
+            _ => false,
         }) {
             needs_resolver.set(true);
         }
@@ -8020,10 +8020,12 @@ fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
             residual: None,
             ..
         } if matches!(right.as_ref(), PhysicalPlan::CteScan { .. })
-            && left_keys.iter().chain(right_keys).all(column)
-            && !plan_contains_cte_scan(left) =>
+            && left_keys.iter().chain(right_keys).all(column) =>
         {
+            // Two materialized producers can change independently. Validate
+            // both live descriptors and row estimates before reusing the join.
             reusable_cte_lookup_pipeline(right)
+                && (!plan_contains_cte_scan(left) || reusable_cte_lookup_pipeline(left))
         }
         PhysicalPlan::Filter {
             input, predicate, ..
@@ -8074,6 +8076,53 @@ fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
         }
         _ => false,
     }
+}
+
+fn can_bridge_after_driver(stmt: &Select) -> bool {
+    let [join] = stmt.joins.as_slice() else {
+        return false;
+    };
+    if join.lateral
+        || join.natural
+        || !join.using_columns.is_empty()
+        || join.join_type != crate::parser::JoinType::Left
+        || join.table.name == "$nested_join_preserve"
+        || join
+            .derived
+            .as_ref()
+            .and_then(SubQuery::as_select)
+            .is_none()
+        || !matches!(join.condition.as_ref(), Some(Expr::Binary {left, op: BinaryOp::Eq, right})
+           if matches!(left.as_ref(), Expr::CompoundIdentifier(_))
+              && matches!(right.as_ref(), Expr::CompoundIdentifier(_)))
+    {
+        return false;
+    }
+    // A plain derived equijoin has already been bound as a whole. Bridge
+    // its independent RHS in the driver's registry scope, then prepare the
+    // consumer once with both live schemas. An intermediate pass with only
+    // one CTE would describe and rewrite the entire RHS again.
+    stmt.from.len() == 1
+        && stmt.query_hints.is_empty()
+        && stmt.rls_security_context.is_none()
+        && stmt.rls_expression_settings.is_none()
+        && !super::tx::select_has_locking_read(stmt)
+        && !stmt.distinct
+        && stmt.limit.is_none()
+        && stmt.offset.is_none()
+        && stmt.selection.is_none()
+        && stmt.having.is_none()
+        && stmt.group_by.is_empty()
+        && stmt.grouping_sets.is_empty()
+        && !stmt.sql_calc_found_rows
+        && stmt.projection.iter().all(|item| match item {
+            SelectItem::Expr { expr, .. } => !derived_inner_expr_unsafe(expr),
+            _ => true,
+        })
+        && stmt
+            .order_by
+            .iter()
+            .all(|o| matches!(o.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
 }
 
 fn execute_derived_select(
@@ -8339,11 +8388,17 @@ fn execute_derived_select(
     stmt.table = Some(alias.clone());
     let mut additional = std::collections::HashMap::new();
     additional.insert(alias.to_ascii_lowercase(), cte_result);
-    super::cte::with_cte_registry_extended(additional, || match body_hint {
-        Some(hint) => crate::engine::cache::with_resumed_query_hint(hint, || {
+    let bridge = can_bridge_after_driver(&stmt);
+    let resume = || {
+        if bridge {
+            bridge_join_derived_to_ctes(db, txn, stmt, registry)
+        } else {
             execute_select(db, txn, stmt, registry)
-        }),
-        None => execute_select(db, txn, stmt, registry),
+        }
+    };
+    super::cte::with_cte_registry_extended(additional, || match body_hint {
+        Some(hint) => crate::engine::cache::with_resumed_query_hint(hint, resume),
+        None => resume(),
     })
 }
 

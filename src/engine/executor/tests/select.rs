@@ -24418,3 +24418,102 @@ fn broad_parameterized_text_filters_keep_borrowed_decode_and_rebind() {
         }
     }
 }
+
+#[test]
+fn unicode_text_update_reuses_proven_operands_and_checks_new_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute(
+            "CREATE TABLE utf_write(id INT PRIMARY KEY, label VARCHAR(64), v INT, KEY ix(label))",
+        )
+        .unwrap();
+    engine
+        .execute("INSERT INTO utf_write VALUES(1,NULL,7),(2,NULL,8)")
+        .unwrap();
+    let first = "UPDATE utf_write SET label='雪-1',v=NULL WHERE id=1";
+    let second = "UPDATE utf_write SET label='雨/2, x=3',v=11 WHERE id=2";
+    assert!(QueryEngine::cached_text_statement(&engine, &session, first).is_none());
+    engine.execute_with_session(&mut session, first).unwrap();
+    let before = crate::parser::parse_statement_calls_for_test();
+    let (parsed, values, _) = QueryEngine::cached_text_statement(&engine, &session, second)
+        .expect("rebind direct operands");
+    assert_eq!(
+        values,
+        vec![
+            Value::String("雨/2, x=3".into()),
+            Value::Int(11),
+            Value::Int(2)
+        ]
+    );
+    assert_eq!(crate::parser::parse_statement_calls_for_test(), before);
+    let template = Arc::new(
+        QueryEngine::prepare_statement_template(
+            &engine,
+            &mut session,
+            second,
+            parsed.as_ref().clone(),
+        )
+        .unwrap(),
+    );
+    let mut state = crate::engine::api::PreparedDmlState::default();
+    QueryEngine::execute_prepared_dml(
+        &engine,
+        &mut session,
+        &mut state,
+        &template,
+        second,
+        &values,
+    )
+    .unwrap()
+    .unwrap();
+    let QueryResponse::ResultSet(rs) = engine
+        .execute("SELECT label,v FROM utf_write ORDER BY id")
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        rs.rows,
+        vec![
+            vec![Value::String("雪-1".into()), Value::Null],
+            vec![Value::String("雨/2, x=3".into()), Value::Int(11)]
+        ]
+    );
+    for sql in [
+        "UPDATE utf_write SET label='雪\\n',v=NULL WHERE id=1",
+        "UPDATE utf_write SET label=_utf8mb4'雪',v=NULL WHERE id=1",
+        "UPDATE utf_write SET label='雪' '雨',v=NULL WHERE id=1",
+        "UPDATE utf_write SET label='雪',v=NULL WHERE id=1 /*! AND 0 */",
+        "UPDATE utf_write SET label='雪',v=NULL WHERE id=1; SELECT 1",
+    ] {
+        assert!(
+            QueryEngine::cached_text_statement(&engine, &session, sql).is_none(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn direct_update_proof_checks_source_order_and_every_slot() {
+    let shape = "UPDATE t SET a=?, b = ? WHERE id=?";
+    let statement = parse_statement(shape).unwrap();
+    assert!(direct_update_matches(shape, &statement));
+    for bad in [
+        "UPDATE t SET b=?, a=? WHERE id=?",
+        "UPDATE t SET a=?,b=? WHERE i=?",
+        "UPDATE t SET a=?,b=? WHERE id=? AND x=?",
+        "UPDATE t SET a=?,b=? WHERE id=??",
+        "UPDATE u SET a=?,b=? WHERE id=?",
+        "UPDATE t SET a=?,b=? WHERE id=1",
+    ] {
+        assert!(!direct_update_matches(bad, &statement), "{bad}");
+    }
+    let mut swapped = statement;
+    let Statement::Update(ref mut update) = swapped else {
+        unreachable!()
+    };
+    update.assignments[1].value = Expr::Placeholder(0);
+    assert!(!direct_update_matches(shape, &swapped));
+}

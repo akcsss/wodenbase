@@ -922,7 +922,9 @@ pub(crate) fn source_syntax_warning_scan_required(sql: &str, parser_mode_bits: u
                 }
             }
             b':' if bytes.get(index + 1) == Some(&b'=') => return true,
-            b'!' => return true,
+            // The lexer emits Neq for !=. Only a bare negation has a
+            // deprecation warning and needs source-aware dispatch.
+            b'!' if bytes.get(index + 1) != Some(&b'=') => return true,
             b'&' if bytes.get(index + 1) == Some(&b'&') => return true,
             b'|' if bytes.get(index + 1) == Some(&b'|') => return true,
             b'b' | b'B' | b'u' | b'U' | b'm' | b'M'
@@ -979,6 +981,21 @@ mod source_syntax_warning_prefilter_tests {
                 super::emit_source_syntax_warnings(sql, 0);
                 assert_eq!(crate::engine::api::take_statement_warnings().len(), n);
             }
+        }
+    }
+
+    #[test]
+    fn not_equal_keeps_the_text_template_without_hiding_negation() {
+        assert!(!scan(
+            "SELECT u.id FROM users u WHERE u.id != 1 AND u.label != '!'"
+        ));
+        for sql in [
+            "SELECT !a != 1",
+            "SELECT !!a",
+            "SELECT a!=1 && b!=2",
+            "SELECT a != !b",
+        ] {
+            assert!(scan(sql), "{sql}");
         }
     }
 
@@ -2583,6 +2600,143 @@ fn select_keyword_prefix(sql: &str) -> bool {
         )
 }
 
+/// A literal UPDATE may contain UTF-8 in string values and NULL in a
+/// direct assignment. The general byte scanner cannot decode these. Only
+/// accept whole, delimited operands here, retaining every other source byte.
+/// The publisher still compares the complete parsed template and values.
+/// No change to the digest scanner or the multi-statement grammar.
+fn direct_update_shape(
+    sql: &str,
+    bits: u16,
+) -> Option<(crate::engine::cache::ParsedStatementKey, Vec<Value>)> {
+    use crate::sql_lex::{SqlLexMode, SqlTokenCursor, SqlTokenKind};
+    let sql = sql.trim_ascii();
+    let sql = sql.strip_suffix(';').unwrap_or(sql);
+    if !sql.get(..6)?.eq_ignore_ascii_case("update") || sql.contains(['\\', '\0']) {
+        return None;
+    }
+    let mut tokens = SqlTokenCursor::new(
+        sql,
+        SqlLexMode::from_parser_bits(bits),
+        crate::parser::MYSQL_VERSION_ID,
+    );
+    let mut shape = String::with_capacity(sql.len());
+    let mut values = Vec::new();
+    let mut last = 0;
+    let mut operand = false;
+    let mut end = 0;
+    while let Some(token) = tokens.next().ok()? {
+        // The token cursor skips comments. Never normalize across executable
+        // comments, optimizer hints or other unexamined syntax.
+        if !sql[end..token.span.start]
+            .bytes()
+            .all(|b| b.is_ascii_whitespace())
+        {
+            return None;
+        }
+        end = token.span.end;
+        let text = sql.get(token.span.clone())?;
+        if operand {
+            let value = match token.kind {
+                SqlTokenKind::Word if text.eq_ignore_ascii_case("null") => Value::Null,
+                SqlTokenKind::String => {
+                    let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
+                    if inner.contains('\'') {
+                        return None;
+                    }
+                    Value::String(inner.to_owned())
+                }
+                SqlTokenKind::Number if text.bytes().all(|c| c.is_ascii_digit()) => {
+                    parse_scanned_numeric_literal(text)?
+                }
+                _ => return None,
+            };
+            if sql
+                .as_bytes()
+                .get(token.span.end)
+                .is_some_and(|b| *b != b',' && !b.is_ascii_whitespace())
+            {
+                return None;
+            }
+            shape.push_str(&sql[last..token.span.start]);
+            shape.push('?');
+            values.push(value);
+            last = token.span.end;
+            operand = false;
+        } else {
+            match token.kind {
+                SqlTokenKind::Symbol(b'=') => operand = true,
+                SqlTokenKind::Word if text.is_ascii() => {}
+                SqlTokenKind::Symbol(b',' | b'.') => {}
+                _ => return None,
+            }
+        }
+    }
+    if operand || values.is_empty() || !sql[end..].trim_ascii().is_empty() {
+        return None;
+    }
+    shape.push_str(&sql[last..]);
+    Some((
+        crate::engine::cache::ParsedStatementKey::literal_shape(&shape, bits),
+        values,
+    ))
+}
+
+/// Compare a lexed direct UPDATE against the parser's own parameterized
+/// statement in source order. Every identifier, separator and parameter
+/// index must match. This avoids a second full parse of a wide assignment
+/// list. The caller separately checks all extracted values; anything more
+/// complex still requires the ordinary placeholder parse.
+fn direct_update_matches(shape: &str, statement: &Statement) -> bool {
+    let Some(update) = plain_parameterizable_update(statement) else {
+        return false;
+    };
+    let Some(Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    }) = &update.selection
+    else {
+        return false;
+    };
+    let Expr::Identifier(key) = left.as_ref() else {
+        return false;
+    };
+    if !matches!(right.as_ref(), Expr::Placeholder(slot) if *slot == update.assignments.len()) {
+        return false;
+    }
+    let mut rest = shape.trim_ascii_start();
+    let mut consume = |word: &str, space: bool| {
+        let Some((head, tail)) = rest.split_at_checked(word.len()) else {
+            return false;
+        };
+        if !head.eq_ignore_ascii_case(word) || (space && !tail.starts_with(char::is_whitespace)) {
+            return false;
+        }
+        rest = tail.trim_ascii_start();
+        true
+    };
+    if !consume("UPDATE", true) || !consume(&update.table, true) || !consume("SET", true) {
+        return false;
+    }
+    for (index, assignment) in update.assignments.iter().enumerate() {
+        if assignment.table_qualifier.is_some()
+            || !matches!(assignment.value, Expr::Placeholder(slot) if slot == index)
+            || (index > 0 && !consume(",", false))
+            || !consume(&assignment.column, false)
+            || !consume("=", false)
+            || !consume("?", index + 1 == update.assignments.len())
+        {
+            return false;
+        }
+    }
+    consume("WHERE", true)
+        && consume(key, false)
+        && consume("=", false)
+        && consume("?", false)
+        && rest.is_empty()
+}
+
 /// Produce a parser-cache key for a conservative literal statement skeleton.
 /// The skeleton is never parsed/executed on trust: the first exact parse must
 /// auto-parameterize to the identical value vector before it is inserted.
@@ -2598,6 +2752,9 @@ fn text_shape_key_and_params(
     sql: &str,
     parser_mode_bits: u16,
 ) -> Option<(crate::engine::cache::ParsedStatementKey, Vec<Value>)> {
+    if sql.len() <= TEXT_DML_SHAPE_MAX_BYTES && !sql.is_ascii() {
+        return direct_update_shape(sql, parser_mode_bits);
+    }
     if sql.len() > TEXT_DML_SHAPE_MAX_BYTES
         || !(select_keyword_prefix(sql) || bulk_dml_keyword_prefix(sql))
         || has_non_trailing_statement_separator_with_mode(
@@ -6852,11 +7009,48 @@ impl StorageQueryEngine {
                 Arc::clone(dp)
             }
             _ => {
-                match prepared_dml::compile_prepared_dml(&self.db, session, parsed, current_epoch) {
+                // A connection keeps only a small ring of text templates.
+                // Rotating assignment lists may evict a qualified point write
+                // long before its next use. Share only parameter-only updates
+                // through the existing bounded, epoch-aware DML cache.
+                let shared_key = plain_parameterizable_update(parsed).and_then(|update| {
+                    if !matches!(&update.selection, Some(Expr::Binary {left, op: BinaryOp::Eq, right})
+                            if matches!(left.as_ref(), Expr::Identifier(_)) && matches!(right.as_ref(), Expr::Placeholder(_)))
+                        || !update.assignments.iter().all(|a| {
+                            a.table_qualifier.is_none() && matches!(a.value, Expr::Placeholder(_))
+                        })
+                    {
+                        return None;
+                    }
+                    let fp = crate::engine::auto_param::typed_plan_fingerprint(parsed.as_ref(), params);
+                    Some(crate::engine::cache::StatementKey {
+                        // Separate qualified handles from unqualified text keys.
+                        sql: Arc::from(format!("\0qualified-update:{fp}")),
+                        database: Arc::from(session.current_database.as_str()),
+                        semantics: plan_semantics(&self.db, session),
+                    })
+                });
+                let cached = shared_key.as_ref().and_then(|key| {
+                    self.prepared_dml_cache.get(key, |plan| {
+                        plan.original_statement.as_ref() == parsed.as_ref()
+                            && prepared_dml::memo_is_valid(&self.db, plan, session, current_epoch)
+                    })
+                });
+                match cached.or_else(|| {
+                    let plan = Arc::new(prepared_dml::compile_prepared_dml(
+                        &self.db,
+                        session,
+                        parsed,
+                        current_epoch,
+                    )?);
+                    Some(match shared_key {
+                        Some(key) => self.prepared_dml_cache.insert(key, plan),
+                        None => plan,
+                    })
+                }) {
                     Some(plan) => {
-                        let arc = Arc::new(plan);
-                        *state = PreparedDmlState::Ready(Arc::clone(&arc));
-                        arc
+                        *state = PreparedDmlState::Ready(Arc::clone(&plan));
+                        plan
                     }
                     None => {
                         *state = PreparedDmlState::Ineligible;
@@ -8152,7 +8346,8 @@ impl StorageQueryEngine {
                 if scanned.len() == auto_result.params.len() {
                     return (normalize_text_limit_params(statement, &mut scanned)
                         && scanned == auto_result.params
-                        && parse_statement(&key.sql).ok().as_ref() == Some(statement))
+                        && ((!sql.is_ascii() && direct_update_matches(&key.sql, statement))
+                            || parse_statement(&key.sql).ok().as_ref() == Some(statement)))
                     .then(|| {
                         (
                             self.statement_cache

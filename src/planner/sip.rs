@@ -222,12 +222,12 @@ pub(crate) fn propagate_sideways_dimension_filters(db: &Database, select: &mut S
         let total = source.row_count.max(1) as f64;
         let rows = estimate_filter_rows(&source.schema, &filter, total);
         if rows / total <= max_source_selectivity {
-            sources.push((&source.alias, rows));
+            sources.push(&source.alias);
         }
     }
-    sources.sort_unstable_by_key(|(alias, _)| *alias);
+    sources.sort_unstable();
 
-    for (source_alias, source_rows) in sources {
+    for source_alias in sources {
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert(source_alias.clone());
         let mut queue: VecDeque<(String, Vec<SipStep>)> = VecDeque::new();
@@ -282,10 +282,10 @@ pub(crate) fn propagate_sideways_dimension_filters(db: &Database, select: &mut S
                             .iter()
                             .any(|table| table.alias == target_alias && table.schema.id == 0);
                     // A single-column IN can only duplicate (or weaken) a
-                    // direct unique lookup. Keep the join edge and continue
-                    // exploring longer paths to non-unique targets.
+                    // direct unique lookup. This also holds for broad filters:
+                    // materializing the source again can dominate even a short
+                    // LIMIT probe. Still explore paths to non-unique targets.
                     let direct_lookup = path.is_empty()
-                        && source_rows <= 64.0
                         && tables
                             .iter()
                             .find(|table| table.alias == target_alias)

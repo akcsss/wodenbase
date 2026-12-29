@@ -667,13 +667,13 @@ pub(crate) fn structural_fingerprint<'q>(
             self.1.write(bytes);
         }
     }
-    // Format once and fan each normalized fragment into independent states.
-    // Retain the exact write boundaries: ahash is not a streaming byte hash.
-    let _ = write!(
-        HashWriter(&mut DualHasher(&mut h_lo, &mut h_hi)),
-        "{statement:?}"
-    );
-    hash_case_sensitive_constants(statement, &mut DualHasher(&mut h_lo, &mut h_hi));
+    let mut hash = DualHasher(&mut h_lo, &mut h_hi);
+    if !hash_parameter_update(statement, &mut hash) {
+        // Format once and fan each normalized fragment into independent states.
+        // Retain the exact write boundaries: ahash is not a streaming byte hash.
+        let _ = write!(HashWriter(&mut hash), "{statement:?}");
+        hash_case_sensitive_constants(statement, &mut hash);
+    }
     let lo = h_lo.finish();
     let hi = h_hi.finish();
     // Pre-size to "ap:" + 32 hex chars. `write!` against a sized
@@ -682,6 +682,88 @@ pub(crate) fn structural_fingerprint<'q>(
     let _ = write!(out, "ap:{hi:016x}{lo:016x}");
     debug_assert_eq!(out.len(), 35);
     out
+}
+
+/// Encode the complete shape of a parameter-only point UPDATE directly.
+/// A wide assignment list otherwise formats dozens of identical AST nodes.
+/// Reject other shapes before writing anything to the generic hash stream.
+/// Destructure exhaustively so new AST fields require an explicit decision.
+fn hash_parameter_update(
+    query: crate::parser::QueryRef<'_>,
+    hash: &mut impl std::hash::Hasher,
+) -> bool {
+    let crate::parser::QueryRef::Other(Statement::Update(crate::parser::Update {
+        table,
+        assignments,
+        selection:
+            Some(Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            }),
+        view_check_predicate: None,
+        order_by,
+        limit: None,
+        ignore: false,
+        low_priority: false,
+        primary_alias: None,
+        joins,
+        partitions,
+        query_hints,
+        hint_warnings,
+        returning: None,
+    })) = query
+    else {
+        return false;
+    };
+    let (Expr::Identifier(key), Expr::Placeholder(slot)) = (&**left, &**right) else {
+        return false;
+    };
+    if !order_by.is_empty()
+        || !joins.is_empty()
+        || !partitions.is_empty()
+        || !query_hints.is_empty()
+        || !hint_warnings.is_empty()
+        || !assignments.iter().all(|a| {
+            matches!(
+                a,
+                crate::parser::Assignment {
+                    column: _,
+                    value: Expr::Placeholder(_),
+                    table_qualifier: None,
+                }
+            )
+        })
+    {
+        return false;
+    }
+
+    fn name(hash: &mut impl std::hash::Hasher, s: &str) {
+        hash.write_usize(s.len());
+        for part in s.as_bytes().chunks(128) {
+            if part.iter().any(u8::is_ascii_uppercase) {
+                let mut lower = [0u8; 128];
+                lower[..part.len()].copy_from_slice(part);
+                lower[..part.len()].make_ascii_lowercase();
+                hash.write(&lower[..part.len()]);
+            } else {
+                hash.write(part);
+            }
+        }
+    }
+    hash.write(b"\0point-update");
+    name(hash, table);
+    name(hash, key);
+    hash.write_usize(*slot);
+    hash.write_usize(assignments.len());
+    for a in assignments {
+        let Expr::Placeholder(index) = a.value else {
+            unreachable!()
+        };
+        name(hash, &a.column);
+        hash.write_usize(index);
+    }
+    true
 }
 
 // A structural Debug stream also contains case-insensitive identifiers. Mix
@@ -1835,6 +1917,37 @@ mod tests {
         // Different table → different shape.
         let fp_u = fingerprint_of("SELECT * FROM u WHERE id = 1");
         assert_ne!(fp_id, fp_u);
+    }
+
+    #[test]
+    fn parameter_update_fingerprint_keeps_order_boundaries_and_slots() {
+        let key = |sql: &str| {
+            let mut stmt = parse_statement(sql).unwrap();
+            auto_parameterize(AutoParameterizeMode::All, &mut stmt)
+                .fingerprint
+                .unwrap()
+        };
+        let first = key("UPDATE t SET ab=1,c=2 WHERE id=3");
+        assert_eq!(first, key("UPDATE T SET AB=4,C=5 WHERE ID=6"));
+        for sql in [
+            "UPDATE t SET a=1,bc=2 WHERE id=3",
+            "UPDATE t SET c=1,ab=2 WHERE id=3",
+            "UPDATE t SET ab=1,ab=2 WHERE id=3",
+            "UPDATE t SET ab=1,c=2 WHERE k=3",
+            "UPDATE u SET ab=1,c=2 WHERE id=3",
+            "UPDATE t SET ab='1',c=2 WHERE id=3",
+            "UPDATE t SET ab=1,c=2 WHERE id=3 LIMIT 1",
+            "UPDATE t SET ab=1,c=c+2 WHERE id=3",
+        ] {
+            assert_ne!(first, key(sql), "{sql}");
+        }
+        let mut stmt = parse_statement("UPDATE t SET ab=1,c=2 WHERE id=3").unwrap();
+        let result = auto_parameterize(AutoParameterizeMode::All, &mut stmt);
+        let Statement::Update(update) = &mut stmt else {
+            unreachable!()
+        };
+        update.assignments[0].value = Expr::Placeholder(1);
+        assert_ne!(first, typed_plan_fingerprint(&stmt, &result.params));
     }
 
     #[test]
