@@ -260,7 +260,8 @@ The following GLOBAL variables can change while the server runs. SQL
 and the startup file accept each name with or without `wb_`. SHOW and
 persisted entries use the canonical `wb_` names. Changes to the startup
 file take effect at the next restart.
-SQL byte limits take integer bytes. Timeouts and intervals take milliseconds.
+SQL byte limits take integer bytes unless the name specifies MiB (`_mb`).
+Timeouts and intervals take milliseconds.
 
 | SQL variable | Default | Valid values | When a change takes effect |
 | --- | ---: | --- | --- |
@@ -280,6 +281,17 @@ SQL byte limits take integer bytes. Timeouts and intervals take milliseconds.
 | `wb_mcp_max_result_rows` | 1000 | 1–1073741824 | New MCP tool calls |
 | `wb_mcp_max_result_bytes` | 1048576 | 8192–1073741824 | New MCP tool calls, including the envelope |
 | `wb_repl_base_backup_drain_ms` | 3000 | 0–3600000 | Start of the next native base backup drain |
+| `wb_slow_sql_ms` | 1000 | 0 or positive | Diagnostic check at statement completion |
+| `wb_backup_freeze_budget_ms` | 1000 | 1–30000 | Entry into the next final backup barrier |
+| `wb_buffer_pool_file_cache_max` | 1024 | 0 or positive | Next file open on a cache miss |
+| `wb_hnsw_query_memo` | ON | ON, OFF | HNSW candidate lookup and publication |
+| `wb_workload_high_cost_limit` | 100 | Finite, nonnegative, below normal | Next admission classification |
+| `wb_workload_normal_cost_limit` | 10000 | Finite, above high | Next admission classification |
+| `wb_hash_join_mem_limit_mb` | AUTO | SQL `'AUTO'` or whole MiB including 0 | Next query execution |
+| `wb_hash_join_grace_partitions` | 128 | 2–256 | Next query execution |
+| `wb_hash_join_grace_max_depth` | 4 | 1–8 | Next query execution |
+| `wb_hash_join_work_area` | ON | ON, OFF | Next query execution |
+| `wb_hash_join_fallback` | chunked | chunked, error | Next query execution |
 
 Zero disables the corresponding session limit, Undo soft limit or checkpoint
 time trigger. For base backup, zero allows no wait for conflicting writers.
@@ -301,6 +313,24 @@ SET GLOBAL wb_checkpoint_interval_ms = 30000;
 SET PERSIST wb_session_temp_table_limit = 512;
 SELECT @@GLOBAL.wb_checkpoint_interval_ms, @@GLOBAL.wb_session_temp_table_limit;
 ```
+
+The two workload thresholds can cross their old values together. Both
+the resulting live pair and the pair that would be loaded at startup
+must satisfy `0 <= high < normal` when applicable. The server validates
+the complete pair before publishing it. Use one PERSIST scope for the
+whole list. For GLOBAL, specify the scope for each assignment.
+
+```sql
+SET PERSIST workload_high_cost_limit = 200, workload_normal_cost_limit = 5000;
+SET GLOBAL hash_join_mem_limit_mb = 64, GLOBAL hash_join_grace_partitions = 32;
+SELECT @@GLOBAL.wb_workload_high_cost_limit, @@GLOBAL.wb_hash_join_mem_limit_mb;
+SET GLOBAL hash_join_mem_limit_mb = DEFAULT;
+```
+
+For a rollback, first restore the prior runtime values. Then restore the
+prior persisted overrides with `SET PERSIST_ONLY`, or use `RESET PERSIST`
+for keys that originally had no override. Verify the effective settings
+and `performance_schema.persisted_variables` separately.
 
 See [storage and memory](configuration-resources.md), [outbound HTTP](http.md),
 [REST](rest-api.md), [MCP](mcp.md) and [native replication](native-replication.md)

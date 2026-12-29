@@ -349,14 +349,14 @@ def workload(cluster):
             rejected(cur.execute, f"SET GLOBAL {high}={value}", 1231)
         check(100, 10000)
         # Both values cross the old pair. Only the final pair is a constraint.
-        cur.execute("SET PERSIST workload_high_cost_limit=20000, PERSIST workload_normal_cost_limit=30000")
+        cur.execute("SET PERSIST workload_high_cost_limit=20000, workload_normal_cost_limit=30000")
         check(20000, 30000)
-        rejected(cur.execute, f"SET PERSIST {high}=99, PERSIST {normal}=99", 1231)
+        rejected(cur.execute, f"SET PERSIST {high}=99, {normal}=99", 1231)
         rejected(cur.execute, f"RESET PERSIST {normal}", 4159)
         check(20000, 30000)
     restart(cluster)
     check(20000, 30000)
-    cluster.query(1, f"SET PERSIST_ONLY {normal}=2, PERSIST_ONLY {high}=1.25")
+    cluster.query(1, f"SET PERSIST_ONLY {normal}=2, {high}=1.25")
     check(20000, 30000)
     restart(cluster)
     check(1.25, 2)
@@ -387,11 +387,222 @@ def diagnostics(cluster):
     assert "Slow SQL threshold: 42ms" in log.read_text()
 
 
+def phase_two_settings(cluster):
+    defaults = dict(
+        slow_sql_ms=1000, backup_freeze_budget_ms=1000, buffer_pool_file_cache_max=1024,
+        hnsw_query_memo="ON", workload_high_cost_limit=100, workload_normal_cost_limit=10000,
+        hash_join_mem_limit_mb="AUTO", hash_join_work_area="ON",
+        hash_join_grace_max_depth=4, hash_join_grace_partitions=128, hash_join_fallback="chunked",
+    )
+    values = dict(
+        slow_sql_ms=1567, backup_freeze_budget_ms=1, buffer_pool_file_cache_max=17,
+        hnsw_query_memo="OFF", workload_high_cost_limit=301.25, workload_normal_cost_limit=12000,
+        hash_join_mem_limit_mb="0", hash_join_work_area="OFF",
+        hash_join_grace_max_depth=1, hash_join_grace_partitions=3, hash_join_fallback="error",
+    )
+
+    def check(mapping):
+        check_values(cluster, {"wb_" + name: value for name, value in mapping.items()})
+
+    start(cluster)
+    check(defaults)
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        for name, value in values.items():
+            rejected(cur.execute, f"SET SESSION wb_{name}='{value}'", 1229)
+            cur.execute(f"SET PERSIST {name}='{value}'")
+        check(values)
+        for name, value in [
+            ("backup_freeze_budget_ms", 0), ("backup_freeze_budget_ms", 30001),
+            ("slow_sql_ms", -1), ("buffer_pool_file_cache_max", -1),
+            ("hnsw_query_memo", 2), ("hash_join_work_area", 2),
+            ("hash_join_mem_limit_mb", "'-1'"), ("hash_join_mem_limit_mb", "'1.5'"),
+            ("hash_join_mem_limit_mb", "'17592186044416'"),
+            ("hash_join_fallback", "'nlj'"), ("hash_join_grace_max_depth", 0),
+            ("hash_join_grace_max_depth", 9), ("hash_join_grace_partitions", 1),
+            ("hash_join_grace_partitions", 257),
+        ]:
+            rejected(cur.execute, f"SET PERSIST_ONLY wb_{name}={value}", 1231)
+        cur.execute("CREATE USER 'limited'@'%' IDENTIFIED BY 'pw'")
+    with cluster.connect(1, user="limited", password="pw", database=None) as conn, conn.cursor() as cur:
+        for name, value in values.items():
+            rejected(cur.execute, f"SET GLOBAL {name}='{value}'", 1227)
+    restart(cluster)
+    check(values)
+    rows = cluster.query(1, "SELECT VARIABLE_NAME FROM performance_schema.persisted_variables")
+    assert {row["VARIABLE_NAME"] for row in rows} == {"wb_" + name for name in defaults}
+    cluster.query(1, "SET PERSIST_ONLY wb_hash_join_mem_limit_mb='auto'")
+    check(values)
+    cluster.stop(1, crash=True)
+    start(cluster, WB_HASH_JOIN_MEM_LIMIT_MB=4)
+    check(dict(values, hash_join_mem_limit_mb="AUTO"))
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        for name in defaults:
+            cur.execute(f"SET GLOBAL wb_{name}=DEFAULT")
+            cur.execute(f"RESET PERSIST {name}")
+    check(defaults)
+    restart(cluster, WB_HASH_JOIN_MEM_LIMIT_MB=4)
+    check(dict(defaults, hash_join_mem_limit_mb="4"))
+
+
+def policy_concurrency(cluster):
+    start(cluster)
+    pairs = [(2, 3, 8), (20000, 30000, 64)]
+
+    def update(scope, high, normal, partitions):
+        prefix = "GLOBAL " if scope == "GLOBAL" else ""
+        return (f"SET {scope} workload_high_cost_limit={high}, "
+                f"{prefix}workload_normal_cost_limit={normal}, "
+                f"{prefix}hash_join_grace_partitions={partitions}")
+
+    cluster.query(1, update("PERSIST", *pairs[0]))
+    # Cause a real atomic-rename failure in this disposable data directory.
+    file = cluster.root / "1/system/mysqld-auto.cnf"
+    old = file.with_suffix(".saved")
+    file.rename(old)
+    file.mkdir()
+    try:
+        rejected(lambda sql: cluster.query(1, sql), update("PERSIST", *pairs[1]), 4159)
+    finally:
+        file.rmdir()
+        old.rename(file)
+    names = ["wb_workload_high_cost_limit", "wb_workload_normal_cost_limit",
+             "wb_hash_join_grace_partitions"]
+    check_values(cluster, dict(zip(names, pairs[0])))
+    ready = threading.Barrier(3)
+
+    def exercise(index):
+        with cluster.connect(1) as conn, conn.cursor() as cur:
+            ready.wait(timeout=30)
+            for _ in range(60):
+                if index < 2:
+                    cur.execute(update("GLOBAL", *pairs[index]))
+                else:
+                    cur.execute("SHOW GLOBAL VARIABLES")
+                    values = {r["Variable_name"]: r["Value"] for r in cur.fetchall()}
+                    observed = tuple(int(values[k]) for k in names)
+                    assert observed in pairs, observed
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(exercise, range(3)))
+    restart(cluster)
+    check_values(cluster, dict(zip(names, pairs[0])))
+
+
+def hnsw(cluster):
+    start(cluster, WB_HNSW_QUERY_MEMO="OFF")
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        def run(sql):
+            cur.execute(sql)
+            return cur.fetchall()
+
+        def counts():
+            rows = run("SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS "
+                       "WHERE METRIC_NAME LIKE 'hnsw_query_memo%'")
+            counters = {r["METRIC_NAME"]: int(r["METRIC_VALUE"]) for r in rows}
+            return counters["hnsw_query_memo_hits"], counters["hnsw_query_memo_inserts"]
+
+        run("SET SESSION wb_hnsw_brute_threshold=0")
+        for table, dtype in [("vf", "FLOAT32"), ("vh", "FLOAT16")]:
+            run("SET GLOBAL hnsw_query_memo=OFF")
+            run(f"CREATE TABLE {table}(id INT PRIMARY KEY, v VECTOR(2,{dtype}) NOT NULL)")
+            run(f"INSERT INTO {table} VALUES " + ",".join(f"({i},'[1,{i}]')" for i in range(200)))
+            run(f"CREATE INDEX ix ON {table}(v) USING HNSW WITH(metric=l2,m=4,ef_construction=32)")
+            sql = f"SELECT id FROM {table} ORDER BY L2_DISTANCE(v,TO_VECTOR('[1,1]')) LIMIT 1"
+            hits, inserts = counts()
+            assert run(sql) == [{"id": 1}]
+            assert counts() == (hits, inserts)
+            run("SET GLOBAL wb_hnsw_query_memo=ON")
+            assert run(sql) == run(sql) == [{"id": 1}]
+            assert counts() == (hits + 1, inserts + 1)
+            run("SET SESSION wb_vector_query_cache=OFF")
+            run(sql)
+            run("SET SESSION wb_vector_query_cache=ON")
+            run("SET GLOBAL hnsw_query_memo=OFF")
+            run(sql)
+            assert counts() == (hits + 1, inserts + 1)
+            run("SET GLOBAL hnsw_query_memo=ON")
+            run(sql)
+            assert counts() == (hits + 1, inserts + 2)
+            run(f"DELETE FROM {table} WHERE id=1")
+            assert run(sql)[0]["id"] != 1
+
+
+def hash_join(cluster, mode):
+    start(cluster, WB_VEC_HASH_JOIN=mode, WB_VECTORIZED=mode, WB_ADAPTIVE_JOIN=0)
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        def run(sql):
+            cur.execute(sql)
+            return cur.fetchall()
+
+        def metrics():
+            rows = run("SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS "
+                       "WHERE METRIC_NAME LIKE '%hash_join%'")
+            return {r["METRIC_NAME"]: int(r["METRIC_VALUE"]) for r in rows}
+
+        for table in ("a", "b"):
+            run(f"CREATE TABLE {table}(v INT, k INT)")
+            run(f"INSERT INTO {table} VALUES " + ",".join(f"({i},{i % 64})" for i in range(400)))
+        sql = "SELECT /*+ HASH_JOIN(a,b) */ a.v AS av, b.v AS bv FROM a JOIN b ON a.k=b.k"
+        run(f"PREPARE j FROM '{sql}'")
+        expected = sorted((i, j) for i in range(400) for j in range(400) if i % 64 == j % 64)
+
+        def verify():
+            result = run("EXECUTE j")
+            assert sorted((r["av"], r["bv"]) for r in result) == expected
+
+        verify()
+        before = metrics()
+        vector_hits = before["vec_hash_join_hits"] + before["vec_hash_join_stream_hits"]
+        assert (vector_hits > 0) == (mode == "on"), before
+        run("SET GLOBAL hash_join_mem_limit_mb=0, GLOBAL hash_join_grace_partitions=3, "
+            "GLOBAL hash_join_grace_max_depth=1, GLOBAL hash_join_work_area=OFF")
+        verify()
+        after = metrics()
+        assert after["hash_join_spill_bytes"] > before["hash_join_spill_bytes"], after
+        run("SET GLOBAL wb_hash_join_fallback='error'")
+        rejected(run, "EXECUTE j", 1105)
+        assert metrics()["hash_join_charged_bytes"] == 0
+        run("SET GLOBAL hash_join_mem_limit_mb=DEFAULT, GLOBAL hash_join_work_area=ON")
+        verify()
+        run("SET GLOBAL hash_join_mem_limit_mb=8")
+        verify()
+        run("DEALLOCATE PREPARE j")
+
+        # One unsplittable partition, larger than the replay window. Check
+        # the residual and the complete output on both execution paths.
+        for table in ("hot_a", "hot_b"):
+            run(f"CREATE TABLE {table}(v INT, k INT, p VARCHAR(1500))")
+            run(f"INSERT INTO {table} VALUES " + ",".join(
+                f"({i},0,REPEAT('x',1024))" for i in range(96)))
+        hot = ("SELECT /*+ HASH_JOIN(hot_a,hot_b) */ hot_a.v AS av, hot_b.v AS bv, "
+               "LENGTH(hot_a.p) AS ap, LENGTH(hot_b.p) AS bp "
+               "FROM hot_a JOIN hot_b ON hot_a.k=hot_b.k AND hot_a.v+hot_b.v < 3")
+        before = metrics()
+        run("SET GLOBAL hash_join_mem_limit_mb=0, GLOBAL hash_join_fallback='chunked', "
+            "GLOBAL hash_join_grace_partitions=2")
+        assert sorted((r["av"], r["bv"], r["ap"], r["bp"]) for r in run(hot)) == [
+            (i, j, 1024, 1024) for i in range(3) for j in range(3-i)]
+        assert metrics()["hash_join_skew_chunks"] > before["hash_join_skew_chunks"]
+        run("SET GLOBAL hash_join_fallback='error'")
+        rejected(run, hot, 1105)
+
+
+def hash_join_row(cluster):
+    hash_join(cluster, "off")
+
+
+def hash_join_vector(cluster):
+    hash_join(cluster, "on")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
-    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup, diagnostics, file_cache, workload]:
+    for test in [
+        binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup,
+        diagnostics, file_cache, workload, phase_two_settings, policy_concurrency, hnsw, hash_join_row, hash_join_vector,
+    ]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))
             try:

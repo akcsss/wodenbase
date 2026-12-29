@@ -68,12 +68,12 @@ See [interface stability](configuration.md#interface-stability).
 | `group_commit_adaptive` | `WB_GROUP_COMMIT_ADAPTIVE` | `ON/OFF` | wb_group_commit_adaptive | No |
 | `group_commit_us` | `WB_GROUP_COMMIT_US` | `Unsigned 64-bit integer` | wb_group_commit_us | No |
 | `handshake_timeout` | `WB_HANDSHAKE_TIMEOUT` | `Unsigned 64-bit integer` | — | No |
-| `hash_join_fallback` | `WB_HASH_JOIN_FALLBACK` | `One of: chunked, error` | — | No |
-| `hash_join_grace_max_depth` | `WB_HASH_JOIN_GRACE_MAX_DEPTH` | `Integer 1..8` | — | No |
-| `hash_join_grace_partitions` | `WB_HASH_JOIN_GRACE_PARTITIONS` | `Integer 2..256` | — | No |
+| `hash_join_fallback` | `WB_HASH_JOIN_FALLBACK` | `One of: chunked, error` | wb_hash_join_fallback | No |
+| `hash_join_grace_max_depth` | `WB_HASH_JOIN_GRACE_MAX_DEPTH` | `Integer 1..8` | wb_hash_join_grace_max_depth | No |
+| `hash_join_grace_partitions` | `WB_HASH_JOIN_GRACE_PARTITIONS` | `Integer 2..256` | wb_hash_join_grace_partitions | No |
 | `hash_join_mem_limit_mb` | `WB_HASH_JOIN_MEM_LIMIT_MB` | `MiB (bare number)` | wb_hash_join_mem_limit_mb | No |
 | `hash_join_parallelism` | `WB_HASH_JOIN_PARALLELISM` | `Integer 1..64` | — | No |
-| `hash_join_work_area` | `WB_HASH_JOIN_WORK_AREA` | `ON/OFF` | — | No |
+| `hash_join_work_area` | `WB_HASH_JOIN_WORK_AREA` | `ON/OFF` | wb_hash_join_work_area | No |
 | `hnsw_query_memo` | `WB_HNSW_QUERY_MEMO` | `ON/OFF` | wb_hnsw_query_memo | No |
 | `host` | `WB_HOST` | `IPv4 or IPv6 address` | bind_address | Yes |
 | `http_enabled` | `WB_HTTP_ENABLED` | `ON/OFF` | — | Yes |
