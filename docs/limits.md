@@ -303,10 +303,16 @@ reduce the admitted concurrency.
 
 Background work also includes checkpointing, undo purge, memory-pressure
 monitoring, auto-analyze, zone-map maintenance, archiving, and binlog retention.
-The parallel-read admission gate allows up to `max(1, ceil(cores / degree))`
-independent eligible analytical statements, using `WB_PARALLEL_DEGREE`
-(fallback 2) for this gate. During parallel-read pressure, mixed-workload write
-shaping uses 1 slot on hosts with at most 2 cores, otherwise
+With [cost-based priority](configuration-resources.md#cost-based-workload-priority)
+enabled, NORMAL and LOW share the funded worker pool and leave one worker
+for HIGH when the pool has more than one worker. Physical memory pressure
+can further restrict new LOW admissions. The parallel-read gate allows up to
+`max(1, ceil(cores / degree))` independent eligible statements to use
+multi-worker scans, using the live global `wb_parallel_degree` or its startup
+setting `WB_PARALLEL_DEGREE` (gate fallback 2). Additional scans
+run with one worker. With priority disabled, additional scans wait for a slot.
+In that legacy mode, mixed-workload write shaping during parallel-read
+pressure uses 1 slot on hosts with at most 2 cores, otherwise
 `clamp(cores − degree, 2, 16)`.
 
 ## Memory

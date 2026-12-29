@@ -118,6 +118,50 @@ fn parallel_cte_nested_in_scans_share_query_admission() {
 }
 
 #[test]
+fn saturated_parallel_scans_finish_all_ranges_without_waiting_for_the_owner() {
+    use crate::util::exec_permit::{enter_parallel_read_pressure, status_snapshot};
+    let _tuning = auto_parallel_test_tuning();
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    let _degree = EnvGuardSimple::set("WB_PARALLEL_DEGREE", &cpus.max(4).to_string());
+    let _vec = EnvGuardSimple::set("WB_VECTORIZED", "on");
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    populate_t(&engine, 6000);
+    engine.execute("CREATE INDEX idx_t_x ON t(x)").unwrap();
+    engine.execute("ANALYZE TABLE t").unwrap();
+
+    let owner = super::super::mem_budget::MemBudget::new(0);
+    let holder = enter_parallel_read_pressure(owner.query_id(), true, || Ok(()))
+        .unwrap()
+        .unwrap();
+    for (projection, hint, plan) in [
+        ("id", "FULL_SCAN(t)", "Parallel table scan"),
+        ("id, x+1", "FULL_SCAN(t)", "Parallel table scan"),
+        ("x", "INDEX_FFS(t idx_t_x)", "Parallel index-only scan"),
+        ("SUM(x)", "FULL_SCAN(t)", "Parallel table scan"),
+    ] {
+        let sql = format!("SELECT /*+ PARALLEL(4) MAX_EXECUTION_TIME(5000) {hint} */ {projection} FROM t WHERE x >= 0");
+        let tree = explain_text(&engine, &format!("EXPLAIN FORMAT=TREE {sql}"));
+        assert!(tree.contains(plan), "{tree}");
+        let serial = execute_rows(&engine, &sql.replace("PARALLEL(4)", "NO_PARALLEL"));
+        let before = status_snapshot();
+        assert_eq!(execute_rows(&engine, &sql), serial, "{sql}");
+        let after = status_snapshot();
+        assert!(
+            after.parallel_read_serial_fallbacks > before.parallel_read_serial_fallbacks,
+            "{sql}"
+        );
+        assert_eq!(
+            after.parallel_read_gate_waits,
+            before.parallel_read_gate_waits
+        );
+        assert_eq!(after.parallel_read_pressure_active, 1);
+    }
+    drop(holder);
+    assert_eq!(status_snapshot().parallel_read_pressure_active, 0);
+}
+
+#[test]
 fn parallel_cte_gate_wait_inherits_parent_deadline() {
     assert_parallel_cte_gate_wait_cancellation(true);
 }
@@ -131,6 +175,7 @@ fn assert_parallel_cte_gate_wait_cancellation(deadline: bool) {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
     let _tuning = auto_parallel_test_tuning();
+    let _legacy = EnvGuardSimple::set("WB_WORKLOAD_PRIORITY_ENABLED", "off");
     let cpus = std::thread::available_parallelism().unwrap().get();
     let _degree = EnvGuardSimple::set("WB_PARALLEL_DEGREE", &cpus.to_string());
     let dir = tempfile::tempdir().unwrap();
@@ -1394,6 +1439,7 @@ fn parallel_metrics_show_engine_status_surface() {
         "parallel_read_pressure_entries",
         "parallel_read_pressure_suppressed_rw_txn",
         "parallel_read_pressure_active",
+        "parallel_read_serial_fallbacks",
     ] {
         assert!(
             dump.contains(metric),

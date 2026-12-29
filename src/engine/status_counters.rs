@@ -937,6 +937,7 @@ pub(crate) fn status_var_defs() -> &'static [StatusVarDef] {
                 "Wb_parallel_read_pressure_entries",
                 "Wb_parallel_read_pressure_suppressed_rw_txn",
                 "Wb_parallel_read_pressure_active",
+                "Wb_parallel_read_serial_fallbacks",
                 "Wb_parallel_read_gate_waits",
                 "Wb_parallel_read_gate_wait_us",
                 "Wb_replica_channels_running",

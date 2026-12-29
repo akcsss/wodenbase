@@ -954,9 +954,11 @@ caps above. Setting `0` disables it only as a diagnostic escape switch.
 
 A nonlocking read can run on a blocking worker without taking a transaction
 permit. This lets monitoring queries observe lock waits even when all transaction
-permits are in use. Workload priority and its execution limits still apply.
-Locking reads and reads inside a SERIALIZABLE transaction retain transaction
-admission.
+permits are in use. With cost-based priority enabled, this also covers
+standalone autocommit reads using window functions, `SLEEP()` or `BENCHMARK()`
+when the statement contains no locking clauses or potentially lock-taking
+calls. These expressions still run on a worker. Locking reads and reads
+inside a SERIALIZABLE transaction retain transaction admission.
 
 ### Cost-based workload priority
 
@@ -1004,38 +1006,52 @@ width of an exact system relation, or a bounded column-name filter on the
 MySQL catalog, to estimate work. Uncosted metadata scans use HIGH.
 The original filters and privilege checks still apply.
 
-The blocking execution queues use weighted HIGH:NORMAL:LOW dispatch of 8:3:1,
-with FIFO order within each class. Empty queues lend their opportunities to
-other classes. This is a dispatch ratio, not a CPU-time guarantee. NORMAL
-admission defaults to the available CPU count; LOW defaults to
-`ceil(CPUs / startup parallel degree)`, using 2 when the startup degree is
-unset. Their combined admission leaves one funded blocking worker for
-preparation and HIGH work; a one-worker process serializes ordinary work.
-HIGH retains the existing connection, worker, and transaction safety bounds.
-Short HIGH requests retain their eligible connection-reactor shortcuts;
-NORMAL/LOW execution runs on independent workers. Fresh parallel query helper
-threads inherit the class and receive best-effort OS scheduling hints. Reused
-blocking workers and connection reactors are never permanently demoted.
-Under competing higher-class demand, reused workers apply a reversible OS
-scheduling hint for the duration of the task. With idle capacity, lower classes
-borrow ordinary CPU priority. These hints are best effort and do not preempt a
-running statement. Network AI/HTTP calls without a cost estimate use HIGH.
-Their provider and coordinator concurrency budgets remain independent of the
-CPU execution gate.
+All three classes share the funded blocking-worker capacity. Under normal
+memory conditions, neither CPU count nor global parallel degree limits the
+number of NORMAL or LOW statements. A later LOW statement can start while
+earlier LOW statements are still running. NORMAL and LOW together may use
+up to the worker ceiling minus one, reserving capacity for HIGH work and
+transaction progress. An active HIGH statement counts toward that reservation.
+A one-worker process serializes ordinary execution.
 
-On macOS, query hints use `USER_INITIATED` QoS for HIGH and `DEFAULT` for
-NORMAL/LOW. Under higher-class demand, LOW uses a negative relative CPU
-priority within `DEFAULT`, retaining ordinary I/O eligibility. Fresh native
-helpers reset inherited background QoS before executing query work. Reused
-workers restore both the previous QoS class and relative priority when the
-task completes or unwinds. Cost classes, admission limits and dispatch weights
-are independent of these best-effort operating-system hints.
+When capacity is contested, admission and blocking-worker queues use weighted
+HIGH:NORMAL:LOW dispatch of 8:3:1 and FIFO within each class. Empty queues
+lend their turns to other classes. These weights govern dispatch frequency.
+They do not guarantee CPU shares or a maximum wait. Short HIGH requests
+retain their eligible connection-reactor shortcuts. NORMAL and LOW execution
+uses independent workers. Network AI/HTTP calls without a cost estimate use
+HIGH and retain their separate provider and coordinator budgets.
+
+The parallel-read gate separately limits how many independent eligible
+statements can run multi-worker scans to `ceil(CPUs / global parallel degree)`
+(default degree 2 for this calculation). When the gate is full, a new scan
+runs its ranges with one worker instead of waiting for another statement
+to finish. Nested scans can share an existing statement's grant. The
+planned degree in EXPLAIN remains unchanged. `Wb_parallel_read_serial_fallbacks`
+counts scan admissions that took this fallback. The corresponding
+`information_schema.WB_ENGINE_STATUS` metric is `parallel_read_serial_fallbacks`.
+
+LOW tasks receive a best-effort OS scheduling hint from the start, including
+when HIGH requests arrive later. Dedicated compute threads apply their
+statement's hint once at startup, including when the scan and projection
+share one thread. Each reusable worker retains its last successful OS policy
+across tasks and idle periods. It switches only when the next task requires
+a different policy and restores the baseline on panic or worker exit.
+
+On macOS, HIGH and NORMAL pool tasks share the `DEFAULT` QoS baseline. LOW
+uses a negative CPU priority offset within that class to retain ordinary I/O
+eligibility. On Linux, workers switch between `SCHED_OTHER` and `SCHED_BATCH`
+without changing their nice value. Windows workers at normal priority can
+use `THREAD_PRIORITY_BELOW_NORMAL` or `THREAD_PRIORITY_LOWEST`. On Linux
+and Windows, the policy for NORMAL tasks depends on current and recent
+HIGH demand, so consecutive NORMAL tasks can require a policy change.
 
 When physical headroom drops to 5% or less of the sampled ordinary
-admission budget, `memory_pressure_backoff` becomes 1. New LOW work uses
-half its normal class limit rounded up and speculative scan prefetch pauses.
-Existing work keeps its leases. Normal limits resume above 12.5% headroom.
-This policy leaves transaction progress and hard memory checks in force.
+admission budget, `memory_pressure_backoff` becomes 1. New LOW admissions
+are then capped at `ceil(CPUs / (2 × global parallel degree))` with a
+minimum of one, and speculative scan prefetch pauses. Existing work keeps
+its leases. Queued LOW work rechecks eligibility after headroom recovers
+above 12.5%. Transaction progress and hard memory checks remain in force.
 
 Parallel operators and nested execution share their statement's identity.
 Multi-statement packets normally admit each child separately. Eligible
@@ -1074,10 +1090,10 @@ physical CPU, memory or disk isolation. Validate throughput and tail latency
 with the intended mixed workload.
 
 Setting `workload_priority_enabled=OFF` restores legacy admission and execution
-routing. In legacy mode eligible read-only parallel scans declare cross-session
-read pressure; new lock-taking transactions pass a CPU-scaled start gate and a
-2 ms delay. Its idle grace grows with the preceding parallel busy period, up
-to 2 seconds. Read-write connections' own scans do not renew that pressure;
+routing. In legacy mode eligible parallel scans wait for a parallel-read
+slot and declare cross-session read pressure when admitted. New lock-taking
+transactions then pass a CPU-scaled start gate and a 2 ms delay. The idle
+grace grows with the preceding parallel busy period, up to 2 seconds. Read-write connections' own scans do not renew that pressure;
 explicit read-only transactions remain eligible. Legacy
 `Wb_txn_admission_*`, `Wb_mixed_admission_*`, and
 `Wb_parallel_read_pressure_*` counters remain available. The transaction

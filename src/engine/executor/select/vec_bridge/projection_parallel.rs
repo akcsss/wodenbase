@@ -166,10 +166,8 @@ impl ParallelProjection {
         let Some(mut workers) = self.pending.take() else {
             return Ok(());
         };
-        self.execution.txn_pressure = self
-            .execution
-            .worker_context
-            .enter_parallel_read_pressure()?;
+        // Transferred workers retain the scan admission and its chosen degree.
+        self.execution.worker_context.check_scan()?;
         // The coordinator already owns an execution thread. Give it one
         // partition while peers retain their independent, bounded exchange.
         // Refusal preserves the existing worker execution for other sources.
@@ -196,11 +194,12 @@ impl ParallelProjection {
                 .name("wodenbase-projection".into())
                 .stack_size(4 * 1024 * 1024)
                 .spawn(move || {
+                    context.initialize_native_priority();
                     let _charge = charge;
                     let mut observed = false;
                     let result = worker.run(
                         &mut |batch| {
-                            context.run_native(&db, || {
+                            context.run(&db, || {
                                 context.cancellation().check()?;
                                 let rows = batch.visible_rows();
                                 if rows == 0 {
