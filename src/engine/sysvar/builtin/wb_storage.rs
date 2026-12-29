@@ -58,6 +58,19 @@ pub fn set_global_redo_enabled(enabled: bool) {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
+    reg.register(
+        SysVar::settable(
+            SysVarDef::new("wb_hnsw_query_memo", Scope::Global, DataType::Bool)
+                .with_aliases(&["hnsw_query_memo"])
+                .with_doc("Allow HNSW candidate caching when the session permits it."),
+            |_| SysVarValue::Bool(crate::engine::vector::hnsw_paged::memo_enabled()),
+            |_, value| {
+                crate::engine::vector::hnsw_paged::set_memo_enabled(value.as_bool().unwrap());
+                Ok(())
+            },
+        )
+        .with_default(SysVarValue::Bool(true)),
+    );
     reg.register(SysVar::settable(
         SysVarDef::new("wb_skip_corrupt_pages", Scope::Session, DataType::Bool)
             .without_persistence()

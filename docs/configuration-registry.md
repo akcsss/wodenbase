@@ -74,7 +74,7 @@ See [interface stability](configuration.md#interface-stability).
 | `hash_join_mem_limit_mb` | `WB_HASH_JOIN_MEM_LIMIT_MB` | `MiB (bare number)` | wb_hash_join_mem_limit_mb | No |
 | `hash_join_parallelism` | `WB_HASH_JOIN_PARALLELISM` | `Integer 1..64` | — | No |
 | `hash_join_work_area` | `WB_HASH_JOIN_WORK_AREA` | `ON/OFF` | — | No |
-| `hnsw_query_memo` | `WB_HNSW_QUERY_MEMO` | `ON/OFF` | — | No |
+| `hnsw_query_memo` | `WB_HNSW_QUERY_MEMO` | `ON/OFF` | wb_hnsw_query_memo | No |
 | `host` | `WB_HOST` | `IPv4 or IPv6 address` | bind_address | Yes |
 | `http_enabled` | `WB_HTTP_ENABLED` | `ON/OFF` | — | Yes |
 | `http_local_config` | `WB_HTTP_LOCAL_CONFIG` | `String` | — | Yes |

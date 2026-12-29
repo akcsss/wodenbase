@@ -808,7 +808,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         OptionKind::Bool
     ),
     spec!("plan_cache", "WB_PLAN_CACHE", OptionKind::Bool),
-    spec!("hnsw_query_memo", "WB_HNSW_QUERY_MEMO", OptionKind::Bool),
+    OptionSpec {
+        name: "hnsw_query_memo",
+        env: "WB_HNSW_QUERY_MEMO",
+        kind: OptionKind::Bool,
+        aliases: &["wb_hnsw_query_memo"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "query_mem_limit_mb",
         env: "WB_QUERY_MEM_LIMIT_MB",

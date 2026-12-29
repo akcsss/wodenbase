@@ -1263,7 +1263,10 @@ fn hnsw_status_rows(db: &Database) -> Vec<(String, String)> {
             indexes.push((label, value));
         }
     }
+    let (hits, inserts) = crate::engine::vector::hnsw_paged::memo_counts();
     let mut rows = vec![
+        ("hnsw_query_memo_hits".to_string(), hits.to_string()),
+        ("hnsw_query_memo_inserts".to_string(), inserts.to_string()),
         (
             "hnsw_indexes".to_string(),
             (indexes.len() - ivf_count).to_string(),
