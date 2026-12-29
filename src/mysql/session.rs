@@ -19304,12 +19304,12 @@ mod release1202_header_tests {
 #[cfg(test)]
 mod release_report_tests;
 
-/// Only cheap, already-admitted work may execute on a connection reactor.
+/// A missing estimate grants HIGH priority but does not prove inline eligibility.
 fn workload_allows_inline(context: &SessionContext) -> bool {
-    context
-        .workload
-        .as_ref()
-        .is_none_or(|execution| execution.ticket.priority == crate::util::workload::Priority::High)
+    context.workload.as_ref().is_none_or(|execution| {
+        execution.ticket.priority == crate::util::workload::Priority::High
+            && (execution.cost.is_some() || execution.ticket.bypass)
+    })
 }
 
 fn prepared_select_needs_retry(error: &QueryError) -> bool {
