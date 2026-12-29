@@ -1520,6 +1520,23 @@ fn instance_uuid(data_dir: &Path, configured: &str) -> Result<String, QueryError
     Ok(id.clone())
 }
 
+/// Seed the server's configuration before opening the engine. Option-file
+/// sysvars and persisted overrides then update this same snapshot. Keep the
+/// manager unpublished until storage recovery and sysvar replay have finished.
+pub fn stage_server_config(config: BinlogConfig) -> Result<(), QueryError> {
+    GLOBAL
+        .set(RwLock::new(BinlogGlobal {
+            config,
+            manager: None,
+        }))
+        .map_err(|_| {
+            error(
+                crate::error::catalog::ER_UNKNOWN_ERROR,
+                "binlog server configuration already initialized",
+            )
+        })
+}
+
 pub fn init_global(data_dir: PathBuf, config: BinlogConfig) -> Result<(), QueryError> {
     init_global_with_retention(data_dir, config, true)
 }
