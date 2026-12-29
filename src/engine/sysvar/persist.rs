@@ -223,39 +223,62 @@ impl PersistedVariables {
     where
         F: FnOnce() -> Result<(), crate::types::QueryError>,
     {
+        self.upsert_group_and_apply(&[(name, value)], user, host, timestamp_ms, db, apply)
+    }
+
+    pub(crate) fn upsert_group_and_apply<F>(
+        &self,
+        updates: &[(&str, &SysVarValue)],
+        user: &str,
+        host: &str,
+        timestamp_ms: u64,
+        db: &crate::storage::Database,
+        apply: F,
+    ) -> Result<(), crate::types::QueryError>
+    where
+        F: FnOnce() -> Result<(), crate::types::QueryError>,
+    {
+        let name = updates[0].0;
         let io_error = |e| super::errors::persist_write_failed(name, e);
         self.check_writable().map_err(io_error)?;
         let mut guard = self.entries.lock().unwrap();
         let mut candidate = guard.clone();
-        let canonical = canonical_name(name);
-        candidate.insert(
-            canonical.clone(),
-            PersistedEntry {
-                value: normalized_value(&canonical, value.to_config_string()),
-                name: canonical,
-                timestamp_ms,
-                user: user.to_string(),
-                host: host.to_string(),
-            },
-        );
-        let implied = match (name, value.as_bool()) {
-            ("super_read_only", Some(true)) => Some(("read_only", true)),
-            ("read_only", Some(false)) => Some(("super_read_only", false)),
-            _ => None,
-        };
-        if let Some((name, value)) = implied {
+        let mut costs_changed = false;
+        for &(name, value) in updates {
+            let canonical = canonical_name(name);
+            costs_changed |= super::builtin::execution::is_cost(&canonical);
             candidate.insert(
-                name.to_owned(),
+                canonical.clone(),
                 PersistedEntry {
-                    name: name.into(),
-                    value: SysVarValue::Bool(value).to_config_string(),
+                    value: normalized_value(&canonical, value.to_config_string()),
+                    name: canonical,
                     timestamp_ms,
-                    user: user.into(),
-                    host: host.into(),
+                    user: user.to_string(),
+                    host: host.to_string(),
                 },
             );
+            let implied = match (name, value.as_bool()) {
+                ("super_read_only", Some(true)) => Some(("read_only", true)),
+                ("read_only", Some(false)) => Some(("super_read_only", false)),
+                _ => None,
+            };
+            if let Some((name, value)) = implied {
+                candidate.insert(
+                    name.to_owned(),
+                    PersistedEntry {
+                        name: name.into(),
+                        value: SysVarValue::Bool(value).to_config_string(),
+                        timestamp_ms,
+                        user: user.into(),
+                        host: host.into(),
+                    },
+                );
+            }
+            super::builtin::limits::check_persisted_timeouts(name, &candidate)?;
         }
-        super::builtin::limits::check_persisted_timeouts(name, &candidate)?;
+        if costs_changed {
+            super::builtin::execution::validate_persisted(&candidate)?;
+        }
         self.flush_locked_with_database(&candidate, Some(db))
             .map_err(io_error)?;
         if let Err(error) = apply() {
@@ -287,6 +310,11 @@ impl PersistedVariables {
         let canonical = canonical_name(name);
         let removed = candidate.remove(&canonical).is_some();
         if removed {
+            if super::builtin::execution::is_cost(&canonical) {
+                super::builtin::execution::validate_persisted(&candidate).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned())
+                })?;
+            }
             super::builtin::limits::check_persisted_timeouts(&canonical, &candidate).map_err(
                 |err| io::Error::new(io::ErrorKind::InvalidInput, err.message().to_owned()),
             )?;

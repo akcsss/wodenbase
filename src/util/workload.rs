@@ -106,6 +106,10 @@ impl Config {
 }
 
 pub fn config() -> Config {
+    crate::engine::sysvar::builtin::execution::current().workload
+}
+
+pub(crate) fn startup_config() -> Config {
     #[cfg(not(test))]
     {
         static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -564,7 +568,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !config().enabled {
+        if self.bypass || self.external_io || !startup_config().enabled {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {
@@ -600,7 +604,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !config().enabled {
+        if self.bypass || self.external_io || !startup_config().enabled {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {

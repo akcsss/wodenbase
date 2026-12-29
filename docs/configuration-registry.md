@@ -238,7 +238,7 @@ See [interface stability](configuration.md#interface-stability).
 | `wal_sync_method` | `WB_WAL_SYNC_METHOD` | `One of: fdatasync, fsync, fullfsync, barrierfsync, nosync` | wb_wal_sync_method | No |
 | `wal_write_buffer_bytes` | `WB_WAL_WRITE_BUFFER_BYTES` | `Bytes 0..crate::wal::MAXWALWRITEBUFFERBYTES` | wb_wal_write_buffer_bytes | No |
 | `work_area_oversubscribe_pct` | `WB_WORK_AREA_OVERSUBSCRIBE_PCT` | `Integer 100..100000` | — | No |
-| `workload_high_cost_limit` | `WB_WORKLOAD_HIGH_COST_LIMIT` | `NonNegativeFloat` | — | No |
-| `workload_normal_cost_limit` | `WB_WORKLOAD_NORMAL_COST_LIMIT` | `NonNegativeFloat` | — | No |
+| `workload_high_cost_limit` | `WB_WORKLOAD_HIGH_COST_LIMIT` | `NonNegativeFloat` | wb_workload_high_cost_limit | No |
+| `workload_normal_cost_limit` | `WB_WORKLOAD_NORMAL_COST_LIMIT` | `NonNegativeFloat` | wb_workload_normal_cost_limit | No |
 | `workload_priority_enabled` | `WB_WORKLOAD_PRIORITY_ENABLED` | `ON/OFF` | — | No |
 | `zone_map_enabled` | `WB_ZONE_MAP_ENABLED` | `ON/OFF` | wb_zone_map_enabled | No |

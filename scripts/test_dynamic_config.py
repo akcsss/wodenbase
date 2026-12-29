@@ -337,6 +337,38 @@ def file_cache(cluster):
     assert values["buffer_pool_file_cache_excess"] == max(0, values["buffer_pool_file_cache_entries"] - 2)
 
 
+def workload(cluster):
+    high, normal = "wb_workload_high_cost_limit", "wb_workload_normal_cost_limit"
+    start(cluster)
+
+    def check(h, n):
+        check_values(cluster, {high: h, normal: n})
+
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        for value in ["-1", "'NaN'", "'Infinity'", "10000"]:
+            rejected(cur.execute, f"SET GLOBAL {high}={value}", 1231)
+        check(100, 10000)
+        # Both values cross the old pair. Only the final pair is a constraint.
+        cur.execute("SET PERSIST workload_high_cost_limit=20000, PERSIST workload_normal_cost_limit=30000")
+        check(20000, 30000)
+        rejected(cur.execute, f"SET PERSIST {high}=99, PERSIST {normal}=99", 1231)
+        rejected(cur.execute, f"RESET PERSIST {normal}", 4159)
+        check(20000, 30000)
+    restart(cluster)
+    check(20000, 30000)
+    cluster.query(1, f"SET PERSIST_ONLY {normal}=2, PERSIST_ONLY {high}=1.25")
+    check(20000, 30000)
+    restart(cluster)
+    check(1.25, 2)
+    cluster.query(1, f"SET GLOBAL {high}=DEFAULT, GLOBAL {normal}=DEFAULT")
+    check(100, 10000)
+    rejected(lambda q: cluster.query(1, q), f"SET PERSIST {high}=3", 1231)
+    check(100, 10000)
+    cluster.query(1, "RESET PERSIST")
+    restart(cluster)
+    check(100, 10000)
+
+
 def diagnostics(cluster):
     start(cluster, WB_SLOW_SQL_MS=60000)
     log = cluster.root / "node-1.log"
@@ -359,7 +391,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
-    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup, diagnostics, file_cache]:
+    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup, diagnostics, file_cache, workload]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))
             try:

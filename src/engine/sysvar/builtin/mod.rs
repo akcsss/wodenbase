@@ -11,6 +11,7 @@ pub mod binlog;
 pub mod cbo;
 pub mod charset;
 pub mod connection;
+pub(crate) mod execution;
 pub(crate) mod limits;
 pub mod logging;
 pub mod orm_stubs;
@@ -31,6 +32,7 @@ pub(crate) fn register_all(reg: &mut Registry) {
     query::register(reg);
     tz::register(reg);
     replication::register(reg);
+    execution::register(reg);
     limits::register(reg);
     logging::register(reg);
     binlog::register(reg);

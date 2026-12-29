@@ -127,16 +127,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_WORKLOAD_PRIORITY_ENABLED",
         OptionKind::Bool
     ),
-    spec!(
-        "workload_high_cost_limit",
-        "WB_WORKLOAD_HIGH_COST_LIMIT",
-        OptionKind::NonNegativeFloat
-    ),
-    spec!(
-        "workload_normal_cost_limit",
-        "WB_WORKLOAD_NORMAL_COST_LIMIT",
-        OptionKind::NonNegativeFloat
-    ),
+    OptionSpec {
+        name: "workload_high_cost_limit",
+        env: "WB_WORKLOAD_HIGH_COST_LIMIT",
+        kind: OptionKind::NonNegativeFloat,
+        aliases: &["wb_workload_high_cost_limit"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "workload_normal_cost_limit",
+        env: "WB_WORKLOAD_NORMAL_COST_LIMIT",
+        kind: OptionKind::NonNegativeFloat,
+        aliases: &["wb_workload_normal_cost_limit"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "startup_log_detail",
         "WB_STARTUP_LOG_DETAIL",

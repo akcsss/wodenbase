@@ -1256,3 +1256,42 @@ fn workload_parsed_lock_wait_lends_the_protocol_permit() {
     drop(permit);
     assert_eq!(active(), before);
 }
+
+#[test]
+fn dynamic_cost_thresholds_reclassify_new_tickets_on_the_same_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE wl_cost(id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    let mut session = SessionContext::default();
+    let sql = "SELECT v FROM wl_cost WHERE id=?";
+    let parsed = engine.prepare_cached(&mut session, sql, 1).unwrap();
+    let first = engine
+        .prepare_execution(&mut session, sql, Some(&parsed), &[Value::Int(1)])
+        .unwrap()
+        .unwrap();
+    let cost = first.cost.unwrap();
+    assert!(cost > 0.0);
+    let original = first.ticket.priority;
+    for (high, normal, expected) in [
+        (cost, cost * 2.0, Priority::High),
+        (0.0, cost, Priority::Normal),
+        (0.0, cost / 2.0, Priority::Low),
+    ] {
+        engine.execute(&format!(
+            "SET GLOBAL workload_high_cost_limit='{high}', GLOBAL wb_workload_normal_cost_limit='{normal}'"
+        )).unwrap();
+        let next = engine
+            .try_prepare_execution(&mut session, sql, Some(&parsed), &[Value::Int(1)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.ticket.priority, expected);
+        assert_eq!(first.ticket.priority, original);
+        assert!(Arc::ptr_eq(
+            &first.select.as_ref().unwrap().compiled,
+            &next.select.as_ref().unwrap().compiled
+        ));
+    }
+    engine.execute("SET GLOBAL wb_workload_high_cost_limit=DEFAULT, GLOBAL workload_normal_cost_limit=DEFAULT").unwrap();
+}

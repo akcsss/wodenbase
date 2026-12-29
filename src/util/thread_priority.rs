@@ -212,7 +212,7 @@ pub(crate) struct QueryPriorityScope {
 }
 pub(crate) fn initialize_query_worker_priority() {
     #[cfg(target_os = "macos")]
-    if crate::util::workload::config().enabled {
+    if crate::util::workload::startup_config().enabled {
         unsafe {
             libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0);
         }
@@ -221,7 +221,7 @@ pub(crate) fn initialize_query_worker_priority() {
 pub(crate) fn query_priority_scope(
     priority: crate::util::workload::Priority,
 ) -> QueryPriorityScope {
-    let needed = crate::util::workload::config().enabled
+    let needed = crate::util::workload::startup_config().enabled
         && crate::util::workload::higher_priority_demand(priority);
     #[cfg(target_os = "macos")]
     unsafe {
