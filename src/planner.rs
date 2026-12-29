@@ -10046,6 +10046,13 @@ fn load_parallel_planner_config() -> ParallelPlannerConfig {
 /// C-library environment lock. Tests retain dynamic reads for scoped config
 /// overrides that exercise multiple settings inside one process.
 fn parallel_planner_config() -> ParallelPlannerConfig {
+    let mut config = startup_parallel_config();
+    let policy = crate::engine::sysvar::builtin::tuning::planning();
+    config.threshold_rows = policy.rows.unwrap_or(config.threshold_rows);
+    config.min_pages = policy.pages.unwrap_or(config.min_pages);
+    config
+}
+fn startup_parallel_config() -> ParallelPlannerConfig {
     #[cfg(not(test))]
     {
         static CONFIG: OnceLock<ParallelPlannerConfig> = OnceLock::new();

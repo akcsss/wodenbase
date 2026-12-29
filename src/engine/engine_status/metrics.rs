@@ -1181,6 +1181,7 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         .chain(crate::binlog::semi_sync_status_pairs())
         .chain(hnsw_status_rows(db))
         .chain(crate::util::admission::metrics())
+        .chain(crate::replication::timing::metrics())
         .collect()
 }
 

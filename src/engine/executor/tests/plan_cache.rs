@@ -1270,3 +1270,40 @@ fn cache_reaudit_dml_alias_accounting() {
     drop(plan);
     assert_eq!(single.stats().budget.nonresident, 0);
 }
+
+#[test]
+fn phase4_plan_cache_rejects_warm_entries_after_online_changes() {
+    use crate::engine::sysvar::builtin::tuning::{set_test, Key};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    seed_join_tables(&engine);
+    let query = || assert_eq!(rows(&engine, JOIN_SQL)[0][0], Value::Int(10));
+    set_test(Key::Cache, 1);
+    query();
+    let cold = engine.plan_cache().stats();
+    query();
+    let warm = engine.plan_cache().stats();
+    assert!(warm.hits > cold.hits);
+    set_test(Key::Cache, 0);
+    query();
+    query();
+    let disabled = engine.plan_cache().stats();
+    assert_eq!((disabled.hits, disabled.misses), (warm.hits, warm.misses));
+    for (key, v) in [
+        (Key::Cache, 1),
+        (Key::Rows, 12),
+        (Key::Pages, 1),
+        (Key::Join, 2),
+        (Key::Vector, 0),
+    ] {
+        let before = engine.plan_cache().stats();
+        set_test(key, v);
+        query();
+        assert!(
+            engine.plan_cache().stats().misses > before.misses,
+            "{key:?}"
+        );
+        query();
+        assert!(engine.plan_cache().stats().hits > before.hits);
+    }
+}

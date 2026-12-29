@@ -1787,11 +1787,14 @@ fn should_use_shared_plan_cache(
         && !statement_is_temp_ddl(session, statement)
 }
 
-/// Process-start execution-plan cache switch (`WB_PLAN_CACHE`, default on).
+/// Execution-plan cache switch (`WB_PLAN_CACHE`, default on).
 /// Keep this separate from the parsed-statement cache: disabling compiled
 /// plans is a correctness/differential-testing escape hatch and should not
 /// force repeated tokenization as an unrelated side effect.
 pub(crate) fn plan_cache_enabled_from_env() -> bool {
+    if let Some(enabled) = crate::engine::sysvar::builtin::tuning::planning().cache {
+        return enabled;
+    }
     let resolve = || {
         crate::util::env::var("WB_PLAN_CACHE")
             .map(|raw| {
@@ -2366,6 +2369,7 @@ pub(super) fn plan_semantics(
     session: &SessionContext,
 ) -> crate::engine::cache::PlanSemantics {
     crate::engine::cache::PlanSemantics {
+        planning_version: crate::engine::sysvar::builtin::tuning::planning().version,
         execution_parallelism: session.sysvars.wb_parallel_degree,
         rls_authorization: Some(crate::engine::rls::shared_signature(db, session)),
         sql_mode_fingerprint: crate::binlog::sql_mode_str_to_bits(&session.sql_mode),
@@ -4492,6 +4496,8 @@ impl QueryEngine for StorageQueryEngine {
         Vec<crate::engine::api::DmlStatementResult>,
         Result<QueryResponse, QueryError>,
     )> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         if crate::engine::ai::sql::sql_may_have_ai(sql)
             || crate::engine::http::may_call(&self.db, sql)
         {
@@ -4615,9 +4621,11 @@ impl QueryEngine for StorageQueryEngine {
         _sql: &str,
         mut statement: Statement,
     ) -> Result<Statement, QueryError> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         let _reclaim_scope = mem_budget::ReclaimDatabaseScope::enter(&self.db);
         validate_preparable_statement(&statement)?;
-        if self.plan_cache_enabled {
+        if self.cache_enabled() {
             self.db.record_plan_cache_miss();
         }
         dispatch::ai::validate_definition(&statement)?;
@@ -4691,6 +4699,8 @@ impl QueryEngine for StorageQueryEngine {
         sql: &str,
         expected_param_count: usize,
     ) -> Result<Arc<Statement>, QueryError> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         let _reclaim_scope = mem_budget::ReclaimDatabaseScope::enter(&self.db);
         let _http_dependent = crate::engine::http::may_call(&self.db, sql);
         session.check_cancelled()?;
@@ -4727,6 +4737,8 @@ impl QueryEngine for StorageQueryEngine {
         sql: &str,
         expected_param_count: usize,
     ) -> Option<Result<(Arc<Statement>, Vec<Column>), QueryError>> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         // Bound work on the I/O worker. A miss uses the blocking prepare job;
         // only small, already-parsed DML with no result columns is eligible.
         if sql.len() > 4096 {
@@ -4775,7 +4787,7 @@ impl QueryEngine for StorageQueryEngine {
         memo: &crate::engine::api::PreparedSelectMemo,
         bytes: usize,
     ) {
-        if self.plan_cache_enabled {
+        if self.cache_enabled() {
             self.plan_cache
                 .prepare_shortcuts
                 .remember(sql, parsed, memo, bytes);
@@ -4789,10 +4801,12 @@ impl QueryEngine for StorageQueryEngine {
         param_count: usize,
         previous: Option<&crate::engine::api::PreparedSelectMemo>,
     ) -> Option<Result<crate::engine::api::PreparedSelectBinding, QueryError>> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         if sql.len() > 4096
             || param_count > 128
             || !select_keyword_prefix(sql)
-            || !self.plan_cache_enabled
+            || !self.cache_enabled()
             || !session.temp_tables.is_empty()
             || previous.is_some_and(|memo| {
                 memo.authorization_account != session.authenticated_as
@@ -5370,6 +5384,8 @@ impl QueryEngine for StorageQueryEngine {
         sql: &str,
         statement: Arc<Statement>,
     ) -> Result<QueryResponse, QueryError> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         let _workload = workload_execution::enter_admitted(session, sql);
         self.attach_expression_registry(session);
         let _trace = crate::engine::cbo::trace::statement(
@@ -5626,6 +5642,8 @@ impl QueryEngine for StorageQueryEngine {
         sql: &str,
         statement: Statement,
     ) -> Option<Result<QueryResponse, QueryError>> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         let workload = match workload_execution::begin(self, session, sql) {
             Ok(workload) => workload,
             Err(error) => return Some(Err(error)),
@@ -5725,11 +5743,11 @@ impl QueryEngine for StorageQueryEngine {
                     finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
                     return Some(result);
                 }
-                if self.plan_cache_enabled {
+                if self.cache_enabled() {
                     self.db.record_plan_cache_hit();
                 }
                 let use_shared_plan_cache =
-                    should_use_shared_plan_cache(self.plan_cache_enabled, session, &statement);
+                    should_use_shared_plan_cache(self.cache_enabled(), session, &statement);
                 let _http_scope = crate::engine::http::enter(&self.db);
                 if http_dependent {
                     crate::engine::http::activate();
@@ -5791,6 +5809,8 @@ impl QueryEngine for StorageQueryEngine {
         sql: &str,
         params: &[crate::types::Value],
     ) -> Option<Result<QueryResponse, QueryError>> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         if let Err(error) = self.prepared_select_preflight(session, parsed, sql, params)? {
             return Some(Err(error));
         }
@@ -5803,7 +5823,7 @@ impl QueryEngine for StorageQueryEngine {
         // Disabling the plan cache requests fresh literal-sensitive costing.
         // A text range template is only a prepared vehicle for a proven
         // compiled row goal; let the ordinary path restore its literals.
-        if !self.plan_cache_enabled
+        if !self.cache_enabled()
             && crate::engine::params::auto_parameterized_active()
             && integer_range_text::is_template(parsed.as_ref())
         {
@@ -5849,7 +5869,7 @@ impl QueryEngine for StorageQueryEngine {
                 }
             }
         }
-        if !self.plan_cache_enabled {
+        if !self.cache_enabled() {
             let (template, compiled) = match state {
                 PreparedSelectMemoState::Uncached(template)
                     if compiled_select::uncached_template_is_valid(&self.db, template, session) =>
@@ -6066,12 +6086,14 @@ impl QueryEngine for StorageQueryEngine {
         params: &[Value],
         permit: &mut Option<crate::util::workload::Permit>,
     ) -> Option<Result<QueryResponse, QueryError>> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         let config = crate::util::workload::config();
         let cost = memo.workload_cost?;
         let progress = workload_execution::transaction_progress(session);
         if !config.enabled
             || config.classify(Some(cost)) != crate::util::workload::Priority::High
-            || !self.plan_cache_enabled
+            || !self.cache_enabled()
             || permit.is_some()
             || session.workload.is_some()
             || crate::util::workload::current().is_some()
@@ -6571,6 +6593,11 @@ impl StorageQueryEngine {
 
     /// Check statement eligibility and bind-time LIMIT/OFFSET errors before
     /// selecting a prepared read plan.
+    fn cache_enabled(&self) -> bool {
+        crate::engine::sysvar::builtin::tuning::planning()
+            .cache
+            .unwrap_or(self.plan_cache_enabled)
+    }
     fn prepared_select_preflight(
         &self,
         session: &SessionContext,
@@ -6795,6 +6822,8 @@ impl StorageQueryEngine {
         sql: &str,
         params: &[crate::types::Value],
     ) -> Option<Result<QueryResponse, QueryError>> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         let _rls_statement = crate::engine::rls::EvaluationScope::enter_statement(&self.db);
         if crate::engine::perf_events::prepared_sql_traits(sql).map_or_else(
             || crate::engine::ai::sql::sql_may_have_ai(sql),
@@ -6804,7 +6833,7 @@ impl StorageQueryEngine {
             return None;
         }
         use crate::engine::api::PreparedDmlState;
-        if !self.plan_cache_enabled || !prepared_dml_cache_enabled() {
+        if !self.cache_enabled() || !prepared_dml_cache_enabled() {
             return None;
         }
         // Session-state guards — anything the legacy dispatch chain
@@ -7060,9 +7089,7 @@ impl StorageQueryEngine {
         scanned_params: Vec<Value>,
     ) -> ScannedTextDmlProbe {
         let _rls_statement = crate::engine::rls::EvaluationScope::enter_statement(&self.db);
-        if !self.plan_cache_enabled
-            || !prepared_dml_cache_enabled()
-            || !can_use_prepared_dml(session)
+        if !self.cache_enabled() || !prepared_dml_cache_enabled() || !can_use_prepared_dml(session)
         {
             return ScannedTextDmlProbe::NotApplicable;
         }
@@ -7077,7 +7104,7 @@ impl StorageQueryEngine {
         let dp = if let Some(plan) = self.prepared_dml_cache.get(&key, |plan| {
             crate::engine::params::with_auto_params_slice(&scanned_params, || {
                 prepared_dml::memo_is_valid(&self.db, plan, session, current_epoch)
-            }) && should_use_shared_plan_cache(self.plan_cache_enabled, session, &plan.statement)
+            }) && should_use_shared_plan_cache(self.cache_enabled(), session, &plan.statement)
         }) {
             plan
         } else {
@@ -7106,7 +7133,7 @@ impl StorageQueryEngine {
                 || safe_typed_point_update(&self.db, session, &statement)
                 || safe_integer_point_delete(&self.db, session, &statement);
             if !proven_shape
-                || !should_use_shared_plan_cache(self.plan_cache_enabled, session, &statement)
+                || !should_use_shared_plan_cache(self.cache_enabled(), session, &statement)
             {
                 return ScannedTextDmlProbe::Parsed(fallback_statement);
             }
@@ -7169,14 +7196,14 @@ impl StorageQueryEngine {
         fingerprint: &str,
         params: &[crate::types::Value],
     ) -> Option<(Result<QueryResponse, QueryError>, LockWaitStats)> {
-        if !self.plan_cache_enabled
+        if !self.cache_enabled()
             || !prepared_dml_cache_enabled()
             || !matches!(
                 statement,
                 Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
             )
             || !can_use_prepared_dml(session)
-            || !should_use_shared_plan_cache(self.plan_cache_enabled, session, statement)
+            || !should_use_shared_plan_cache(self.cache_enabled(), session, statement)
         {
             return None;
         }
@@ -7242,7 +7269,7 @@ impl StorageQueryEngine {
         shape: String,
         scanned_params: &[Value],
     ) -> Option<Arc<crate::engine::cache::PreparedDmlBatch>> {
-        if !self.plan_cache_enabled
+        if !self.cache_enabled()
             || !prepared_dml_cache_enabled()
             || !can_use_prepared_dml(session)
             || crate::binlog::enabled()
@@ -7293,7 +7320,7 @@ impl StorageQueryEngine {
                     let valid = crate::engine::params::with_auto_params_slice(params, || {
                         prepared_dml::memo_is_valid(&self.db, plan, session, current_epoch)
                     }) && should_use_shared_plan_cache(
-                        self.plan_cache_enabled,
+                        self.cache_enabled(),
                         session,
                         &plan.statement,
                     );
@@ -7333,7 +7360,7 @@ impl StorageQueryEngine {
                 if candidate != statement {
                     return None;
                 }
-                if !should_use_shared_plan_cache(self.plan_cache_enabled, session, &statement) {
+                if !should_use_shared_plan_cache(self.cache_enabled(), session, &statement) {
                     return None;
                 }
                 let plan = self.get_or_compile_text_prepared_dml(
@@ -8208,6 +8235,8 @@ impl StorageQueryEngine {
         auto_result: crate::engine::auto_param::AutoParamResult,
         reparse_when_cache_hint_is_unsafe: bool,
     ) -> (Result<QueryResponse, QueryError>, QueryLogMetadata) {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         self.execute_single_statement_tail_with_binding(
             session,
             sql,
@@ -8248,7 +8277,7 @@ impl StorageQueryEngine {
             ..QueryLogMetadata::default()
         };
         let use_shared_plan_cache =
-            should_use_shared_plan_cache(self.plan_cache_enabled, session, &statement);
+            should_use_shared_plan_cache(self.cache_enabled(), session, &statement);
         let skip_plan_cache_hint = statement_skips_plan_cache_hint(&statement);
         let hint = if use_shared_plan_cache && !skip_plan_cache_hint {
             let cache_sql = match auto_result.fingerprint.as_deref() {

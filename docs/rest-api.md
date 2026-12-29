@@ -353,6 +353,19 @@ vector shape and SQL conversion rules. SQL FLOAT nonfinite output is JSON null;
 DOUBLE nonfinite output uses the non_finite object. A schema cannot encode every
 SQL type conversion or the lexical distinction between 1 and 1.0.
 
+Use [dynamic service limits](configuration.md#dynamic-storage-and-service-limits)
+for request bodies, headers and idle timeouts. A request keeps its body
+limit for declared length, streamed chunks and JSON parsing. New requests
+on old connections use the new application header ceiling. Connection
+buffers and HTTP/2 header limits are set when negotiating a connection,
+so using a higher header allowance may require reconnecting.
+
+A timeout change alone does not expire an existing session or roll back
+its transaction. The corresponding clock adopts the new duration at the
+next activity. Session touch refreshes only the ordinary clock. The
+transaction clock advances with SQL activity. Both the expiry sweep and
+`expires_at_ms` use the retained duration.
+
 Both listeners share `wb_rest_max_connections`, including connections
 still negotiating TLS. SHOW reports the requested value. The status
 endpoint reports the effective `connections_limit` after the process file

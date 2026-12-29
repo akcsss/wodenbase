@@ -682,6 +682,7 @@ pub(super) fn hash_join_parallel_probe_degree_for_cost(build_rows: f64, probe_ro
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&v| v >= 1)
         .unwrap_or_else(|| default_parallel_degree().min(8));
+    let parallelism = crate::engine::sysvar::builtin::tuning::planning().parallelism(parallelism);
     if parallelism <= 1 {
         return 1;
     }

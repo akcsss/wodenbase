@@ -5,6 +5,7 @@ use super::{
     request::{self, Request},
     scope,
 };
+use crate::engine::sysvar::builtin::tuning::{self, Key};
 use crate::{
     engine::{
         auth::AuthorizationContext,
@@ -53,11 +54,15 @@ impl Memory {
         MEMORY.fetch_sub(released, Ordering::AcqRel);
     }
     fn grow(&mut self, bytes: usize) -> Result<(), QueryError> {
+        let policy = tuning::read();
+        let limit = policy.bytes(Key::HttpMemory, self.limit);
         MEMORY
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|n| *n <= self.limit)
+                used.checked_add(bytes)
+                    .filter(|n| bytes == 0 || *n <= limit)
             })
             .map_err(|_| error("ER_HTTP_BUDGET_EXCEEDED", "HTTP memory budget exhausted"))?;
+        drop(policy);
         if let Err(e) = self.charge.try_grow(bytes) {
             MEMORY.fetch_sub(bytes, Ordering::AcqRel);
             return Err(e);
@@ -113,10 +118,17 @@ impl Drop for Permit {
         }
     }
 }
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub(crate) fn notify_change() {
+    CHANGED.notify_waiters();
+}
 async fn acquire(d: &Dispatch) -> Result<Permit, Failure> {
     {
+        let policy = tuning::read();
+        let queue = policy.get(Key::HttpQueue, d.limits.queue as u64) as usize;
+        let inflight = policy.get(Key::HttpInflight, d.limits.inflight as u64) as usize;
         let mut g = gate().lock().unwrap_or_else(|e| e.into_inner());
-        if g.waiting >= d.limits.queue {
+        if g.waiting >= queue {
             return Err(hard(
                 error("ER_HTTP_QUEUE_FULL", "HTTP queue full"),
                 "queue",
@@ -144,7 +156,7 @@ async fn acquire(d: &Dispatch) -> Result<Permit, Failure> {
                 updated: now,
                 last: now,
             });
-        if u.waiting >= d.user_inflight.min(d.limits.queue) {
+        if u.waiting >= d.user_inflight.min(inflight).min(queue) {
             return Err(hard(
                 error("ER_HTTP_QUEUE_FULL", "HTTP account waiting limit exceeded"),
                 "queue",
@@ -156,9 +168,14 @@ async fn acquire(d: &Dispatch) -> Result<Permit, Failure> {
     let _waiting = Waiting { user: &d.principal };
     loop {
         d.check()?;
+        let changed = CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         {
+            let policy = tuning::read();
             let mut g = gate().lock().unwrap_or_else(|e| e.into_inner());
-            let global = g.inflight < d.limits.inflight;
+            let global =
+                g.inflight < policy.get(Key::HttpInflight, d.limits.inflight as u64) as usize;
             let now = Instant::now();
             let u = g
                 .users
@@ -191,7 +208,7 @@ async fn acquire(d: &Dispatch) -> Result<Permit, Failure> {
                 });
             }
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! { _=changed=>{}, _=tokio::time::sleep(Duration::from_millis(10))=>{} }
     }
 }
 struct Control {
@@ -736,10 +753,7 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, QueryError> {
         .user_limits
         .iter()
         .find(|u| u.user == auth.authenticated_as.user && u.host == auth.authenticated_as.host);
-    let user_inflight = user
-        .and_then(|u| u.max_inflight)
-        .unwrap_or(4)
-        .min(limits.inflight);
+    let user_inflight = user.and_then(|u| u.max_inflight).unwrap_or(4);
     let rpm = user.and_then(|u| u.requests_per_minute);
     // Nested calls and deferred cursors share the statement's attempt budget.
     let node_limit = *scope.effects.call_limit.get_or_init(|| limits.calls);
@@ -886,12 +900,8 @@ where
 }
 pub(crate) fn admit_coordinator() -> Result<tokio::sync::OwnedSemaphorePermit, QueryError> {
     let limits = Limits::load()?;
-    static ADMISSION: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    ADMISSION
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(limits.queue + 32)))
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| error("ER_HTTP_QUEUE_FULL", "HTTP SQL coordinator queue is full"))
+    tuning::coordinator(Key::HttpQueue, limits.queue, 32)
+        .ok_or_else(|| error("ER_HTTP_QUEUE_FULL", "HTTP SQL coordinator queue is full"))
 }
 
 /// Wait for coordinator capacity without occupying a synchronous SQL worker.
@@ -963,11 +973,15 @@ async fn admit_owned_session(
         }
         gate.semaphore.clone()
     };
-    QUEUED
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < limits.queue).then_some(n + 1)
-        })
-        .map_err(|_| error("ER_HTTP_QUEUE_FULL", "HTTP coordinator queue full"))?;
+    {
+        let policy = tuning::read();
+        let cap = policy.get(Key::HttpQueue, limits.queue as u64) as usize;
+        QUEUED
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < cap).then_some(n + 1)
+            })
+            .map_err(|_| error("ER_HTTP_QUEUE_FULL", "HTTP coordinator queue full"))?;
+    }
     let _queued = Queued;
     let began = Instant::now();
     let wait = async {
@@ -1012,6 +1026,16 @@ pub(crate) struct SessionPermit {
 mod tests {
     use super::*;
 
+    #[test]
+    fn phase4_http_memory_rechecks_existing_buffer() {
+        let mut m = Memory::new(8 << 20).unwrap();
+        m.grow(2 << 20).unwrap();
+        tuning::set_test(Key::HttpMemory, 1);
+        assert!(m.grow(1).is_err());
+        m.grow(0).unwrap();
+        m.retain(0);
+        m.grow(1 << 20).unwrap();
+    }
     #[test]
     fn http_admission_refills_tokens_and_releases_capacity_waits() {
         std::fs::create_dir_all("/tmp/mydb/http-functions").unwrap();

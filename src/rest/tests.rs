@@ -1746,3 +1746,21 @@ async fn rest_sql_diagnostics_carry_locations_and_warning_details() {
     }
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn phase4_memory_shrink_preserves_zero_charge_cleanup() {
+    let (_dir, e) = engine();
+    let state = runtime::State::new(
+        RestConfig::from_startup().unwrap(),
+        e.clone(),
+        e.registry().clone(),
+    );
+    let mut held = state.memory(2 << 20).unwrap();
+    tuning::set_test(Key::RestMemory, 1);
+    assert!(state.memory(0).is_ok());
+    assert!(state.grow_memory(&mut held, 0).is_ok());
+    assert!(state.grow_memory(&mut held, 1).is_err());
+    assert!(state.memory(1).is_err());
+    drop(held);
+    assert!(state.memory(1 << 20).is_ok());
+}

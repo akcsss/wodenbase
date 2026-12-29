@@ -43,7 +43,13 @@ ai_memory_limit_mb = 128
 
 Equivalent startup environment variables are `WB_AI_ENABLED`,
 `WB_AI_LOCAL_CONFIG`, `WB_AI_MAX_INFLIGHT`, `WB_AI_MAX_QUEUE`, and
-`WB_AI_MEMORY_LIMIT_MB`. Capacity settings are startup settings.
+`WB_AI_MEMORY_LIMIT_MB`. Use `SET GLOBAL wb_ai_max_inflight`, `wb_ai_max_queue`
+and `wb_ai_memory_limit_mb` to change capacity online. Waiting callers
+recheck instance concurrency before dispatch. Existing calls keep their
+permits. The combined pending limit is queue plus inflight. Connection,
+model and account quotas and request rates still apply. Lower memory
+limits affect subsequent reservations and growth, including in-flight
+work. No credential or enable setting changes.
 
 ## Optional node policy
 

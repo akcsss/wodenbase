@@ -275,7 +275,10 @@ pub(crate) fn router<E: QueryEngine>(sql: Arc<sql::State<E>>, config: McpConfig)
         .with_legacy_session_mode(false)
         .with_json_response(false)
         .disable_allowed_hosts()
-        .with_max_request_body_bytes(state.sql.config.max_request_bytes);
+        // admit() authenticates and bounds the entire buffered body before
+        // the SDK sees it. Keep its secondary guard at the registry ceiling
+        // so increasing the application limit also works on old routes.
+        .with_max_request_body_bytes(1 << 30);
     let service = StreamableHttpService::new(
         move || {
             Ok(Handler {
@@ -297,12 +300,13 @@ async fn admit<E: QueryEngine>(
     if request.uri().query().is_some() {
         return Err(Failure::bad("MCP query parameters are unsupported"));
     }
+    let (header_limit, body_limit) = crate::rest::request_limits(&state.sql.config);
     if request
         .headers()
         .iter()
         .map(|(k, v)| k.as_str().len() + v.len() + 4)
         .sum::<usize>()
-        > state.sql.config.max_header_bytes
+        > header_limit
     {
         return Err(Failure::bad("HTTP header limit exceeded"));
     }
@@ -341,8 +345,8 @@ async fn admit<E: QueryEngine>(
     let (head, body) = request.into_parts();
     let mut body_request = Request::new(body);
     *body_request.headers_mut() = head.headers.clone();
-    let (bytes, memory) = crate::rest::body(&state.sql, body_request).await?;
-    crate::rest::strict(&bytes, state.sql.config.max_request_bytes)?;
+    let (bytes, memory) = crate::rest::read_body(&state.sql, body_request, body_limit).await?;
+    crate::rest::strict(&bytes, body_limit)?;
     #[derive(Deserialize)]
     struct Envelope {
         id: Option<Box<RawValue>>,

@@ -1,12 +1,15 @@
 //! Process-wide bulk-work admission and explicit first-release backup budgets.
 use super::*;
+use crate::engine::sysvar::builtin::tuning::{self, Key};
 use std::sync::{Condvar, OnceLock};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub(super) struct Limits {
     pub workers: usize,
     pub queue_capacity: usize,
     pub copy_threads: usize,
+    #[serde(skip)]
+    automatic: usize,
     pub open_files: usize,
     pub bandwidth_bytes_per_sec: u64,
     pub chunk_memory_bytes: usize,
@@ -33,13 +36,12 @@ impl Limits {
             .div_ceil(2)
             .min(64);
         let open_files = number("WB_BACKUP_OPEN_FILES", 64, 16, 4096)? as usize;
-        let copy_threads = (number("WB_BACKUP_COPY_THREADS", cpus as u64, 1, 64)? as usize)
-            .min(open_files / 4)
-            .max(1);
+        let copy_threads = number("WB_BACKUP_COPY_THREADS", cpus as u64, 1, 64)? as usize;
         Ok(Self {
             workers: number("WB_BACKUP_WORKERS", 2, 1, 8)? as usize,
             queue_capacity: number("WB_BACKUP_QUEUE_CAPACITY", 64, 1, 256)? as usize,
             copy_threads,
+            automatic: cpus,
             open_files,
             bandwidth_bytes_per_sec: number("WB_BACKUP_BANDWIDTH_BYTES_PER_SEC", 0, 0, u64::MAX)?,
             chunk_memory_bytes: number("WB_BACKUP_CHUNK_MEMORY_BYTES", 128 << 20, 8 << 20, 1 << 30)?
@@ -55,12 +57,42 @@ impl Limits {
         })
     }
 }
-pub(super) fn limits() -> Result<&'static Limits, QueryError> {
+fn startup() -> Result<&'static Limits, QueryError> {
     static LIMITS: OnceLock<Result<Limits, String>> = OnceLock::new();
     LIMITS
         .get_or_init(Limits::load)
         .as_ref()
         .map_err(|s| backup_err(s.clone()))
+}
+fn live() -> Result<Limits, QueryError> {
+    let mut out = *startup()?;
+    let p = tuning::read();
+    out.open_files = p.get(Key::Files, out.open_files as u64) as usize;
+    let threads = p.get(Key::Copies, out.copy_threads as u64) as usize;
+    out.copy_threads = if threads == 0 { out.automatic } else { threads }
+        .min(out.open_files / 4)
+        .max(1);
+    out.spool_limit_bytes = p.get(Key::Spool, out.spool_limit_bytes);
+    out.chunk_memory_bytes = p.get(Key::Chunks, out.chunk_memory_bytes as u64) as usize;
+    out.bandwidth_bytes_per_sec = p.get(Key::Bandwidth, out.bandwidth_bytes_per_sec);
+    out.foreground_commit_target_us = p.get(Key::Feedback, out.foreground_commit_target_us);
+    Ok(out)
+}
+pub(super) fn limits() -> Result<Limits, QueryError> {
+    let pinned = CONTEXT.with(|slot| slot.borrow().limits);
+    let Some(mut limits) = pinned else {
+        return live();
+    };
+    let p = tuning::read();
+    limits.bandwidth_bytes_per_sec = p.get(Key::Bandwidth, limits.bandwidth_bytes_per_sec);
+    limits.foreground_commit_target_us = p.get(Key::Feedback, limits.foreground_commit_target_us);
+    Ok(limits)
+}
+
+pub(crate) fn wake_copy_waiters() {
+    let slots = slots();
+    let _used = slots.used.lock().unwrap_or_else(|e| e.into_inner());
+    slots.ready.notify_all();
 }
 struct Slots {
     used: Mutex<usize>,
@@ -77,8 +109,9 @@ fn slots() -> &'static Slots {
 pub(super) struct Context {
     pub cancel: Option<Arc<AtomicBool>>,
     pub control: bool,
+    limits: Option<Limits>,
 }
-thread_local! {static CONTEXT:std::cell::RefCell<Context>=const{std::cell::RefCell::new(Context{cancel:None,control:false})};}
+thread_local! {static CONTEXT:std::cell::RefCell<Context>=const{std::cell::RefCell::new(Context{cancel:None,control:false,limits:None})};}
 pub(super) struct ContextScope(Context);
 impl ContextScope {
     pub fn enter(context: Context) -> Self {
@@ -87,6 +120,7 @@ impl ContextScope {
     pub fn worker(cancel: Arc<AtomicBool>) -> Self {
         Self::enter(Context {
             cancel: Some(cancel),
+            limits: live().ok(),
             control: false,
         })
     }
@@ -94,6 +128,7 @@ impl ContextScope {
         Self::enter(Context {
             cancel: None,
             control: true,
+            limits: CONTEXT.with(|slot| slot.borrow().limits),
         })
     }
 }
@@ -128,7 +163,7 @@ pub(super) struct BulkPermit {
 impl BulkPermit {
     pub fn acquire(wait: bool) -> Result<Option<Self>, QueryError> {
         let control = context().control;
-        let limit = if control { 1 } else { limits()?.copy_threads };
+        let task_max = if control { 1 } else { limits()?.copy_threads };
         let slots = if control { control_slots() } else { slots() };
         let mut used = slots.used.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -137,6 +172,11 @@ impl BulkPermit {
                     "backup cancelled while waiting for bulk resources",
                 ));
             }
+            let limit = if control {
+                1
+            } else {
+                task_max.min(live()?.copy_threads)
+            };
             if *used < limit {
                 *used += 1;
                 return Ok(Some(Self { control }));
@@ -190,6 +230,11 @@ pub(super) fn throttle(bytes: u64) -> Result<(), QueryError> {
     let mut left = u128::from(bytes) * 1_000_000_000;
     let mut reserved = 0;
     while left > 0 {
+        let rate = Key::Bandwidth.get(rate);
+        if rate == 0 {
+            return Ok(());
+        }
+        let capacity = u128::from((rate / 20).max(1).min(CHUNK_BYTES as u64)) * 1_000_000_000;
         if cancelled() {
             let mut state = bucket.lock().unwrap_or_else(|e| e.into_inner());
             state.tokens = state.tokens.saturating_add(reserved).min(capacity);
@@ -374,4 +419,48 @@ pub(super) fn io() -> &'static IoCounters {
 pub(super) fn io_snapshot() -> serde_json::Value {
     let io = io();
     serde_json::json!({"process_id":std::process::id(),"image_read_bytes":io.image_read_bytes.load(Ordering::Relaxed),"image_read_calls":io.image_read_calls.load(Ordering::Relaxed),"image_write_bytes":io.image_write_bytes.load(Ordering::Relaxed),"catalog_read_bytes":io.catalog_read_bytes.load(Ordering::Relaxed),"checkpoint_read_bytes":io.checkpoint_read_bytes.load(Ordering::Relaxed),"lineage_read_bytes":io.lineage_read_bytes.load(Ordering::Relaxed),"blob_read_bytes":io.blob_read_bytes.load(Ordering::Relaxed),"blob_decodes":io.blob_decodes.load(Ordering::Relaxed),"repository_frame_decodes":io.repository_frame_decodes.load(Ordering::Relaxed),"spool_frame_decodes":io.spool_frame_decodes.load(Ordering::Relaxed),"spool_write_calls":io.spool_write_calls.load(Ordering::Relaxed),"spool_read_calls":io.spool_read_calls.load(Ordering::Relaxed),"helper_sync_calls":io.helper_sync_calls.load(Ordering::Relaxed),"scope":"Process-local backup/image helper counters; engine recovery/checkpoint I/O and child-process counters are separate."})
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+    use tuning::set_test;
+    #[test]
+    fn phase4_backup_pins_task_budgets_and_refreshes_shared_grants() {
+        set_test(Key::Copies, 32);
+        set_test(Key::Files, 64);
+        set_test(Key::Spool, 8 << 20);
+        assert_eq!(limits().unwrap().copy_threads, 16);
+        {
+            let _task = ContextScope::worker(Arc::new(AtomicBool::new(false)));
+            let held: Vec<_> = (0..4)
+                .map(|_| BulkPermit::acquire(false).unwrap().unwrap())
+                .collect();
+            set_test(Key::Files, 16);
+            set_test(Key::Chunks, 8 << 20);
+            set_test(Key::Spool, 4 << 20);
+            assert!(BulkPermit::acquire(false).unwrap().is_none());
+            assert!(check_spool(6 << 20).is_ok());
+            assert_eq!(limits().unwrap().open_files, 64);
+            set_test(Key::Files, 128);
+            assert!(BulkPermit::acquire(false).unwrap().is_some());
+            drop(held);
+        }
+        let new = limits().unwrap();
+        assert_eq!(new.copy_threads, 32);
+        assert_eq!(new.chunk_memory_bytes, 8 << 20);
+        assert!(check_spool(6 << 20).is_err());
+        set_test(Key::Copies, 0);
+        assert_eq!(limits().unwrap().copy_threads, new.automatic.min(32));
+    }
+    #[test]
+    fn phase4_bandwidth_zero_releases_waiting_copy() {
+        set_test(Key::Bandwidth, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(throttle(4096)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        set_test(Key::Bandwidth, 0);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        worker.join().unwrap();
+    }
 }

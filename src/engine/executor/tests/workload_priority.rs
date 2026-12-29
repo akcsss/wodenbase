@@ -1295,3 +1295,27 @@ fn dynamic_cost_thresholds_reclassify_new_tickets_on_the_same_plan() {
     }
     engine.execute("SET GLOBAL wb_workload_high_cost_limit=DEFAULT, GLOBAL workload_normal_cost_limit=DEFAULT").unwrap();
 }
+
+#[test]
+fn phase4_sql_execute_routes_provider_waits_off_cpu_admission() {
+    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for (body, external) in [
+        ("SELECT HTTP_GET(?)", true),
+        ("SELECT AI_GENERATE(?,?)", true),
+        ("SELECT 42", false),
+    ] {
+        engine
+            .execute_with_session(&mut session, &format!("PREPARE ex FROM '{body}'"))
+            .unwrap();
+        let ticket = engine
+            .prepare_execution(&mut session, "EXECUTE ex", None, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket.ticket.external_io, external, "{body}");
+        engine
+            .execute_with_session(&mut session, "DEALLOCATE PREPARE ex")
+            .unwrap();
+    }
+}

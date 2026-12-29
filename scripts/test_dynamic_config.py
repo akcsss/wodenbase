@@ -475,7 +475,10 @@ def policy_concurrency(cluster):
                 f"{prefix}workload_normal_cost_limit={normal}, "
                 f"{prefix}hash_join_grace_partitions={partitions}, "
                 f"{prefix}rest_max_sessions={partitions * 4}, "
-                f"{prefix}rest_max_sessions_per_key={partitions}")
+                f"{prefix}rest_max_sessions_per_key={partitions}, "
+                f"{prefix}repl_apply_batch_txns={partitions}, "
+                f"{prefix}repl_apply_batch_bytes={partitions * 512}, "
+                f"{prefix}ai_max_queue={partitions * 3}")
 
     cluster.query(1, update("PERSIST", *pairs[0]))
     # Cause a real atomic-rename failure in this disposable data directory.
@@ -489,8 +492,9 @@ def policy_concurrency(cluster):
         file.rmdir()
         old.rename(file)
     names = ["wb_workload_high_cost_limit", "wb_workload_normal_cost_limit",
-             "wb_hash_join_grace_partitions", "wb_rest_max_sessions", "wb_rest_max_sessions_per_key"]
-    expected = [(*pair, pair[2] * 4, pair[2]) for pair in pairs]
+             "wb_hash_join_grace_partitions", "wb_rest_max_sessions", "wb_rest_max_sessions_per_key",
+             "wb_repl_apply_batch_txns", "wb_repl_apply_batch_bytes", "wb_ai_max_queue"]
+    expected = [(*pair, pair[2] * 4, pair[2], pair[2], pair[2] * 512, pair[2] * 3) for pair in pairs]
     check_values(cluster, dict(zip(names, expected[0])))
     ready = threading.Barrier(3)
 
@@ -504,7 +508,9 @@ def policy_concurrency(cluster):
                     cur.execute("SHOW GLOBAL VARIABLES")
                     values = {r["Variable_name"]: r["Value"] for r in cur.fetchall()}
                     observed = tuple(int(values[k]) for k in names)
-                    assert observed[:3] in pairs and observed[3:] in [row[3:] for row in expected], observed
+                    assert observed[:3] in pairs, observed
+                    assert observed[3:5] in [row[3:5] for row in expected], observed
+                    assert observed[5:] in [row[5:] for row in expected], observed
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(exercise, range(3)))
@@ -825,6 +831,185 @@ def hash_join_vector(cluster):
     hash_join(cluster, "on")
 
 
+def tuning_settings(cluster):
+    # (built-in value, nondefault value, first invalid high value)
+    mib = 1 << 20
+    limits = {
+        "rest_session_idle_timeout_ms": (300000, 30000, (1 << 30) + 1),
+        "rest_transaction_idle_timeout_ms": (60000, 40000, (1 << 30) + 1),
+        "rest_memory_limit_mb": (128, 96, (1 << 30) + 1),
+        "rest_max_header_bytes": (16384, 4096, (1 << 30) + 1),
+        "rest_max_request_bytes": (8 * mib, 2 * mib, (1 << 30) + 1),
+        "http_memory_limit_mb": (128, 72, 65537),
+        "ai_memory_limit_mb": (128, 73, 65537),
+        "http_max_inflight": (32, 3, 257),
+        "ai_max_inflight": (32, 4, 257),
+        "http_max_queue": (128, 7, 4097),
+        "ai_max_queue": (128, 8, 4097),
+        "backup_open_files": (64, 32, 4097),
+        "backup_copy_threads": ("AUTO", 16, 65),
+        "backup_spool_limit_bytes": (16 << 30, 128 * mib, -1),
+        "backup_chunk_memory_bytes": (128 * mib, 32 * mib, (1 << 30) + 1),
+        "backup_bandwidth_bytes_per_sec": (0, 64 * mib, -1),
+        "backup_foreground_commit_target_us": (0, 900, 60000001),
+        "parallel_threshold_rows": (100000, 800, -1),
+        "parallel_min_pages": (64, 0, -1),
+        "hash_join_parallelism": ("AUTO", 3, 65),
+        "vectorized": ("auto", "off", "'invalid'"),
+        "plan_cache": ("ON", "OFF", 2),
+        "repl_apply_batch_txns": (16, 3, 1000001),
+        "repl_apply_batch_bytes": (4 * mib, mib, (1 << 40) + 1),
+        "repl_progress_sync_txns": (64, 17, 1000001),
+        "repl_progress_sync_interval_ms": (100, 50, 60001),
+        "repl_relay_sync_txns": (32, 19, 1000001),
+        "repl_relay_sync_interval_ms": (100, 40, 60001),
+    }
+    defaults = {"wb_" + k: v[0] for k, v in limits.items()}
+    configured = {"wb_" + k: v[1] for k, v in limits.items()}
+    start(cluster)
+    check_values(cluster, defaults)
+
+    def run(sql):
+        return cluster.query(1, sql)
+
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        for name, (_, value, invalid) in limits.items():
+            rejected(cur.execute, f"SET SESSION wb_{name}='{value}'", 1229)
+            rejected(cur.execute, f"SET PERSIST_ONLY {name}={invalid}", 1231)
+        for name, n in [("backup_open_files", 15), ("backup_spool_limit_bytes", 4*mib-1),
+                        ("backup_chunk_memory_bytes", 8*mib-1), ("backup_copy_threads", 0),
+                        ("hash_join_parallelism", 0), ("repl_apply_batch_bytes", 0)]:
+            rejected(cur.execute, f"SET GLOBAL {name}={n}", 1231)
+        cur.execute("CREATE USER 'limited'@'%' IDENTIFIED BY 'pw'")
+    with cluster.connect(1, user="limited", password="pw", database=None) as conn, conn.cursor() as cur:
+        for name in limits:
+            rejected(cur.execute, f"SET GLOBAL {name}=1", 1227)
+    assignment = ", ".join(f"{k}='{v[1]}'" for k, v in limits.items())
+    run("SET PERSIST " + assignment)
+    check_values(cluster, configured)
+    assert {r["VARIABLE_NAME"] for r in run("SELECT VARIABLE_NAME FROM performance_schema.persisted_variables")} == set(defaults)
+    restart(cluster)
+    check_values(cluster, configured)
+    run("SET PERSIST_ONLY backup_copy_threads='auto', hash_join_parallelism=DEFAULT")
+    check_values(cluster, configured)
+    cluster.stop(1, crash=True)
+    start(cluster, WB_BACKUP_COPY_THREADS=4, WB_HASH_JOIN_PARALLELISM=5)
+    check_values(cluster, dict(configured, wb_backup_copy_threads="AUTO", wb_hash_join_parallelism="AUTO"))
+    run("SET GLOBAL " + ", GLOBAL ".join(f"wb_{k}=DEFAULT" for k in limits))
+    check_values(cluster, defaults)
+    for name in limits:
+        run(f"RESET PERSIST {name}")
+    restart(cluster)
+    check_values(cluster, defaults)
+    cluster.stop(1)
+    start_with_file(cluster, "".join(f"wb_{k}={v[1]}\n" for k, v in limits.items()))
+    check_values(cluster, configured)
+
+
+def tuning_requests(cluster):
+    port = available_port()
+    start(cluster, WB_REST_ENABLED="ON", WB_REST_PORT=port, WB_MCP_ENABLED="ON",
+          WB_REST_TLS_MODE="disabled", WB_REST_MAX_REQUEST_BYTES=1024,
+          WB_REST_SESSION_IDLE_TIMEOUT_MS=30000, WB_REST_TRANSACTION_IDLE_TIMEOUT_MS=10000)
+    with cluster.connect(1, ssl={"check_hostname": False}) as conn, conn.cursor() as cur:
+        cur.execute("CREATE API KEY 'tuning'")
+        token = list(cur.fetchone().values())[6]
+
+    def set_limit(name, n):
+        cluster.query(1, f"SET GLOBAL wb_rest_{name}={n}")
+
+    with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as client:
+        def call(path, body=None, status=200, extra=None):
+            client.request("GET" if body is None else "POST", "/api/v1/" + path, body,
+                           {"Authorization": "Bearer " + token, "Content-Type": "application/json", **(extra or {})})
+            response = client.getresponse()
+            data = response.read()
+            assert response.status == status, (path, response.status, data[:200])
+            return json.loads(data or "{}")
+
+        s = call("sessions", "{}", 201)
+        path = "sessions/" + s["id"]
+        set_limit("session_idle_timeout_ms", 20000)
+        assert call(path)["expires_at_ms"] == s["expires_at_ms"]
+        renewed = call(path + "/touch", "{}")
+        assert renewed["expires_at_ms"] < s["expires_at_ms"]
+        call(path + "/sql", '{"sql":"BEGIN"}')
+        txn = call(path)["expires_at_ms"]
+        set_limit("transaction_idle_timeout_ms", 3000)
+        assert call(path + "/touch", "{}")["expires_at_ms"] == txn
+        call(path + "/sql", '{"sql":"SELECT 1"}')
+        assert call(path)["expires_at_ms"] < txn
+        call(path + "/sql", '{"sql":"ROLLBACK"}')
+        assert call(path)["expires_at_ms"] > txn
+        raw = '{"sql":"SELECT 1"}'
+        call("sql", raw.ljust(1024))
+        call("sql", raw.ljust(1025), 413)
+        set_limit("max_request_bytes", 2048)
+        call("sql", raw.ljust(2048))
+        set_limit("max_header_bytes", 512)
+        call(path, status=400, extra={"x-large": "x"*1024})
+        set_limit("max_header_bytes", 2048)
+        call(path, extra={"x-large": "x"*1024})
+        set_limit("session_idle_timeout_ms", 100)
+        call(path + "/touch", "{}")
+        cluster.until(lambda: not call("status")["sessions"], timeout=5)
+        call(path, status=404)
+
+
+def tuning_backup(cluster):
+    start(cluster)
+    def run(q):
+        return cluster.query(1, q)
+    run("CREATE TABLE tuning_backup(id INT PRIMARY KEY)")
+    run("INSERT INTO tuning_backup VALUES(42)")
+    run("SET GLOBAL backup_open_files=64, GLOBAL backup_copy_threads=32, "
+        "GLOBAL backup_chunk_memory_bytes=16777216, GLOBAL backup_foreground_commit_target_us=5000")
+    uri = (cluster.root / "repository").resolve().as_uri()
+    job = run(f"BACKUP DATABASE TO '{uri}'")[0]
+    def finished():
+        matches = [r for r in run("SHOW WB BACKUP JOBS") if r["Job_ID"] == job["Job_ID"]]
+        if not matches:
+            return False
+        assert matches[0]["State"] not in ("FAILED", "CANCELLED"), matches
+        return matches[0]["State"] == "COMPLETED"
+    cluster.until(finished, timeout=120)
+    assert run(f"SHOW WB BACKUPS FROM '{uri}'")
+    def budgets():
+        rows = dict(tuple(r.values()) for r in run("SHOW WB BACKUP STATUS"))
+        return json.loads(rows["Backup_Resources"])
+    values = budgets()
+    assert values["copy_threads"] == 16 and values["chunk_memory_bytes"] == 16777216, values
+    assert values["foreground_commit_target_us"] == 5000
+    run("SET GLOBAL wb_backup_open_files=128")
+    assert budgets()["copy_threads"] == 32
+
+
+def tuning_plans(cluster):
+    start(cluster)
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        cur.execute("CREATE TABLE p (id INT PRIMARY KEY, v INT)")
+        cur.execute("INSERT INTO p VALUES " + ",".join(f"({n},{n%8})" for n in range(1024)))
+        cur.execute("PREPARE q FROM 'SELECT SUM(v) AS n FROM p'")
+        def version():
+            cur.execute("SELECT METRIC_VALUE AS v FROM information_schema.WB_ENGINE_STATUS "
+                        "WHERE METRIC_NAME='planning_policy_version'")
+            return int(cur.fetchone()["v"])
+        previous = version()
+        for vector, cache, parallel in [("off", "OFF", "1"), ("on", "ON", "4"), ("auto", "ON", "AUTO")]:
+            cur.execute(f"SET GLOBAL vectorized='{vector}', GLOBAL plan_cache={cache}, "
+                        f"GLOBAL hash_join_parallelism='{parallel}', GLOBAL parallel_min_pages=0, "
+                        "GLOBAL parallel_threshold_rows=1")
+            current = version()
+            assert current > previous
+            previous = current
+            cur.execute(f"SET GLOBAL vectorized='{vector}'")
+            assert version() == current
+            for _ in range(2):
+                cur.execute("EXECUTE q")
+                assert int(cur.fetchone()["n"]) == 3584
+        cur.execute("DEALLOCATE PREPARE q")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -833,7 +1018,7 @@ def main():
         binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup,
         diagnostics, file_cache, workload, phase_two_settings, policy_concurrency, hnsw,
         hash_join_row, hash_join_vector, admission_startup, admission_settings, admission_sessions,
-        admission_sequence, admission_replication,
+        admission_sequence, admission_replication, tuning_settings, tuning_requests, tuning_backup, tuning_plans,
     ]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))

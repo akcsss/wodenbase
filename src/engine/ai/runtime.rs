@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::sysvar::builtin::tuning::{self, Key};
 use crate::{
     engine::{
         api::SessionContext,
@@ -1207,13 +1208,16 @@ fn start_pending(
         return Err(error("ER_AI_TIMEOUT", "AI deadline expired before dispatch").into());
     }
     let runtime = runtime()?;
-    let limit =
-        env_limit("WB_AI_MAX_QUEUE", 128).saturating_add(env_limit("WB_AI_MAX_INFLIGHT", 32));
+    let initial_queue = env_limit("WB_AI_MAX_QUEUE", 128);
+    let policy = tuning::read();
+    let limit = (policy.get(Key::AiQueue, initial_queue as u64)
+        + policy.get(Key::AiInflight, runtime.max_inflight as u64)) as usize;
     PENDING
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             n.checked_add(1).filter(|v| *v <= limit)
         })
         .map_err(|_| error("ER_AI_QUEUE_FULL", "AI queue is full"))?;
+    drop(policy);
     call.dispatch.control.pending.fetch_add(1, Ordering::AcqRel);
     let pending = Pending {
         control: call.dispatch.control.clone(),
@@ -2246,16 +2250,8 @@ where
 }
 pub(crate) fn admit_coordinator() -> Result<tokio::sync::OwnedSemaphorePermit, QueryError> {
     validate_runtime_limits()?;
-    static ADMISSION: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    ADMISSION
-        .get_or_init(|| {
-            Arc::new(tokio::sync::Semaphore::new(
-                env_limit("WB_AI_MAX_QUEUE", 128) + 8,
-            ))
-        })
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| error("ER_AI_QUEUE_FULL", "external SQL coordinator queue is full"))
+    tuning::coordinator(Key::AiQueue, env_limit("WB_AI_MAX_QUEUE", 128), 8)
+        .ok_or_else(|| error("ER_AI_QUEUE_FULL", "external SQL coordinator queue is full"))
 }
 
 pub(crate) fn status() -> Vec<(&'static str, u64)> {

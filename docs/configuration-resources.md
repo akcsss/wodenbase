@@ -186,9 +186,16 @@ event requires serialization.
 `plan_cache` / `WB_PLAN_CACHE` controls the execution plan cache, default `ON`.
 When set to `OFF`, shared SELECT physical plans, prepared SELECT/DML memos, text
 DML plans, and in-statement subquery plans are no longer produced or reused; the
-parsed statement cache remains enabled. The parameter is read at process startup,
-which suits differential verification or serves as a temporary escape hatch for
-plan cache failures; it does not affect SQL semantics.
+parsed statement cache remains enabled. Use `SET GLOBAL wb_plan_cache=OFF` to bypass
+compiled plans. Switching back to ON starts a new generation. Plans from an
+older generation cannot be reused by new requests. Parsing remains cached.
+
+`wb_parallel_threshold_rows` and `wb_parallel_min_pages` govern new plans.
+The page check uses an estimate of 100 rows per page. Cost, access path and
+available workers can still favor serial execution. `wb_vectorized` accepts
+`'off'`, `'on'` and `'auto'`. It selects kernels where supported, with scalar
+fallback. An execution retains its policy across workers and deferred
+results. Re-executing a prepared handle checks the current generation.
 
 Parsed-statement and shared SELECT plan caches also have independent byte
 admission ceilings: each is sized at 1% of the startup working-set target,
@@ -823,8 +830,7 @@ growth become significant. PQ remains `PENDING_TRAINING` and queries use exact
 scans until at least `2^pq_bits` committed rows are available for training.
 See [quantization](vector-indexes.md#quantization) for model and payload behavior.
 
-Hash Join options are [dynamic GLOBAL settings](configuration.md#dynamic-storage-and-service-limits)
-except for `hash_join_parallelism`. Each query retains its policy through
+Hash Join options are [dynamic GLOBAL settings](configuration.md#dynamic-storage-and-service-limits). Each query retains its policy through
 parallel work, recursive partitions and deferred result consumption.
 A prepared statement takes the latest policy on its next execution.
 Available query memory and work-area grants continue to vary during execution.
@@ -839,7 +845,7 @@ Supported options include the following.
   startup option for automatic sizing;
 - `hash_join_grace_partitions`: `2..=256`;
 - `hash_join_grace_max_depth`: `1..=8`, default `4`;
-- `hash_join_parallelism`: `1..=64`, startup only;
+- `hash_join_parallelism` accepts `1..=64` or SQL `'AUTO'` (the default parallel degree capped at eight). Both costing and execution use this policy.
 - `hash_join_work_area`: enabled by default, can be set explicitly to `OFF` as a
   compatibility escape switch;
 - `hash_join_fallback`: `chunked` (default) or `error`. When a hot partition can
@@ -1413,6 +1419,33 @@ have a minimum of `1`. The in-memory `SHOW REPLICA STATUS` still updates per
 event; the on-disk metadata publishes only IO positions already covered by a relay
 fsync, and crash recovery replays idempotently from an earlier safe position
 without skipping transactions.
+
+All four sync settings and both apply batch settings accept
+[GLOBAL changes](configuration.md#changing-runtime-policies). Each channel
+uses the new count and byte targets on the next batch, including parallel
+apply waves. Current batches finish in commit order. One transaction may
+exceed the byte target. Worker count and segment sizing remain startup
+options. A lower batch limit does not force the existing worker pool to exit.
+
+Changing either sync threshold requests an early flush of the outstanding
+group. Pending boundaries and progress stay with their original group until
+the associated write succeeds. A local deadline worker shared by the IO
+and SQL threads can flush a complete boundary while the source connection
+is idle. An existing connection retains its negotiated heartbeat. New
+connections include the updated relay interval in heartbeat negotiation.
+Sync intervals are scheduling targets and can be exceeded during blocking IO.
+
+Inspect `repl_batch_target_version`, `repl_progress_target_version` and
+`repl_relay_target_version` in `information_schema.WB_ENGINE_STATUS`.
+Each `repl_channel[default]_` prefix (substitute the channel name) exposes
+`last_batch_version` and the transaction, byte and width limits for the
+last completed batch. `last_batch_transactions` and `last_batch_bytes`
+report actual commits and encoded input. `last_batch_flush` distinguishes
+binlog publication, byte, count, worker width and other boundaries.
+The `relay_` and `progress_` metrics show the active
+version, limits, pending count and sync failure flag. A successful SET
+publishes a target. Check channel state separately before assuming an
+outstanding group has completed.
 
 The local relay persists length-delimited binary frames. The reader validates the version and header CRC before reserving memory and checks the payload CRC before use. Raw row images, format descriptions and table maps are stored as bytes. Consecutive rows within a transaction can reuse matching metadata of up to 64 KiB. The first frame after each commit carries its own metadata. The `.relay.jsonl` name identifies a logical stream spanning one or more files. [Storage format versions](storage-format-versions.md) lists the required channel, relay and manifest versions. Incompatible channel or relay formats require reinitialization from a consistent snapshot.
 

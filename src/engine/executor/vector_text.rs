@@ -67,7 +67,7 @@ pub(super) fn lookup(
     sql: &str,
     bits: u16,
 ) -> Option<(ParsedStatementKey, Arc<Statement>, Vec<Value>)> {
-    if !engine.plan_cache_enabled || sql.len() > 1024 * 1024 || !select_keyword_prefix(sql) {
+    if !engine.cache_enabled() || sql.len() > 1024 * 1024 || !select_keyword_prefix(sql) {
         return None;
     }
     let begin = memchr::memchr(b'\'', sql.as_bytes())?;

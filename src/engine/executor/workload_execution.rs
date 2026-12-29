@@ -27,6 +27,7 @@ enum DerivedSource {
 
 #[derive(Debug)]
 pub struct PreparedExecution {
+    planning_version: u64,
     pub cost: Option<f64>,
     pub fallback: Option<&'static str>,
     pub ticket: Arc<Ticket>,
@@ -167,7 +168,8 @@ impl PreparedExecution {
         if self.cost.is_none() && self.select.is_none() && self.uncached.is_none() {
             return true;
         }
-        self.epoch == engine.plan_cache.current_epoch()
+        self.planning_version == crate::engine::sysvar::builtin::tuning::planning().version
+            && self.epoch == engine.plan_cache.current_epoch()
             && self.authorization_generation == crate::engine::auth::authorization_generation()
             && self.security_epoch == engine.db.row_security_catalog_snapshot().epoch
             && (self.deps.is_empty() || select::plan_deps_match_catalog(&engine.db, &self.deps))
@@ -248,6 +250,8 @@ impl StorageQueryEngine {
         params: &[Value],
         memo: &Arc<crate::engine::api::PreparedSelectMemo>,
     ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         let Some(cost) = memo.workload_cost else {
             return Ok(None);
         };
@@ -256,7 +260,7 @@ impl StorageQueryEngine {
         let catalog_epoch = self.db.catalog_publication_epoch();
         if !workload::config().enabled
             || transaction_progress(session)
-            || !self.plan_cache_enabled
+            || !self.cache_enabled()
             || session.sysvars.wb_skip_corrupt_pages
             || !session.temp_tables.is_empty()
             || crate::engine::cbo::trace::optimizer_trace_setting_enabled(
@@ -291,10 +295,12 @@ impl StorageQueryEngine {
         params: &[Value],
         memo: &crate::engine::api::PreparedDmlPlan,
     ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         if memo.locking_point_read.is_none()
             || memo.rls_bound
             || !workload::config().enabled
-            || !self.plan_cache_enabled
+            || !self.cache_enabled()
             || transaction_progress(session)
             || !session.temp_tables.is_empty()
             || crate::engine::cbo::trace::optimizer_trace_setting_enabled(
@@ -415,7 +421,7 @@ impl StorageQueryEngine {
             return Ok(None);
         }
         if kind != DerivedSource::Prepared
-            && self.plan_cache_enabled
+            && self.cache_enabled()
             && session.temp_tables.is_empty()
             && !session.sysvars.wb_skip_corrupt_pages
             && crate::engine::auto_param::AutoParameterizeMode::from_env()
@@ -464,6 +470,8 @@ impl StorageQueryEngine {
         parsed: Option<&Arc<Statement>>,
         params: &[Value],
     ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         if !workload::config().enabled {
             return Ok(None);
         }
@@ -707,6 +715,23 @@ impl StorageQueryEngine {
         Some((memo, probe))
     }
 
+    // SQL EXECUTE carries only a statement name in its AST. Use the same
+    // bound SQL as the protocol coordinator before reserving a CPU slot.
+    // Otherwise an entire account can park CPU tickets on provider IO.
+    fn bound_external_call(&self, session: &SessionContext, sql: &str) -> bool {
+        let bound = crate::engine::http::bound_sql(session, sql);
+        if std::ptr::eq(bound, sql) {
+            return false;
+        }
+        self.sql_may_call_http(bound)
+            || crate::engine::ai::sql::sql_calls_ai(
+                bound,
+                crate::sql_lex::SqlLexMode::from_parser_bits(
+                    crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode),
+                ),
+            )
+    }
+
     fn workload_envelope(
         &self,
         session: &mut SessionContext,
@@ -717,6 +742,7 @@ impl StorageQueryEngine {
     ) -> Result<Arc<PreparedExecution>, QueryError> {
         let cost = cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
         let fallback = fallback.or_else(|| cost.is_none().then_some("complete_cost_unavailable"));
+        let external_io = cost.is_none() && self.bound_external_call(session, sql);
         let progress = transaction_progress(session) || classify_simple_txn_control(sql).is_some();
         let priority = if progress {
             Priority::High
@@ -743,6 +769,7 @@ impl StorageQueryEngine {
             if let Some(value) = Arc::get_mut(&mut prepared) {
                 if let Some(ticket) = Arc::get_mut(&mut value.ticket) {
                     if ticket.reset(priority, progress, session.current_cancel_token().cloned()) {
+                        ticket.external_io = external_io;
                         let required = std::mem::size_of::<PreparedExecution>()
                             + std::mem::size_of::<Ticket>()
                             + sql.len();
@@ -766,6 +793,8 @@ impl StorageQueryEngine {
                             dispatch::select_deadline_ms(&memo.presentation_select, session)
                         });
                         value.admission_started = Instant::now();
+                        value.planning_version =
+                            crate::engine::sysvar::builtin::tuning::planning().version;
                         value.epoch = epoch;
                         value.cbo_epoch = cbo_epoch;
                         value.authorization_generation = authorization_generation;
@@ -775,14 +804,14 @@ impl StorageQueryEngine {
                 }
             }
         }
+        let mut ticket =
+            Ticket::cancellable(priority, progress, session.current_cancel_token().cloned());
+        Arc::get_mut(&mut ticket).unwrap().external_io = external_io;
         Ok(Arc::new(PreparedExecution {
+            planning_version: crate::engine::sysvar::builtin::tuning::planning().version,
             cost,
             fallback,
-            ticket: Ticket::cancellable(
-                priority,
-                progress,
-                session.current_cancel_token().cloned(),
-            ),
+            ticket,
             timeout_ms: select
                 .as_ref()
                 .map(|memo| dispatch::select_deadline_ms(&memo.presentation_select, session)),
@@ -811,6 +840,8 @@ impl StorageQueryEngine {
         parsed: Option<&Arc<Statement>>,
         params: &[Value],
     ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
+        let _planning = crate::engine::sysvar::builtin::tuning::pin();
+
         if !workload::config().enabled || workload::current().is_some() {
             return Ok(None);
         }
@@ -885,7 +916,7 @@ impl StorageQueryEngine {
             {
                 let bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
                 if let Some(shape) = DerivedText::compile(sql, &source, bits).or_else(|| {
-                    (self.plan_cache_enabled
+                    (self.cache_enabled()
                         && crate::engine::auto_param::AutoParameterizeMode::from_env()
                             != crate::engine::auto_param::AutoParameterizeMode::Off)
                         .then(|| DerivedText::compile_join(sql, &source, bits))
@@ -962,7 +993,7 @@ impl StorageQueryEngine {
                 let auto;
                 let published_params;
                 if parsed.is_none() && owned_params.as_ref().is_none_or(Vec::is_empty) {
-                    let mode = if !self.plan_cache_enabled {
+                    let mode = if !self.cache_enabled() {
                         crate::engine::auto_param::AutoParameterizeMode::Off
                     } else {
                         auto_param_mode_for_statement(
@@ -975,7 +1006,7 @@ impl StorageQueryEngine {
                     auto = crate::engine::auto_param::auto_parameterize(mode, &mut statement);
                     bound = &auto.params;
                     let mut published_vehicle = false;
-                    if self.plan_cache_enabled
+                    if self.cache_enabled()
                         && auto.fingerprint.is_some()
                         && matches!(statement, Statement::Select(_))
                     {
@@ -1029,7 +1060,7 @@ impl StorageQueryEngine {
                             }
                         }
                         if matches!(&statement, Statement::Select(_))
-                            && self.plan_cache_enabled
+                            && self.cache_enabled()
                             && !crate::engine::ai::sql::statement_has_ai(&statement)
                             && !crate::engine::http::statement_has_http(&statement)
                         {
@@ -1043,7 +1074,7 @@ impl StorageQueryEngine {
                             )
                             .map(Arc::new);
                         }
-                        if !self.plan_cache_enabled && matches!(&statement, Statement::Select(_)) {
+                        if !self.cache_enabled() && matches!(&statement, Statement::Select(_)) {
                             if let Some((template, compiled)) =
                                 compiled_select::compile_uncached_prepared_select(
                                     &self.db,
@@ -1148,6 +1179,7 @@ impl StorageQueryEngine {
             workload::config().classify(cost)
         };
         let mut execution = Arc::new(PreparedExecution {
+            planning_version: crate::engine::sysvar::builtin::tuning::planning().version,
             cost,
             fallback,
             ticket: Ticket::cancellable(
@@ -1181,6 +1213,7 @@ impl StorageQueryEngine {
             && (crate::engine::ai::sql::statement_has_ai(&source)
                 || crate::engine::http::statement_has_http(&source)))
             || self.sql_may_call_http(sql)
+            || self.bound_external_call(session, sql)
         {
             // Network/provider concurrency is governed by its independent
             // coordinator budget; waiting RPCs must not consume CPU admission.
@@ -1579,6 +1612,7 @@ impl ExecutionGuard {
     ) -> Result<(), QueryError> {
         let charge = execution_charge(sql, &[], false)?;
         session.workload = Some(Arc::new(PreparedExecution {
+            planning_version: crate::engine::sysvar::builtin::tuning::planning().version,
             cost: None,
             fallback: None,
             ticket: self.ticket.take().expect("inline read ticket"),
