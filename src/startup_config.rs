@@ -369,7 +369,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: true,
         sensitive: false,
     },
-    spec!(cli, "slow_sql_ms", "WB_SLOW_SQL_MS", OptionKind::U64),
+    OptionSpec {
+        name: "slow_sql_ms",
+        env: "WB_SLOW_SQL_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_slow_sql_ms"],
+        cli: true,
+        sensitive: false,
+    },
     OptionSpec {
         name: "ssl_cert",
         env: "WB_SSL_CERT",
@@ -1236,11 +1243,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_BACKUP_FOREGROUND_COMMIT_TARGET_US",
         OptionKind::U64Range(0, 60_000_000)
     ),
-    spec!(
-        "backup_freeze_budget_ms",
-        "WB_BACKUP_FREEZE_BUDGET_MS",
-        OptionKind::U64Range(1, 30000)
-    ),
+    OptionSpec {
+        name: "backup_freeze_budget_ms",
+        env: "WB_BACKUP_FREEZE_BUDGET_MS",
+        kind: OptionKind::U64Range(1, 30000),
+        aliases: &["wb_backup_freeze_budget_ms"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "object_store_config",
         "WB_OBJECT_STORE_CONFIG",
@@ -2052,6 +2062,8 @@ mod tests {
     fn dynamic_limits_share_sql_and_file_aliases_and_ranges() {
         let registry = crate::engine::sysvar::registry();
         for name in [
+            "slow_sql_ms",
+            "backup_freeze_budget_ms",
             "checkpoint_interval_ms",
             "undo_mem_soft_limit",
             "session_result_limit_bytes",

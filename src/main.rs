@@ -479,7 +479,9 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     log_message(format_args!(
         "Binlog: {} | Slow SQL threshold: {}ms",
         if config.binlog.enabled { "ON" } else { "OFF" },
-        config.slow_sql_ms,
+        QueryLogConfig::with_slow_sql_threshold_ms(config.slow_sql_ms)
+            .diagnostic_snapshot()
+            .slow_sql_threshold_ms(),
     ));
     #[cfg(windows)]
     wodenbase::windows_service::ready()?;

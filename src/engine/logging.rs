@@ -28,6 +28,15 @@ impl QueryLogConfig {
         }
     }
 
+    /// Take one snapshot for both the diagnostic decision and the emitted
+    /// threshold. SQL slow-query logging inherits only the startup default.
+    pub fn diagnostic_snapshot(&self) -> Self {
+        crate::engine::sysvar::builtin::limits::SLOW_SQL
+            .runtime()
+            .map(Self::with_slow_sql_threshold_ms)
+            .unwrap_or_else(|| self.clone())
+    }
+
     pub fn slow_sql_threshold_ms(&self) -> u128 {
         self.slow_sql_threshold.as_millis()
     }

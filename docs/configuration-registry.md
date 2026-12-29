@@ -31,7 +31,7 @@ See [interface stability](configuration.md#interface-stability).
 | `backup_chunk_memory_bytes` | `WB_BACKUP_CHUNK_MEMORY_BYTES` | `Integer 8 << 20..1 << 30` | — | No |
 | `backup_copy_threads` | `WB_BACKUP_COPY_THREADS` | `Integer 1..64` | — | No |
 | `backup_foreground_commit_target_us` | `WB_BACKUP_FOREGROUND_COMMIT_TARGET_US` | `Integer 0..60000000` | — | No |
-| `backup_freeze_budget_ms` | `WB_BACKUP_FREEZE_BUDGET_MS` | `Integer 1..30000` | — | No |
+| `backup_freeze_budget_ms` | `WB_BACKUP_FREEZE_BUDGET_MS` | `Integer 1..30000` | wb_backup_freeze_budget_ms | No |
 | `backup_key_file` | `WB_BACKUP_KEY_FILE` | `Nonempty string` | — | No |
 | `backup_open_files` | `WB_BACKUP_OPEN_FILES` | `Integer 16..4096` | — | No |
 | `backup_queue_capacity` | `WB_BACKUP_QUEUE_CAPACITY` | `Integer 1..256` | — | No |
@@ -211,7 +211,7 @@ See [interface stability](configuration.md#interface-stability).
 | `session_temp_undo_limit_bytes` | `WB_SESSION_TEMP_UNDO_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_undo_limit_bytes | No |
 | `slow_query_log` | `WB_SLOW_QUERY_LOG` | `ON/OFF` | — | Yes |
 | `slow_query_log_file` | `WB_SLOW_QUERY_LOG_FILE` | `Nonempty string` | — | Yes |
-| `slow_sql_ms` | `WB_SLOW_SQL_MS` | `Unsigned 64-bit integer` | — | Yes |
+| `slow_sql_ms` | `WB_SLOW_SQL_MS` | `Unsigned 64-bit integer` | wb_slow_sql_ms | Yes |
 | `ssl_ca` | `WB_SSL_CA` | `Nonempty string` | — | No |
 | `ssl_cert` | `WB_SSL_CERT` | `Nonempty string` | ssl_certificate | Yes |
 | `ssl_key` | `WB_SSL_KEY` | `Nonempty string` | — | Yes |

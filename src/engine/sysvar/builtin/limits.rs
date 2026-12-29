@@ -44,10 +44,12 @@ impl Limit {
         }
     }
 
+    pub(crate) fn runtime(&self) -> Option<u64> {
+        self.value.get().map(|v| v.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn get_or(&self, fallback: u64) -> u64 {
-        self.value
-            .get()
-            .map_or(fallback, |v| v.load(Ordering::Relaxed))
+        self.runtime().unwrap_or(fallback)
     }
 
     pub(crate) fn get(&self) -> u64 {
@@ -83,6 +85,10 @@ macro_rules! limits {
 }
 
 limits! {
+    SLOW_SQL: "slow_sql_ms", "WB_SLOW_SQL_MS", crate::engine::QueryLogConfig::DEFAULT_SLOW_SQL_MS, 0, u64::MAX,
+        "Diagnostic slow SQL threshold in milliseconds, independent of long_query_time.";
+    BACKUP_FREEZE: "backup_freeze_budget_ms", "WB_BACKUP_FREEZE_BUDGET_MS", 1000, 1, 30_000,
+        "Budget for the next final backup freeze, in milliseconds.";
     RESULT: "session_result_limit_bytes", "WB_SESSION_RESULT_LIMIT", 0, 0, u64::MAX,
         "Retained response bytes per session. Zero disables the limit.";
     TEMP_TABLES: "session_temp_table_limit", "WB_SESSION_TEMP_TABLE_LIMIT", 1024, 0, u64::MAX,

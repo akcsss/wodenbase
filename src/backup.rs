@@ -329,7 +329,11 @@ fn capture_database(
     check_cancelled(cancelled)?;
     progress("FINAL_BARRIER", bytes_done, files_done, None);
     let final_barrier_started = Instant::now();
-    let freeze_budget = Duration::from_millis(resources::limits()?.freeze_budget_ms);
+    // A concurrent SET must not move a deadline after the final barrier starts.
+    let freeze_budget_ms = crate::engine::sysvar::builtin::limits::BACKUP_FREEZE
+        .get_or(resources::limits()?.freeze_budget_ms);
+    let freeze_budget = Duration::from_millis(freeze_budget_ms);
+    capture_stats.insert("freeze_budget_ms".into(), freeze_budget_ms);
     let final_freeze = db.capture.freeze();
     let drain_started = Instant::now();
     drain_backup_conflicts(db, freeze_budget, cancelled)?;

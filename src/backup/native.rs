@@ -398,6 +398,7 @@ pub(super) fn finish(
     cancelled: &AtomicBool,
     mut progress: impl FnMut(&str),
 ) -> Result<BackupManifest, QueryError> {
+    let freeze_budget_ms = manifest.capture_stats.get("freeze_budget_ms").copied();
     let target = super::resources::limits()?.foreground_commit_target_us;
     let pressured = target > 0
         && manifest
@@ -448,12 +449,14 @@ pub(super) fn finish(
         "WB_BACKUP_CHUNK_MEMORY_BYTES",
         "WB_BACKUP_SPOOL_LIMIT_BYTES",
         "WB_BACKUP_BANDWIDTH_BYTES_PER_SEC",
-        "WB_BACKUP_FREEZE_BUDGET_MS",
         "WB_BACKUP_FOREGROUND_COMMIT_TARGET_US",
     ] {
         if let Some(value) = crate::startup_config::var_os(key) {
             command.env(key, value);
         }
+    }
+    if let Some(ms) = freeze_budget_ms {
+        command.env("WB_BACKUP_FREEZE_BUDGET_MS", ms.to_string());
     }
     command.env("WB_BACKUP_COPY_THREADS", grants.len().to_string());
     #[cfg(not(test))]

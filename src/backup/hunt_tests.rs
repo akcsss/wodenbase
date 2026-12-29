@@ -245,3 +245,63 @@ fn hunt1209_real_handoff_and_copy_crashes_recover_without_manual_repair() {
         e.shutdown().unwrap();
     }
 }
+
+#[test]
+fn dynamic_freeze_budget_is_pinned_at_the_final_barrier() {
+    let dir = root();
+    let engine = StorageQueryEngine::open(dir.path().join("source")).unwrap();
+    let db = engine.db_handle();
+    let set = |ms| {
+        use crate::engine::sysvar::{write_var, SetScope, SysVarValue};
+        write_var(
+            "backup_freeze_budget_ms",
+            SetScope::Global,
+            &mut SessionContext::system_default(),
+            Some(db),
+            SysVarValue::UInt(ms),
+        )
+        .unwrap();
+    };
+    // Prime the startup limits before changing the runtime value.
+    resources::limits().unwrap();
+    let cancel = AtomicBool::new(false);
+    let request = BackupRequest {
+        repository: dir.path().join("image"),
+    };
+    set(1);
+    let manifest = capture_database(
+        db,
+        &request,
+        &random_uuid(),
+        &cancel,
+        |phase, _, _, _| {
+            if phase == "FINAL_BARRIER" {
+                set(30_000);
+            }
+        },
+        |_, _, _| {
+            set(1);
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.capture_stats["freeze_budget_ms"], 30_000);
+    let result = capture_database(
+        db,
+        &BackupRequest {
+            repository: dir.path().join("next"),
+        },
+        &random_uuid(),
+        &cancel,
+        |_, _, _, _| {},
+        |_, _, _| {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        },
+    );
+    set(1000);
+    assert!(result.unwrap_err().message().contains("budget"));
+    engine.execute("CREATE TABLE unblocked(id INT)").unwrap();
+    engine.shutdown().unwrap();
+}

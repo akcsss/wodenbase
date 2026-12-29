@@ -305,11 +305,29 @@ def native_backup(cluster):
         assert cluster.query(2, "SELECT id FROM drain_t") == [{"id": 1}]
 
 
+def diagnostics(cluster):
+    start(cluster, WB_SLOW_SQL_MS=60000)
+    log = cluster.root / "node-1.log"
+    cluster.query(1, "SET GLOBAL slow_sql_ms=0")
+    cluster.query(1, "SELECT SLEEP(0.02) AS diagnostic_marker")
+    cluster.query(1, "SET GLOBAL slow_sql_ms=60000")
+    cluster.query(1, "SELECT SLEEP(0.02) AS quiet_marker")
+    lines = [line for line in log.read_text().splitlines() if "[slow-sql]" in line]
+    assert any("diagnostic_marker" in line and "threshold_ms=0 " in line for line in lines), lines
+    assert not any("quiet_marker" in line for line in lines), lines
+    cluster.query(1, "SET PERSIST wb_slow_sql_ms=42")
+    cluster.query(1, "SET PERSIST backup_freeze_budget_ms=2510")
+    restart(cluster, WB_SLOW_SQL_MS=60000)
+    check_values(cluster, dict(wb_slow_sql_ms=42, long_query_time=60,
+                               wb_backup_freeze_budget_ms=2510))
+    assert "Slow SQL threshold: 42ms" in log.read_text()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
-    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup]:
+    for test in [binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup, diagnostics]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))
             try:
