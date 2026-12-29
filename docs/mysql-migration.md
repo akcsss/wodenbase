@@ -128,6 +128,14 @@ unavailable. Restore the referenced schemas together, or install the external
 tables, views and routines first. Check dynamically constructed SQL with the
 application, and test event bodies before enabling schedules.
 
+By default, `copy` and `dump` include [related accounts, grants and password hashes](../clients/wodenbase_replication/README.md#users-and-privileges).
+Stop account changes during migration. Protect `auth/*.sql` as credential
+material and use verified TLS. For grants with locked new users, pass
+`--skip-password-hashes`. For data and objects only, pass `--users none`.
+Missing definers are still created locked. Existing accounts retain their
+target credentials. Test original application passwords, TLS requirements
+and login restrictions before switching traffic.
+
 Review [database grant patterns](../clients/wodenbase_replication/README.md#database-grant-patterns)
 and default roles before restoring identities. The default `related`
 scope narrows database grants to the selected schema. Full grants can

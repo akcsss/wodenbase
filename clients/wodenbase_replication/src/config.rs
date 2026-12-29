@@ -88,9 +88,16 @@ struct Settings {
     /// Load conflict policy (default error). Drop and truncate destroy data.
     #[arg(long)]
     on_existing: Option<Existing>,
-    /// related, all, none, or comma-separated user@host names (dump or copy).
+    /// related (default), all, none, or comma-separated user@host names (dump or copy).
     #[arg(long)]
     users: Option<String>,
+    /// Transfer selected login hashes (copy and dump, default true). Protect dump files.
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
+    include_password_hashes: Option<bool>,
+    /// Export grants with locked identities and no passwords (copy and dump).
+    #[arg(long, conflicts_with = "include_password_hashes")]
+    #[serde(skip)]
+    skip_password_hashes: bool,
     /// Disable TLS only for trusted local connections.
     #[arg(long, alias = "source-no-tls")]
     no_tls: bool,
@@ -195,6 +202,7 @@ pub struct Config {
     pub format: Format,
     pub existing: Existing,
     pub users: String,
+    pub include_password_hashes: bool,
     pub local: bool,
     pub client_verify: bool,
     pub output: Option<PathBuf>,
@@ -251,6 +259,8 @@ impl Config {
             if diff {
                 ensure!(
                     cli.settings.users.is_none()
+                        && cli.settings.include_password_hashes.is_none()
+                        && !cli.settings.skip_password_hashes
                         && cli.settings.on_existing.is_none()
                         && !cli.settings.no_local_infile
                         && !cli.settings.restore_database_collations,
@@ -289,6 +299,8 @@ impl Config {
                 && a.format.is_none()
                 && a.chunk_rows.is_none()
                 && a.users.is_none()
+                && a.include_password_hashes.is_none()
+                && !a.skip_password_hashes
                 && a.on_existing.is_none()
                 && !a.no_local_infile
                 && !a.restore_database_collations
@@ -400,9 +412,6 @@ impl Config {
             ..Default::default()
         };
         a.threads = threads;
-        if a.users.is_none() && file.dump.users.is_none() {
-            a.users = Some("none".into());
-        }
         let dirs = vec![PathBuf::new(); count];
         let sources = Self::resolve(Command::Dump, a, file.dump, threads, dirs.clone(), true)?;
         let mut targets = Self::resolve(Command::Load, dest, file.load, threads, dirs, true)?;
@@ -439,6 +448,11 @@ impl Config {
         );
         let mut databases = a.database.or(b.database).unwrap_or_default();
         let users = a.users.or(b.users);
+        let hashes = if a.skip_password_hashes {
+            Some(false)
+        } else {
+            a.include_password_hashes.or(b.include_password_hashes)
+        };
         let format = a.format.or(b.format);
         let existing = a.on_existing.or(b.on_existing);
         match command {
@@ -471,8 +485,8 @@ impl Config {
                 ensure!(existing.is_none(), "--on-existing applies to load");
             }
             Command::Load | Command::Verify => ensure!(
-                databases.is_empty() && users.is_none() && format.is_none(),
-                "load and verify read database, users and format from the manifest"
+                databases.is_empty() && users.is_none() && hashes.is_none() && format.is_none(),
+                "load and verify read database, users, password hashes and format from the manifest"
             ),
         }
         ensure!(
@@ -522,6 +536,7 @@ impl Config {
                 threads,
                 chunk_rows,
                 users: users.clone(),
+                include_password_hashes: hashes.unwrap_or(true) && users != "none",
                 format: format.unwrap_or(Format::Csv),
                 existing: existing.unwrap_or(Existing::Error),
                 restore_database_collations,
@@ -717,7 +732,8 @@ fn direct_copy_pairs_sources_and_targets_without_paths() -> Result<()> {
         assert_eq!(source.opts.get_ip_or_hostname(), "src");
         assert_eq!(source.opts.get_tcp_port(), 3308);
         assert_eq!(source.opts.get_user(), Some("reader"));
-        assert_eq!(source.users, "none");
+        assert_eq!(source.users, "related");
+        assert!(source.include_password_hashes);
         assert_eq!(target.opts.get_ip_or_hostname(), "dest");
         assert_eq!(target.opts.get_tcp_port(), 9876);
         assert_eq!(target.opts.get_user(), Some("writer"));
@@ -749,5 +765,39 @@ fn direct_copy_rejects_file_options_and_unsafe_destinations() -> Result<()> {
     let target = Config::copy(Settings::default(), TargetArgs::default(), file)?.remove(0);
     assert_eq!(target.opts.get_tcp_port(), 8738);
     assert_eq!(target.source.unwrap().database, "app");
+    Ok(())
+}
+
+#[test]
+fn password_hash_selection() -> Result<()> {
+    for (args, setting, expected) in [
+        (vec![], "", true),
+        (vec!["--users", "none"], "", false),
+        (
+            vec!["--skip-password-hashes"],
+            "include-password-hashes=true",
+            false,
+        ),
+        (vec!["--include-password-hashes=false"], "", false),
+        (vec![], "include-password-hashes=false", false),
+        (
+            vec!["--include-password-hashes"],
+            "include-password-hashes=false",
+            true,
+        ),
+    ] {
+        let file = || toml::from_str(&format!("dir='out'\n[dump]\ndatabase='app'\n{setting}"));
+        let cli = Cli::try_parse_from(["wr", "copy"].into_iter().chain(args.iter().copied()))?;
+        let cfg = Config::copy(cli.settings, cli.target, file()?)?;
+        assert_eq!(
+            cfg[0].source.as_ref().unwrap().include_password_hashes,
+            expected
+        );
+        let cli = Cli::try_parse_from(["wr", "dump"].into_iter().chain(args))?;
+        assert_eq!(
+            Config::merge(Command::Dump, cli.settings, file()?)?[0].include_password_hashes,
+            expected
+        );
+    }
     Ok(())
 }

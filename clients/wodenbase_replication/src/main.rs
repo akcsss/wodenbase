@@ -22,6 +22,8 @@ mod spatial;
 mod storage;
 mod table_options;
 mod views;
+#[cfg(windows)]
+mod windows;
 
 use anyhow::{bail, ensure, Context, Result};
 use config::Config;

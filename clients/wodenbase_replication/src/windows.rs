@@ -1,6 +1,6 @@
-//! Restrict the still-empty temporary file before writing any workload bytes.
-use super::*;
+//! Restrict the still-empty temporary file before writing sensitive data.
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::{io, path::Path};
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
