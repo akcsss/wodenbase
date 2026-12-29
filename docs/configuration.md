@@ -410,6 +410,10 @@ SET PERSIST wb_repl_max_connections=4, wb_repl_mode='semi_sync',
 SET PERSIST_ONLY wb_mcp_allowed_origins='["https://console.example.org"]';
 ```
 
+In an option file, keep the JSON quotes by enclosing the origin list in
+single quotes, for example `wb_mcp_allowed_origins='["https://console.example.org"]'`.
+The parser removes unprotected quote characters.
+
 Explicit `wb_buffer_pool_pages`, `wb_executor_memory_target_mb` and
 `wb_query_mem_limit_mb` take precedence. Assign `'AUTO'` to each absolute
 setting to resume percentage-based sizing, including when an explicit
@@ -419,7 +423,7 @@ fail. Check `information_schema.WB_ENGINE_STATUS` for `buffer_pool_pages`,
 `*_pct_overridden` indicators. Reducing queue capacity never discards
 accepted jobs. Excess workers finish their current job before retiring.
 Track `event_workers_live`, `backup_workers_live`, `event_jobs_queued`,
-`backup_jobs_queued` and `buffer_pool_io_threads`. Backup workers are
+`backup_jobs_queued` and `buffer_pool_io_threads`. Check `disk_write_floor_bytes` for the active free-space threshold. A zero value means the volume has no active reserve. Increases require enough space for both the threshold and recovery headroom. Backup workers are
 created lazily. The IO automatic target is half the available CPU count,
 rounded down with a minimum of one.
 

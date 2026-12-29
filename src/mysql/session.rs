@@ -317,8 +317,9 @@ pub struct Session<E: QueryEngine> {
     /// for this connection and sent in the initial handshake / AuthSwitch /
     /// full-auth XOR. Password verifiers challenge against this value so a
     /// scramble captured on the wire cannot be replayed on a new connection.
-    advertised_plugin: String,
     handshake_nonce: [u8; crate::mysql::protocol::AUTH_PLUGIN_DATA_LEN],
+    /// Chosen once for both the greeting and subsequent authentication.
+    advertised_plugin: String,
     /// Reusable payload buffer for OK packets. The packet layer already
     /// recycles frame buffers; this keeps the smaller OK payload itself
     /// from allocating on every DML/COMMIT response.

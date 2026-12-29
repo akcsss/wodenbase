@@ -214,7 +214,7 @@ pub(crate) fn apply(changes: &[(&str, &SysVarValue)], db: Option<&crate::storage
     }
 }
 
-// The generation and the five plan-affecting overrides travel together.
+// The generation and the plan-affecting overrides travel together.
 // An old lookup or publication cannot be mistaken for a new plan.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Planning {

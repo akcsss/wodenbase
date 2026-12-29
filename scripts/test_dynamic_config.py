@@ -1096,7 +1096,7 @@ def systems_settings(cluster):
         "repl_require_secure_transport": ("ON", 2),
         "default_auth_plugin": ("mysql_native_password", "'unknown'"),
         "mcp_allowed_origins": ('["https://example.org"]', "'[1]'"),
-        "disk_write_min_free_bytes": (2048*mib, 0), "sequence_wal_batch": (7, 0),
+        "disk_write_min_free_bytes": (320*mib, 0), "sequence_wal_batch": (7, 0),
         "repl_mode": ("semi_sync", "'unknown'"), "repl_semi_sync_wait_count": (2, 0),
         "repl_semi_sync_timeout_ms": (40, 0),
     }
@@ -1117,6 +1117,13 @@ def systems_settings(cluster):
     with cluster.connect(1, user="limited", password="pw", database=None) as conn, conn.cursor() as cur:
         for name in settings:
             rejected(cur.execute, f"SET GLOBAL {name}=DEFAULT", 1227)
+    run("GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'limited'@'%'")
+    with cluster.connect(1, user="limited", password="pw", database=None) as conn, conn.cursor() as cur:
+        cur.execute("SET GLOBAL repl_reconnect_ms=DEFAULT")
+        for name in ["default_auth_plugin", "mcp_allowed_origins", "repl_mode",
+                     "repl_require_secure_transport", "repl_semi_sync_timeout_ms",
+                     "repl_semi_sync_wait_count"]:
+            rejected(cur.execute, f"SET GLOBAL {name}=DEFAULT", 1227 if name == "default_auth_plugin" else 1142)
     with cluster.connect(1) as conn, conn.cursor() as cur:
         cur.execute("SET SESSION wb_parallel_degree=7")
         run("SET PERSIST " + ", ".join(f"{k}='{v[0]}'" for k, v in settings.items()))
@@ -1135,11 +1142,13 @@ def systems_settings(cluster):
     with cluster.connect(1, user="new_plugin", password="sample-pass", database=None) as fresh:
         assert fresh._auth_plugin_name == "caching_sha2_password"
     run("SET GLOBAL default_auth_plugin='mysql_native_password'")
+    check_values(cluster, dict(replica_parallel_workers=4, slave_parallel_workers=4))
     assert run("SELECT @@session.wb_parallel_degree AS degree")[0]["degree"] == 6
     metrics = system_metrics(cluster)
     for name, value in {
         "buffer_pool_pages": 12288, "executor_memory_target_bytes": 192*mib,
         "query_mem_limit_bytes": 48*mib, "buffer_pool_io_threads": 3,
+        "disk_write_floor_bytes": 320*mib,
         "lock_wait_ms": 1700, "repl_next_chunk_bytes": mib,
         "repl_next_max_inflight_bytes": mib,
     }.items():
@@ -1159,6 +1168,9 @@ def systems_settings(cluster):
         run(f"RESET PERSIST {name}")
     restart(cluster)
     check_values(cluster, defaults)
+    cluster.stop(1)
+    start_with_file(cluster, "".join(f"wb_{k}='{v[0]}'\n" for k, v in settings.items()))
+    check_values(cluster, expected)
 
 
 def managed_reload(cluster):
@@ -1287,6 +1299,7 @@ def systems_replication(cluster):
     for node in [1, 2]:
         assert int(system_metrics(cluster, node)["repl_links_pending_reconnect"]) > 0
     # The existing socket continues streaming until explicitly reconnected.
+    assert "via plaintext-loopback" in str(cluster.replica(2))
     cluster.query(1, "INSERT INTO native_data VALUES(1,REPEAT('x',8000))")
     cluster.caught_up(1, 2)
     cluster.query(2, "STOP WB REPLICATION")
@@ -1296,6 +1309,7 @@ def systems_replication(cluster):
     cluster.caught_up(1, 2)
     for node in [1, 2]:
         assert int(system_metrics(cluster, node)["repl_links_pending_reconnect"]) == 0
+    assert "via TLS" in str(cluster.replica(2)), cluster.replica(2)
     before = cluster.master(1)["Semi_Sync_Acked_Commits"]
     for i in range(2, 7):
         cluster.query(1, f"INSERT INTO native_data VALUES({i},REPEAT('x',8000))")
@@ -1381,7 +1395,9 @@ def main():
         binlog, semi_sync_aliases, replication_aliases, limits, sessions, services, outbound, native_backup,
         diagnostics, file_cache, workload, phase_two_settings, policy_concurrency, hnsw,
         hash_join_row, hash_join_vector, admission_startup, admission_settings, admission_sessions,
-        admission_sequence, admission_replication, tuning_settings, tuning_requests, tuning_backup, tuning_plans, systems_settings, systems_resources, systems_replication, managed_reload,
+        admission_sequence, admission_replication, tuning_settings, tuning_requests,
+        tuning_backup, tuning_plans, systems_settings, systems_resources, systems_replication,
+        managed_reload,
     ]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))

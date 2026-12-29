@@ -503,7 +503,10 @@ pub(crate) fn register(reg: &mut Registry) {
             )
         },
         |ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
-            if v.as_str()==Some("AUTO"){crate::engine::executor::mem_budget::derive_executor_target();return Ok(());}
+            if v.as_str() == Some("AUTO") {
+                crate::engine::executor::mem_budget::derive_executor_target();
+                return Ok(());
+            }
             let n = memory_mebibytes(v)?;
             if let Some(db) = ctx.db {
                 crate::engine::executor::mem_budget::validate_executor_target_mb_with_buffer(

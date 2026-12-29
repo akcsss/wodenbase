@@ -173,6 +173,7 @@ fn apply() {
         }
         let path = || values.get(keys[0]).cloned();
         let ok = match i {
+            0 | 1 if values.get(keys[0]).is_some_and(String::is_empty) => false,
             0 => crate::engine::ai::config::LocalConfig::switch(path()).is_ok(),
             1 => crate::engine::http::config::switch(path().unwrap_or_default()).is_ok(),
             2 => crate::backup::switch_spool(path().map(Into::into)).is_ok(),

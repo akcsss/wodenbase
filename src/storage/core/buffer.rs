@@ -674,7 +674,7 @@ impl BufferPool {
             durability,
             lock_wait,
             io_threads:AtomicUsize::new(io_threads),
-            io_layout:parking_lot::RwLock::new(()),
+            io_layout: parking_lot::RwLock::new(()),
             pages_explicit: AtomicBool::new(
                 crate::util::env::var("WB_BUFFER_POOL_PAGES")
                     .ok()

@@ -225,12 +225,14 @@ impl Registry {
         ctx.binlog = Some(&binlog);
         let execution = execution::current();
         ctx.execution = Some(&execution);
+        let publication = systems::PUBLICATION.read();
         let admission = *admission::read();
         ctx.admission = Some(&admission);
         let tuning = *tuning::read();
         ctx.tuning = Some(&tuning);
         let systems = systems::snapshot();
         ctx.systems = Some(&systems);
+        drop(publication);
         let names = match name {
             None => self.shown.as_slice(),
             Some(name) => {

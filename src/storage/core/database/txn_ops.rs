@@ -2862,6 +2862,10 @@ impl Database {
         self.runtime_config_read().undo_retention_guarantee
     }
 
+    pub(crate) fn disk_floor(&self) -> u64 {
+        self.disk_pressure.as_ref().map_or(0, |p| p.floor())
+    }
+
     pub(crate) fn validate_disk_floor(&self, n: u64) -> Result<u64, QueryError> {
         let pressure = self.disk_pressure.as_ref().ok_or_else(|| {
             error(

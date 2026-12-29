@@ -174,6 +174,9 @@ impl Default for Policy {
 }
 static ACTIVE: LazyLock<ArcSwap<Policy>> =
     LazyLock::new(|| ArcSwap::from_pointee(Policy::default()));
+// SHOW must see the same confirmation count and connection cap when
+// they are assigned in a single statement. Do not block it on preparation.
+pub(crate) static PUBLICATION: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static WRITER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 pub(crate) fn current() -> arc_swap::Guard<Arc<Policy>> {
     ACTIVE.load()
@@ -358,8 +361,11 @@ pub(crate) fn publish(
         p.plan_version = p.version;
     }
 
-    other();
-    ACTIVE.store(Arc::new(p));
+    {
+        let _publication = PUBLICATION.write();
+        other();
+        ACTIVE.store(Arc::new(p));
+    }
     drop(prepared);
     if memory {
         crate::engine::executor::mem_budget::refresh_percentages();
@@ -549,6 +555,7 @@ pub(crate) fn metrics(db: &Database) -> Vec<(String, String)> {
         ),
         ("repl_links_pending_reconnect".into(), pending.to_string()),
         ("systems_policy_version".into(), p.version.to_string()),
+        ("disk_write_floor_bytes".into(), db.disk_floor().to_string()),
         (
             "buffer_pool_pct_overridden".into(),
             u8::from(db.pages_explicit()).to_string(),

@@ -195,6 +195,9 @@ impl DiskPressure {
         Ok(n)
     }
     pub(crate) fn set_floor(&self, floor: u64) {
+        // Serialize against refresh so an earlier sample cannot mark the
+        // old threshold fresh after this invalidation.
+        let _sample = self.sampler.lock();
         self.low.store(floor, Ordering::Release);
         self.sampled_until.store(0, Ordering::Release);
     }
@@ -394,7 +397,7 @@ impl DiskPressure {
         let threshold = if self.limited.load(Ordering::Acquire) {
             resume
         } else {
-            self.low.load(Ordering::Acquire).saturating_add(dirty_bytes)
+            low.saturating_add(dirty_bytes)
         };
         let limited = !self.is_armed() || reserve.is_none() || free < threshold;
         let prior = self.limited.swap(limited, Ordering::Release);
