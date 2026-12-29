@@ -1330,7 +1330,7 @@ fn execute_compiled_select_inner(
         && super::simple::fused_single_table_shape_supported(stmt)
     {
         if let Some(result) = run_compiled_select_kernel(db, txn, stmt, &compiled.physical, || {
-            execute_fused_single_table_operator(db, txn, stmt, &compiled.physical)
+            super::simple::execute_descriptor_lob_operator(db, txn, stmt, &compiled.physical)
         })? {
             return Ok(QueryResponse::ResultSet(result));
         }

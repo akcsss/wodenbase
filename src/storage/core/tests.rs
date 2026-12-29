@@ -30556,3 +30556,6 @@ fn aggregate_page_count_disambiguates_repair_epoch_collisions() {
     assert_eq!(prefix(), (32, upper));
     db.rollback_txn(view.txn_id).unwrap();
 }
+
+#[path = "lob_integrity_tests.rs"]
+mod lob_integrity;

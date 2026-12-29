@@ -5019,16 +5019,7 @@ impl CompiledLoadRowProgram {
                     column,
                     charset,
                 } => {
-                    let text = load_utf8(field)?;
-                    if text.len() as u64 > u64::from(*max_len) {
-                        return Err(error(
-                            crate::error::catalog::ER_DATA_TOO_LONG,
-                            format!("data too long for column '{column}'"),
-                        ));
-                    }
-                    if let Some(charset) = charset.as_deref() {
-                        crate::charset::validate_text_for_charset(charset, &text)?;
-                    }
+                    let text = load_text_column(field, charset.as_deref(), *max_len, column)?;
                     payload.push_string_bytes(text.as_bytes())?;
                 }
                 CoercionOp::CharPad {
@@ -7170,9 +7161,17 @@ fn coerce_field_strict(field_bytes: &[u8], op: &CoercionOp) -> Result<Value, Que
             }
             Ok(Value::Bytes(bytes))
         }
-        CoercionOp::Text { .. } | CoercionOp::PassThroughString => {
-            Ok(str_to_string_value(load_utf8(field_bytes)?))
-        }
+        CoercionOp::Text {
+            max_len,
+            column,
+            charset,
+        } => Ok(str_to_string_value(load_text_column(
+            field_bytes,
+            charset.as_deref(),
+            *max_len,
+            column,
+        )?)),
+        CoercionOp::PassThroughString => Ok(str_to_string_value(load_utf8(field_bytes)?)),
         CoercionOp::PassThroughBytes => Ok(Value::Bytes(field_bytes.to_vec())),
         CoercionOp::VectorBase64 {
             datatype,
@@ -7246,6 +7245,26 @@ fn str_to_string_value(s: &str) -> Value {
     } else {
         Value::String(s.to_string())
     }
+}
+
+fn load_text_column<'a>(
+    bytes: &'a [u8],
+    charset: Option<&str>,
+    max_len: u32,
+    column: &str,
+) -> Result<&'a str, QueryError> {
+    let text = load_utf8(bytes)?;
+    let end = crate::charset::text_column_prefix_len(charset, text, max_len)?;
+    if text[end..].bytes().any(|b| b != b' ') {
+        return Err(error(
+            crate::error::catalog::ER_DATA_TOO_LONG,
+            format!("data too long for column '{column}'"),
+        ));
+    }
+    if let Some(charset) = charset {
+        crate::charset::validate_text_for_charset(charset, &text[..end])?;
+    }
+    Ok(&text[..end])
 }
 
 fn load_utf8(bytes: &[u8]) -> Result<&str, QueryError> {
@@ -8465,6 +8484,26 @@ mod tests {
         let engine = StorageQueryEngine::open_with_storage_config(tmp.path(), config).unwrap();
         crate::engine::sysvar::builtin::query::allow_test_server_files();
         (engine, tmp)
+    }
+
+    #[test]
+    fn lob_load_text_limits_use_the_column_charset() {
+        let (engine, dir) = setup_strict_load_engine();
+        engine
+            .execute("CREATE TABLE load_body (a TINYTEXT CHARACTER SET latin1)")
+            .unwrap();
+        let path = dir.path().join("text.csv");
+        let sql = format!("LOAD DATA INFILE '{}' INTO TABLE load_body", path.display());
+        std::fs::write(&path, format!("{}\n", "é".repeat(255))).unwrap();
+        engine.execute(&sql).unwrap();
+        std::fs::write(&path, format!("{}\n", "é".repeat(256))).unwrap();
+        assert_eq!(engine.execute(&sql).unwrap_err().code(), 1406);
+        let QueryResponse::ResultSet(result) =
+            engine.execute("SELECT LENGTH(a) FROM load_body").unwrap()
+        else {
+            panic!("expected loaded text");
+        };
+        assert_eq!(result.rows, vec![vec![Value::Int(255)]]);
     }
 
     #[test]

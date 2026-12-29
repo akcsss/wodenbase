@@ -2182,10 +2182,9 @@ fn redo_page_update_with_context(
     file.flush().map_err(io_err)
 }
 
-/// LOB reservations publish their allocation metadata before chain pages.
-/// Recreate that source extent before making the metadata readable, including
-/// at a crash/stream prefix ending between reservation and the first page.
-/// Unreferenced reserved pages may be zero until subsequent redo arrives.
+/// Older writers published the allocation metadata before the chain FPIs.
+/// Restore their extent even on equal-LSN replay. New growth publishes its
+/// high-water mark last, using the same page format and redo records.
 fn redo_lob_allocation_length(
     relative: &str,
     page_id: u64,

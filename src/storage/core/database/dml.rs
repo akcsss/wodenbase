@@ -500,6 +500,52 @@ impl Database {
         }
     }
 
+    fn lob_storage_bytes<'a>(
+        kind: &ColumnKind,
+        value: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, QueryError> {
+        use std::borrow::Cow;
+        Ok(match (kind, value) {
+            (
+                ColumnKind::VarString | ColumnKind::VarBytes,
+                Value::String(s) | Value::Decimal(s),
+            ) => Cow::Borrowed(s.as_bytes()),
+            (ColumnKind::VarString | ColumnKind::VarBytes, Value::SmallString(s)) => {
+                Cow::Borrowed(s.as_slice())
+            }
+            (ColumnKind::VarString | ColumnKind::VarBytes, Value::Bytes(b)) => {
+                Cow::Borrowed(b.as_slice())
+            }
+            (ColumnKind::VarString, _) => Cow::Owned(value_to_string_bytes(value)),
+            (ColumnKind::Json, _) => json_coerce_to_jsonb(value)?,
+            (ColumnKind::Geometry, _) => Cow::Owned(geometry_coerce_to_internal(value)?),
+            (ColumnKind::Vector { dim, datatype }, _) => {
+                vector_coerce_to_internal_cow(value, *datatype, *dim)?
+            }
+            _ => Cow::Owned(value_to_bytes(value)),
+        })
+    }
+
+    fn allocate_lob_bytes(
+        &self,
+        table_id: u64,
+        bytes: &[u8],
+        compressible: bool,
+    ) -> Result<LobRef, QueryError> {
+        // Only allocation and WAL publication require the table's exclusive
+        // overflow handle. Keep both the bytes and the lease alive through it.
+        let compressed = OverflowFile::prepare_compressed_lob(bytes, compressible)?;
+        let lob = self.with_overflow_mut(table_id, |file| {
+            file.allocate_prepared_chain(bytes, compressed.as_ref().map(|(v, _)| v.as_slice()))
+        })?;
+        drop(compressed);
+        if let Err(err) = crate::engine::cancel::check_cancelled() {
+            self.free_lob_or_defer(table_id, &lob);
+            return Err(err);
+        }
+        Ok(lob)
+    }
+
     /// Same conservative admission test for ordinary externalization and
     /// sparse-undo full-row rewrites. A true result cannot create LOB owners.
     fn row_lobs_stay_inline(codec: &RowCodec, values: &[Value]) -> bool {
@@ -559,17 +605,42 @@ impl Database {
         // Rule (b): externalize the largest remaining LOB column until
         // the row fits one page (or none remain — heap then rejects it).
         let extra: usize = reuse.iter().flatten().map(|lob| lob.delta.row_bytes()).sum();
+        // At very low thresholds a descriptor can exceed its inline value.
+        // Drop such optional descriptors before trying to shrink a wide row.
+        if threshold < LOB_DESCRIPTOR_LEN
+            && estimate_value_section_len(values, codec, &externalized) + extra
+                > PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE
+        {
+            for i in 0..n {
+                if lob_byte_len(i) <= LOB_DESCRIPTOR_LEN && !matches!(reuse.get(i), Some(Some(_))) {
+                    externalized[i] = false;
+                }
+            }
+        }
         loop {
             let est = estimate_value_section_len(values, codec, &externalized) + extra;
             if est + PAGE_HEADER_SIZE + SLOT_SIZE <= PAGE_SIZE {
                 break;
             }
             let candidate = (0..n)
-                .filter(|&i| !externalized[i] && is_lob_col(i) && lob_byte_len(i) > 0)
+                .filter(|&i| {
+                    !externalized[i] && is_lob_col(i) && lob_byte_len(i) > LOB_DESCRIPTOR_LEN
+                })
                 .max_by_key(|&i| lob_byte_len(i));
             match candidate {
                 Some(i) => externalized[i] = true,
-                None => break,
+                None => {
+                    // The bitmap covers *all* variable columns. Even a value
+                    // larger than its descriptor may save less than the cost
+                    // of enabling that bitmap for the row.
+                    if !has_forced_external
+                        && estimate_value_section_len(values, codec, &[])
+                            <= PAGE_SIZE - PAGE_HEADER_SIZE - SLOT_SIZE
+                    {
+                        return Ok((Vec::new(), Vec::new()));
+                    }
+                    break;
+                }
             }
         }
         if !externalized.iter().any(|&e| e) {
@@ -588,9 +659,7 @@ impl Database {
                         let edits = lob.delta.bytes();
                         if edits.len() > json_delta::INLINE {
                             let physical = lob.base().total_len as u32;
-                            let chain = self.with_overflow_mut(table_id, |ovf| {
-                                ovf.allocate_chain_compressible(edits, true)
-                            })?;
+                            let chain = self.allocate_lob_bytes(table_id, edits, true)?;
                             self.dml_stats.record_lob_chain_externalized(chain.total_len);
                             newly_allocated.push(chain.clone());
                             lob.delta = JsonDelta::Spilled {
@@ -602,21 +671,11 @@ impl Database {
                         mask[i] = Some(lob);
                         continue;
                     }
-                    let bytes = match codec.columns[i].kind {
-                        ColumnKind::VarString => value_to_string_bytes(&values[i]).into(),
-                        ColumnKind::Json => json_coerce_to_jsonb(&values[i])?,
-                        ColumnKind::Geometry => geometry_coerce_to_internal(&values[i])?.into(),
-                        ColumnKind::Vector { dim, datatype } => {
-                            vector_coerce_to_internal(&values[i], datatype, dim)?.into()
-                        }
-                        _ => value_to_bytes(&values[i]).into(),
-                    };
+                    let bytes = Self::lob_storage_bytes(&codec.columns[i].kind, &values[i])?;
                     // M5(LOB compression) — text/json/bytes/geometry are compressible; vector
                     // is already-compact f32 little-endian that lz4 cannot shrink (only adds CPU) → skip.
                     let compressible = !matches!(codec.columns[i].kind, ColumnKind::Vector { .. });
-                    let lob = self.with_overflow_mut(table_id, |ovf| {
-                        ovf.allocate_chain_compressible(&bytes, compressible)
-                    })?;
+                    let lob = self.allocate_lob_bytes(table_id, &bytes, compressible)?;
                     // M6(LOB) — record the bytes allocated for one externalized chain (raw bytes).
                     self.dml_stats
                         .record_lob_chain_externalized(bytes.len() as u64);
@@ -640,10 +699,7 @@ impl Database {
         let mut freed: u64 = 0;
         for mask in masks {
             for lob in mask.iter().flatten() {
-                if self
-                    .with_overflow_mut(table_id, |ovf| ovf.free_chain(lob))
-                    .is_ok()
-                {
+                if self.free_lob_or_defer(table_id, lob) {
                     freed = freed.saturating_add(1);
                 }
             }
@@ -659,10 +715,7 @@ impl Database {
     pub(crate) fn free_lob_chains(&self, table_id: u64, chains: &[LobRef]) {
         let mut freed: u64 = 0;
         for lob in chains {
-            if self
-                .with_overflow_mut(table_id, |ovf| ovf.free_chain(lob))
-                .is_ok()
-            {
+            if self.free_lob_or_defer(table_id, lob) {
                 freed = freed.saturating_add(1);
             }
         }
@@ -783,16 +836,10 @@ impl Database {
                 continue;
             }
             let Some(column) = codec.columns.get(col) else { continue };
-            let new_bytes = match &column.kind {
-                ColumnKind::VarString => value_to_string_bytes(value).into(),
-                ColumnKind::Json => json_coerce_to_jsonb(value)?,
-                ColumnKind::Geometry => geometry_coerce_to_internal(value)?.into(),
-                ColumnKind::Vector { dim, datatype } => {
-                    vector_coerce_to_internal(value, *datatype, *dim)?.into()
-                }
-                ColumnKind::VarBytes => value_to_bytes(value).into(),
-                _ => continue,
-            };
+            if !column_kind_can_externalize(&column.kind) {
+                continue;
+            }
+            let new_bytes = Self::lob_storage_bytes(&column.kind, value)?;
             let base = old_lob.base();
             let len = new_bytes.len();
             let can_patch = matches!(column.kind, ColumnKind::Json)
@@ -825,8 +872,23 @@ impl Database {
                     }
                 }
             } else {
-                let original = self.with_overflow_read(storage_id, |ovf| ovf.read_chain(&base))?;
-                if original.as_slice() == new_bytes.as_ref() {
+                // The locking read already decoded these exact bytes. Sparse
+                // placeholders and non-canonical kinds still use the chain.
+                let old = match (&column.kind, old_values.get(col)) {
+                    (ColumnKind::VarBytes, Some(Value::Bytes(b))) => Some(b.as_slice()),
+                    (ColumnKind::VarString, Some(Value::String(s))) => Some(s.as_bytes()),
+                    (ColumnKind::VarString, Some(Value::SmallString(s))) => Some(s.as_slice()),
+                    _ => None,
+                };
+                let equal = match old.filter(|bytes| bytes.len() as u64 == base.total_len) {
+                    Some(bytes) => bytes == new_bytes.as_ref(),
+                    None => {
+                        self.with_overflow_read(storage_id, |ovf| ovf.read_chain(&base))?
+                            .as_slice()
+                            == new_bytes.as_ref()
+                    }
+                };
+                if equal {
                     reuse_mask[col] = Some(base);
                 }
             }
@@ -3890,7 +3952,7 @@ impl Database {
         // the encoded shape rather than rejecting every first UPDATE.
         if patch_source.is_none()
             && header.undo_ptr.is_none()
-            && !heap.read().has_reserved_undo_slot(row_id)?
+            && !heap.read().has_undo_slot_for_patch(row_id, true)?
         {
             return Ok(None);
         }
@@ -5455,8 +5517,8 @@ impl Database {
             "CHECK could not obtain a stable LOB view; retry when writes subside"))
     }
 
-    /// Check physical LOB pages in bounded lock batches, then materialize
-    /// snapshot-visible chains a heap page at a time. The pin prevents purge
+    /// Check physical LOB pages in bounded lock batches, then validate
+    /// snapshot-visible chains one at a time. The pin prevents purge
     /// from reclaiming historical chains while writers replace live values.
     pub(crate) fn check_table_lob_integrity(&self, table: &TableSchema) -> Vec<String> {
         let mut problems = Vec::new();
@@ -5471,11 +5533,45 @@ impl Database {
         }
         if any_lob_pages || table_has_externalizable_column(table) {
             let result = (|| {
+                let policy = self.scan_cache_policy_for_table(table)?;
                 for sid in storage_ids {
                     let pages = self.with_heap_read(sid, |heap| heap.page_count())?;
                     for page in 0..pages {
                         crate::engine::cancel::check_cancelled()?;
-                        self.scan_rows_storage_range(table, sid, snapshot.txn, page, page + 1)?;
+                        let mut ids = Vec::new();
+                        let mut memory =
+                            crate::engine::executor::mem_budget::ScopedCharge::tracked();
+                        self.with_heap_read(sid, |heap| {
+                            heap.scan_mvcc_columns_range_until_with_policy(
+                                &[],
+                                page,
+                                page + 1,
+                                policy,
+                                |row| {
+                                    memory.push_owned(&mut ids, row.row_id, 0)?;
+                                    Ok(false)
+                                },
+                            )
+                        })?;
+                        for id in ids {
+                            let Some((_, refs)) =
+                                self.read_lob_projection_row(table, sid, id, snapshot.txn)?
+                            else {
+                                continue;
+                            };
+                            for (column, lob) in refs {
+                                self.with_overflow_read(sid, |file| {
+                                    let kind = &table.row_codec.columns[column].kind;
+                                    match kind {
+                                        ColumnKind::VarString | ColumnKind::Vector { .. } => {
+                                            overflow_bytes_to_value(kind, file.read_chain(&lob)?)?;
+                                            Ok(())
+                                        }
+                                        _ => file.visit_chain(&lob, |_| Ok(())),
+                                    }
+                                })?;
+                            }
+                        }
                     }
                 }
                 Ok::<_, QueryError>(())

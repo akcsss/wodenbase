@@ -591,3 +591,147 @@ fn insert_values_expressions_resolve_target_columns_left_to_right() {
         ]]
     );
 }
+
+#[test]
+fn lob_rollback_preserves_inline_layout_across_threshold_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut other = SessionContext::default();
+    let fixed = (0..65)
+        .map(|i| format!("k{i} BINARY(250)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!(
+            "CREATE TABLE edge(id INT PRIMARY KEY,{fixed},a BLOB,b BLOB,c BLOB,d BLOB)"
+        ))
+        .unwrap();
+    engine
+        .execute("INSERT INTO edge(id,a,b,c,d) VALUES(1,'a','b','c','d')")
+        .unwrap();
+    for rollback in ["ROLLBACK TO SAVEPOINT s", "ROLLBACK"] {
+        for sql in [
+            "BEGIN",
+            "SAVEPOINT s",
+            "UPDATE edge SET a=REPEAT('x',50000),b=NULL,c=NULL,d=NULL WHERE id=1",
+        ] {
+            engine.execute_with_session(&mut session, sql).unwrap();
+        }
+        engine
+            .execute_with_session(&mut other, "SET GLOBAL wb_lob_inline_max=0")
+            .unwrap();
+        let result = engine.execute_with_session(&mut session, rollback);
+        engine
+            .execute_with_session(&mut other, "SET GLOBAL wb_lob_inline_max=4096")
+            .unwrap();
+        result.unwrap();
+        engine.execute_with_session(&mut session, "COMMIT").unwrap();
+        assert_eq!(
+            cell(&engine, "SELECT HEX(CONCAT(a,b,c,d)) FROM edge"),
+            "61626364"
+        );
+    }
+}
+
+#[test]
+fn lob_text_limits_follow_target_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "SET sql_mode='STRICT_TRANS_TABLES'",
+        "CREATE TABLE body(id INT PRIMARY KEY,a TINYTEXT CHARACTER SET latin1,b TEXT CHARACTER SET latin1,c TINYTEXT CHARACTER SET gbk)",
+        "INSERT INTO body VALUES(1,REPEAT('é',255),REPEAT('é',65535),CONCAT(REPEAT('猫',127),'a'))",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    for sql in [
+        "UPDATE body SET b=REPEAT('é',65536)",
+        "UPDATE body SET c=REPEAT('猫',128)",
+    ] {
+        let err = engine.execute_with_session(&mut session, sql).unwrap_err();
+        assert!(err.is(crate::error::catalog::ER_DATA_TOO_LONG));
+    }
+    engine
+        .execute_with_session(&mut session, "SET sql_mode=''")
+        .unwrap();
+    engine
+        .execute_with_session(&mut session, "UPDATE body SET b=REPEAT('é',65536)")
+        .unwrap();
+    assert_eq!(session.warnings.len(), 1);
+    assert_eq!(
+        cell(
+            &engine,
+            "SELECT CONCAT(LENGTH(a),',',LENGTH(b),',',CHAR_LENGTH(b),',',LENGTH(c)) FROM body"
+        ),
+        "255,65535,65535,255"
+    );
+}
+
+#[test]
+fn lob_inline_fallback_accounts_for_the_whole_external_bitmap() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let fixed = (0..64)
+        .map(|i| format!("k{i} BINARY(250)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let variable = (0..9)
+        .map(|i| format!("b{i} BLOB"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!(
+            "CREATE TABLE edge(id INT PRIMARY KEY,{fixed},pad BINARY(242),{variable})"
+        ))
+        .unwrap();
+    // 21 bytes fit exactly. Saving one byte costs two bitmap bytes.
+    for threshold in [0, 20, 4096] {
+        engine
+            .execute(&format!("SET GLOBAL wb_lob_inline_max={threshold}"))
+            .unwrap();
+        engine
+            .execute(&format!(
+                "INSERT INTO edge(id,b0) VALUES({threshold},REPEAT('a',21))"
+            ))
+            .unwrap();
+    }
+    assert_eq!(cell(&engine, "SELECT SUM(LENGTH(b0)) FROM edge"), "63");
+    assert_eq!(
+        engine
+            .execute("INSERT INTO edge(id,b0,b1) VALUES(42,REPEAT('a',21),'x')")
+            .unwrap_err()
+            .code(),
+        1118
+    );
+}
+
+#[test]
+fn lob_target_byte_prefix_matches_encoding_at_each_character_boundary() {
+    for (charset, text) in [
+        ("utf8mb4", "A猫🍎é"),
+        ("gbk", "A猫中文"),
+        ("gb18030", "中文🍎z"),
+        ("latin1", "éÅx"),
+        ("utf16", "a🍎中"),
+        ("utf16le", "🍎文a"),
+        ("ucs2", "a中文"),
+        ("utf32", "a🍎文"),
+    ] {
+        let info = crate::charset::resolve_charset(charset).unwrap();
+        let encoded =
+            |s: &str| wodenbase_charset::encode_string_lossy_cow_info(Some(info), s).len();
+        for limit in 0..=encoded(text) + 1 {
+            let expected = (0..=text.len())
+                .filter(|&i| text.is_char_boundary(i) && encoded(&text[..i]) <= limit)
+                .max()
+                .unwrap();
+            assert_eq!(
+                crate::charset::text_column_prefix_len(Some(charset), text, limit as u32).unwrap(),
+                expected,
+                "{charset}, budget {limit}"
+            );
+        }
+    }
+}

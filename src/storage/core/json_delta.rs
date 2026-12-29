@@ -444,12 +444,22 @@ impl JsonDelta {
         }
         let (mut source, mut dest) = (0, 0);
         let mut rest = self.bytes();
+        // A slice contained entirely in the unchanged tail returns the
+        // base reader's buffer directly. Admit a separate buffer only once
+        // the first edit contributes to this range.
         let mut out = Vec::new();
         while !rest.is_empty() {
             let (pos, removed, insert) = take_edit(&mut rest)?;
             let before = dest + (pos - source);
             if before >= end {
                 break;
+            }
+            if out.capacity() == 0 && start < before + insert.len() {
+                crate::engine::executor::mem_budget::try_reserve_vec_exact(
+                    &mut out,
+                    end - start,
+                    "JSON LOB range",
+                )?;
             }
             if start < before {
                 out.extend(read(source + (start - dest), before - start)?);

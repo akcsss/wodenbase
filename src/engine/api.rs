@@ -222,7 +222,9 @@ impl ResultMemory {
         }
     }
 
-    fn grow(&mut self, additional: usize) -> Result<(), QueryError> {
+    /// Admit retained result bytes before allocation. A builder using this
+    /// path accounts for all rows and transfers this guard to the result.
+    pub(crate) fn grow(&mut self, additional: usize) -> Result<(), QueryError> {
         use crate::engine::executor::mem_budget::{
             ControlledMemoryCategory, ControlledMemoryCharge,
         };

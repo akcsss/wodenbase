@@ -685,7 +685,11 @@ fn encode_mvcc_row(
     // catches the common case without paying for a full encode pass.
     let has_external = external.iter().any(|e| e.is_some());
     let mut value_bytes_est: usize = 0;
-    for value in values {
+    for (column, value) in values.iter().enumerate() {
+        if let Some(Some(lob)) = external.get(column) {
+            value_bytes_est += lob.encoded_len() + 5;
+            continue;
+        }
         // Conservative upper-bound: header byte(s) for the value kind,
         // plus payload bytes for the variable-length payload (string
         // bytes are stored verbatim, Decimal text fits in its len),
@@ -2079,6 +2083,12 @@ pub struct RowCodec {
 }
 
 impl RowCodec {
+    pub(crate) fn can_externalize_column(&self, column: usize) -> bool {
+        self.columns
+            .get(column)
+            .is_none_or(|c| column_kind_can_externalize(&c.kind))
+    }
+
     pub(crate) fn is_text_or_binary_lob_column(&self, column: usize) -> bool {
         matches!(
             self.columns.get(column).map(|codec| &codec.kind),

@@ -647,11 +647,21 @@ fn execute_fused_single_table_from_source(
     }
     let columns = single_table_result_columns(stmt, &table.schema, table.alias.as_deref())?;
 
-    if filter.is_none() {
-        if let Some(rows) =
-            execute_descriptor_lob_projection(db, txn, stmt, &table.schema, ids.as_deref())?
-        {
-            return Ok(Some(ResultSet::new(columns, rows)));
+    if let Some(projections) = compile_descriptor_lob_projection(stmt, &table.schema) {
+        if let Some((rows, memory)) = execute_descriptor_lob_projection(
+            db,
+            txn,
+            stmt,
+            &table.schema,
+            LobProjectionSource::from_ids(ids.as_deref()),
+            filter.as_ref(),
+            &projections,
+        )? {
+            return Ok(Some(ResultSet {
+                columns,
+                rows,
+                memory,
+            }));
         }
     }
 
@@ -899,6 +909,9 @@ fn finish_single_table_rows(
 
 #[derive(Clone, Copy)]
 enum DescriptorLobProjection {
+    Inline {
+        column: usize,
+    },
     Length {
         column: usize,
     },
@@ -937,15 +950,27 @@ fn const_i64(expr: &Expr) -> Option<i64> {
 }
 
 pub(crate) fn descriptor_lob_projection_shape_supported(stmt: &Select) -> bool {
-    !stmt.projection.is_empty()
-        && stmt.selection.is_none()
-        && stmt.group_by.is_empty()
+    stmt.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Expr {
+                expr: Expr::Function { .. },
+                ..
+            }
+        )
+    }) && stmt.group_by.is_empty()
         && stmt.having.is_none()
         && stmt.order_by.is_empty()
         && !stmt.distinct
         && !stmt.for_update
         && stmt.projection.iter().all(|item| {
             matches!(
+                item,
+                SelectItem::Expr {
+                    expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
+                    ..
+                }
+            ) || matches!(
                 item,
                 SelectItem::Expr {
                     expr: Expr::Function { name, distinct: false, .. },
@@ -962,11 +987,31 @@ fn compile_descriptor_lob_projection(
     stmt: &Select,
     table: &TableSchema,
 ) -> Option<Vec<DescriptorLobProjection>> {
-    if !descriptor_lob_projection_shape_supported(stmt) || table.is_partitioned() {
+    if !descriptor_lob_projection_shape_supported(stmt)
+        || table.is_partitioned()
+        || table.row_security.enabled
+        || crate::storage::rowid::query_column_index(table).is_some()
+        || table
+            .columns
+            .iter()
+            .any(|c| c.generated_expr.is_some() && !c.generated_stored)
+    {
         return None;
     }
     let mut out = Vec::with_capacity(stmt.projection.len());
     for item in &stmt.projection {
+        if let SelectItem::Expr {
+            expr: expr @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+            ..
+        } = item
+        {
+            let column = expr_column_index(expr, table)?;
+            if table.row_codec.can_externalize_column(column) {
+                return None;
+            }
+            out.push(DescriptorLobProjection::Inline { column });
+            continue;
+        }
         let SelectItem::Expr {
             expr:
                 Expr::Function {
@@ -1030,121 +1075,302 @@ fn compile_descriptor_lob_projection(
     (!out.is_empty()).then_some(out)
 }
 
+enum LobProjectionSource<'a> {
+    Heap,
+    Candidates(&'a [RowId]),
+    Range(&'a IndexSchema, Option<IndexBound>, Option<IndexBound>),
+}
+
+impl<'a> LobProjectionSource<'a> {
+    fn from_ids(ids: Option<&'a [RowId]>) -> Self {
+        ids.map_or(Self::Heap, Self::Candidates)
+    }
+}
+
+/// Only claim the early dispatch when this plan can use the descriptor
+/// reader. In particular, local index row IDs require the partition scan
+/// dispatcher and must never reach a generic single-storage fallback here.
+pub(super) fn execute_descriptor_lob_operator(
+    db: &Arc<Database>,
+    txn: TxnView,
+    stmt: &Select,
+    plan: &PhysicalPlan,
+) -> Result<Option<ResultSet>, QueryError> {
+    let mut scan = plan;
+    while let PhysicalPlan::Limit { input, .. } | PhysicalPlan::Projection { input, .. } = scan {
+        scan = input;
+    }
+    let table = match scan {
+        PhysicalPlan::SeqScan { table, .. }
+        | PhysicalPlan::IndexLookup { table, .. }
+        | PhysicalPlan::IndexMultiLookup { table, .. }
+        | PhysicalPlan::IndexRangeScan { table, .. } => table,
+        _ => return Ok(None),
+    };
+    let Some(projections) = compile_descriptor_lob_projection(stmt, &table.schema) else {
+        return Ok(None);
+    };
+    if txn.historical || crate::engine::executor::temporal::txn_for_table(txn, table).historical {
+        return Ok(None);
+    }
+    // An equality on a non-unique key can cover the entire table. Keep
+    // those probes and ranges incremental, including the residual predicate
+    // for old versions. Defer unbounded IN-list dedup to the general plan.
+    let owned;
+    let (source, filter) = match scan {
+        PhysicalPlan::IndexLookup {
+            index,
+            key,
+            exact,
+            covering,
+            filter,
+            ..
+        } if !*exact || !index.unique || key.0.iter().any(|v| matches!(v, KeyPart::Null)) => {
+            if index.is_global() || *covering || !index.included_columns.is_empty() {
+                return Ok(None);
+            }
+            let bound = IndexBound {
+                key: key.clone(),
+                inclusive: true,
+            };
+            (
+                LobProjectionSource::Range(index, Some(bound.clone()), Some(bound)),
+                filter.as_ref(),
+            )
+        }
+        PhysicalPlan::IndexRangeScan {
+            index,
+            low,
+            high,
+            reverse,
+            covering,
+            filter,
+            ..
+        } => {
+            if *reverse || index.is_global() || *covering || !index.included_columns.is_empty() {
+                return Ok(None);
+            }
+            (
+                LobProjectionSource::Range(index, low.clone(), high.clone()),
+                filter.as_ref(),
+            )
+        }
+        PhysicalPlan::IndexMultiLookup {
+            index, keys, exact, ..
+        } if !*exact
+            || !index.unique
+            || keys.len() > crate::engine::executor::vec::DEFAULT_BATCH_ROWS
+            || keys
+                .iter()
+                .any(|key| key.0.iter().any(|v| matches!(v, KeyPart::Null))) =>
+        {
+            return Ok(None);
+        }
+        _ => {
+            let Some(source) = simple_scan_source(db, txn, plan)? else {
+                return Ok(None);
+            };
+            owned = source;
+            (
+                LobProjectionSource::from_ids(owned.1.as_deref()),
+                owned.2.as_ref(),
+            )
+        }
+    };
+    let columns = single_table_result_columns(stmt, &table.schema, table.alias.as_deref())?;
+    Ok(execute_descriptor_lob_projection(
+        db,
+        txn,
+        stmt,
+        &table.schema,
+        source,
+        filter,
+        &projections,
+    )?
+    .map(|(rows, memory)| ResultSet {
+        columns,
+        rows,
+        memory,
+    }))
+}
+
 fn execute_descriptor_lob_projection(
-    db: &Database,
+    db: &Arc<Database>,
     txn: TxnView,
     stmt: &Select,
     table: &TableSchema,
-    ids: Option<&[RowId]>,
-) -> Result<Option<Vec<Vec<Value>>>, QueryError> {
-    let Some(projections) = compile_descriptor_lob_projection(stmt, table) else {
-        return Ok(None);
+    source: LobProjectionSource<'_>,
+    filter: Option<&Expr>,
+    projections: &[DescriptorLobProjection],
+) -> Result<Option<(Vec<Vec<Value>>, crate::engine::api::ResultMemory)>, QueryError> {
+    let mut memory = crate::engine::api::ResultMemory::default();
+    let filter = if let Some(expr) = filter {
+        let mut referenced = std::collections::HashSet::new();
+        let compiled = CompiledTableExpr::compile_once(expr, table);
+        if !compiled.try_collect_referenced_columns(&mut referenced)
+            || referenced
+                .into_iter()
+                .any(|col| table.row_codec.can_externalize_column(col))
+        {
+            return Ok(None);
+        }
+        Some(compiled)
+    } else {
+        None
     };
     #[cfg(test)]
     DESCRIPTOR_LOB_PROJECTION_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let owned_ids;
-    let ids = match ids {
-        Some(ids) => ids,
-        None => {
-            owned_ids = db.scan_visible_row_ids(table, txn)?;
-            &owned_ids
-        }
-    };
-    let offset = select_offset(stmt)?;
+    let mut offset = select_offset(stmt)?;
     let limit = select_limit(stmt)?.unwrap_or(usize::MAX);
     if limit == 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((Vec::new(), memory)));
     }
+    let bound = if filter.is_none() {
+        offset.saturating_add(limit)
+    } else {
+        usize::MAX
+    };
     let mut rows = Vec::new();
-    let mut visible_ordinal = 0usize;
-    for row_id in ids.iter().copied() {
+    let mut ranges = smallvec::SmallVec::<[(usize, usize, usize, usize); 4]>::new();
+    let heap_scan = matches!(source, LobProjectionSource::Heap);
+    let mut project = |row_id| -> Result<bool, QueryError> {
         crate::engine::cancel::check_cancelled()?;
-        let mut row = Vec::with_capacity(projections.len());
-        let mut visible = true;
-        for projection in &projections {
-            let value = match *projection {
-                DescriptorLobProjection::Length { column } => {
-                    db.lob_column_byte_length_visible(table, row_id, txn, column)?
+        if offset != 0 && filter.is_none() {
+            // An index can supply candidates that are invisible in this view.
+            if heap_scan || db.is_row_id_visible(table, row_id, txn)? {
+                offset -= 1;
+            }
+            return Ok(false);
+        }
+        let Some((values, refs)) = db.read_lob_projection_row(table, table.id, row_id, txn)? else {
+            return Ok(false);
+        };
+        if let Some(expr) = &filter {
+            if !expr.eval_bool(table, &values)? {
+                return Ok(false);
+            }
+            if offset != 0 {
+                offset -= 1;
+                return Ok(false);
+            }
+        }
+        ranges.clear();
+        use crate::engine::executor::mem_budget::{
+            try_clone_value, try_copy_bytes, try_reserve_vec_exact, try_vec_with_capacity,
+        };
+        if rows.len() == rows.capacity() {
+            let growth = rows.capacity().max(4);
+            memory.grow(growth.saturating_mul(std::mem::size_of::<Vec<Value>>()))?;
+            try_reserve_vec_exact(&mut rows, growth, "LOB result rows")?;
+        }
+        memory.grow(
+            projections
+                .len()
+                .saturating_mul(std::mem::size_of::<Value>()),
+        )?;
+        let mut row = try_vec_with_capacity(projections.len(), "LOB projection")?;
+        for (slot, projection) in projections.iter().enumerate() {
+            use DescriptorLobProjection::*;
+            let column = match *projection {
+                Inline { column } => {
+                    memory.grow(values[column].allocated_bytes())?;
+                    row.push(try_clone_value(&values[column], "LOB inline column")?);
+                    continue;
                 }
-                DescriptorLobProjection::Substring { column, start, len } => {
-                    let Some(total_value) =
-                        db.lob_column_byte_length_visible(table, row_id, txn, column)?
-                    else {
-                        visible = false;
-                        break;
-                    };
-                    if matches!(total_value, Value::Null) {
-                        Some(Value::Null)
-                    } else {
-                        let total = match total_value {
-                            Value::Int(value) => value.max(0) as usize,
-                            _ => 0,
-                        };
-                        let (start, length) =
-                            crate::engine::expr::mysql_substring_byte_bounds(total, start, len);
-                        db.lob_column_binary_range_visible(
-                            table,
-                            row_id,
-                            txn,
-                            column,
-                            start as u64,
-                            length as u64,
-                        )?
+                Length { column }
+                | Substring { column, .. }
+                | Left { column, .. }
+                | Right { column, .. } => column,
+            };
+            let reference = refs.iter().find(|(col, _)| *col == column);
+            let total = if let Some((_, lob)) = reference {
+                lob.total_len as usize
+            } else {
+                match &values[column] {
+                    Value::Null => {
+                        row.push(Value::Null);
+                        continue;
                     }
-                }
-                DescriptorLobProjection::Left { column, count }
-                | DescriptorLobProjection::Right { column, count } => {
-                    let Some(total_value) =
-                        db.lob_column_byte_length_visible(table, row_id, txn, column)?
-                    else {
-                        visible = false;
-                        break;
-                    };
-                    if matches!(total_value, Value::Null) {
-                        Some(Value::Null)
-                    } else {
-                        let total = match total_value {
-                            Value::Int(value) => value.max(0) as usize,
-                            _ => 0,
-                        };
-                        let count = count.max(0) as usize;
-                        let length = count.min(total);
-                        let start = if matches!(projection, DescriptorLobProjection::Right { .. }) {
-                            total - length
-                        } else {
-                            0
-                        };
-                        db.lob_column_binary_range_visible(
-                            table,
-                            row_id,
-                            txn,
-                            column,
-                            start as u64,
-                            length as u64,
-                        )?
-                    }
+                    Value::String(s) | Value::Decimal(s) => s.len(),
+                    Value::SmallString(s) => s.len(),
+                    Value::Bytes(b) => b.len(),
+                    other => crate::engine::expr::value_bytes(other).len(),
                 }
             };
-            let Some(value) = value else {
-                visible = false;
-                break;
+            let (start, len) = match *projection {
+                Length { .. } => {
+                    row.push(Value::Int(total as i64));
+                    continue;
+                }
+                Substring { start, len, .. } => {
+                    crate::engine::expr::mysql_substring_byte_bounds(total, start, len)
+                }
+                Left { count, .. } => (0, total.min(count.max(0) as usize)),
+                Right { count, .. } => {
+                    let len = total.min(count.max(0) as usize);
+                    (total - len, len)
+                }
+                Inline { .. } => unreachable!(),
             };
-            row.push(value);
+            memory.grow(len)?;
+            if len == 0 {
+                row.push(Value::Bytes(Vec::new()));
+            } else if reference.is_some() {
+                ranges.push((column, slot, start, len));
+                row.push(Value::Null);
+            } else {
+                let Value::Bytes(bytes) = &values[column] else {
+                    unreachable!()
+                };
+                row.push(Value::Bytes(try_copy_bytes(
+                    &bytes[start..start + len],
+                    "LOB inline slice",
+                )?));
+            }
         }
-        if !visible {
-            continue;
+        for (column, lob) in &refs {
+            let slices = ranges
+                .iter()
+                .filter(|r| r.0 == *column)
+                .map(|&(_, slot, start, len)| (slot, start, len))
+                .collect::<smallvec::SmallVec<[_; 4]>>();
+            if !slices.is_empty() {
+                db.read_lob_projection_ranges(table.id, lob, &slices, &mut row)?;
+            }
         }
-        if visible_ordinal < offset {
-            visible_ordinal += 1;
-            continue;
-        }
-        visible_ordinal += 1;
         rows.push(row);
-        if rows.len() >= limit {
-            break;
+        Ok(rows.len() >= limit)
+    };
+    match source {
+        LobProjectionSource::Heap => db.visit_lob_row_ids(table, txn, bound, project)?,
+        LobProjectionSource::Candidates(ids) => {
+            for &id in ids {
+                if project(id)? {
+                    break;
+                }
+            }
+        }
+        LobProjectionSource::Range(index, low, high) => {
+            db.check_index_read_view(table, index, txn)?;
+            let mut cursor = db.range_index_snapshot_cursor(table, index, low, high, txn)?;
+            let chunk_size = bound.min(256);
+            let mut scratch = ScopedCharge::tracked();
+            scratch.add_force(chunk_size * std::mem::size_of::<RowId>())?;
+            'scan: loop {
+                crate::engine::cancel::check_cancelled()?;
+                let ids = cursor.next_chunk_row_ids(chunk_size)?;
+                if ids.is_empty() {
+                    break;
+                }
+                for id in ids {
+                    if project(id)? {
+                        break 'scan;
+                    }
+                }
+            }
         }
     }
-    Ok(Some(rows))
+    Ok(Some((rows, memory)))
 }
 
 /// Accumulate a direct scalar aggregate while visiting an index-produced row

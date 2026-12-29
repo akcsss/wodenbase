@@ -289,7 +289,9 @@ impl HeapPatchSource {
             return Ok(None);
         }
         let (header, offset, external) = read_mvcc_header(payload)?;
-        if offset != 18 || external || header.flags & MVCC_FLAG_ROW_PIECE != 0 {
+        // RowPatchLayout accounts for the external bitmap. Only fixed
+        // fields are captured below, never an external descriptor.
+        if offset != 18 || header.flags & MVCC_FLAG_ROW_PIECE != 0 {
             return Ok(None);
         }
         let Some(layout) = RowPatchLayout::parse(payload, codec, offset, external)? else {
@@ -3911,6 +3913,14 @@ impl HeapFile {
     }
 
     fn has_reserved_undo_slot(&self, row_id: RowId) -> Result<bool, QueryError> {
+        self.has_undo_slot_for_patch(row_id, false)
+    }
+
+    fn has_undo_slot_for_patch(
+        &self,
+        row_id: RowId,
+        allow_external: bool,
+    ) -> Result<bool, QueryError> {
         self.with_page(row_id.page_id as u64, |page| {
             let Some(payload) = page.payload(row_id.slot_id as usize)? else {
                 return Ok(false);
@@ -3919,7 +3929,9 @@ impl HeapFile {
                 return Ok(false);
             }
             let (header, header_len, external) = read_mvcc_header(payload)?;
-            Ok(header_len == 18 && !external && header.flags & MVCC_FLAG_ROW_PIECE == 0)
+            Ok(header_len == 18
+                && (allow_external || !external)
+                && header.flags & MVCC_FLAG_ROW_PIECE == 0)
         })
     }
 

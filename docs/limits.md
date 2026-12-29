@@ -26,7 +26,7 @@ Limits fall into three classes:
 | B-tree index key width | **3072 bytes** of MySQL DDL width accounting (`ER_TOO_LONG_KEY` 1071); see exceptions below | Fixed |
 | Partitions per table | **8192 physical leaves**; subpartitions replace their logical parents in this count (`ER_TOO_MANY_PARTITIONS_ERROR` 1499) | Fixed |
 | Identifier length | **64 characters** for validated names; some constraint/partition names use bytes and some names are not checked (see below) | Fixed |
-| Inline encoded row size | **16,347 bytes**, including row metadata (one heap page minus header/slot) | Fixed |
+| Inline encoded row size | **16,315 bytes**, including row metadata (one heap page minus header/slot) | Fixed |
 | Max single LOB value | **4 GiB − 1** (LONGTEXT/LONGBLOB parity) | Fixed |
 | Max memory | Ordinary controlled memory capped at **80%** of dynamic capacity and by `WB_MEMORY_LIMIT` when set | Configurable |
 | Buffer pool | Automatic sizing floor **16 MiB** (1024 pages); direct overrides can be smaller; bounded by memory admission | Configurable |
@@ -159,7 +159,7 @@ A page has a 16-bit slot count.
 
 ### Row size
 
-- **Inline encoded row limit: 16,347 bytes** = 16,384 page − 32-byte page
+- **Inline encoded row limit: 16,315 bytes** = 16,384 page − 64-byte page
   header − 5-byte slot directory entry. This includes the row's own metadata,
   NULL bitmap, and any external-value descriptors, not just user data.
   Oversized INSERT/UPDATE rows return
@@ -168,7 +168,10 @@ A page has a 16-bit slot count.
   rows fail at write time or get externalized (below) instead.
 - Variable-length columns larger than `wb_lob_inline_max` (default **4096** bytes) are stored out-of-line
   in the LOB overflow file. Smaller variable-length values may also be
-  externalized when needed to fit the row in one page.
+  externalized when needed to fit the row in one page. With a very low
+  threshold, short values can stay inline if descriptors would make the row
+  too wide. Rollback restores the original inline and external values
+  regardless of subsequent threshold changes.
 - An UPDATE that no longer fits its page migrates the row to a piece chain;
   forwarding chains are capped at 8 steps.
 - Oversized in-row encodings and variable values > `4,294,967,295` are rejected with
@@ -181,11 +184,18 @@ A page has a 16-bit slot count.
   LONGTEXT/LONGBLOB.
 - Type maxima at DDL: TINYTEXT/TINYBLOB 255 bytes, TEXT/BLOB 65,535 bytes,
   MEDIUMTEXT/MEDIUMBLOB 16,777,215 bytes, LONGTEXT/LONGBLOB 4,294,967,295 bytes.
-- Overflow pages carry 16,344 payload bytes each; chains
-  are immutable and may be lz4-compressed.
-- JSON, GEOMETRY, and dimensionless VECTOR values are variable-length columns
-  and are externalized like LOBs; fixed-dimension `VECTOR(n)` never
-  externalizes.
+  TEXT limits count bytes in the column character set. Truncation retains
+  whole characters. BLOB limits count raw bytes.
+- Each 16 KiB overflow page has a 64-byte header and holds up to 16,320
+  payload bytes. Chains are immutable and may use LZ4 compression.
+  Payload reads verify checksums on the pages accessed. Descriptor-only
+  length queries do not check payload pages. Use CHECK TABLE to check the
+  overflow file and visible chains.
+- JSON, GEOMETRY, and dimensionless VECTOR values use variable-length storage.
+  Fixed-dimension vectors stay in fixed-width slots for payloads up to 8,192
+  bytes for FLOAT32 or 4,096 bytes for other vector datatypes. Larger vectors
+  use variable-length storage and follow the same overflow rules as BLOBs.
+  Vector payloads skip LZ4 compression.
 - LOB extent sizing: `wb_lob_extent_min_pages` default 4; extent scan window 8192 pages.
 
 ### Data type maxima

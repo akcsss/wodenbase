@@ -1858,7 +1858,7 @@ impl BufferPool {
                 )
             })?;
             if !frame.checksum_dirty.load(Ordering::Acquire) {
-                self.validate_vector_frame(frame, &bytes)?;
+                self.validate_raw_checksum(frame, &bytes)?;
                 return f(&bytes);
             }
         }
@@ -1879,21 +1879,29 @@ impl BufferPool {
                     .store(frame.dirty_epoch.load(Ordering::Acquire), Ordering::Release);
             }
         }
-        self.validate_vector_frame(frame, &bytes)?;
+        self.validate_raw_checksum(frame, &bytes)?;
         f(&bytes)
     }
 
-    fn validate_vector_frame(&self, frame: &Frame, bytes: &[u8]) -> Result<(), QueryError> {
-        if !matches!(frame.key.file.kind, BufferPageFileKind::Vector { .. }) {
-            return Ok(());
-        }
+    fn validate_raw_checksum(&self, frame: &Frame, bytes: &[u8]) -> Result<(), QueryError> {
+        // The frame latch protects the image and its epoch together. Demand
+        // reads and prefetched pages share this first-use check.
+        let (spec, kind) = match frame.key.file.kind {
+            BufferPageFileKind::Vector { .. } => {
+                (crate::error::catalog::ER_INDEX_CORRUPT, "vector")
+            }
+            BufferPageFileKind::Overflow { .. } => {
+                (crate::error::catalog::ER_GET_ERRNO, "overflow")
+            }
+            _ => return Ok(()),
+        };
         let epoch = frame.dirty_epoch.load(Ordering::Acquire);
         if frame.index_header_validated_epoch.load(Ordering::Acquire) != epoch {
             if bytes.len() != PAGE_SIZE || read_u32(bytes, 16) != page_checksum(bytes, 16) {
                 return Err(error(
-                    crate::error::catalog::ER_INDEX_CORRUPT,
+                    spec,
                     format!(
-                        "corrupt vector page checksum: {} page={}",
+                        "corrupt {kind} page checksum: {} page={}",
                         frame.key.file.path.display(),
                         frame.key.page_id
                     ),
@@ -1920,7 +1928,7 @@ impl BufferPool {
         match &frame.key.file.kind {
             BufferPageFileKind::Vector { .. } => {
                 if !checksum_dirty {
-                    self.validate_vector_frame(frame, bytes)?;
+                    self.validate_raw_checksum(frame, bytes)?;
                 }
                 Ok(())
             }
@@ -2142,7 +2150,7 @@ impl BufferPool {
         let zone_page = matches!(key.file.kind, BufferPageFileKind::ZoneMap { .. });
         let vector_page = matches!(key.file.kind, BufferPageFileKind::Vector { .. });
         if vector_page {
-            self.validate_vector_frame(&pinned.frame, &bytes)?;
+            self.validate_raw_checksum(&pinned.frame, &bytes)?;
         }
         let validated = zone_page
             && pinned
@@ -11082,7 +11090,10 @@ mod oldest_dirty_tests {
         const ROUNDS: usize = 1024;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("counters.lob");
-        fs::write(&path, vec![0; PAGES * PAGE_SIZE]).unwrap();
+        // Exercise deferred checksum refresh with formatted overflow frames.
+        let image = encode_overflow_page(OVFL_FLAG_HEAD, 0, 1, &[0; 72]);
+        fs::write(&path, image.repeat(PAGES)).unwrap();
+        bind_test_file_pages(&path);
         let pool = BufferPool::new_with_options(
             32,
             Arc::new(parking_lot::Mutex::new(
@@ -11284,7 +11295,8 @@ mod oldest_dirty_tests {
     fn eviction_rechecks_deferred_wal_pin_after_victim_selection() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deferred-victim.lob");
-        fs::write(&path, vec![0; PAGE_SIZE]).unwrap();
+        fs::write(&path, encode_overflow_meta_page(0, 1, 1)).unwrap();
+        bind_test_file_pages(&path);
         let pool = BufferPool::new_with_options(
             2,
             Arc::new(parking_lot::Mutex::new(

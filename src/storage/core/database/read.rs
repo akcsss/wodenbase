@@ -1820,127 +1820,78 @@ impl Database {
         }
     }
 
-    /// Snapshot-aware SQL projection entry for LENGTH/OCTET_LENGTH on TEXT and
-    /// BLOB columns. The common current-version path decodes the heap row with
-    /// a descriptor collector and returns `LobRef.total_len`; an older-snapshot
-    /// hit deliberately falls back to the normal materializer as the semantic
-    /// oracle because its descriptor may live in undo.
-    pub(crate) fn lob_column_byte_length_visible(
+    /// Decode all inline dependencies and external descriptors once. Never
+    /// combine a current descriptor with values from an older snapshot.
+    pub(crate) fn read_lob_projection_row(
         &self,
         table: &TableSchema,
+        storage_id: u64,
         row_id: RowId,
         txn: TxnView,
-        col_pos: usize,
-    ) -> Result<Option<Value>, QueryError> {
+    ) -> Result<Option<(Vec<Value>, Vec<(usize, LobRef)>)>, QueryError> {
         self.check_primary_read_view(table, txn)?;
         let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
-        let heap = self.heap_handle(table.id)?;
-        let heap_read = heap.read();
-        let collector = std::sync::Arc::new(LobRefCollector::new());
-        let installed: std::sync::Arc<dyn LobMaterializer> = collector.clone();
-        let current = with_lob_materializer(Some(installed), || heap_read.read_mvcc(row_id))?;
-        drop(heap_read);
-        let Some(current) = current else {
+        let heap = self.heap_handle(storage_id)?;
+        let collector = Arc::new(LobRefCollector::new());
+        let Some(mut current) =
+            with_lob_materializer(Some(collector.clone()), || heap.read().read_mvcc(row_id))?
+        else {
             return Ok(None);
         };
-        if self.row_version_visible(current.header, txn)? {
-            if current.header.is_deleted() {
-                return Ok(None);
-            }
-            if let Some((_, lob)) = collector
-                .take()
-                .into_iter()
-                .find(|(col, _)| *col == col_pos)
-            {
-                return Ok(Some(Value::Int(lob.total_len.min(i64::MAX as u64) as i64)));
-            }
-            let value = current.values.get(col_pos).cloned().unwrap_or(Value::Null);
-            return Ok(Some(match value {
-                Value::Null => Value::Null,
-                Value::String(value) | Value::Decimal(value) => Value::Int(value.len() as i64),
-                Value::SmallString(value) => Value::Int(value.len() as i64),
-                Value::Bytes(value) => Value::Int(value.len() as i64),
-                other => Value::Int(crate::engine::expr::value_bytes(&other).len() as i64),
-            }));
+        if !self.row_version_visible(current.header, txn)? {
+            return Ok(self
+                .read_row_at(table, storage_id, row_id, txn)?
+                .map(|row| (row.values, Vec::new())));
         }
-        let Some(values) = self.read_row_columns(table, row_id, txn, &[col_pos])? else {
+        if current.header.is_deleted() {
             return Ok(None);
-        };
-        let value = values.into_iter().next().unwrap_or(Value::Null);
-        Ok(Some(match value {
-            Value::Null => Value::Null,
-            Value::String(value) | Value::Decimal(value) => Value::Int(value.len() as i64),
-            Value::SmallString(value) => Value::Int(value.len() as i64),
-            Value::Bytes(value) => Value::Int(value.len() as i64),
-            other => Value::Int(crate::engine::expr::value_bytes(&other).len() as i64),
-        }))
+        }
+        Self::pad_full_row_to_schema(&mut current.values, table);
+        Ok(Some((current.values, collector.take())))
     }
 
-    /// Snapshot-aware byte slice for BLOB/VARBINARY SQL projections. External
-    /// current versions read only the requested chain pages; inline and undo
-    /// versions use the existing byte-slice oracle.
-    pub(crate) fn lob_column_binary_range_visible(
+    /// The output slots and their byte capacities are admitted by the
+    /// projection before acquiring the overflow handle.
+    pub(crate) fn read_lob_projection_ranges(
         &self,
-        table: &TableSchema,
-        row_id: RowId,
-        txn: TxnView,
-        col_pos: usize,
-        offset: u64,
-        len: u64,
-    ) -> Result<Option<Value>, QueryError> {
-        self.check_primary_read_view(table, txn)?;
-        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
-        let heap = self.heap_handle(table.id)?;
-        let heap_read = heap.read();
-        let collector = std::sync::Arc::new(LobRefCollector::new());
-        let installed: std::sync::Arc<dyn LobMaterializer> = collector.clone();
-        let current = with_lob_materializer(Some(installed), || heap_read.read_mvcc(row_id))?;
-        drop(heap_read);
-        let Some(current) = current else {
-            return Ok(None);
-        };
-        if self.row_version_visible(current.header, txn)? {
-            if current.header.is_deleted() {
-                return Ok(None);
-            }
-            if let Some((_, lob)) = collector
-                .take()
-                .into_iter()
-                .find(|(col, _)| *col == col_pos)
-            {
-                let reader = OverflowReader::new(self.overflow_handle(table.id)?);
-                return Ok(Some(reader.materialize_range(
-                    col_pos,
-                    &ColumnKind::VarBytes,
-                    lob,
-                    offset,
-                    len,
-                )?));
-            }
-            let value = current.values.get(col_pos).cloned().unwrap_or(Value::Null);
-            return Ok(Some(match value {
-                Value::Null => Value::Null,
-                Value::Bytes(bytes) => {
-                    let start = (offset as usize).min(bytes.len());
-                    let end = start.saturating_add(len as usize).min(bytes.len());
-                    Value::Bytes(bytes[start..end].to_vec())
+        table_id: u64,
+        lob: &LobRef,
+        ranges: &[(usize, usize, usize)],
+        output: &mut [Value],
+    ) -> Result<(), QueryError> {
+        self.with_overflow_read(table_id, |file| {
+            let flags = file.chain_flags(lob)?;
+            if flags & OVFL_FLAG_COMPRESSED == 0 {
+                for &(slot, start, len) in ranges {
+                    output[slot] = Value::Bytes(file.read_uncompressed_range(
+                        lob,
+                        flags,
+                        start as u64,
+                        len as u64,
+                    )?);
                 }
-                other => slice_value_bytes(&other, offset, len),
-            }));
-        }
-        let Some(values) = self.read_row_columns(table, row_id, txn, &[col_pos])? else {
-            return Ok(None);
-        };
-        let value = values.into_iter().next().unwrap_or(Value::Null);
-        Ok(Some(match value {
-            Value::Null => Value::Null,
-            Value::Bytes(bytes) => {
-                let start = (offset as usize).min(bytes.len());
-                let end = start.saturating_add(len as usize).min(bytes.len());
-                Value::Bytes(bytes[start..end].to_vec())
+                return Ok(());
             }
-            other => slice_value_bytes(&other, offset, len),
-        }))
+            // A single validating pass serves all slices of this column.
+            for &(slot, _, len) in ranges {
+                output[slot] = Value::Bytes(OverflowFile::reserve_slice(len)?);
+            }
+            let mut stream = OverflowStream::new(file, lob, flags)?;
+            visit_legacy_compressed_lob(&mut stream, |pos, bytes| {
+                let pos = pos as usize;
+                for &(slot, start, len) in ranges {
+                    let lo = start.max(pos);
+                    let hi = (start + len).min(pos + bytes.len());
+                    if lo < hi {
+                        let Value::Bytes(out) = &mut output[slot] else {
+                            unreachable!()
+                        };
+                        out.extend_from_slice(&bytes[lo - pos..hi - pos]);
+                    }
+                }
+                Ok(())
+            })
+        })
     }
 
     /// Read a row's values (externalized columns left as `Value::Null`)
