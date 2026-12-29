@@ -590,7 +590,17 @@ WB_BACKUP_KEY_FILE=/tmp/mydb/secure/backup.keys \
 
 Then configure archiving and create a full backup in the encrypted repository as described in Section 4. The server reads the key ID from the repository header; no `backup_key_id` or `WB_BACKUP_KEY_ID` setting is needed. Key contents are not written to SQL or repository metadata.
 
-Explicitly supply the key file for offline operations, for example:
+On Unix, [reload the managed key source](configuration.md#managed-file-and-tls-reload)
+after replacing the file or changing `backup_key_file` in the original
+option file. An environment override still takes precedence. Preflight
+checks include the configured repository identity, its WAL key fingerprint,
+and key IDs already resolved during this server lifetime. Retain these
+IDs and their original material. The running process cannot enumerate
+every offline repository. Preserve the matching key files separately.
+Open repositories retain their resolved keys. A failed reload keeps the
+old generation in service, but the file must be repaired before restart.
+
+Supply the key file explicitly for offline operations.
 
 ```bash
 wodenbase-backup restore --repository /tmp/mydb/encrypted-repository \

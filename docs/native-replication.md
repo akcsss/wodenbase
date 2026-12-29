@@ -206,6 +206,12 @@ SHOW WB REPLICA STATUS;
 SHOW WB REPLICAS;
 ```
 
+[Preview and update retention online](configuration.md#check-for-history-loss)
+with `wb_repl_max_retained_bytes` and `wb_repl_slot_timeout_ms`. The next
+primary checkpoint uses both values together. Stop and investigate if an
+update would invalidate or abandon additional slots. A failed slot-state
+write keeps the WAL floor pinned for that pass.
+
 `SHOW WB REPLICAS` separates connection state from WAL retention state: a disconnected slot may still retain WAL but immediately leaves the semi-sync quorum. `Replica_Acked_LSN` is the per-slot watermark maintained by the master; MASTER STATUS additionally lists the number of invalidated and abandoned slots. An invalidated slot regains WAL retention protection at an approved new backup or a valid resume boundary; an ordinary ACK does not unconditionally revive an invalidated slot. An ACK must satisfy `applied ≤ durable ≤ received ≤ highest_sent ≤ source durable/current`, and an ACK that runs ahead causes a disconnect.
 
 ### Pause, reset or change the source
