@@ -51,6 +51,7 @@
 //! [`spawn`]. Tests share the production pool — no per-test thread
 //! spinup.
 
+use crate::util::thread_priority::WorkerPriority;
 use crate::util::thread_spawn as thread;
 use std::any::Any;
 use std::future::Future;
@@ -65,7 +66,7 @@ use crossbeam_deque::{Injector, Steal};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-type Task = Box<dyn FnOnce(&Arc<WorkerSleeper>) + Send + 'static>;
+type Task = Box<dyn FnOnce(&Arc<WorkerSleeper>, &mut WorkerPriority) + Send + 'static>;
 
 /// Shared weighted queues. Affinity changes only the worker we wake; it never
 /// lets a lower-priority task bypass the process dispatch order.
@@ -372,14 +373,11 @@ impl BlockingPool {
         let preferred = affinity.and_then(|hint| hint.preferred(&self.injector));
         let affinity = affinity.cloned();
         let (tx, rx) = oneshot::channel();
-        let task: Task = Box::new(move |worker| {
+        let task: Task = Box::new(move |worker, policy| {
             if let Some(hint) = affinity {
                 *hint.last.lock() = Arc::downgrade(worker);
             }
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                let _priority = crate::util::thread_priority::query_priority_scope(priority);
-                f()
-            }));
+            let result = policy.run(priority, f);
             let _ = tx.send(match result {
                 Ok(value) => Ok(value),
                 Err(payload) => Err(BlockingError::Panicked(panic_message(payload))),
@@ -424,13 +422,11 @@ impl BlockingPool {
             .map_or(crate::util::workload::Priority::High, |ticket| {
                 ticket.priority
             });
-        let task: Task = Box::new(move |_| {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                let _priority = crate::util::thread_priority::query_priority_scope(priority);
-                f()
-            }))
-            .map_err(|payload| BlockingError::Panicked(panic_message(payload)))
-            .map(|_| ());
+        let task: Task = Box::new(move |_, policy| {
+            let result = policy
+                .run(priority, f)
+                .map_err(|payload| BlockingError::Panicked(panic_message(payload)))
+                .map(|_| ());
             task_finished.store(true, Ordering::Release);
             let _ = tx.send(result);
         });
@@ -484,7 +480,7 @@ fn worker_loop(
     shutdown: Arc<AtomicBool>,
 ) {
     crate::engine::memory_reclaimer::mark_allocator_thread_pool_worker();
-    crate::util::thread_priority::initialize_query_worker_priority();
+    let mut policy = WorkerPriority::new();
     let sleeper = Arc::new(WorkerSleeper::new(&injector));
     let _ = sleeper.thread.set(thread::current());
     loop {
@@ -492,7 +488,7 @@ fn worker_loop(
         // sustained load this never hits `Empty`, so the park path is cold.
         loop {
             match injector.steal() {
-                Steal::Success(task) => task(&sleeper),
+                Steal::Success(task) => task(&sleeper, &mut policy),
                 Steal::Empty => break,
                 Steal::Retry => continue,
             }
@@ -976,6 +972,36 @@ mod tests {
         {
             assert!(std::time::Instant::now() < deadline, "workers did not park");
             std::thread::yield_now();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn one_worker_reuses_priority_across_park_and_joinable_tasks() {
+        use crate::util::thread_priority::WORKER_SWITCHES;
+        use crate::util::workload::{self, Priority, Ticket};
+
+        let pool = BlockingPool::with_limits(1, 1);
+        let initial = pool.spawn(|| WORKER_SWITCHES.get()).await.unwrap();
+        let low = Ticket::new(Priority::Low, false);
+        for _ in 0..4 {
+            wait_until_parked(&pool);
+            let switches = pool
+                .spawn_affine_priority(None, Priority::Low, || WORKER_SWITCHES.get())
+                .await
+                .unwrap();
+            assert_eq!(switches, initial + 1);
+            let joinable = {
+                let _scope = workload::enter(Some(low.clone()));
+                pool.spawn_joinable(move || assert_eq!(WORKER_SWITCHES.get(), initial + 1))
+            };
+            joinable.join().unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                pool.spawn(|| WORKER_SWITCHES.get()).await.unwrap(),
+                initial + 2
+            );
         }
     }
 

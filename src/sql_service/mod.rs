@@ -1393,7 +1393,7 @@ pub async fn start<E: QueryEngine>(
         completion_queue: state.completed_requests.clone(),
         _memory: Mutex::new(memory),
     });
-    let (mode, in_transaction, token) = {
+    let (mode, in_transaction, autocommit, token) = {
         let mut context = session.context.lock();
         if session.closed.load(Ordering::Acquire) {
             return Err(Failure::not_found());
@@ -1429,6 +1429,7 @@ pub async fn start<E: QueryEngine>(
         (
             api::parse_temporal_sql_mode_bits(&context.sql_mode),
             context.in_transaction(),
+            context.autocommit,
             token,
         )
     };
@@ -1451,12 +1452,16 @@ pub async fn start<E: QueryEngine>(
         let needs_admission = in_transaction
             || source.iter().any(|sql| {
                 crate::parser::parse_statement(sql).is_ok_and(|statement| {
-                    !crate::mysql::session::statement_is_lock_safe_read(&statement)
-                        || crate::parser::collect_statement_function_names(&statement)
-                            .iter()
-                            .any(|name| {
-                                !crate::engine::cbo::function_cost::is_known_builtin_function(name)
-                            })
+                    if !crate::mysql::session::statement_is_lock_safe_read(&statement) {
+                        return !autocommit
+                            || source.len() != 1
+                            || !crate::mysql::session::nonlocking_worker_query(&statement);
+                    }
+                    crate::parser::collect_statement_function_names(&statement)
+                        .iter()
+                        .any(|name| {
+                            !crate::engine::cbo::function_cost::is_known_builtin_function(name)
+                        })
                 })
             });
         // Transfer the input charge through classification, not merely through

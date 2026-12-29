@@ -5024,7 +5024,8 @@ where
                 // acquire row locks (FOR UPDATE / FOR SHARE). Gate it before
                 // it consumes a blocking-pool worker, just like a prepared
                 // locking read.
-                needs_txn_admission = !lock_safe;
+                needs_txn_admission =
+                    !lock_safe && !worker_read_avoids_txn_admission(&self.context, &parsed);
                 parsed_for_blocking = Some((parsed, params));
             }
         }
@@ -10056,7 +10057,12 @@ where
         // gate. Match the text HTTP route; retain any already-owned permit.
         // Transaction control can finish an already-open transaction. Never
         // queue its completion behind admission for new lock-taking statements.
-        if !http && !graph_read && !is_transaction_control(statement.as_ref()) && !lock_safe {
+        if !http
+            && !graph_read
+            && !is_transaction_control(statement.as_ref())
+            && !lock_safe
+            && !worker_read_avoids_txn_admission(&self.context, &statement)
+        {
             self.acquire_txn_admission().await;
         }
         let _http_session = if http {
@@ -13509,6 +13515,54 @@ fn read_avoids_txn_admission(context: &SessionContext, statement: &Statement) ->
         && statement_is_lock_safe_read(statement)
 }
 
+// A worker-only expression can keep a CPU busy or sleep without taking
+// transaction locks. Keep the stricter inline check above: these reads must
+// never block a connection reactor. Do not relax admission for open transactions.
+fn worker_read_avoids_txn_admission(context: &SessionContext, statement: &Statement) -> bool {
+    context.autocommit && !context.in_transaction() && nonlocking_worker_query(statement)
+}
+
+pub(crate) fn nonlocking_worker_query(statement: &Statement) -> bool {
+    if !crate::util::workload::enabled()
+        || !matches!(
+            statement,
+            Statement::Select(_) | Statement::SetOperation(_) | Statement::WithCte(_)
+        )
+    {
+        return false;
+    }
+    struct ReadOnly(bool);
+    impl crate::parser::visit::AstVisitor for ReadOnly {
+        fn enter_statement(&mut self, statement: &Statement) {
+            // A WITH body may itself be a mutation.
+            self.0 &= !matches!(
+                crate::parser::QueryRef::from(statement),
+                crate::parser::QueryRef::Other(_)
+            );
+        }
+        fn enter_select(&mut self, select: &Select) {
+            self.0 &= !select.for_update;
+        }
+        fn enter_expr(&mut self, expr: &Expr) {
+            if let Expr::Function { name, .. } = expr {
+                // Exclude stored functions, sequence mutations, advisory
+                // locks, imports and any other blocking call by default.
+                self.0 &= name.eq_ignore_ascii_case("SLEEP")
+                    || name.eq_ignore_ascii_case("BENCHMARK")
+                    || (!expr_is_blocking_function(expr)
+                        && (crate::parser::is_aggregate_function(name)
+                            || crate::engine::cbo::function_cost::is_known_builtin_function(name)));
+            }
+        }
+        fn continue_expr_walk(&self) -> bool {
+            self.0
+        }
+    }
+    let mut visitor = ReadOnly(true);
+    crate::parser::visit::visit_statement(&mut visitor, statement);
+    visitor.0
+}
+
 pub(crate) fn statement_contains_blocking_function<'q>(
     statement: impl Into<crate::parser::QueryRef<'q>>,
 ) -> bool {
@@ -16906,6 +16960,40 @@ SELECT 1 +";
             session.txn_admission.is_none(),
             "prepared read took a writer slot"
         );
+    }
+
+    #[test]
+    fn nonlocking_worker_reads_do_not_consume_writer_capacity() {
+        let mut context = SessionContext::default();
+        for sql in [
+            "SELECT SUM(SLEEP(0.01)) FROM t",
+            "SELECT BENCHMARK(10, ABS(1))",
+            "SELECT SUM(id) OVER (ORDER BY id) FROM t",
+            "WITH x AS (SELECT SLEEP(1) AS s) SELECT s FROM x",
+        ] {
+            let stmt = parse_statement(sql).unwrap();
+            assert!(!statement_is_lock_safe_read(&stmt), "{sql}");
+            assert!(worker_read_avoids_txn_admission(&context, &stmt), "{sql}");
+        }
+        for sql in [
+            "UPDATE t SET id=SLEEP(1)",
+            "SELECT SLEEP(1) FROM t FOR UPDATE",
+            "SELECT SLEEP(1) FROM t FOR SHARE",
+            "SELECT BENCHMARK(10,GET_LOCK('x',1))",
+            "SELECT SLEEP(1), user_function()",
+            "SELECT SLEEP(1), NEXTVAL('s')",
+        ] {
+            assert!(
+                !worker_read_avoids_txn_admission(&context, &parse_statement(sql).unwrap()),
+                "{sql}"
+            );
+        }
+        context.autocommit = false;
+        let read = parse_statement("SELECT SLEEP(1)").unwrap();
+        assert!(!worker_read_avoids_txn_admission(&context, &read));
+        context.autocommit = true;
+        context.explicit_txn = true;
+        assert!(!worker_read_avoids_txn_admission(&context, &read));
     }
 
     #[test]
