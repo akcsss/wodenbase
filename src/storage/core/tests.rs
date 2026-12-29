@@ -18239,12 +18239,10 @@ fn v10_add_index_offline_bulk_150k_rows_small_int_key() {
     assert_offline_bulk_dense_integer_index(&db, 150_000);
 }
 
-/// Functional reject-and-rebuild test: drop a hand-crafted v9 .idx
-/// file into a fresh data dir, open the database, and confirm
-/// startup validation rebuilt the index (file replaced, queries
-/// return the expected rows).
+/// Unsupported files must survive a failed open intact. After an explicit
+/// quarantine, recovery must reconstruct the missing tree and all eight rows.
 #[test]
-fn v10_startup_validation_rebuilds_v9_index_file() {
+fn v10_startup_validation_rejects_v9_index_file_then_rebuilds_missing_tree() {
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
     // Seed an empty data dir with a table + 8 rows, then close it
@@ -18288,9 +18286,22 @@ fn v10_startup_validation_rebuilds_v9_index_file() {
         assert_eq!(err.code(), 1030, "stale .idx must be rejected pre-rebuild");
     }
 
-    // Re-open the database; startup validation should detect the
-    // stale .idx, rebuild it from the heap, and the rebuilt index
-    // must serve every original row.
+    // Both WAL replay and startup validation must fail closed for an
+    // unknown version. Only a missing or damaged current tree is repairable.
+    let original = fs::read(&index_path).unwrap();
+    let err = Database::open(dir.path())
+        .err()
+        .expect("startup must reject an unsupported index");
+    assert!(
+        err.is_internal(crate::error::InternalErrorKind::UnsupportedIndexFormat),
+        "{err:?}"
+    );
+    assert!(fs::read(&index_path).unwrap() == original);
+    let quarantined = index_path.with_extension("idx.unsupported");
+    fs::rename(&index_path, &quarantined).unwrap();
+
+    // Explicitly quarantining the unsupported file makes the tree missing.
+    // Reopening must now rebuild it without touching the original bytes.
     let db = Database::open(dir.path()).unwrap();
     let txn = db.begin_txn().unwrap();
     let rows = db.scan_rows("test.t", txn).unwrap();
@@ -18311,6 +18322,7 @@ fn v10_startup_validation_rebuilds_v9_index_file() {
         LogManager::open(dir.path()).unwrap(),
     ));
     let _ = IndexFile::open(index_path, log).expect("rebuilt index must open");
+    assert!(fs::read(quarantined).unwrap() == original);
 }
 
 // -- rowid-6bytes M2: slot-reclaim state-machine tests ----------------------
@@ -27077,6 +27089,17 @@ fn fulltext_file_create_crash_image(flush_root: bool) -> (tempfile::TempDir, Pat
                 ))
                 .unwrap();
         }
+        // Reproduce an older catalog whose empty tree was never opened.
+        // New DDL eagerly flushes both pages, so explicitly discard this
+        // fixture's empty file before testing the lazy FileCreate path.
+        let db = engine.database();
+        let idle = db.table("test.docs_idle").unwrap();
+        let path = db.index_path_for_table_schema(&idle, idle.id, "ft");
+        assert_eq!(fs::metadata(&path).unwrap().len(), (2 * PAGE_SIZE) as u64);
+        db.remove_index_cache_entry(idle.id, "ft").unwrap();
+        db.buffer_pool.discard_pages_for_path(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+
         // Probing the empty FULLTEXT index lazily initializes its 2-page B-tree
         // via AdministrativeFile (FileCreate) and buffers page 0 + page 1 in
         // separate buffer-pool shards without writing any IndexBatch records.
@@ -30555,4 +30578,21 @@ fn aggregate_page_count_disambiguates_repair_epoch_collisions() {
     db.rollback_txn(writer.txn_id).unwrap();
     assert_eq!(prefix(), (32, upper));
     db.rollback_txn(view.txn_id).unwrap();
+}
+
+#[test]
+fn empty_table_indexes_survive_clean_startup_without_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = open_relaxed_test_db(dir.path());
+        simple_pk_table(&db, "t");
+        db.checkpoint().unwrap();
+    }
+    let db = open_relaxed_test_db(dir.path());
+    let summary = db.storage_status().last_recovery_summary;
+    assert!(summary.contains("indexes_repaired=0"), "{summary}");
+    let txn = db.begin_txn().unwrap();
+    db.insert_rows(txn, "test.t", vec![vec![Value::Int(1)]])
+        .unwrap();
+    db.rollback_txn(txn.txn_id).unwrap();
 }
