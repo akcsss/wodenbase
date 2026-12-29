@@ -1290,6 +1290,10 @@ where
     let collector = super::select::analyze_stats::current_collector_handle();
     let cancellation = crate::engine::cancel::CancellationSnapshot::capture();
     let inherit_mdl = super::stream_mdl::StatementScope::active(db, session.connection_id as u64);
+    // Sibling CTEs use the parent's lexical parameter indices. Share one
+    // binding snapshot across scoped workers, including literal provenance
+    // and the boundary between user and correlated parameters.
+    let bindings = crate::engine::params::snapshot_current_context();
     let mut results = crate::util::thread_spawn::scope(|scope| {
         let mut handles = Vec::with_capacity(jobs.len());
         for job in jobs {
@@ -1297,6 +1301,7 @@ where
             let budget = budget.clone();
             let collector = collector.clone();
             let cancellation = cancellation.clone();
+            let bindings = bindings.as_ref();
             let mut worker_session = fork_cte_worker_session(session);
             handles.push(scope.spawn(move || {
                 // Native CTE plans bypass session dispatch. Install the
@@ -1327,6 +1332,10 @@ where
                         cache_key: job.cache_key,
                         result,
                     })
+                };
+                let run = || match bindings {
+                    Some(context) => context.run(run),
+                    None => run(),
                 };
                 super::select::analyze_stats::with_collector_handle_if_present(collector, || {
                     match budget {
@@ -2812,15 +2821,9 @@ fn try_materialize_non_recursive_union_branches_parallel(
                     };
                     let result = with_cte_registry_extended(visible_outer.clone(), || {
                         with_cte_materialization(|| {
-                            let branch = CteDef {
-                                name: cte_name_cloned.clone(),
-                                columns: Vec::new(),
-                                is_recursive: false,
-                                query: crate::parser::QueryExpr::from(select.clone()),
-                            };
                             let response =
                                 super::select::execute_select(&db_cloned, txn, select, registry)?;
-                            route_response_to_cte_result(&db_cloned, response, &branch)
+                            spool_cte_response(&db_cloned, response, &cte_name_cloned)
                         })
                     });
                     match result {
@@ -2888,8 +2891,20 @@ fn route_response_to_cte_result(
     response: QueryResponse,
     cte: &CteDef,
 ) -> Result<CteResult, QueryError> {
+    let mut result = spool_cte_response(db, response, &cte.name)?;
+    apply_column_aliases(&mut result, &cte.columns, &cte.name)?;
+    Ok(result)
+}
+
+/// UNION operands are private, positional inputs. Only the final CTE
+/// publishes names, after the optional column list has been applied.
+fn spool_cte_response(
+    db: &Arc<Database>,
+    response: QueryResponse,
+    name: &str,
+) -> Result<CteResult, QueryError> {
     let data_dir = db.data_dir().to_path_buf();
-    let mut result = match response {
+    let result = match response {
         QueryResponse::ResultSet(rs) => {
             let mut builder = CteSpillBuilder::new_with_stats(rs.columns, data_dir);
             for row in rs.rows {
@@ -2906,7 +2921,7 @@ fn route_response_to_cte_result(
             let QueryResponse::ResultSet(rs) = other.materialize()? else {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                    format!("CTE '{}' body did not return rows", cte.name),
+                    format!("CTE '{}' body did not return rows", name),
                 ));
             };
             let mut builder = CteSpillBuilder::new_with_stats(rs.columns, data_dir);
@@ -2916,7 +2931,6 @@ fn route_response_to_cte_result(
             builder.finish()?
         }
     };
-    apply_column_aliases(&mut result, &cte.columns, &cte.name)?;
     Ok(result)
 }
 
@@ -3327,13 +3341,7 @@ fn materialize_union_planned_branch(
     plan: &crate::planner::PhysicalPlan,
 ) -> Result<CteResult, QueryError> {
     let response = super::select::plan::execute_physical_select(db, txn, select, plan)?;
-    let branch = CteDef {
-        name: "UNION ALL branch".into(),
-        columns: Vec::new(),
-        is_recursive: false,
-        query: crate::parser::QueryExpr::from(select.clone()),
-    };
-    route_response_to_cte_result(db, response, &branch)
+    spool_cte_response(db, response, "UNION ALL branch")
 }
 
 fn union_output_columns<'a>(
@@ -8033,6 +8041,9 @@ fn collect_cte_aliases_select(s: &Select, name: &str, out: &mut Vec<String>) {
     for seed in graph_seed_queries(s) {
         collect_cte_aliases_select(seed, name, out);
     }
+    if let Some(source) = &s.json_table {
+        collect_cte_aliases_expr(&source.expr, name, out);
+    }
     for t in &s.from {
         if t.graph_table.is_none() && t.name.eq_ignore_ascii_case(name) {
             out.push(t.alias.clone().unwrap_or_else(|| t.name.clone()));
@@ -8128,6 +8139,11 @@ fn collect_used_stmt<'q>(
 fn collect_used_select(s: &Select, aliases: &[String], used: &mut UsedCols) {
     for seed in graph_seed_queries(s) {
         collect_used_select(seed, aliases, used);
+    }
+    // The lateral JSON_TABLE scan stores its input separately from its
+    // wildcard projection. It may be the only reader of an outer CTE column.
+    if let Some(source) = &s.json_table {
+        collect_used_expr(&source.expr, aliases, used);
     }
     for window in &s.named_windows {
         for expr in &window.partition_by {

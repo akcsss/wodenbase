@@ -372,3 +372,48 @@ fn dump_privilege_read_lock_also_blocks_automatic_routine_grants() {
     handle.join().unwrap();
     assert_eq!(scalar(&engine, &mut owner, "SELECT dump_locked_fn()"), "1");
 }
+
+#[test]
+fn gtid_variable_snapshot_reads_once_and_refreshes_after_import() {
+    use crate::binlog::GTID_SNAPSHOT_READS as reads;
+    use crate::engine::sysvar::{registry, snapshot, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    reads.set(0);
+    for name in [
+        "server_id",
+        "server_uuid",
+        "sync_binlog",
+        "binlog_checksum",
+        "gtid_mode",
+        "rpl_semi_sync_master_timeout",
+    ] {
+        registry()
+            .read(name, Scope::Global, Some(&root), Some(&engine.db))
+            .unwrap();
+    }
+    assert_eq!(reads.get(), 0, "reading configuration must not fetch GTIDs");
+    reads.set(0);
+    snapshot(Scope::Session, Some(&root), None).unwrap();
+    assert_eq!(reads.get(), 1, "protocol publication should fetch one pair");
+    for (value, expected) in [
+        (format!("{A}:1:3-4"), format!("{A}:1:3-4")),
+        (format!("+{A}:2,{B}:7"), format!("{A}:1-4,{B}:7")),
+    ] {
+        engine
+            .execute_with_session(&mut root, &format!("SET GLOBAL gtid_purged='{value}'"))
+            .unwrap();
+        for scope in [Scope::Global, Scope::Session] {
+            reads.set(0);
+            let rows = snapshot(scope, Some(&root), Some(&engine.db)).unwrap();
+            assert_eq!(reads.get(), 1);
+            for name in ["gtid_executed", "gtid_purged"] {
+                assert_eq!(
+                    rows.iter().find(|r| r.name == name).unwrap().value,
+                    expected
+                );
+            }
+        }
+    }
+}

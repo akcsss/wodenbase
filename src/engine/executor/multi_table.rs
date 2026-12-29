@@ -21,7 +21,7 @@
 //!   * No view-check predicate (multi-table UPDATE through a view is rare and
 //!     hard to validate row-by-row).
 //!   * Uncorrelated derived sources are read-only, governed CTE producers.
-//!   * Correlated expressions requiring a per-row subquery remain unsupported.
+//!   * UPDATE supports a top-level correlated EXISTS conjunct with one outer source.
 
 mod outer;
 
@@ -378,7 +378,420 @@ fn row_security_read_references(
     super::auth_recipe::BoundAccessRecipe::dml_read_references(db, session, &statement())
 }
 
+/// Propagate only exact integral equalities between single-column primary
+/// keys of inner inputs. Never infer a key through a string, float, cast,
+/// outer join or disjunction. The original joins remain the final check.
+pub(super) fn integer_join_keys(
+    tables: &[(&str, &TableSchema)],
+    joins: &[Join],
+    selection: Option<&Expr>,
+    literal: Option<(&str, &[crate::parser::SelectItem])>,
+) -> Vec<Option<crate::storage::IndexKey>> {
+    use crate::parser::{BinaryOp, SelectItem};
+    use crate::storage::{IndexKey, KeyPart};
+    if joins
+        .iter()
+        .any(|j| j.join_type != JoinType::Inner || j.derived.is_some() || j.table.sample.is_some())
+    {
+        return vec![];
+    }
+    fn integer(expr: &Expr) -> Option<i128> {
+        let v = match expr {
+            Expr::Placeholder(i) => crate::engine::params::current_param(*i)?,
+            Expr::Literal(_) | Expr::BoundValue(_) => crate::planner::expr_literal_value(expr)?,
+            _ => return None,
+        };
+        match v {
+            Value::Int(i) => Some(i as i128),
+            Value::UInt(i) => Some(i as i128),
+            _ => None,
+        }
+    }
+    let keys = tables
+        .iter()
+        .map(|(_, t)| {
+            let idx = t.iter_queryable_indexes().find(|i| i.primary)?;
+            if t.system
+                || t.is_partitioned()
+                || t.id == 0
+                || t.row_security.enabled
+                || !idx.supports_scalar_access()
+                || idx.columns.len() != 1
+                || !idx.key_parts_are_exact(1)
+                || idx.key_expression(0).is_some()
+                || idx.predicate.is_some()
+            {
+                return None;
+            }
+            let c = &t.columns[t.find_column_index(&idx.columns[0])?];
+            c.data_type.is_integer().then_some(c)
+        })
+        .collect::<Vec<_>>();
+    let slot = |e: &Expr| {
+        let Expr::CompoundIdentifier(parts) = e else {
+            return None;
+        };
+        let [alias, col] = parts.as_slice() else {
+            return None;
+        };
+        tables.iter().zip(&keys).position(|((name, _), key)| {
+            name.eq_ignore_ascii_case(alias)
+                && key.is_some_and(|c| c.name.eq_ignore_ascii_case(col))
+        })
+    };
+    let constant = |e: &Expr| {
+        if let Expr::CompoundIdentifier(parts) = e {
+            let (alias, items) = literal?;
+            let [a, c] = parts.as_slice() else {
+                return None;
+            };
+            if !alias.eq_ignore_ascii_case(a) {
+                return None;
+            }
+            let mut found = items.iter().filter_map(|item| match item {
+                SelectItem::Expr {
+                    expr,
+                    alias: Some(n),
+                } if n.eq_ignore_ascii_case(c) => Some(expr),
+                _ => None,
+            });
+            let value = integer(found.next()?)?;
+            return found.next().is_none().then_some(value);
+        }
+        integer(e)
+    };
+    let mut values = vec![None; tables.len()];
+    let mut edges = Vec::new();
+    for term in selection
+        .into_iter()
+        .chain(joins.iter().filter_map(|j| j.condition.as_ref()))
+        .flat_map(crate::planner::expr_conjuncts)
+    {
+        if let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = term
+        {
+            match (slot(left), slot(right)) {
+                (Some(i), Some(j)) => edges.push((i, j)),
+                (Some(i), None) => {
+                    values[i] = values[i].or_else(|| constant(right));
+                }
+                (None, Some(i)) => {
+                    values[i] = values[i].or_else(|| constant(left));
+                }
+                _ => (),
+            }
+        }
+    }
+    for _ in 0..tables.len() {
+        let mut changed = false;
+        for &(i, j) in &edges {
+            match (values[i], values[j]) {
+                (None, Some(v)) => {
+                    values[i] = Some(v);
+                    changed = true;
+                }
+                (Some(v), None) => {
+                    values[j] = Some(v);
+                    changed = true;
+                }
+                _ => (),
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    keys.into_iter()
+        .zip(values)
+        .map(|(c, v)| {
+            let v = v?;
+            let part = if c?.unsigned {
+                KeyPart::UInt(v.try_into().ok()?)
+            } else {
+                KeyPart::Int(v.try_into().ok()?)
+            };
+            Some(IndexKey::from(vec![part]))
+        })
+        .collect()
+}
+
+/// For a single LEFT JOIN only WHERE can constrain the preserved input.
+/// Once a unique left row is visible, its integer field may drive the
+/// right unique key. The original ON and WHERE still decide the result.
+pub(super) fn left_probe_columns<'a>(
+    left: (&str, &TableSchema),
+    right: (&str, &TableSchema),
+    joins: &'a [Join],
+    selection: Option<&'a Expr>,
+) -> Option<(usize, &'a Expr)> {
+    use crate::parser::BinaryOp;
+    let [join] = joins else { return None };
+    if join.join_type != JoinType::Left
+        || join.derived.is_some()
+        || join.table.sample.is_some()
+        || [left.1, right.1]
+            .iter()
+            .any(|t| t.id == 0 || t.system || t.is_partitioned() || t.row_security.enabled)
+    {
+        return None;
+    }
+    let qualified = |expr: &Expr, (alias, table): (&str, &TableSchema)| {
+        let Expr::CompoundIdentifier(path) = expr else {
+            return None;
+        };
+        let [name, col] = path.as_slice() else {
+            return None;
+        };
+        if !alias.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        table.find_column_index(col)
+    };
+    let Expr::Binary {
+        left: a,
+        op: BinaryOp::Eq,
+        right: b,
+    } = join.condition.as_ref()?
+    else {
+        return None;
+    };
+    let (source, target) = if let Some(i) = qualified(a, left) {
+        (i, b.as_ref())
+    } else {
+        (qualified(b, left)?, a.as_ref())
+    };
+    let target_idx = qualified(target, right)?;
+    if !left.1.columns[source].data_type.is_integer()
+        || !right.1.columns[target_idx].data_type.is_integer()
+    {
+        return None;
+    }
+    // Do not skip evaluation of warnings or side effects on unrelated rows.
+    for term in crate::planner::expr_conjuncts(selection?) {
+        let Expr::Binary {
+            left: a,
+            op: BinaryOp::Eq,
+            right: b,
+        } = term
+        else {
+            return None;
+        };
+        let (i, value) = if let Some(i) = qualified(a, left) {
+            (i, b)
+        } else {
+            (qualified(b, left)?, a)
+        };
+        let field = &left.1.columns[i];
+        let value = crate::engine::expr::expr_literal_value(value)?;
+        match value {
+            Value::Null => {}
+            Value::Int(_) | Value::UInt(_) if field.data_type.is_integer() => {}
+            Value::String(_) | Value::SmallString(_)
+                if matches!(
+                    field.data_type,
+                    crate::storage::DataTypeKind::VarChar { .. }
+                ) => {}
+            _ => return None,
+        }
+    }
+    Some((source, target))
+}
+
+/// Keep the scan path for null-extending joins and expressions that may
+/// execute routines or change session state while enumerating candidates.
+pub(super) fn probe_filter<'a>(
+    joins: &'a [Join],
+    selection: Option<&'a Expr>,
+) -> Option<(&'a Expr, &'a [Join])> {
+    fn simple(expr: &Expr) -> bool {
+        use crate::parser::BinaryOp;
+        match expr {
+            Expr::Binary {
+                left,
+                op:
+                    BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq,
+                right,
+            } => simple(left) && simple(right),
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => simple(inner),
+            Expr::Function {
+                name,
+                args,
+                distinct: false,
+            } => {
+                // These builtins are local and have no side effects. The
+                // clock is statement-stable and never a lookup key here.
+                [
+                    "IFNULL",
+                    "COALESCE",
+                    "CAST",
+                    "JSON_UNQUOTE",
+                    "JSON_EXTRACT",
+                    "NOW",
+                    "CURRENT_TIMESTAMP",
+                    "__ENUM_CMP",
+                    "__SET_CMP",
+                    "__SET_CMP_BINARY",
+                ]
+                .iter()
+                .any(|builtin| name.eq_ignore_ascii_case(builtin))
+                    && args.iter().all(simple)
+            }
+            Expr::InList { expr, list, .. } => simple(expr) && list.iter().all(simple),
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Literal(_)
+            | Expr::BoundValue(_)
+            | Expr::Placeholder(_) => true,
+            _ => false,
+        }
+    }
+    selection
+        .filter(|filter| {
+            simple(filter)
+                && joins.iter().all(|join| {
+                    matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+                        && join.derived.is_none()
+                        && join.condition.as_ref().is_none_or(simple)
+                })
+        })
+        .map(|selection| (selection, joins))
+}
+
+/// Keep a correlated probe with the residual, so candidate enumeration
+/// and the post-lock current-row check always run the same predicate.
+struct MultiExists {
+    db: Arc<Database>,
+    txn: TxnView,
+    participant: usize,
+    negated: bool,
+    query: Box<crate::parser::Select>,
+    plan: Option<super::select::eval::WriteExistsPlan>,
+}
+
+impl MultiContext {
+    fn bind_exists(
+        &self,
+        db: &Arc<Database>,
+        txn: TxnView,
+        expr: &mut Expr,
+    ) -> Option<Box<MultiExists>> {
+        if let Expr::Binary {
+            left,
+            op: crate::parser::BinaryOp::And,
+            right,
+        } = expr
+        {
+            return self
+                .bind_exists(db, txn, left)
+                .or_else(|| self.bind_exists(db, txn, right));
+        }
+        let Expr::Exists { subquery, negated } = expr else {
+            return None;
+        };
+        // Do not infer an outer binding for an ambiguous bare name or
+        // shadow an inner qualifier. Non-correlated queries still fold once.
+        let [source] = subquery.from.as_slice() else {
+            return None;
+        };
+        if !subquery.joins.is_empty()
+            || subquery.derived.is_some()
+            || subquery.for_update
+            || source.has_table_function()
+            || !subquery.group_by.is_empty()
+            || subquery.having.is_some()
+            || !subquery.order_by.is_empty()
+            || subquery.limit.is_some()
+            || subquery.offset.is_some()
+            || !subquery.projection.iter().all(|item| {
+                matches!(
+                    item,
+                    crate::parser::SelectItem::Expr {
+                        expr: Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_),
+                        ..
+                    }
+                )
+            })
+            || crate::parser::visit::select_body_contains_subquery(subquery)
+        {
+            return None;
+        }
+        let inner = source
+            .alias
+            .as_deref()
+            .unwrap_or_else(|| source.name.rsplit('.').next().unwrap());
+        let mut participant = None;
+        let filter = subquery.selection.as_ref()?;
+        let mut valid = true;
+        crate::parser::visit::any_expr(filter, |node| {
+            match node {
+                Expr::CompoundIdentifier(path)
+                    if path.len() == 2 && path[0].eq_ignore_ascii_case(inner) =>
+                {
+                    ()
+                }
+                Expr::CompoundIdentifier(path) if path.len() == 2 => {
+                    if let Ok(slot) = self.resolve_parts(path) {
+                        let (idx, _) = self.participant_for_combined(slot);
+                        if participant.replace(idx).is_some_and(|p| p != idx) {
+                            valid = false;
+                        }
+                    } else {
+                        valid = false;
+                    }
+                }
+                Expr::Identifier(_)
+                | Expr::CompoundIdentifier(_)
+                | Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. } => valid = false,
+                _ => (),
+            }
+            !valid
+        });
+        if !valid {
+            return None;
+        }
+        let participant = participant?;
+        let p = &self.participants[participant];
+        if p.cte.is_some() || p.rowid {
+            return None;
+        }
+        let table = db.table(&p.storage_key).ok()?;
+        let sample = vec![Value::Null; p.width];
+        let check = super::dml::bind_join_exists(db, subquery, &p.alias, &table, &sample);
+        crate::planner::validate_select_column_references(db, &check).ok()?;
+        let plan = super::select::eval::WriteExistsPlan::compile(
+            db,
+            subquery,
+            &table,
+            Some(&p.alias),
+            &sample,
+        );
+        let probe = Box::new(MultiExists {
+            db: Arc::clone(db),
+            txn,
+            participant,
+            negated: *negated,
+            query: subquery.clone(),
+            plan,
+        });
+        *expr = Expr::Literal(crate::parser::Literal::Int(1));
+        Some(probe)
+    }
+}
+
 struct BoundMultiExpr {
+    exists: Option<Box<MultiExists>>,
     expression: Expr,
     compiled: CompiledTableExpr,
 }
@@ -503,6 +916,7 @@ impl MultiContext {
         crate::engine::expr::validate_expr_temporal_literals(&expression, &self.expression_schema)?;
         let compiled = CompiledTableExpr::compile_once(&expression, &self.expression_schema);
         Ok(BoundMultiExpr {
+            exists: None,
             expression,
             compiled,
         })
@@ -527,9 +941,41 @@ impl MultiContext {
         command: crate::parser::rls::Command,
         targets: &HashSet<usize>,
         reads: Option<&std::collections::BTreeSet<usize>>,
+        (joins, selection): (&[Join], Option<&Expr>),
     ) -> Result<(), QueryError> {
         let budget = super::mem_budget::current_budget()
             .unwrap_or_else(|| Arc::new(super::mem_budget::MemBudget::from_env()));
+        let filter = probe_filter(joins, selection);
+        let left_probe = match self.participants.as_slice() {
+            [left, right]
+                if !txn.dirty_read
+                    && left.cte.is_none()
+                    && right.cte.is_none()
+                    && !left.rowid
+                    && !right.rowid =>
+            {
+                left_probe_columns(
+                    (&left.alias, &left.schema),
+                    (&right.alias, &right.schema),
+                    joins,
+                    selection,
+                )
+            }
+            _ => None,
+        };
+        let mut right_equality = None;
+        let mut no_match = false;
+        let inferred = filter
+            .filter(|_| !txn.dirty_read && self.participants.iter().all(|p| p.cte.is_none()))
+            .map(|(expr, joins)| {
+                let tables = self
+                    .participants
+                    .iter()
+                    .map(|p| (p.alias.as_str(), &p.schema))
+                    .collect::<Vec<_>>();
+                integer_join_keys(&tables, joins, Some(expr), None)
+            })
+            .unwrap_or_default();
         for (index, participant) in self.participants.iter_mut().enumerate() {
             participant.row_charge =
                 super::mem_budget::ScopedCharge::for_budget(Some(budget.clone()));
@@ -605,7 +1051,32 @@ impl MultiContext {
             )?;
             let _scope = ids.map(super::partition_router::push_pruned_partitions);
             let mut rows = Vec::new();
-            db.scan_rows_ordered_streaming_owned(&participant.storage_key, txn, |row| {
+            let table = &participant.schema;
+            if index == 1 && no_match && !participant.enforce_rls {
+                participant.rows.clear();
+                continue;
+            }
+            let local = match (left_probe, index) {
+                (Some(_), 0) => selection,
+                (Some(_), 1) => right_equality.as_ref(),
+                _ => None,
+            };
+            let probe = filter
+                .or_else(|| local.map(|expr| (expr, &[][..])))
+                .filter(|_| !participant.enforce_rls && !participant.rowid && !txn.dirty_read)
+                .and_then(|expr| {
+                    crate::planner::multi_write_probe(table, &participant.alias, expr).or_else(
+                        || {
+                            let key = inferred.get(index)?.as_ref()?;
+                            Some((
+                                table.iter_queryable_indexes().find(|i| i.primary)?,
+                                key.clone(),
+                            ))
+                        },
+                    )
+                })
+                .filter(|(index, _)| txn.snapshot_scn >= index.readable_from_scn);
+            let mut retain = |row: crate::storage::DmlStoredRow| -> Result<(), QueryError> {
                 participant.row_charge.add(
                     super::mem_budget::estimate_row_bytes(&row.values)
                         .saturating_add(2 * std::mem::size_of::<StoredJoinRow>()),
@@ -616,7 +1087,33 @@ impl MultiContext {
                     values: row.values,
                 });
                 Ok(())
-            })?;
+            };
+            if let Some((index, key)) = &probe {
+                // Index repair may include obsolete locations. Use the same
+                // snapshot as the scan, then keep all original predicates
+                // and the writer's current-row checks under the lock.
+                let mut ids = db.lookup_index_visible(table, index, key.clone(), txn)?;
+                ids.sort_unstable();
+                ids.dedup();
+                let examined =
+                    crate::engine::perf_events::RowsExaminedBatch::for_table(table, false);
+                for row_id in ids {
+                    examined.add(1);
+                    if let Some(row) = db.read_row(table, row_id, txn)? {
+                        if table.stored_key_matches(index, &row.values, key)? {
+                            retain(crate::storage::DmlStoredRow {
+                                row_ref: crate::storage::DmlRowRef {
+                                    storage_id: table.id,
+                                    row_id,
+                                },
+                                values: row.values,
+                            })?;
+                        }
+                    }
+                }
+            } else {
+                db.scan_rows_ordered_streaming_owned(&participant.storage_key, txn, retain)?;
+            }
             if participant.enforce_rls {
                 let mut failure = None;
                 // Scanning has released heap/page latches. Policy subqueries
@@ -664,6 +1161,23 @@ impl MultiContext {
                     return Err(error);
                 }
             }
+            if let Some((source, target)) = left_probe.filter(|_| index == 0 && probe.is_some()) {
+                match rows.as_slice() {
+                    [] => no_match = true,
+                    [row] => match &row.values[source] {
+                        Value::Null => no_match = true,
+                        value @ (Value::Int(_) | Value::UInt(_)) => {
+                            right_equality = Some(Expr::Binary {
+                                left: Box::new(target.clone()),
+                                op: crate::parser::BinaryOp::Eq,
+                                right: Box::new(Expr::BoundValue(value.clone())),
+                            });
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
             participant.rows = rows;
         }
         Ok(())
@@ -675,7 +1189,20 @@ fn eval_in_context(
     ctx: &MultiContext,
     combined: &[Value],
 ) -> Result<Value, QueryError> {
-    expr.compiled.eval(&ctx.expression_schema, combined)
+    let value = expr.compiled.eval(&ctx.expression_schema, combined)?;
+    if let Some(probe) = expr.exists.as_ref().filter(|_| truthy(&value)) {
+        let p = &ctx.participants[probe.participant];
+        let row = &combined[p.base..p.base + p.width];
+        let found = if let Some(plan) = &probe.plan {
+            plan.exists(&probe.db, probe.txn, row)?
+        } else {
+            let query =
+                super::dml::bind_join_exists(&probe.db, &probe.query, &p.alias, &p.schema, row);
+            super::dml::execute_exists_subquery(&probe.db, probe.txn, &query)?
+        };
+        return Ok(Value::Int((found != probe.negated) as i64));
+    }
+    Ok(value)
 }
 
 /// Sentinel `row_id` indicating "no match" for a participant whose join is
@@ -1257,17 +1784,9 @@ pub(super) fn execute_multi_update(
         });
     }
 
-    // M3 — fold non-correlated subqueries in the WHERE clause and every SET
-    // value into literals before the join machinery runs. `substitute`
-    // evaluates SET/WHERE expressions against a per-row join context and
-    // cannot execute a subquery there, so a subquery that does not depend on
-    // the join rows is resolved once, up front (mirrors single-table
-    // `execute_update`). Correlated subqueries reference outer columns that
-    // won't resolve here and surface a clear error during materialisation.
+    // Fold non-correlated subqueries once. Bind the WHERE clause after
+    // building the participant map so correlated EXISTS can use its slots.
     let mut literals = super::mem_budget::ScopedCharge::new(0);
-    if let Some(selection) = &mut stmt.selection {
-        super::dml::materialize_subqueries(db, txn, &mut literals, selection)?;
-    }
     for assignment in &mut stmt.assignments {
         super::dml::materialize_subqueries(db, txn, &mut literals, &mut assignment.value)?;
     }
@@ -1367,17 +1886,23 @@ pub(super) fn execute_multi_update(
                 .transpose()
         }))
         .collect::<Result<_, QueryError>>()?;
-    let selection = stmt
-        .selection
-        .as_ref()
-        .map(|expr| ctx.bind(db, session, expr, None))
-        .transpose()?;
     let read_references = row_security_read_references(
         db,
         session,
         || crate::parser::Statement::Update(stmt.clone()),
         &ctx,
     );
+    let selection = stmt
+        .selection
+        .as_mut()
+        .map(|expr| {
+            let exists = ctx.bind_exists(db, txn, expr);
+            super::dml::materialize_subqueries(db, txn, &mut literals, expr)?;
+            let mut bound = ctx.bind(db, session, expr, None)?;
+            bound.exists = exists;
+            Ok::<_, QueryError>(bound)
+        })
+        .transpose()?;
     let targets = assignments_per_participant.keys().copied().collect();
     ctx.load_rows(
         db,
@@ -1385,6 +1910,7 @@ pub(super) fn execute_multi_update(
         crate::parser::rls::Command::Update,
         &targets,
         read_references.as_ref(),
+        (&stmt.joins, stmt.selection.as_ref()),
     )?;
     let join_types: Vec<JoinType> = std::iter::once(JoinType::Inner)
         .chain(stmt.joins.iter().map(|j| j.join_type.clone()))
@@ -1886,6 +2412,7 @@ pub(super) fn execute_multi_delete(
         crate::parser::rls::Command::Delete,
         &targets,
         read_references.as_ref(),
+        (&stmt.joins, stmt.selection.as_ref()),
     )?;
     let join_types: Vec<JoinType> = std::iter::once(JoinType::Inner)
         .chain(stmt.joins.iter().map(|j| j.join_type.clone()))

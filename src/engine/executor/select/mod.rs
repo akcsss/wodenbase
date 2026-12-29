@@ -4455,12 +4455,11 @@ fn execute_select_inner(
     // A producer or an uncached prepared execution may have bindings
     // without an owner cache key. Supply domains only for plan construction.
     let plan_uncached = || {
-        crate::engine::params::with_current_params(|values, _| {
-            let build = || planner::plan_prepared_physical_select(db, &stmt);
-            match values {
-                Some(params) if !params.is_empty() => planner::with_planning_params(params, build),
-                _ => build(),
-            }
+        crate::engine::params::with_current_params(|values, _| match values {
+            Some(params) if !params.is_empty() => planner::with_planning_params(params, || {
+                planner::plan_typed_physical_select(db, &stmt)
+            }),
+            _ => planner::plan_prepared_physical_select(db, &stmt),
         })
     };
     if from_is_cte && !cte_lookup_cache_candidate(&stmt) {
@@ -4541,7 +4540,11 @@ fn execute_select_inner(
                 return execute_compiled_select(db, txn, &stmt, &cached);
             }
             let plan_arc = Arc::new(planner::with_planning_params(&plan_params, || {
-                planner::plan_prepared_physical_select(db, &stmt)
+                if hint.parameterized || explicit_bindings {
+                    planner::plan_typed_physical_select(db, &stmt)
+                } else {
+                    planner::plan_prepared_physical_select(db, &stmt)
+                }
             })?);
             let deps = collect_plan_deps(&plan_arc);
             // Views expanded into this plan (recorded during expand_views);

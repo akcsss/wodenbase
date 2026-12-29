@@ -137,6 +137,13 @@ wait policy applies when an IN subquery could otherwise supply index keys.
 A self-join can refer to a single physical row through several aliases.
 Paging with `SKIP LOCKED` retains a lock needed by any selected lock target.
 
+A locking join can start with a single row of constants or parameters,
+such as `FROM (SELECT ? AS id) r JOIN jobs j ON j.id = r.id`. The
+constant row has no physical lock. The joined base rows still follow
+the requested wait policy, including `SKIP LOCKED`. A named lock
+target must refer to a lockable source. This form does not cover
+grouped locking queries or a derived list of multiple parameter rows.
+
 For single-table aggregates, grouping and DISTINCT, locking precedes result
 paging. For example, `SELECT SUM(amount) FROM invoice LIMIT 1 FOR UPDATE`
 locks the inputs to the sum. `LIMIT 0` returns no rows without locking input

@@ -189,7 +189,9 @@ impl Registry {
         db: Option<&Database>,
         name: Option<&str>,
     ) -> Result<Vec<VariableRow>, QueryError> {
-        let ctx = ReadCtx::new(session, db, scope);
+        let binlog = super::builtin::binlog::Snapshot::default();
+        let mut ctx = ReadCtx::new(session, db, scope);
+        ctx.binlog = Some(&binlog);
         let names = match name {
             None => self.sorted_names.as_slice(),
             Some(name) => {
@@ -216,11 +218,14 @@ impl Registry {
                 (Scope::Global, Scope::Session) => continue,
                 _ => scope,
             };
-            let ctx = ReadCtx::new(ctx.session, ctx.db, effective_scope);
+            ctx.scope = effective_scope;
             let value = (var.read)(&ctx).map_err(unbox_read_error)?;
             rows.push(VariableRow {
                 name: var.def.name,
-                value: value.to_display_string(),
+                value: match value {
+                    SysVarValue::String(text) => text,
+                    other => other.to_display_string(),
+                },
             });
         }
         Ok(rows)
@@ -443,7 +448,7 @@ impl Registry {
                 )?;
                 match effective_scope {
                     Scope::Session => {
-                        if matches!(var.def.name, "transaction_isolation" | "autocommit") {
+                        if var.def.name == "transaction_isolation" {
                             session.mark_pfs_variables_dirty();
                         } else {
                             session.mark_pfs_variable_dirty(var.def.name);

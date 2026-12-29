@@ -1522,13 +1522,34 @@ pub(in crate::engine::executor::select) fn execute_streaming_aggregate(
                     .collect(),
             );
         }
-        let keys = compiled_group_by
+        let compiled = compiled_group_by
             .as_ref()
-            .expect("streaming aggregate expressions not compiled")
-            .iter()
-            .map(|compiled| compiled.eval(&row))
-            .collect::<Result<Vec<_>, _>>()?;
-        let same = matches!(&current_keys, Some(prev) if values_equal_for_grouping(prev, &keys, &group_collations));
+            .expect("streaming aggregate expressions not compiled");
+        // Runs of identical index values need neither cloned group keys nor
+        // new collation weights. Only borrow direct fields. Distinct byte
+        // sequences can still be equal under the column's collation.
+        let repeated = current_keys.as_ref().is_some_and(|prev| {
+            prev.iter()
+                .zip(compiled)
+                .all(|(key, expr)| match (key, expr.try_borrow_field(&row)) {
+                    (Value::String(a), Some(Value::String(b))) => a == b,
+                    (Value::SmallString(a), Some(Value::SmallString(b))) => a == b,
+                    (Value::Int(a), Some(Value::Int(b))) => a == b,
+                    (Value::UInt(a), Some(Value::UInt(b))) => a == b,
+                    (Value::Null, Some(Value::Null)) => true,
+                    _ => false,
+                })
+        });
+        let keys = if repeated {
+            Vec::new()
+        } else {
+            compiled
+                .iter()
+                .map(|expr| expr.eval(&row))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let same = repeated
+            || matches!(&current_keys, Some(prev) if values_equal_for_grouping(prev, &keys, &group_collations));
         if !same && have_active {
             // Flush previous group.
             let keys_prev = current_keys.take().expect("group keys missing");

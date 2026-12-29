@@ -2063,6 +2063,26 @@ fn current_linux_cgroup_reclaimable_bytes() -> Option<u64> {
 
 #[cfg(any(test, target_os = "linux"))]
 fn parse_cgroup_reclaimable_bytes(text: &str) -> Option<u64> {
+    cgroup_reclaimable_bytes(text, || {
+        host_pending_file_bytes(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn host_pending_file_bytes(text: &str) -> Option<u64> {
+    let bytes = |key: &str| {
+        let mut fields = text
+            .lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_whitespace();
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        (fields.next()? == "kB").then_some(kib)?.checked_mul(1024)
+    };
+    bytes("Dirty:")?.checked_add(bytes("Writeback:")?)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn cgroup_reclaimable_bytes(text: &str, host_pending: impl FnOnce() -> Option<u64>) -> Option<u64> {
     let value = |wanted: &str| {
         text.lines().find_map(|line| {
             let mut fields = line.split_whitespace();
@@ -2087,18 +2107,43 @@ fn parse_cgroup_reclaimable_bytes(text: &str) -> Option<u64> {
             .saturating_add(value("slab_reclaimable").unwrap_or(0)),
         );
     }
-    for key in ["total_inactive_file", "inactive_file"] {
-        if let Some(inactive) = value(key) {
-            return Some(
-                inactive.saturating_add(
-                    value("total_slab_reclaimable")
-                        .or_else(|| value("slab_reclaimable"))
-                        .unwrap_or(0),
-                ),
-            );
+    // v1 file LRUs exclude anonymous, shmem and unevictable pages. Hot
+    // clean pages (e.g. a binlog just read during recovery) can still be
+    // evicted. Never mix local writeback counts with hierarchical LRUs.
+    let (inactive, active, dirty, writeback, slab) =
+        if let Some(cold) = value("total_inactive_file") {
+            (
+                cold,
+                value("total_active_file"),
+                value("total_dirty"),
+                value("total_writeback"),
+                value("total_slab_reclaimable"),
+            )
+        } else {
+            (
+                value("inactive_file")?,
+                value("active_file"),
+                value("dirty"),
+                value("writeback"),
+                value("slab_reclaimable"),
+            )
+        };
+    let known = dirty.unwrap_or(0).saturating_add(writeback.unwrap_or(0));
+    let active = active.unwrap_or(0);
+    let clean = if dirty.is_some() && writeback.is_some() || active == 0 {
+        inactive.saturating_add(active).saturating_sub(known)
+    } else {
+        // Older kernels lack per-group dirty counters. Reserve all pending
+        // host writes before crediting active pages. With no valid sample,
+        // retain only the previous inactive estimate less known dirty data.
+        match host_pending() {
+            Some(pending) => inactive
+                .saturating_add(active)
+                .saturating_sub(pending.max(known)),
+            None => inactive.saturating_sub(known),
         }
-    }
-    None
+    };
+    Some(clean.saturating_add(slab.unwrap_or(0)))
 }
 
 #[inline]
@@ -2701,6 +2746,31 @@ mod tests {
         assert_eq!(nonreclaimable_pressure_bytes(10_000, 3_200), 6_800);
         assert_eq!(nonreclaimable_pressure_bytes(1_000, 2_000), 0);
         assert_eq!(reclaimable_file_bytes(100, 200, 0, 0), 0);
+    }
+
+    #[test]
+    fn cgroup_v1_active_file_cache_keeps_writeback_and_anonymous_pressure() {
+        let stat = "total_rss 4000\ntotal_cache 1700\ntotal_active_file 1000\ntotal_inactive_file 400\ntotal_dirty 200\ntotal_writeback 100\ntotal_slab_reclaimable 150\nactive_file 100\ninactive_file 50\n";
+        assert_eq!(cgroup_reclaimable_bytes(stat, || panic!()), Some(1250));
+        let local = "active_file 100\ninactive_file 50\ndirty 130\nwriteback 70\n";
+        assert_eq!(cgroup_reclaimable_bytes(local, || panic!()), Some(0));
+        let old = "total_active_file 8000\ntotal_inactive_file 1000\ndirty 0\nwriteback 0\n";
+        let host = "Dirty:   2 kB\nWriteback:  1 kB\nWritebackTmp: 9 kB\n";
+        assert_eq!(
+            cgroup_reclaimable_bytes(old, || host_pending_file_bytes(host)),
+            Some(9000 - 3072)
+        );
+        assert_eq!(cgroup_reclaimable_bytes(old, || None), Some(1000));
+        assert_eq!(cgroup_reclaimable_bytes(old, || Some(u64::MAX)), Some(0));
+        assert_eq!(host_pending_file_bytes("Dirty: 3 kB\n"), None);
+        assert_eq!(
+            host_pending_file_bytes("Dirty: 2 MB\nWriteback: 0 kB\n"),
+            None
+        );
+        assert_eq!(
+            host_pending_file_bytes("Dirty: 18446744073709551615 kB\nWriteback: 0 kB\n"),
+            None
+        );
     }
 
     #[test]

@@ -34,6 +34,7 @@ Inserts rows into a table or an updatable view. Supports VALUES, SET, INSERT SEL
 - Columns that are not listed use explicit DEFAULT, column defaults, generated column expressions, or implicit defaults; strict-mode violations are reported as errors or warnings through the unified DML diagnostics.
 - `IGNORE` converts degradable row errors into warnings; it does not swallow structural errors, privilege errors, or hard memory-limit errors.
 - `ON DUPLICATE KEY UPDATE` updates rows that conflict on the primary key or a unique key; affected rows and the OK packet info are reported per MySQL rules.
+- For eligible equal-width literal batches, including simple `col = VALUES(col)` conflict assignments, the parser charges rows, values and the assignment list against its syntax budget. Packet and memory limits still apply. More complex expressions use the general parser.
 - `DELAYED` is accepted only for compatibility and produces a warning; no asynchronous insert queue is created.
 - RETURNING observes NEW by default; explicit OLD/NEW can compare values before and after a conflict update. Forms that actually modify multiple target tables return 1235.
 - Writes are subject to transactions, foreign keys, CHECK, triggers, generated columns, partition routing, binlog, and unified memory governance.

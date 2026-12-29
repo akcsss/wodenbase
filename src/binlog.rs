@@ -1108,6 +1108,59 @@ fn read_lenenc_u8_string(payload: &mut &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// Published history is changed only under the state latch, in commit order.
+/// Keep the canonical text for repeated readers, never across a mutation.
+#[derive(Debug, Default)]
+struct ExecutedGtids {
+    intervals: crate::gtid::GtidSet,
+    text: std::sync::OnceLock<String>,
+}
+
+impl ExecutedGtids {
+    fn new(intervals: crate::gtid::GtidSet) -> Self {
+        Self {
+            intervals,
+            text: Default::default(),
+        }
+    }
+
+    fn publish(&mut self, gtid: &str) {
+        self.intervals.insert(gtid);
+        self.text.take();
+    }
+
+    fn as_str(&self) -> &str {
+        self.text.get_or_init(|| self.intervals.render())
+    }
+}
+
+#[test]
+fn published_history_is_incremental_and_matches_canonical_rebuild() {
+    let mut oracle = format!(
+        "a{},b:1-3",
+        (0..27198)
+            .map(|i| format!(":{}", 4 * i + 2))
+            .collect::<String>()
+    );
+    let mut history = ExecutedGtids::new(crate::gtid::GtidSet::parse(&oracle));
+    for id in [
+        "B:4", "b:6", "b:5", "A:3", "a:1", "a:4", "a:5", "b:1", "c:2",
+    ] {
+        assert_eq!(history.as_str(), oracle);
+        history.publish(id);
+        assert!(history.text.get().is_none());
+        assert!(history.intervals.contains(id));
+        oracle = append_gtid(&oracle, id);
+        assert_eq!(history.as_str(), oracle);
+    }
+    for n in 7..1007 {
+        history.publish(&format!("b:{n}"));
+    }
+    assert!(history.text.get().is_none());
+    assert_eq!(history.as_str(), crate::gtid::union(&oracle, "b:7-1006"));
+    assert!(!history.intervals.contains("b:1007"));
+}
+
 #[derive(Debug, Default)]
 struct BinlogState {
     active_file: String,
@@ -1120,7 +1173,7 @@ struct BinlogState {
     // their payloads stay on disk.
     disk_prefixes: HashMap<String, u64>,
     pending: HashMap<u64, PendingBinlogTxn>,
-    gtid_executed: String,
+    gtid_executed: ExecutedGtids,
     gtid_purged: String,
     next_gno: u64,
     sequence_number: u64,
@@ -1955,7 +2008,10 @@ pub fn restore_imported_gtids(db: &Database) -> Result<(), QueryError> {
         let _retention = RETENTION_GATE.lock();
         let _gate = commit_gate();
         let mut state = manager.state.lock();
-        state.gtid_executed = crate::gtid::union(&state.gtid_executed, &imported);
+        state.gtid_executed = ExecutedGtids::new(crate::gtid::GtidSet::parse(&crate::gtid::union(
+            state.gtid_executed.as_str(),
+            &imported,
+        )));
         state.gtid_purged = crate::gtid::union(&state.gtid_purged, &imported);
         state.next_gno = state
             .next_gno
@@ -1964,7 +2020,14 @@ pub fn restore_imported_gtids(db: &Database) -> Result<(), QueryError> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GTID_SNAPSHOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn gtid_snapshot(db: &Database) -> Result<(String, String), QueryError> {
+    #[cfg(test)]
+    GTID_SNAPSHOT_READS.set(GTID_SNAPSHOT_READS.get() + 1);
     let replicated = crate::replication::global_manager()
         .map(|r| r.executed_gtid_set())
         .transpose()?
@@ -1977,20 +2040,22 @@ fn gtid_snapshot_with_replication(
     replicated: &str,
 ) -> Result<(String, String), QueryError> {
     let imported = db.imported_gtid_set()?;
-    let (executed, purged) = manager()
-        .map(|m| {
-            let state = m.state.lock();
-            (state.gtid_executed.clone(), state.gtid_purged.clone())
-        })
-        .unwrap_or_default();
-    let purged = crate::gtid::union(
-        &crate::gtid::union(&purged, &imported),
-        &crate::gtid::subtract(replicated, &executed),
-    );
-    Ok((
-        crate::gtid::union(&crate::gtid::union(&executed, replicated), &imported),
-        purged,
+    let (executed, purged) = local_gtid_history();
+    Ok(crate::gtid::snapshot_sets(
+        &executed, &purged, replicated, &imported,
     ))
+}
+
+fn local_gtid_history() -> (String, String) {
+    manager()
+        .map(|manager| {
+            let state = manager.state.lock();
+            (
+                state.gtid_executed.as_str().to_owned(),
+                state.gtid_purged.clone(),
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn import_apply_lease(
@@ -2059,24 +2124,16 @@ pub(crate) fn set_gtid_purged(db: &Database, text: &str) -> Result<(), QueryErro
     restore_imported_gtids(db)
 }
 
-pub fn variables_snapshot() -> Vec<(&'static str, String)> {
-    let config = config_snapshot();
-    let (mut gtid_executed, mut gtid_purged) = manager()
-        .map(|manager| {
-            let state = manager.state.lock();
-            (state.gtid_executed.clone(), state.gtid_purged.clone())
-        })
-        .unwrap_or_default();
+/// Protocol metadata can be published without a database handle. Keep its
+/// historical best-effort behavior separate from fallible SQL reads.
+pub(crate) fn protocol_gtid_snapshot() -> (String, String) {
+    #[cfg(test)]
+    GTID_SNAPSHOT_READS.set(GTID_SNAPSHOT_READS.get() + 1);
+    let (gtid_executed, gtid_purged) = local_gtid_history();
     if let Some(replication) = crate::replication::global_manager() {
         match replication.executed_gtid_set() {
             Ok(executed) => {
-                gtid_purged = crate::gtid::union(
-                    &gtid_purged,
-                    &crate::gtid::subtract(&executed, &gtid_executed),
-                );
-                gtid_executed = crate::gtid::format_gtid_interval_map(
-                    &crate::gtid::parse_gtid_interval_map(&format!("{gtid_executed},{executed}")),
-                );
+                return crate::gtid::snapshot_sets(&gtid_executed, &gtid_purged, &executed, "")
             }
             Err(err) => crate::util::logging::log_message(format_args!(
                 "read global replication GTIDs failed: {}",
@@ -2084,89 +2141,88 @@ pub fn variables_snapshot() -> Vec<(&'static str, String)> {
             )),
         }
     }
-    vec![
-        ("log_bin", if enabled() { "ON" } else { "OFF" }.to_string()),
-        ("binlog_format", "ROW".to_string()),
-        ("binlog_row_image", "FULL".to_string()),
-        ("binlog_row_metadata", "FULL".to_string()),
-        ("binlog_row_value_options", String::new()),
-        ("binlog_transaction_compression", "OFF".to_string()),
-        (
-            "binlog_checksum",
-            config.checksum.as_mysql_value().to_string(),
-        ),
-        (
-            "binlog_expire_logs_seconds",
-            config.retention_seconds.to_string(),
-        ),
-        ("sync_binlog", config.sync_binlog.to_string()),
-        (
-            "max_binlog_size",
-            config
-                .rotate_bytes
-                .unwrap_or(1024 * 1024 * 1024)
-                .to_string(),
-        ),
-        (
-            "expire_logs_days",
-            (config.retention_seconds / 86_400).to_string(),
-        ),
-        ("max_binlog_cache_size", i64::MAX.to_string()),
-        ("max_binlog_stmt_cache_size", i64::MAX.to_string()),
-        (
-            "log_replica_updates",
-            if config.log_replica_updates {
-                "ON"
-            } else {
-                "OFF"
+    (gtid_executed, gtid_purged)
+}
+
+impl BinlogConfig {
+    /// Reading a configuration field must never walk replication history.
+    pub(crate) fn variable(&self, name: &str) -> String {
+        match name {
+            "log_bin" | "gtid_mode" | "enforce_gtid_consistency" => on_off(enabled()),
+            "binlog_format" => "ROW".into(),
+            "binlog_row_image" | "binlog_row_metadata" => "FULL".into(),
+            "binlog_row_value_options" => String::new(),
+            "binlog_transaction_compression" => "OFF".into(),
+            "binlog_checksum" => self.checksum.as_mysql_value().into(),
+            "binlog_expire_logs_seconds" => self.retention_seconds.to_string(),
+            "sync_binlog" => self.sync_binlog.to_string(),
+            "max_binlog_size" => self.rotate_bytes.unwrap_or(1024 * 1024 * 1024).to_string(),
+            "expire_logs_days" => (self.retention_seconds / 86_400).to_string(),
+            "max_binlog_cache_size" | "max_binlog_stmt_cache_size" => i64::MAX.to_string(),
+            "log_replica_updates" => on_off(self.log_replica_updates),
+            "server_id" => self.server_id.to_string(),
+            "server_uuid" => self.server_uuid.clone(),
+            "rpl_semi_sync_source_enabled" | "rpl_semi_sync_master_enabled" => {
+                on_off(self.semi_sync_source_enabled)
             }
-            .to_string(),
-        ),
-        ("server_id", config.server_id.to_string()),
-        ("server_uuid", config.server_uuid),
-        (
-            "gtid_mode",
-            if enabled() { "ON" } else { "OFF" }.to_string(),
-        ),
-        (
-            "enforce_gtid_consistency",
-            if enabled() { "ON" } else { "OFF" }.to_string(),
-        ),
-        ("gtid_executed", gtid_executed),
-        ("gtid_purged", gtid_purged),
-        (
-            "rpl_semi_sync_source_enabled",
-            on_off(config.semi_sync_source_enabled),
-        ),
-        (
-            "rpl_semi_sync_master_enabled",
-            on_off(config.semi_sync_source_enabled),
-        ),
-        (
-            "rpl_semi_sync_source_timeout",
-            config.semi_sync_source_timeout.to_string(),
-        ),
-        (
-            "rpl_semi_sync_master_timeout",
-            config.semi_sync_source_timeout.to_string(),
-        ),
-        (
-            "rpl_semi_sync_source_wait_for_replica_count",
-            config.semi_sync_source_wait_for_replica_count.to_string(),
-        ),
-        (
-            "rpl_semi_sync_master_wait_for_slave_count",
-            config.semi_sync_source_wait_for_replica_count.to_string(),
-        ),
-        (
-            "rpl_semi_sync_source_wait_no_replica",
-            on_off(config.semi_sync_source_wait_no_replica),
-        ),
-        (
-            "rpl_semi_sync_master_wait_no_slave",
-            on_off(config.semi_sync_source_wait_no_replica),
-        ),
+            "rpl_semi_sync_source_timeout" | "rpl_semi_sync_master_timeout" => {
+                self.semi_sync_source_timeout.to_string()
+            }
+            "rpl_semi_sync_source_wait_for_replica_count"
+            | "rpl_semi_sync_master_wait_for_slave_count" => {
+                self.semi_sync_source_wait_for_replica_count.to_string()
+            }
+            "rpl_semi_sync_source_wait_no_replica" | "rpl_semi_sync_master_wait_no_slave" => {
+                on_off(self.semi_sync_source_wait_no_replica)
+            }
+            _ => unreachable!("unregistered binlog configuration field {name}"),
+        }
+    }
+}
+
+pub fn variables_snapshot() -> Vec<(&'static str, String)> {
+    let config = config_snapshot();
+    let (mut executed, mut purged) = protocol_gtid_snapshot();
+    [
+        "log_bin",
+        "binlog_format",
+        "binlog_row_image",
+        "binlog_row_metadata",
+        "binlog_row_value_options",
+        "binlog_transaction_compression",
+        "binlog_checksum",
+        "binlog_expire_logs_seconds",
+        "sync_binlog",
+        "max_binlog_size",
+        "expire_logs_days",
+        "max_binlog_cache_size",
+        "max_binlog_stmt_cache_size",
+        "log_replica_updates",
+        "server_id",
+        "server_uuid",
+        "gtid_mode",
+        "enforce_gtid_consistency",
+        "gtid_executed",
+        "gtid_purged",
+        "rpl_semi_sync_source_enabled",
+        "rpl_semi_sync_master_enabled",
+        "rpl_semi_sync_source_timeout",
+        "rpl_semi_sync_master_timeout",
+        "rpl_semi_sync_source_wait_for_replica_count",
+        "rpl_semi_sync_master_wait_for_slave_count",
+        "rpl_semi_sync_source_wait_no_replica",
+        "rpl_semi_sync_master_wait_no_slave",
     ]
+    .into_iter()
+    .map(|name| {
+        let value = match name {
+            "gtid_executed" => std::mem::take(&mut executed),
+            "gtid_purged" => std::mem::take(&mut purged),
+            _ => config.variable(name),
+        };
+        (name, value)
+    })
+    .collect()
 }
 
 fn on_off(v: bool) -> String {
@@ -3368,7 +3424,7 @@ impl BinlogSourceManager {
             live_event_bytes: 0,
             disk_prefixes,
             pending: HashMap::new(),
-            gtid_executed,
+            gtid_executed: ExecutedGtids::new(executed),
             gtid_purged,
             next_gno,
             sequence_number,
@@ -3756,7 +3812,7 @@ impl BinlogSourceManager {
                 file: state.active_file.clone(),
                 position: state.published_position(),
             },
-            executed_gtid_set: state.gtid_executed.clone(),
+            executed_gtid_set: state.gtid_executed.as_str().to_owned(),
         }
     }
 
@@ -4098,7 +4154,7 @@ impl BinlogSourceManager {
         self.check_history()?;
         let unavailable = crate::gtid::union(
             &state.gtid_purged,
-            &crate::gtid::subtract(&replicated, &state.gtid_executed),
+            &crate::gtid::subtract(&replicated, state.gtid_executed.as_str()),
         );
         if !gtid_subset(&unavailable, executed_gtid_set) {
             return Err(error(
@@ -4352,7 +4408,7 @@ impl BinlogSourceManager {
             state.push_event(chunk);
         }
         state.active_gtids = crate::gtid::GtidSet::default();
-        state.gtid_executed.clear();
+        state.gtid_executed = ExecutedGtids::default();
         state.gtid_purged.clear();
         // Keep this server UUID's allocation watermark. Reusing a GTID
         // after RESET makes disconnected replicas silently skip new commits.
@@ -4611,7 +4667,7 @@ impl BinlogSourceManager {
         state.trim_published_events();
         let id = gtid.to_string();
         state.active_gtids.insert(&id);
-        state.gtid_executed = append_gtid(&state.gtid_executed, &id);
+        state.gtid_executed.publish(&id);
         let persist_result = self.persist_locked(&state);
         drop(state);
         self.commit_order.finish_publish(order);
@@ -5008,7 +5064,7 @@ impl BinlogSourceManager {
         }
         state.trim_published_events();
         state.active_gtids.insert(gtid);
-        state.gtid_executed = append_gtid(&state.gtid_executed, gtid);
+        state.gtid_executed.publish(gtid);
         drop(state);
         self.commit_order.finish_publish(commit.order);
         commit.published = true;
@@ -5046,7 +5102,7 @@ impl BinlogSourceManager {
                 &self.config,
                 &active_file,
                 active_pos,
-                &state.gtid_executed,
+                state.gtid_executed.as_str(),
                 &state.gtid_purged,
                 state.next_gno,
                 state.sequence_number,
@@ -5248,7 +5304,7 @@ impl BinlogSourceManager {
         if self.dir.join(&next_file).try_exists().map_err(io_error)? {
             return Err(error(crate::error::catalog::ER_SOURCE_FATAL_ERROR_READING_BINLOG,format!("unindexed binlog file '{next_file}' blocks rotation; verify the directory before restarting")));
         }
-        let bootstrap = bootstrap_file_events(&self.config, 4, &state.gtid_executed);
+        let bootstrap = bootstrap_file_events(&self.config, 4, state.gtid_executed.as_str());
         let next_pos = 4 + bootstrap
             .iter()
             .map(|(_, event)| event.len() as u64)
@@ -5265,7 +5321,7 @@ impl BinlogSourceManager {
                 &self.config,
                 &next_file,
                 next_pos,
-                &state.gtid_executed,
+                state.gtid_executed.as_str(),
                 &state.gtid_purged,
                 state.next_gno,
                 state.sequence_number,
@@ -5399,7 +5455,7 @@ impl BinlogSourceManager {
             &self.config,
             &state.active_file,
             state.published_position(),
-            &state.gtid_executed,
+            state.gtid_executed.as_str(),
             &state.gtid_purged,
             state.next_gno,
             state.sequence_number,
@@ -5592,12 +5648,12 @@ pub(crate) fn with_apply_origin<T, E: From<QueryError>>(
 
 pub(crate) fn published_gtids() -> String {
     manager()
-        .map(|m| m.state.lock().gtid_executed.clone())
+        .map(|m| m.state.lock().gtid_executed.as_str().to_owned())
         .unwrap_or_default()
 }
 
 pub(crate) fn published_gtid_contains(gtid: &str) -> bool {
-    manager().is_some_and(|m| crate::gtid::gtid_set_contains(&m.state.lock().gtid_executed, gtid))
+    manager().is_some_and(|m| m.state.lock().gtid_executed.intervals.contains(gtid))
 }
 
 fn should_skip_recording() -> bool {
@@ -5799,7 +5855,7 @@ pub(crate) fn budget_low_space_ddl() -> Result<Option<LowSpaceDdlBinlog>, QueryE
     // binary log filesystem.
     let next_file = format!("{}.{}", config.base_name, u64::MAX);
     let outgoing = encoded_event_size(config, encode_rotate_payload(4, &next_file).len(), false)?;
-    let bootstrap = bootstrap_file_events(config, 4, &state.gtid_executed);
+    let bootstrap = bootstrap_file_events(config, 4, state.gtid_executed.as_str());
     let new_file = bootstrap.iter().fold(4u64, |bytes, (_, event)| {
         bytes.saturating_add(event.len() as u64)
     });
@@ -5810,7 +5866,7 @@ pub(crate) fn budget_low_space_ddl() -> Result<Option<LowSpaceDdlBinlog>, QueryE
             bytes.saturating_add(file.name.len() as u64 + 1)
         });
     let after_commit = append_gtid(
-        &state.gtid_executed,
+        state.gtid_executed.as_str(),
         &format!("{}:{}", config.server_uuid, state.next_gno.max(1)),
     );
     let mut sealed = state.files.clone();
@@ -5819,10 +5875,10 @@ pub(crate) fn budget_low_space_ddl() -> Result<Option<LowSpaceDdlBinlog>, QueryE
         config,
         &next_file,
         BINLOG_FILE_POSITION_LIMIT,
-        if after_commit.len() > state.gtid_executed.len() {
+        if after_commit.len() > state.gtid_executed.as_str().len() {
             &after_commit
         } else {
-            &state.gtid_executed
+            state.gtid_executed.as_str()
         },
         &state.gtid_purged,
         u64::MAX,
@@ -9414,7 +9470,10 @@ mod tests {
             .iter()
             .any(|event| event.bytes[4] == WRITE_ROWS_EVENT_V2));
         assert!(events.iter().any(|event| event.bytes[4] == XID_EVENT));
-        assert_eq!(manager.state.lock().gtid_executed, reference.gtid.unwrap());
+        assert_eq!(
+            manager.state.lock().gtid_executed.as_str(),
+            reference.gtid.unwrap()
+        );
     }
 
     #[test]
@@ -9466,7 +9525,10 @@ mod tests {
             .iter()
             .any(|event| event.bytes[4] == WRITE_ROWS_EVENT_V2));
         assert!(events.iter().any(|event| event.bytes[4] == XID_EVENT));
-        assert_eq!(manager.state.lock().gtid_executed, reference.gtid.unwrap());
+        assert_eq!(
+            manager.state.lock().gtid_executed.as_str(),
+            reference.gtid.unwrap()
+        );
     }
 
     #[test]
@@ -9762,7 +9824,7 @@ mod tests {
             .find_map(|event| event.gtid.clone())
             .expect("gtid event");
         assert_eq!(gtid, "00000000-0000-4000-8000-000000000042:1");
-        assert_eq!(manager.state.lock().gtid_executed, gtid);
+        assert_eq!(manager.state.lock().gtid_executed.as_str(), gtid);
 
         let start = manager.position_for_gtid_dump("", 4, "").unwrap();
         assert_eq!(start.position, 4);
@@ -10804,7 +10866,7 @@ mod tests {
         assert!(logs[0].name.ends_with(".000001"));
         // gtid_executed cleared
         let snapshot = manager.state.lock();
-        assert!(snapshot.gtid_executed.is_empty());
+        assert!(snapshot.gtid_executed.as_str().is_empty());
     }
 
     #[test]

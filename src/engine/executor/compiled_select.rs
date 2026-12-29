@@ -220,7 +220,7 @@ pub(super) fn compile_uncached_prepared_select(
     let normalized = Arc::new(normalized);
     let physical = Arc::new(
         crate::planner::with_planning_params(params, || {
-            crate::planner::plan_prepared_physical_select(db, &normalized)
+            crate::planner::plan_typed_physical_select(db, &normalized)
         })
         .ok()?,
     );
@@ -300,7 +300,7 @@ pub(super) fn compile_uncached_physical_select(
     epoch: u64,
 ) -> Result<crate::engine::cache::CompiledSelectPlan, QueryError> {
     let physical = Arc::new(crate::planner::with_planning_params(params, || {
-        crate::planner::plan_prepared_physical_select(db, &template.select)
+        crate::planner::plan_typed_physical_select(db, &template.select)
     })?);
     db.record_prepared_plan_compile();
     db.record_select_operator_compile();
@@ -423,7 +423,7 @@ pub(super) fn compile_prepared_select_from_memo(
         // general constant folding or replacing deferred execution bounds.
         let physical = Arc::new(
             crate::planner::with_planning_params(params, || {
-                crate::planner::plan_prepared_physical_select(db, &normalized)
+                crate::planner::plan_typed_physical_select(db, &normalized)
             })
             .ok()?,
         );
@@ -925,7 +925,7 @@ fn run_checked_compiled_select(
             // envelope. Cost churn must not become a reprepare error.
             let physical = Arc::new(crate::engine::params::with_current_params(|params, _| {
                 crate::planner::with_planning_params(params.unwrap_or(&[]), || {
-                    crate::planner::plan_prepared_physical_select(db, select)
+                    crate::planner::plan_typed_physical_select(db, select)
                 })
             })?);
             let current = crate::engine::cache::CompiledSelectPlan::new(
