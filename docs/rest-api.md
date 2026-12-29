@@ -353,6 +353,25 @@ vector shape and SQL conversion rules. SQL FLOAT nonfinite output is JSON null;
 DOUBLE nonfinite output uses the non_finite object. A schema cannot encode every
 SQL type conversion or the lexical distinction between 1 and 1.0.
 
+Both listeners share `wb_rest_max_connections`, including connections
+still negotiating TLS. SHOW reports the requested value. The status
+endpoint reports the effective `connections_limit` after the process file
+descriptor budget is applied. Raising the request does not raise the
+operating system limit. A saturated listener closes new sockets.
+
+`wb_rest_max_inflight` controls new SQL work even on existing HTTP
+connections. New HTTP/2 connections use the updated stream ceiling with
+eight extra control streams when MCP is enabled. Established connections
+retain their original transport ceiling. Reconnect to use a higher stream
+ceiling on an individual connection. SQL admission remains independent
+of the number of HTTP streams.
+
+See [online admission limits](configuration.md#online-admission-limits)
+for monitoring and persistence. Lowering a quota does not cancel existing
+work. A full shared session or execution pool returns HTTP 503
+`CAPACITY_EXCEEDED`. Per-key quotas are evaluated for each new session,
+including existing keys. Cleanup retains the quota until it succeeds.
+
 Session admission reserves both a global slot (`rest_max_sessions`, default 256)
 and an API-key slot (`rest_max_sessions_per_key`, default 64 with the default
 global pool; reduced for smaller pools) before initializing

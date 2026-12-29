@@ -197,6 +197,12 @@ and `--mcp-*` command-line arguments.
 | `mcp_max_result_bytes` | `1048576`; complete SQL tool response budget; minimum 8192 |
 | `mcp_allowed_origins` | `[]`; JSON array of exact HTTP(S) origins |
 
+Change `wb_mcp_max_inflight` online to limit new `open_session` and SQL
+tool calls. Shared SQL initialization and execution must also have room
+under `wb_rest_max_inflight`. A lower limit leaves existing calls and
+response delivery intact. Inspect [admission counters](configuration.md#online-admission-limits)
+to distinguish the MCP limit from the shared SQL ceiling.
+
 Use `SET GLOBAL wb_mcp_max_result_rows` and `SET GLOBAL wb_mcp_max_result_bytes`
 to change limits for subsequent calls. An active call retains its limits
 through serialization. MCP SQL uses the same [dynamic timeout settings](configuration.md#dynamic-storage-and-service-limits)
