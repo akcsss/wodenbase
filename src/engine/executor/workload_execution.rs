@@ -1850,6 +1850,11 @@ pub(super) fn estimate_statement_cost(
             (cost.selects <= 1).then_some(1.0 + cost.calls)
         }
         Statement::Select(select) => columns_probe_cost(db, select),
+        // Listing schema names visits the schema directory only. Keep
+        // arbitrary WHERE expressions on the conservative path.
+        Statement::ShowDatabases {
+            filter: None | Some(crate::parser::ShowFilter::Like(_)),
+        } => Some(db.catalog_read()?.databases.len() as f64 + 1.0),
         Statement::ShowStatus { .. }
         | Statement::ShowEngineWbStatus
         | Statement::ShowWbMemory

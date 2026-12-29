@@ -5227,6 +5227,37 @@ impl Database {
         self.collect_sorted_index_entries_with_scan::<true>(table, index, degree, scratch_bytes)
     }
 
+    /// Initialize the local trees of a newly allocated persistent heap.
+    /// First DML may never arrive, including for a recycled empty table.
+    /// Use the same files and validation rules as an ordinary index build.
+    fn initialize_new_local_indexes(&self, table: &TableSchema) -> Result<(), QueryError> {
+        for storage_id in table.storage_ids() {
+            for index in table.indexes.iter().filter(|i| !i.is_global()) {
+                let path = self.index_path_for_table_schema(table, storage_id, &index.name);
+                if index.is_spatial() {
+                    self.prepare_empty_index_file_at_path(storage_id, &index.name, path)?;
+                    continue;
+                }
+                // A new B-tree needs the same atomic meta + root FileCreate
+                // image as a lazy first open. The direct rebuild path skips
+                // that WAL record and cannot replay a torn initial meta page.
+                self.remove_index_cache_entry(storage_id, &index.name)?;
+                IndexFile::open_with_durability(
+                    path,
+                    self.log.clone(),
+                    if is_temp_table_id(storage_id) {
+                        DurabilityMode::Memory
+                    } else {
+                        self.config.durability
+                    },
+                    self.buffer_pool.clone(),
+                )?
+                .flush()?;
+            }
+        }
+        Ok(())
+    }
+
     fn initialize_empty_spatial_indexes(&self, table: &TableSchema) -> Result<(), QueryError> {
         self.initialize_empty_spatial_indexes_at(table, &table.storage_ids())
     }

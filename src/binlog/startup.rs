@@ -35,6 +35,11 @@ fn generation(dir: &Path) -> Option<Generation> {
             digest: None,
         },
     );
+    // This digest only proves that the manager can be handed off unchanged.
+    // For large histories prefer another canonical open (including manifest,
+    // segment and WAL checks) to hashing every historical byte twice.
+    const MAX_HANDOFF_BYTES: u64 = 8 * 1024 * 1024;
+    let mut remaining = MAX_HANDOFF_BYTES;
     let mut buffer = [0u8; 16 * 1024];
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -45,17 +50,20 @@ fn generation(dir: &Path) -> Option<Generation> {
         // Linux timestamps can share a coarse clock tick across same-size
         // writes. Bind the recovery handoff to contents as well as metadata;
         // otherwise a stale proof can bypass the normal corruption checks.
+        let len = m.len();
+        remaining = remaining.checked_sub(len)?;
         let metadata = stamp(m);
-        let mut file = fs::File::open(entry.path()).ok()?;
+        let file = fs::File::open(entry.path()).ok()?;
+        let mut reader = (&file).take(len);
         let mut digest = Sha256::new();
         loop {
-            let count = file.read(&mut buffer).ok()?;
+            let count = reader.read(&mut buffer).ok()?;
             if count == 0 {
                 break;
             }
             digest.update(&buffer[..count]);
         }
-        if stamp(file.metadata().ok()?) != metadata {
+        if reader.limit() != 0 || stamp(file.metadata().ok()?) != metadata {
             return None;
         }
         entries.insert(
@@ -153,7 +161,13 @@ pub(super) fn open(data: PathBuf, config: BinlogConfig) -> Result<BinlogSourceMa
             return Ok(manager);
         }
     }
-    BinlogSourceManager::open(data, config)
+    let start = Instant::now();
+    let manager = BinlogSourceManager::open(data, config)?;
+    crate::util::logging::log_startup_debug(format_args!(
+        "binlog: reopen_us={}",
+        start.elapsed().as_micros()
+    ));
+    Ok(manager)
 }
 
 #[cfg(all(test, unix))]
@@ -175,5 +189,32 @@ mod tests {
         assert!(open(d.path().into(), config).is_err());
         drop(scope);
         assert!(SLOT.with(|s| s.borrow().is_none()));
+    }
+
+    #[test]
+    fn large_history_uses_bounded_reopen_and_rejects_manifest_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = super::super::tests::test_config(dir.path());
+        let _scope = begin_server_open();
+        recover(dir.path(), config.clone()).unwrap();
+        let logs = dir.path().join("binlog");
+        // Unindexed files must be preserved but should not force a large read
+        // merely to decide whether to reuse a manager.
+        let extra = logs.join("extra");
+        fs::File::create(&extra)
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        recover(dir.path(), config.clone()).unwrap();
+        assert!(SLOT.with(|s| s.borrow().as_ref().unwrap().is_none()));
+        let reopened = open(dir.path().into(), config.clone()).unwrap();
+        assert!(extra.exists());
+        drop(reopened);
+        recover(dir.path(), config.clone()).unwrap();
+        let manifest = logs.join("manifest.json");
+        let mut bytes = fs::read(&manifest).unwrap();
+        bytes[0] = b'!';
+        fs::write(manifest, bytes).unwrap();
+        assert!(open(dir.path().into(), config).is_err());
     }
 }

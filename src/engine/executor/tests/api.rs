@@ -4896,3 +4896,49 @@ fn automatic_statistics_refresh_invalidates_prepared_and_shared_plans() {
         );
     }
 }
+
+#[test]
+fn shutdown_folds_auto_increment_metadata_without_losing_rows_or_watermarks() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open_strict_test_engine(dir.path());
+        for table in ["one", "two", "three", "four", "five"] {
+            engine
+                .execute(&format!(
+                    "CREATE TABLE restart_{table} (id BIGINT AUTO_INCREMENT PRIMARY KEY, \
+                     v INT, KEY by_v(v))"
+                ))
+                .unwrap();
+            engine
+                .execute(&format!("INSERT INTO restart_{table}(v) VALUES (1),(2)"))
+                .unwrap();
+        }
+        engine.shutdown().unwrap();
+    }
+    let engine = open_strict_test_engine(dir.path());
+    let summary = engine.database().storage_status().last_recovery_summary;
+    assert!(
+        summary.contains("startup_validation_path=clean_fast"),
+        "{summary}"
+    );
+    assert!(summary.contains("heap_pages_checked=0"), "{summary}");
+    for table in ["one", "two", "three", "four", "five"] {
+        engine
+            .execute(&format!("INSERT INTO restart_{table}(v) VALUES (3)"))
+            .unwrap();
+        let QueryResponse::ResultSet(result) = engine
+            .execute(&format!(
+                "SELECT id, v FROM restart_{table} FORCE INDEX(by_v) WHERE v >= 1 ORDER BY v"
+            ))
+            .unwrap()
+        else {
+            panic!("expected rows")
+        };
+        let rows = result
+            .rows
+            .iter()
+            .map(|row| row.iter().map(Value::to_display_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [["1", "1"], ["2", "2"], ["3", "3"]]);
+    }
+}

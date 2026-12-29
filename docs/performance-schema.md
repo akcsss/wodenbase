@@ -20,6 +20,10 @@ and replication diagnostics. Its compatibility baseline is MySQL 8.0.46 Communit
 - Current, history and summary tables expose statement, wait, transaction
   and stage events. Account, host and user summaries can retain observations
   after a connection closes.
+- Statement event `MESSAGE_TEXT` is limited to 128 characters. If a duplicate
+  entry (1062) message would exceed this limit and the error has a structured
+  index name, the event records a compact message naming the key. The client
+  still receives the original error. Redacted statements keep their redaction.
 - Statement digests have a default total capacity of 10000. Latency histograms
   provide 95th, 99th, and 99.9th percentiles.
 - Setup data, event history, digests, error summaries, and retained connection

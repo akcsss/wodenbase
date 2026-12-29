@@ -49,6 +49,14 @@ async fn prepared_read_view_and_locking_subqueries_follow_the_active_transaction
             .read_timeout(Some(Duration::from_secs(10)))).unwrap();
         let mut a=connect();
         let mut b=connect();
+        let batch=a.prep("SELECT x.id FROM (SELECT ? AS id UNION ALL SELECT ?) r JOIN ta x ON x.id=r.id ORDER BY x.id FOR UPDATE SKIP LOCKED").unwrap();
+        b.query_drop("BEGIN").unwrap();
+        b.query_drop("SELECT id FROM ta WHERE id=2 FOR UPDATE").unwrap();
+        for (keys,expected) in [((1,2),vec![1]),((3,3),vec![3,3]),((2,2),vec![])] {
+            assert_eq!(a.exec::<i32,_,_>(&batch,keys).unwrap(),expected);
+        }
+        b.query_drop("ROLLBACK").unwrap();
+        assert_eq!(a.exec::<i32,_,_>(&batch,(3,2)).unwrap(),vec![2,3]);
         let view=a.prep("WITH z AS (SELECT id,v FROM ta) SELECT x.v,y.v,t.v FROM z x JOIN z y ON x.id=y.id JOIN ta t ON t.id=x.id WHERE x.id=?").unwrap();
         a.query_drop("BEGIN").unwrap();
         a.query_drop("SELECT * FROM tb WHERE id=1").unwrap();

@@ -1817,6 +1817,22 @@ fn compute_statement_texts(trimmed: &str) -> StatementTexts {
     StatementTexts { sql_text, digest }
 }
 
+/// Keep the conflicting index identifiable even when a long composite
+/// value would consume the entire statement-history message.
+fn statement_error_message(err: &QueryError) -> String {
+    const LIMIT: usize = 128;
+    let message = err.message();
+    let prefix = char_prefix(message, LIMIT);
+    if prefix.len() != message.len() && err.is(crate::error::catalog::ER_DUP_ENTRY) {
+        if let Some(index) = err.details().and_then(|d| d.index.as_deref()) {
+            let index = index.rsplit_once('.').map_or(index, |(_, name)| name);
+            let short = format!("Duplicate entry for key '{index}'");
+            return char_prefix(&short, LIMIT).to_owned();
+        }
+    }
+    prefix.to_owned()
+}
+
 pub(crate) fn record_statement(
     session: &SessionContext,
     sql: &str,
@@ -1983,7 +1999,7 @@ pub(crate) fn record_statement(
                 Some(if texts.sql_text.contains("[redacted AI statement]") {
                     "[redacted AI statement error]".into()
                 } else {
-                    char_prefix(&err.message(), 128).to_owned()
+                    statement_error_message(err)
                 }),
             ),
             Ok(_) => (None, None, None),
@@ -3138,6 +3154,33 @@ mod tests {
         assert!(statement_instrument_enabled(statement_event_class(
             "WB_EXTENSION something"
         )));
+    }
+
+    #[test]
+    fn long_duplicate_in_statement_history_preserves_the_index() {
+        reset();
+        let mut session = SessionContext::default();
+        session.connection_id = 7_800_304;
+        let index = "history.uk_org_object_version";
+        let err = crate::error::messages::duplicate_entry(&"界".repeat(150), index);
+        record_statement(
+            &session,
+            "INSERT INTO history VALUES (?)",
+            Duration::from_micros(12),
+            QueryLogMetadata::default(),
+            Default::default(),
+            &Err(err.clone()),
+        );
+        let rows = statement_history_rows();
+        let row = rows.iter().find(|r| r[0] == u(7_800_304)).unwrap();
+        assert_eq!(row[17].to_display_string(), "1062");
+        assert_eq!(row[18].to_display_string(), "23000");
+        let message = row[19].to_display_string();
+        assert!(message.contains("uk_org_object_version"), "{message}");
+        assert!(message.chars().count() <= 128);
+        assert!(err.message().ends_with("history.uk_org_object_version'"));
+        let short = crate::error::messages::duplicate_entry("k", index);
+        assert_eq!(statement_error_message(&short), short.message());
     }
 
     #[test]

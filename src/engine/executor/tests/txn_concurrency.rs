@@ -932,3 +932,419 @@ fn sql_execute_enum_domain_uses_index_and_rebinds() {
         }
     }
 }
+
+#[test]
+fn joined_write_rebinds_dynamic_paths_without_scanning_both_inputs() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE owners(id VARCHAR(32) PRIMARY KEY, org INT)
+         DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+    );
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE tasks(id BIGINT UNSIGNED PRIMARY KEY, owner_id VARCHAR(32),
+         org INT, doc LONGTEXT, rev BIGINT)
+         DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO owners SELECT CONCAT('k',n),n FROM generate_series(1,128) g(n)",
+    );
+    run(
+        &db,
+        &mut a,
+        r#"INSERT INTO tasks SELECT n,CONCAT('k',n),n,'{"a":{"v":"yes"},"b":{"v":"no"}}',0 FROM generate_series(1,128) g(n)"#,
+    );
+    let sql = "UPDATE owners o STRAIGHT_JOIN tasks t ON t.owner_id=o.id AND t.org=o.org
+        SET t.doc=JSON_SET(t.doc,'$.seen',CAST(? AS JSON)), t.rev=t.rev+1
+        WHERE o.id=? AND t.id=? AND IFNULL(t.rev,0)=0
+        AND JSON_UNQUOTE(JSON_EXTRACT(t.doc,CONCAT(?,'.v')))=?";
+    run(
+        &db,
+        &mut a,
+        &format!("PREPARE path_write FROM '{}'", sql.replace('\'', "''")),
+    );
+    let literal = r#"EXPLAIN UPDATE owners o STRAIGHT_JOIN tasks t ON t.owner_id=o.id
+        SET t.rev=t.rev+1 WHERE o.id='k17' AND t.id=17
+        AND JSON_UNQUOTE(JSON_EXTRACT(t.doc,CONCAT('$.a','.v')))='yes'"#;
+    let plan = run(&db, &mut a, literal);
+    assert_eq!(plan.len(), 2);
+    assert!(
+        plan.iter().all(|r| r[4].to_display_string() == "const"),
+        "{plan:?}"
+    );
+    let execute = "EXECUTE path_write USING @doc,@owner,@id,@path,@expected";
+    run(&db, &mut a, "BEGIN");
+    run(
+        &db,
+        &mut a,
+        "SET @doc='true',@owner='K17',@id=17,@path='$.a',@expected='yes'",
+    );
+    run(&db, &mut a, execute);
+    let examined = |session: &mut SessionContext| {
+        let rows = run(
+            &db,
+            session,
+            "SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest
+             WHERE DIGEST_TEXT LIKE 'EXECUTE %path_write%'",
+        );
+        assert_eq!(rows.len(), 1);
+        rows[0][0].to_display_string().parse::<u64>().unwrap()
+    };
+    // Either input scan alone would examine at least 128 rows.
+    let first = examined(&mut a);
+    assert!((1..32).contains(&first), "rows examined: {first}");
+    let changed =
+        "SELECT rev,JSON_UNQUOTE(JSON_EXTRACT(doc,'$.seen')) FROM tasks WHERE rev>0 ORDER BY id";
+    assert_eq!(
+        run(&db, &mut a, changed),
+        vec![vec![Value::Int(1), Value::String("true".into())]]
+    );
+    assert!(run(&db, &mut b, changed).is_empty());
+    run(&db, &mut a, "SAVEPOINT first_write");
+    for vars in [
+        "@owner='k18',@id=18,@path='$.b'",
+        "@path=NULL",
+        "@owner='k17',@path='$.a'",
+    ] {
+        run(&db, &mut a, &format!("SET {vars}"));
+        run(&db, &mut a, execute);
+        assert_eq!(run(&db, &mut a, changed).len(), 1);
+    }
+    run(
+        &db,
+        &mut a,
+        "SET @owner='k18',@id='18',@path='$.b',@expected='no',@doc='false'",
+    );
+    run(&db, &mut a, execute);
+    assert_eq!(run(&db, &mut a, changed).len(), 2);
+    let total = examined(&mut a);
+    assert!(first < total && total < 64, "rows examined: {total}");
+    run(&db, &mut a, "ROLLBACK TO SAVEPOINT first_write");
+    run(&db, &mut a, "COMMIT");
+    let committed = run(&db, &mut b, "SELECT id FROM tasks WHERE rev=1");
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0][0].to_display_string(), "17");
+}
+
+#[test]
+fn joined_write_concat_keeps_residuals_and_guarded_fallbacks() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let join = "ta x JOIN tb y ON x.id=y.id";
+    let filter = "x.id=2 AND y.id=2 AND CONCAT('v',y.v)='v20'";
+    let update = format!("UPDATE {join} SET y.v=y.v+1 WHERE {filter}");
+    let delete = format!("DELETE y FROM {join} WHERE {filter}");
+    for stmt in [&update, &delete] {
+        let plan = run(&db, &mut a, &format!("EXPLAIN {stmt}"));
+        assert_eq!(plan.len(), 2);
+        assert!(
+            plan.iter().all(|r| r[4].to_display_string() == "const"),
+            "{plan:?}"
+        );
+    }
+    for unsafe_filter in [
+        "x.id=2 AND y.id=2 AND CONCAT('v',LAST_INSERT_ID(y.v))='v20'",
+        "(x.id=2 AND y.id=2) OR CONCAT('v',y.v)='v10'",
+        "CONCAT('',x.id)='2' AND CONCAT('',y.id)='2'",
+    ] {
+        let plan = run(
+            &db,
+            &mut a,
+            &format!("EXPLAIN UPDATE {join} SET y.v=1 WHERE {unsafe_filter}"),
+        );
+        assert!(
+            plan.iter().all(|r| r[4].to_display_string() == "ALL"),
+            "{plan:?}"
+        );
+    }
+    run(&db, &mut a, "BEGIN");
+    run(&db, &mut a, &update);
+    run(&db, &mut a, &delete);
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM tb WHERE id=2"),
+        vec![vec![Value::Int(21)]]
+    );
+    run(&db, &mut a, &delete.replace("v20", "v21"));
+    assert!(run(&db, &mut a, "SELECT v FROM tb WHERE id=2").is_empty());
+    run(&db, &mut a, "ROLLBACK");
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM tb WHERE id=2"),
+        vec![vec![Value::Int(20)]]
+    );
+}
+
+#[test]
+fn joined_write_text_probes_require_unambiguous_integer_equality() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE counters(id BIGINT UNSIGNED PRIMARY KEY, hits INT)",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO counters VALUES (1,0),(2,0),(9007199254740991,0),
+         (9007199254740992,0),(9007199254740993,0)",
+    );
+    let prefix = "UPDATE ta x JOIN counters c ON x.id=1 SET c.hits=c.hits+1 WHERE c.id=";
+    for (rhs, access) in [
+        ("'2'", "const"),
+        ("'9007199254740991'", "const"),
+        ("'9007199254740992'", "ALL"),
+        ("'9007199254740993'", "ALL"),
+        ("'18446744073709551615'", "ALL"),
+        ("'-1'", "ALL"),
+        ("'2e0'", "ALL"),
+        ("'2.1'", "ALL"),
+        ("'2xyz'", "ALL"),
+    ] {
+        let plan = run(&db, &mut a, &format!("EXPLAIN {prefix}{rhs}"));
+        assert_eq!(plan[1][4].to_display_string(), access, "{rhs}: {plan:?}");
+    }
+    // Compare with a scan of the same values, including adjacent integers
+    // that need not be distinct under a floating-point comparison.
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE reference_rows(id BIGINT UNSIGNED, hits INT)",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO reference_rows SELECT * FROM counters",
+    );
+    for table in ["counters", "reference_rows"] {
+        let stmt = prefix.replace("counters", table);
+        run(&db, &mut a, &format!("PREPARE inc FROM '{stmt}?'"));
+        for id in [
+            "'1'",
+            "'2'",
+            "'9007199254740991'",
+            "'9007199254740993'",
+            "NULL",
+        ] {
+            run(&db, &mut a, &format!("SET @key_value={id}"));
+            run(&db, &mut a, "EXECUTE inc USING @key_value");
+        }
+        run(&db, &mut a, "DEALLOCATE PREPARE inc");
+    }
+    let result = run(&db, &mut a, "SELECT id,hits FROM counters ORDER BY id");
+    assert_eq!(
+        result,
+        run(
+            &db,
+            &mut a,
+            "SELECT id,hits FROM reference_rows ORDER BY id"
+        )
+    );
+    assert!(result[..3].iter().all(|row| row[1] == Value::Int(1)));
+}
+
+#[test]
+fn locking_union_all_preserves_rows_and_locks_only_matching_keys() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE batch_jobs(id BIGINT PRIMARY KEY)",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO batch_jobs VALUES(70000000000001),(70000000000002),(70000000000003)",
+    );
+    let q = "SELECT m.id FROM (SELECT 70000000000001 AS id UNION ALL SELECT 70000000000002) r JOIN batch_jobs m ON m.id = r.id FOR UPDATE";
+    run(&db, &mut a, "BEGIN");
+    let mut rows = run(&db, &mut a, q);
+    rows.sort_by_key(|row| row[0].to_display_string());
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(70000000000001)],
+            vec![Value::Int(70000000000002)]
+        ]
+    );
+    run(&db, &mut b, "BEGIN");
+    reject(&db, &mut b, &format!("{q} NOWAIT"), 3572);
+    assert_eq!(
+        run(
+            &db,
+            &mut b,
+            "SELECT id FROM batch_jobs FOR UPDATE SKIP LOCKED"
+        ),
+        vec![vec![Value::Int(70000000000003)]]
+    );
+    run(&db, &mut a, "ROLLBACK");
+    assert_eq!(run(&db, &mut b, &format!("{q} NOWAIT")).len(), 2);
+    run(&db, &mut b, "COMMIT");
+    let q = "SELECT r.tag,m.id FROM (SELECT 2 AS id,10 AS tag UNION ALL SELECT 2,20 UNION ALL SELECT 1,30 UNION ALL SELECT 99,40) r JOIN ta m ON m.id=r.id ORDER BY r.tag";
+    let expected = vec![
+        vec![Value::Int(10), Value::Int(2)],
+        vec![Value::Int(20), Value::Int(2)],
+        vec![Value::Int(30), Value::Int(1)],
+    ];
+    assert_eq!(run(&db, &mut a, &format!("{q} FOR UPDATE OF m")), expected);
+    reject(&db, &mut a, &format!("{q} FOR UPDATE OF r"), 1235);
+    run(&db, &mut a, "BEGIN");
+    run(&db, &mut a, "UPDATE ta SET v=50 WHERE id=2");
+    assert_eq!(
+        run(&db, &mut b, &format!("{q} LIMIT 1 FOR UPDATE SKIP LOCKED")),
+        expected[2..]
+    );
+    run(&db, &mut a, "ROLLBACK");
+}
+
+#[test]
+fn locking_union_all_type_and_source_boundaries() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    for input in [
+        "SELECT NULL AS id UNION ALL SELECT 2",
+        "SELECT '02' AS id UNION ALL SELECT '1'",
+        "SELECT 1 AS id UNION ALL (SELECT 3 UNION ALL SELECT 2)",
+        "SELECT 2 AS id UNION ALL SELECT 18446744073709551615",
+    ] {
+        let q = format!("SELECT r.id,x.id FROM ({input}) r JOIN ta x ON r.id=x.id ORDER BY x.id");
+        let expected = run(&db, &mut a, &q);
+        assert!(!expected.is_empty());
+        assert_eq!(
+            run(&db, &mut a, &format!("{q} FOR UPDATE")),
+            expected,
+            "{input}"
+        );
+    }
+    for input in [
+        "SELECT 1 AS id UNION SELECT 2",
+        "SELECT 1 AS id UNION ALL SELECT id FROM tb",
+        "SELECT 1 AS id UNION ALL SELECT 2 LIMIT 1",
+    ] {
+        reject(
+            &db,
+            &mut a,
+            &format!("SELECT x.id FROM ({input}) r JOIN ta x ON x.id=r.id FOR UPDATE"),
+            1235,
+        );
+    }
+    reject(&db,&mut a,"SELECT x.id FROM (SELECT 1 AS id UNION ALL SELECT 2,3) r JOIN ta x ON x.id=r.id FOR UPDATE",1222);
+}
+
+#[test]
+fn locking_union_all_rechecks_after_wait() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    run(&db, &mut a, "BEGIN");
+    run(&db, &mut a, "UPDATE ta SET v=40 WHERE id=2");
+    let worker = db.clone();
+    let waiter = std::thread::spawn(move || {
+        let mut b = client(12);
+        run(&worker, &mut b, "SET innodb_lock_wait_timeout=5");
+        run(&worker, &mut b, "BEGIN");
+        let rows = run(&worker,&mut b,"SELECT x.id FROM (SELECT 1 AS id UNION ALL SELECT 2) r JOIN ta x ON x.id=r.id WHERE x.v<=20 FOR UPDATE");
+        run(&worker, &mut b, "COMMIT");
+        rows
+    });
+    let start = std::time::Instant::now();
+    while db.db.storage_status().active_lock_waits == 0 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "expected a lock wait"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    run(&db, &mut a, "COMMIT");
+    assert_eq!(waiter.join().unwrap(), vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn locking_union_all_waits_before_taking_later_rows() {
+    let (_dir, db) = fixture();
+    let mut blocker = client(11);
+    run(&db, &mut blocker, "BEGIN");
+    run(&db, &mut blocker, "SELECT id FROM ta WHERE id=1 FOR UPDATE");
+    let worker = db.clone();
+    let waiter = std::thread::spawn(move || {
+        let mut b = client(12);
+        run(&worker, &mut b, "SET innodb_lock_wait_timeout=5");
+        run(&worker, &mut b, "BEGIN");
+        let rows = run(&worker,&mut b,"SELECT x.id FROM (SELECT 2 AS id UNION ALL SELECT 1) r JOIN ta x ON x.id=r.id ORDER BY x.id DESC FOR UPDATE");
+        run(&worker, &mut b, "ROLLBACK");
+        rows
+    });
+    let start = std::time::Instant::now();
+    while db.db.storage_status().active_lock_waits == 0 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "expected a lock wait"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // An eager batch would already own row 2 while waiting for row 1.
+    let free = run(
+        &db,
+        &mut client(13),
+        "SELECT id FROM ta WHERE id=2 FOR UPDATE SKIP LOCKED",
+    );
+    run(&db, &mut blocker, "ROLLBACK");
+    assert_eq!(
+        waiter.join().unwrap(),
+        vec![vec![Value::Int(2)], vec![Value::Int(1)]]
+    );
+    assert_eq!(free, vec![vec![Value::Int(2)]]);
+}
+
+#[test]
+fn locking_union_keys_leave_unreferenced_lobs_on_disk() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE wide_jobs(id BIGINT UNSIGNED PRIMARY KEY, state INT, payload LONGTEXT)",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO wide_jobs SELECT n, n, REPEAT('x',24000) FROM generate_series(1,12) s(n)",
+    );
+    let input = "SELECT 2 AS id UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 99";
+    let from = format!("FROM ({input}) r JOIN wide_jobs w ON w.id=r.id");
+    let q = format!("SELECT w.id,r.id {from} WHERE w.state>1 ORDER BY w.id");
+    let expected = run(&db, &mut a, &q);
+    assert_eq!(expected.len(), 3);
+    run(&db, &mut a, "BEGIN");
+    let reads = crate::storage::lob_full_materializations_for_test();
+    assert_eq!(run(&db, &mut a, &format!("{q} FOR UPDATE")), expected);
+    assert_eq!(crate::storage::lob_full_materializations_for_test(), reads);
+    reject(
+        &db,
+        &mut b,
+        "SELECT id FROM wide_jobs WHERE id=3 FOR UPDATE NOWAIT",
+        3572,
+    );
+    run(
+        &db,
+        &mut b,
+        "SELECT id FROM wide_jobs WHERE id=1 FOR UPDATE NOWAIT",
+    );
+    run(&db, &mut a, "ROLLBACK");
+    let rows = run(
+        &db,
+        &mut a,
+        &format!("SELECT w.* {from} ORDER BY w.id FOR UPDATE"),
+    );
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][2].to_display_string().len(), 24000);
+    assert!(crate::storage::lob_full_materializations_for_test() > reads);
+}
