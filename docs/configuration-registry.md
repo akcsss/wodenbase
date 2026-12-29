@@ -53,7 +53,7 @@ See [interface stability](configuration.md#interface-stability).
 | `buffer_pool_pct` | `WB_BUFFER_POOL_PCT` | `Integer 1..100` | — | No |
 | `buffer_pool_prefetch_pages` | `WB_BUFFER_POOL_PREFETCH_PAGES` | `Unsigned 64-bit integer` | wb_buffer_pool_prefetch_pages | No |
 | `buffer_pool_small_scan_pct` | `WB_BUFFER_POOL_SMALL_SCAN_PCT` | `Integer 0..100` | wb_buffer_pool_small_scan_pct | No |
-| `checkpoint_interval_ms` | `WB_CHECKPOINT_INTERVAL_MS` | `Unsigned 64-bit integer` | — | No |
+| `checkpoint_interval_ms` | `WB_CHECKPOINT_INTERVAL_MS` | `Unsigned 64-bit integer` | wb_checkpoint_interval_ms | No |
 | `checkpoint_wal_bytes` | `WB_CHECKPOINT_WAL_BYTES` | `Byte size` | wb_checkpoint_wal_bytes | No |
 | `data_dir` | `WB_DATA_DIR` | `Nonempty string` | datadir | Yes |
 | `default_auth_plugin` | `WB_DEFAULT_AUTH_PLUGIN` | `One of: caching_sha2_password, mysql_native_password, sha256_password` | — | No |
@@ -78,12 +78,12 @@ See [interface stability](configuration.md#interface-stability).
 | `host` | `WB_HOST` | `IPv4 or IPv6 address` | bind_address | Yes |
 | `http_enabled` | `WB_HTTP_ENABLED` | `ON/OFF` | — | Yes |
 | `http_local_config` | `WB_HTTP_LOCAL_CONFIG` | `String` | — | Yes |
-| `http_max_calls_per_statement` | `WB_HTTP_MAX_CALLS_PER_STATEMENT` | `Integer 1..1000000` | — | No |
-| `http_max_header_bytes` | `WB_HTTP_MAX_HEADER_BYTES` | `Integer 1..1048576` | — | No |
+| `http_max_calls_per_statement` | `WB_HTTP_MAX_CALLS_PER_STATEMENT` | `Integer 1..1000000` | wb_http_max_calls_per_statement | No |
+| `http_max_header_bytes` | `WB_HTTP_MAX_HEADER_BYTES` | `Integer 1..1048576` | wb_http_max_header_bytes | No |
 | `http_max_inflight` | `WB_HTTP_MAX_INFLIGHT` | `Integer 1..256` | — | Yes |
 | `http_max_queue` | `WB_HTTP_MAX_QUEUE` | `Integer 1..4096` | — | Yes |
-| `http_max_request_bytes` | `WB_HTTP_MAX_REQUEST_BYTES` | `Integer 1..67108864` | — | No |
-| `http_max_response_bytes` | `WB_HTTP_MAX_RESPONSE_BYTES` | `Integer 1..67108864` | — | No |
+| `http_max_request_bytes` | `WB_HTTP_MAX_REQUEST_BYTES` | `Integer 1..67108864` | wb_http_max_request_bytes | No |
+| `http_max_response_bytes` | `WB_HTTP_MAX_RESPONSE_BYTES` | `Integer 1..67108864` | wb_http_max_response_bytes | No |
 | `http_memory_limit_mb` | `WB_HTTP_MEMORY_LIMIT_MB` | `Integer 1..65536` | — | Yes |
 | `idle_memory_reclaim` | `WB_IDLE_MEMORY_RECLAIM` | `ON/OFF` | wb_idle_memory_reclaim | No |
 | `init_connect` | `WB_INIT_CONNECT` | `String` | — | Yes |
@@ -103,8 +103,8 @@ See [interface stability](configuration.md#interface-stability).
 | `mcp_allowed_origins` | `WB_MCP_ALLOWED_ORIGINS` | `String` | — | Yes |
 | `mcp_enabled` | `WB_MCP_ENABLED` | `ON/OFF` | — | Yes |
 | `mcp_max_inflight` | `WB_MCP_MAX_INFLIGHT` | `Integer 1..1073741824` | — | Yes |
-| `mcp_max_result_bytes` | `WB_MCP_MAX_RESULT_BYTES` | `Integer 8192..1073741824` | — | Yes |
-| `mcp_max_result_rows` | `WB_MCP_MAX_RESULT_ROWS` | `Integer 1..1073741824` | — | Yes |
+| `mcp_max_result_bytes` | `WB_MCP_MAX_RESULT_BYTES` | `Integer 8192..1073741824` | wb_mcp_max_result_bytes | Yes |
+| `mcp_max_result_rows` | `WB_MCP_MAX_RESULT_ROWS` | `Integer 1..1073741824` | wb_mcp_max_result_rows | Yes |
 | `memory_limit` | `WB_MEMORY_LIMIT` | `MiB (bare number)` | — | No |
 | `memory_target` | `WB_MEMORY_TARGET` | `MiB (bare number)` | wb_memory_target_mb | No |
 | `min_examined_row_limit` | `WB_MIN_EXAMINED_ROW_LIMIT` | `Unsigned 64-bit integer` | — | Yes |
@@ -133,7 +133,7 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_auto_position` | `WB_REPL_AUTO_POSITION` | `ON/OFF` | — | No |
 | `repl_auto_start` | `WB_REPL_AUTO_START` | `ON/OFF` | — | No |
 | `repl_base_backup_disk_reserve_pct` | `WB_REPL_BASE_BACKUP_DISK_RESERVE_PCT` | `Unsigned 64-bit integer` | — | No |
-| `repl_base_backup_drain_ms` | `WB_REPL_BASE_BACKUP_DRAIN_MS` | `Unsigned 64-bit integer` | — | No |
+| `repl_base_backup_drain_ms` | `WB_REPL_BASE_BACKUP_DRAIN_MS` | `Integer 0..3600000` | wb_repl_base_backup_drain_ms | No |
 | `repl_bind_host` | `WB_REPL_BIND_HOST` | `Nonempty string` | — | No |
 | `repl_bootstrap_max_attempts` | `WB_REPL_BOOTSTRAP_MAX_ATTEMPTS` | `Integer 0..4294967295` | — | No |
 | `repl_channel` | `WB_REPL_CHANNEL` | `String` | — | No |
@@ -177,18 +177,18 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_tls_mode` | `WB_REPL_TLS_MODE` | `One of: auto, disabled, verify_identity` | — | No |
 | `repl_tls_server_name` | `WB_REPL_TLS_SERVER_NAME` | `Nonempty string` | — | No |
 | `repl_user` | `WB_REPL_USER` | `Nonempty string` | — | No |
-| `rest_default_timeout_ms` | `WB_REST_DEFAULT_TIMEOUT_MS` | `Integer 1..1073741824` | — | Yes |
+| `rest_default_timeout_ms` | `WB_REST_DEFAULT_TIMEOUT_MS` | `Integer 1..1073741824` | wb_rest_default_timeout_ms | Yes |
 | `rest_enabled` | `WB_REST_ENABLED` | `ON/OFF` | — | Yes |
 | `rest_host` | `WB_REST_HOST` | `IPv4 or IPv6 address` | — | Yes |
 | `rest_loopback_http_addr` | `WB_REST_LOOPBACK_HTTP_ADDR` | `IPv4:port or [IPv6]:port` | — | Yes |
 | `rest_max_connections` | `WB_REST_MAX_CONNECTIONS` | `Integer 1..1073741824` | — | Yes |
 | `rest_max_header_bytes` | `WB_REST_MAX_HEADER_BYTES` | `Integer 1..1073741824` | — | Yes |
 | `rest_max_inflight` | `WB_REST_MAX_INFLIGHT` | `Integer 1..1073741824` | — | Yes |
-| `rest_max_json_response_bytes` | `WB_REST_MAX_JSON_RESPONSE_BYTES` | `Integer 1..1073741824` | — | Yes |
+| `rest_max_json_response_bytes` | `WB_REST_MAX_JSON_RESPONSE_BYTES` | `Integer 1024..1073741824` | wb_rest_max_json_response_bytes | Yes |
 | `rest_max_request_bytes` | `WB_REST_MAX_REQUEST_BYTES` | `Integer 1..1073741824` | — | Yes |
 | `rest_max_sessions` | `WB_REST_MAX_SESSIONS` | `Integer 1..1073741824` | — | Yes |
 | `rest_max_sessions_per_key` | `WB_REST_MAX_SESSIONS_PER_KEY` | `Integer 1..1073741824` | — | Yes |
-| `rest_max_timeout_ms` | `WB_REST_MAX_TIMEOUT_MS` | `Integer 1..1073741824` | — | Yes |
+| `rest_max_timeout_ms` | `WB_REST_MAX_TIMEOUT_MS` | `Integer 1..1073741824` | wb_rest_max_timeout_ms | Yes |
 | `rest_memory_limit_mb` | `WB_REST_MEMORY_LIMIT_MB` | `Integer 1..1073741824` | — | Yes |
 | `rest_port` | `WB_REST_PORT` | `Integer 0..65535` | — | Yes |
 | `rest_previous_keys_file` | `WB_REST_PREVIOUS_KEYS_FILE` | `Nonempty string` | — | Yes |
@@ -205,10 +205,10 @@ See [interface stability](configuration.md#interface-stability).
 | `sequence_wal_batch` | `WB_SEQUENCE_WAL_BATCH` | `Integer 1..i64::MAX as u64` | — | No |
 | `server_id` | `WB_SERVER_ID` | `Integer 0..4294967295` | — | Yes |
 | `server_uuid` | `WB_SERVER_UUID` | `Nonempty string` | — | Yes |
-| `session_result_limit_bytes` | `WB_SESSION_RESULT_LIMIT` | `Byte size` | — | No |
-| `session_temp_storage_limit_bytes` | `WB_SESSION_TEMP_STORAGE_LIMIT` | `Unsigned 64-bit integer` | — | No |
-| `session_temp_table_limit` | `WB_SESSION_TEMP_TABLE_LIMIT` | `Unsigned 64-bit integer` | — | No |
-| `session_temp_undo_limit_bytes` | `WB_SESSION_TEMP_UNDO_LIMIT` | `Unsigned 64-bit integer` | — | No |
+| `session_result_limit_bytes` | `WB_SESSION_RESULT_LIMIT` | `Byte size` | wb_session_result_limit_bytes | No |
+| `session_temp_storage_limit_bytes` | `WB_SESSION_TEMP_STORAGE_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_storage_limit_bytes | No |
+| `session_temp_table_limit` | `WB_SESSION_TEMP_TABLE_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_table_limit | No |
+| `session_temp_undo_limit_bytes` | `WB_SESSION_TEMP_UNDO_LIMIT` | `Unsigned 64-bit integer` | wb_session_temp_undo_limit_bytes | No |
 | `slow_query_log` | `WB_SLOW_QUERY_LOG` | `ON/OFF` | — | Yes |
 | `slow_query_log_file` | `WB_SLOW_QUERY_LOG_FILE` | `Nonempty string` | — | Yes |
 | `slow_sql_ms` | `WB_SLOW_SQL_MS` | `Unsigned 64-bit integer` | — | Yes |
@@ -224,7 +224,7 @@ See [interface stability](configuration.md#interface-stability).
 | `thread_qos` | `WB_THREAD_QOS` | `One of: interactive, initiated` | — | No |
 | `tokio_affinity` | `WB_TOKIO_AFFINITY` | `One of: auto, off` | — | No |
 | `tokio_workers` | `WB_TOKIO_WORKERS` | `Integer 1..1024` | — | No |
-| `undo_mem_soft_limit` | `WB_UNDO_MEM_SOFT_LIMIT` | `Byte size` | — | No |
+| `undo_mem_soft_limit` | `WB_UNDO_MEM_SOFT_LIMIT` | `Byte size` | wb_undo_mem_soft_limit | No |
 | `undo_purge_batch_records` | `WB_UNDO_PURGE_BATCH_RECORDS` | `Integer 1..u64::MAX` | wb_undo_purge_batch_records | No |
 | `undo_purge_interval_ms` | `WB_UNDO_PURGE_INTERVAL_MS` | `Unsigned 64-bit integer` | wb_undo_purge_interval_ms | No |
 | `undo_retention_guarantee` | `WB_UNDO_RETENTION_GUARANTEE` | `ON/OFF` | wb_undo_retention_guarantee | No |

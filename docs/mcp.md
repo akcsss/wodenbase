@@ -197,6 +197,11 @@ and `--mcp-*` command-line arguments.
 | `mcp_max_result_bytes` | `1048576`; complete SQL tool response budget; minimum 8192 |
 | `mcp_allowed_origins` | `[]`; JSON array of exact HTTP(S) origins |
 
+Use `SET GLOBAL wb_mcp_max_result_rows` and `SET GLOBAL wb_mcp_max_result_bytes`
+to change limits for subsequent calls. An active call retains its limits
+through serialization. MCP SQL uses the same [dynamic timeout settings](configuration.md#dynamic-storage-and-service-limits)
+as REST.
+
 SQL collection reserves 4096 bytes of the response budget for the MCP envelope
 and bounded diagnostics. MCP concurrency is additionally bounded by
 `rest_max_inflight`. SQL sessions count toward shared session and account

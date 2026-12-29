@@ -137,6 +137,10 @@ Batches contain 1 through 1024 items and stop at the first failure.
 Request body reads have a fixed 10-second deadline to bound slow uploads.
 
 `timeout_ms` defaults to 30000 and cannot exceed `rest_max_timeout_ms`.
+`wb_rest_default_timeout_ms` and `wb_rest_max_timeout_ms` change the
+defaults and bounds for new SQL requests. The REST collector takes
+`wb_rest_max_json_response_bytes` once per execution, including the
+single-row check for NDJSON. See [dynamic limits](configuration.md#dynamic-storage-and-service-limits).
 `database` selects the default database for an independent request. Omitting it
 leaves no database selected, including when creating a persistent session. Each
 independent request owns a temporary SQL session which is closed afterward.

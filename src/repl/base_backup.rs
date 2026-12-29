@@ -492,21 +492,12 @@ where
             capture_draining: &db.capture.draining,
             capture_floor: &db.capture.capture_floor,
         };
-        let drain_timeout = match crate::util::env::var("WB_REPL_BASE_BACKUP_DRAIN_MS") {
-            Ok(value) => value
-                .parse::<u64>()
-                .ok()
-                .filter(|value| *value <= 3_600_000)
-                .ok_or_else(|| {
-                    crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
-                        .error("WB_REPL_BASE_BACKUP_DRAIN_MS must be between 0 and 3600000")
-                })?,
-            Err(std::env::VarError::NotPresent) => 3000,
-            Err(_) => {
-                return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
-                    .error("Invalid WB_REPL_BASE_BACKUP_DRAIN_MS"))
-            }
-        };
+        let drain_timeout = crate::engine::sysvar::builtin::limits::BACKUP_DRAIN
+            .checked()
+            .map_err(|_| {
+                crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+                    .error("WB_REPL_BASE_BACKUP_DRAIN_MS must be between 0 and 3600000")
+            })?;
         let drain_deadline = std::time::Instant::now() + Duration::from_millis(drain_timeout);
         loop {
             check_capture()?;

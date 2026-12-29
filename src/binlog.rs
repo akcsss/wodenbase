@@ -11681,6 +11681,9 @@ mod tests {
         set_sync_binlog(100).unwrap();
         assert_eq!(read("sync_binlog"), "100");
         assert_eq!(manager().unwrap().sync_binlog.load(Ordering::Relaxed), 100);
+
+        // Release the writer and retention worker before the tempdir disappears.
+        init_global(tmp.path().to_path_buf(), BinlogConfig::default()).unwrap();
     }
 
     #[test]
@@ -11701,6 +11704,9 @@ mod tests {
         set_log_replica_updates(false).unwrap();
         assert_eq!(read(), "OFF");
         assert!(!config_snapshot().log_replica_updates);
+
+        // Release the writer and retention worker before the tempdir disappears.
+        init_global(tmp.path().to_path_buf(), BinlogConfig::default()).unwrap();
     }
 }
 

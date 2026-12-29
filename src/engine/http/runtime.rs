@@ -741,10 +741,12 @@ pub(crate) fn call(name: &str, args: &[Value]) -> Result<Value, QueryError> {
         .unwrap_or(4)
         .min(limits.inflight);
     let rpm = user.and_then(|u| u.requests_per_minute);
+    // Nested calls and deferred cursors share the statement's attempt budget.
+    let node_limit = *scope.effects.call_limit.get_or_init(|| limits.calls);
     let calls = user
         .and_then(|u| u.max_http_attempts_per_statement)
-        .unwrap_or(limits.calls)
-        .min(limits.calls);
+        .unwrap_or(node_limit)
+        .min(node_limit);
     let control = control(&scope.db)?;
     let aborted = Arc::new(AtomicBool::new(false));
     let d = Dispatch {

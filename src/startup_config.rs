@@ -149,18 +149,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_MCP_MAX_INFLIGHT",
         OptionKind::U64Range(1, 1073741824)
     ),
-    spec!(
-        cli,
-        "mcp_max_result_rows",
-        "WB_MCP_MAX_RESULT_ROWS",
-        OptionKind::U64Range(1, 1073741824)
-    ),
-    spec!(
-        cli,
-        "mcp_max_result_bytes",
-        "WB_MCP_MAX_RESULT_BYTES",
-        OptionKind::U64Range(8192, 1073741824)
-    ),
+    OptionSpec {
+        name: "mcp_max_result_rows",
+        env: "WB_MCP_MAX_RESULT_ROWS",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_mcp_max_result_rows"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "mcp_max_result_bytes",
+        env: "WB_MCP_MAX_RESULT_BYTES",
+        kind: OptionKind::U64Range(8192, 1073741824),
+        aliases: &["wb_mcp_max_result_bytes"],
+        cli: true,
+        sensitive: false,
+    },
     spec!(
         cli,
         "mcp_allowed_origins",
@@ -231,30 +235,36 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_REST_MAX_HEADER_BYTES",
         OptionKind::U64Range(1, 1073741824)
     ),
-    spec!(
-        cli,
-        "rest_max_json_response_bytes",
-        "WB_REST_MAX_JSON_RESPONSE_BYTES",
-        OptionKind::U64Range(1, 1073741824)
-    ),
+    OptionSpec {
+        name: "rest_max_json_response_bytes",
+        env: "WB_REST_MAX_JSON_RESPONSE_BYTES",
+        kind: OptionKind::U64Range(1024, 1073741824),
+        aliases: &["wb_rest_max_json_response_bytes"],
+        cli: true,
+        sensitive: false,
+    },
     spec!(
         cli,
         "rest_memory_limit_mb",
         "WB_REST_MEMORY_LIMIT_MB",
         OptionKind::U64Range(1, 1073741824)
     ),
-    spec!(
-        cli,
-        "rest_default_timeout_ms",
-        "WB_REST_DEFAULT_TIMEOUT_MS",
-        OptionKind::U64Range(1, 1073741824)
-    ),
-    spec!(
-        cli,
-        "rest_max_timeout_ms",
-        "WB_REST_MAX_TIMEOUT_MS",
-        OptionKind::U64Range(1, 1073741824)
-    ),
+    OptionSpec {
+        name: "rest_default_timeout_ms",
+        env: "WB_REST_DEFAULT_TIMEOUT_MS",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_default_timeout_ms"],
+        cli: true,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "rest_max_timeout_ms",
+        env: "WB_REST_MAX_TIMEOUT_MS",
+        kind: OptionKind::U64Range(1, 1073741824),
+        aliases: &["wb_rest_max_timeout_ms"],
+        cli: true,
+        sensitive: false,
+    },
     spec!(
         cli,
         "rest_session_idle_timeout_ms",
@@ -292,26 +302,38 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_HTTP_MEMORY_LIMIT_MB",
         OptionKind::U64Range(1, 65536)
     ),
-    spec!(
-        "http_max_request_bytes",
-        "WB_HTTP_MAX_REQUEST_BYTES",
-        OptionKind::U64Range(1, 67108864)
-    ),
-    spec!(
-        "http_max_response_bytes",
-        "WB_HTTP_MAX_RESPONSE_BYTES",
-        OptionKind::U64Range(1, 67108864)
-    ),
-    spec!(
-        "http_max_header_bytes",
-        "WB_HTTP_MAX_HEADER_BYTES",
-        OptionKind::U64Range(1, 1048576)
-    ),
-    spec!(
-        "http_max_calls_per_statement",
-        "WB_HTTP_MAX_CALLS_PER_STATEMENT",
-        OptionKind::U64Range(1, 1000000)
-    ),
+    OptionSpec {
+        name: "http_max_request_bytes",
+        env: "WB_HTTP_MAX_REQUEST_BYTES",
+        kind: OptionKind::U64Range(1, 67108864),
+        aliases: &["wb_http_max_request_bytes"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "http_max_response_bytes",
+        env: "WB_HTTP_MAX_RESPONSE_BYTES",
+        kind: OptionKind::U64Range(1, 67108864),
+        aliases: &["wb_http_max_response_bytes"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "http_max_header_bytes",
+        env: "WB_HTTP_MAX_HEADER_BYTES",
+        kind: OptionKind::U64Range(1, 1048576),
+        aliases: &["wb_http_max_header_bytes"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "http_max_calls_per_statement",
+        env: "WB_HTTP_MAX_CALLS_PER_STATEMENT",
+        kind: OptionKind::U64Range(1, 1000000),
+        aliases: &["wb_http_max_calls_per_statement"],
+        cli: false,
+        sensitive: false,
+    },
     spec!("ai_enabled", "WB_AI_ENABLED", OptionKind::Bool),
     spec!("ai_local_config", "WB_AI_LOCAL_CONFIG", OptionKind::String),
     spec!(
@@ -545,11 +567,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_DISK_WRITE_MIN_FREE_BYTES",
         OptionKind::Bytes
     ),
-    spec!(
-        "checkpoint_interval_ms",
-        "WB_CHECKPOINT_INTERVAL_MS",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "checkpoint_interval_ms",
+        env: "WB_CHECKPOINT_INTERVAL_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_checkpoint_interval_ms"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "checkpoint_wal_bytes",
         env: "WB_CHECKPOINT_WAL_BYTES",
@@ -726,11 +751,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "undo_mem_soft_limit",
-        "WB_UNDO_MEM_SOFT_LIMIT",
-        OptionKind::Bytes
-    ),
+    OptionSpec {
+        name: "undo_mem_soft_limit",
+        env: "WB_UNDO_MEM_SOFT_LIMIT",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_undo_mem_soft_limit"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "undo_txn_max_bytes",
         env: "WB_UNDO_TXN_MAX_BYTES",
@@ -800,26 +828,38 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "session_result_limit_bytes",
-        "WB_SESSION_RESULT_LIMIT",
-        OptionKind::Bytes
-    ),
-    spec!(
-        "session_temp_table_limit",
-        "WB_SESSION_TEMP_TABLE_LIMIT",
-        OptionKind::U64
-    ),
-    spec!(
-        "session_temp_storage_limit_bytes",
-        "WB_SESSION_TEMP_STORAGE_LIMIT",
-        OptionKind::U64
-    ),
-    spec!(
-        "session_temp_undo_limit_bytes",
-        "WB_SESSION_TEMP_UNDO_LIMIT",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "session_result_limit_bytes",
+        env: "WB_SESSION_RESULT_LIMIT",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_session_result_limit_bytes"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "session_temp_table_limit",
+        env: "WB_SESSION_TEMP_TABLE_LIMIT",
+        kind: OptionKind::U64,
+        aliases: &["wb_session_temp_table_limit"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "session_temp_storage_limit_bytes",
+        env: "WB_SESSION_TEMP_STORAGE_LIMIT",
+        kind: OptionKind::U64,
+        aliases: &["wb_session_temp_storage_limit_bytes"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "session_temp_undo_limit_bytes",
+        env: "WB_SESSION_TEMP_UNDO_LIMIT",
+        kind: OptionKind::U64,
+        aliases: &["wb_session_temp_undo_limit_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "temp_disk_limit_bytes",
         "WB_TEMP_DISK_LIMIT",
@@ -1130,11 +1170,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_REPL_BOOTSTRAP_MAX_ATTEMPTS",
         OptionKind::U32
     ),
-    spec!(
-        "repl_base_backup_drain_ms",
-        "WB_REPL_BASE_BACKUP_DRAIN_MS",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "repl_base_backup_drain_ms",
+        env: "WB_REPL_BASE_BACKUP_DRAIN_MS",
+        kind: OptionKind::U64Range(0, 3600000),
+        aliases: &["wb_repl_base_backup_drain_ms"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_base_backup_disk_reserve_pct",
         "WB_REPL_BASE_BACKUP_DISK_RESERVE_PCT",
@@ -1306,7 +1349,11 @@ pub fn bootstrap(args: &[String]) -> Result<StartupConfig, ConfigError> {
         .iter()
         .filter_map(|arg| arg.strip_prefix("--"))
         .filter_map(|arg| find_spec(arg.split('=').next().unwrap_or(arg)))
-        .map(|(spec, _)| spec.name)
+        .map(|(spec, _)| {
+            crate::engine::sysvar::registry()
+                .get(spec.name)
+                .map_or(spec.name, |var| var.def.name)
+        })
         .collect::<std::collections::HashSet<_>>();
     sysvars.retain(|assignment| assignment.apply || !cli_names.contains(assignment.name.as_str()));
     Ok(StartupConfig {
@@ -1998,6 +2045,49 @@ mod tests {
         let error = reject_legacy_environment(["MYDB_ROOT_PASSWORD".into()]).unwrap_err();
         assert!(error.to_string().contains("use WB_ROOT_PASSWORD"));
         reject_legacy_environment(["WB_ROOT_PASSWORD".into(), "MYSQL_PWD".into()]).unwrap();
+    }
+
+    #[test]
+    fn dynamic_limits_share_sql_and_file_aliases_and_ranges() {
+        let registry = crate::engine::sysvar::registry();
+        for name in [
+            "checkpoint_interval_ms",
+            "undo_mem_soft_limit",
+            "session_result_limit_bytes",
+            "session_temp_table_limit",
+            "session_temp_storage_limit_bytes",
+            "session_temp_undo_limit_bytes",
+            "http_max_calls_per_statement",
+            "http_max_header_bytes",
+            "http_max_request_bytes",
+            "http_max_response_bytes",
+            "rest_default_timeout_ms",
+            "rest_max_timeout_ms",
+            "rest_max_json_response_bytes",
+            "mcp_max_result_rows",
+            "mcp_max_result_bytes",
+            "repl_base_backup_drain_ms",
+        ] {
+            let canonical = format!("wb_{name}");
+            let (spec, _) = find_spec(&canonical).unwrap();
+            assert_eq!(spec.name, name);
+            let var = registry.get(name).unwrap();
+            assert_eq!(var.def.name, canonical);
+            assert_eq!(var.def.scope, crate::engine::sysvar::Scope::Global);
+            assert!(var.write.is_some() && var.def.persistable);
+            let (min, max) = match spec.kind {
+                OptionKind::U64Range(min, max) => (min, max),
+                OptionKind::U64 | OptionKind::Bytes => (0, u64::MAX),
+                _ => panic!("unexpected option kind for {name}"),
+            };
+            assert!(
+                matches!(var.def.data_type, DataType::UInt { min: lo, max: hi }
+                if (lo, hi) == (min, max)),
+                "{name}"
+            );
+            let default = registry.compiled_default(name).unwrap().as_u64().unwrap();
+            assert!((min..=max).contains(&default));
+        }
     }
 
     #[test]

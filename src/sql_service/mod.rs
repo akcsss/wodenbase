@@ -933,6 +933,7 @@ pub struct Output<E: QueryEngine> {
     tx: mpsc::Sender<Chunk>,
     stream: bool,
     format: OutputFormat,
+    max_bytes: usize,
     rows: usize,
     pub results: Vec<J>,
     pub bytes: usize,
@@ -1089,11 +1090,7 @@ impl<E: QueryEngine> Output<E> {
         let overhead = codec::encoded_len(&result)?
             .saturating_sub(charged_row_bytes)
             .saturating_add(1);
-        if self.bytes.saturating_add(overhead)
-            > self
-                .format
-                .max_bytes(self.state.config.max_json_response_bytes)
-        {
+        if self.bytes.saturating_add(overhead) > self.max_bytes {
             self.results_omitted = true;
             self.results.clear();
             self._memory = self.state.memory(0)?;
@@ -1140,10 +1137,7 @@ impl<E: QueryEngine> Output<E> {
         }
         self.rows = self.rows.saturating_add(1);
         if !self.stream
-            && (self.bytes.saturating_add(bytes)
-                > self
-                    .format
-                    .max_bytes(self.state.config.max_json_response_bytes)
+            && (self.bytes.saturating_add(bytes) > self.max_bytes
                 || matches!(self.format, OutputFormat::Structured { max_rows, .. } if self.rows > max_rows))
         {
             // Drain the cursor and finish execution/COMMIT before reporting the
@@ -1154,11 +1148,7 @@ impl<E: QueryEngine> Output<E> {
             self._memory = self.state.memory(0)?;
             return Ok(());
         }
-        if bytes
-            > self
-                .format
-                .max_bytes(self.state.config.max_json_response_bytes)
-        {
+        if bytes > self.max_bytes {
             return Err(Failure::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "RESULT_TOO_LARGE",
@@ -1167,11 +1157,7 @@ impl<E: QueryEngine> Output<E> {
         }
         if !self.stream {
             self.bytes = self.bytes.saturating_add(bytes);
-            if self.bytes
-                > self
-                    .format
-                    .max_bytes(self.state.config.max_json_response_bytes)
-            {
+            if self.bytes > self.max_bytes {
                 return Err(Failure::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "RESULT_TOO_LARGE",
@@ -1327,6 +1313,11 @@ pub async fn start<E: QueryEngine>(
     state.ensure_open()?;
     let request_memory = request_memory.into();
     let stream = format.streaming();
+    // Freeze the byte ceiling through collection, commit and final encoding.
+    let max_bytes = format.max_bytes(
+        crate::engine::sysvar::builtin::limits::REST_JSON
+            .get_or(state.config.max_json_response_bytes as u64) as usize,
+    );
     let admitted_at = Instant::now();
     let absolute_deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let permit = state
@@ -1514,6 +1505,7 @@ pub async fn start<E: QueryEngine>(
             tx,
             stream,
             format,
+            max_bytes,
             rows: 0,
             results: Vec::new(),
             bytes: 0,
@@ -1643,8 +1635,7 @@ pub async fn start<E: QueryEngine>(
             };
             if !stream
                 && (output.results_omitted
-                    || codec::encoded_len(&terminal).unwrap_or(usize::MAX)
-                        > format.max_bytes(worker_state.config.max_json_response_bytes))
+                    || codec::encoded_len(&terminal).unwrap_or(usize::MAX) > max_bytes)
             {
                 let failure = output.collection_error.take().unwrap_or_else(|| {
                     Failure::new(

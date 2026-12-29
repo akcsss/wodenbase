@@ -314,6 +314,11 @@ pub(crate) fn register(reg: &mut Registry) {
             "Maximum undo tablespace size.",
         ),
         (
+            "wb_undo_mem_soft_limit",
+            |db| db.undo_mem_soft_limit_bytes(),
+            "Undo records soft limit in bytes for triggering purge. Zero disables it.",
+        ),
+        (
             "wb_undo_mem_cache_limit",
             |db| db.undo_mem_cache_limit_bytes(),
             "Resident undo payload cache cap in bytes (0 = unbounded; evicted before-images page in from disk).",
@@ -348,6 +353,16 @@ pub(crate) fn register(reg: &mut Registry) {
     for &(name, getter, doc) in names {
         register_storage_uint(reg, name, getter, u64::MAX, 0, 0, doc);
     }
+
+    register_storage_uint(
+        reg,
+        "wb_checkpoint_interval_ms",
+        |db| db.checkpoint_interval_ms(),
+        u64::MAX,
+        crate::storage::DEFAULT_CHECKPOINT_INTERVAL_MS,
+        crate::storage::DEFAULT_CHECKPOINT_INTERVAL_MS,
+        "Automatic checkpoint interval in milliseconds. Zero disables the time trigger.",
+    );
 
     register_storage_uint(
         reg,
@@ -1003,8 +1018,14 @@ fn register_storage_uint(
     write_default: u64,
     doc: &'static str,
 ) {
+    let def = SysVarDef::new(name, Scope::Global, DataType::UInt { min: 0, max }).with_doc(doc);
+    let def = match name {
+        "wb_checkpoint_interval_ms" => def.with_aliases(&["checkpoint_interval_ms"]),
+        "wb_undo_mem_soft_limit" => def.with_aliases(&["undo_mem_soft_limit"]),
+        _ => def,
+    };
     reg.register(SysVar::settable(
-        SysVarDef::new(name, Scope::Global, DataType::UInt { min: 0, max }).with_doc(doc),
+        def,
         move |ctx| SysVarValue::UInt(ctx.db.map(getter).unwrap_or(read_default)),
         move |ctx: &mut WriteCtx<'_>, value: SysVarValue| -> Result<(), QueryError> {
             if let Some(db) = ctx.db {

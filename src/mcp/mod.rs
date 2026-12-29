@@ -43,6 +43,12 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::{Stream, StreamExt};
 use tools::*;
 
+#[derive(Clone, Copy)]
+struct ResultLimits {
+    rows: usize,
+    bytes: usize,
+}
+
 struct McpState<E: QueryEngine> {
     sql: Arc<sql::State<E>>,
     config: McpConfig,
@@ -444,9 +450,14 @@ impl<E: QueryEngine> ServerHandler for Handler<E> {
             .and_then(|p| p.extensions.get::<Arc<Lease<E>>>())
             .cloned()
             .ok_or_else(|| McpError::internal_error("Missing authenticated MCP context", None))?;
+        use crate::engine::sysvar::builtin::limits;
+        let limits = ResultLimits {
+            rows: limits::MCP_ROWS.get_or(self.state.config.max_result_rows as u64) as usize,
+            bytes: limits::MCP_BYTES.get_or(self.state.config.max_result_bytes as u64) as usize,
+        };
         let started = Instant::now();
         let result = tokio::select! {
-            result = self.run_tool(&request.name, lease.clone()) => result,
+            result = self.run_tool(&request.name, lease.clone(), limits) => result,
             _ = context.ct.cancelled() => return Err(McpError::internal_error("Request cancelled; SQL outcome may be unknown", None)),
         };
         let (value, failed) = match result {
@@ -480,7 +491,7 @@ impl<E: QueryEngine> ServerHandler for Handler<E> {
         if codec::encoded_len(&tool)
             .unwrap_or(usize::MAX)
             .saturating_add(256)
-            > self.state.config.max_result_bytes
+            > limits.bytes
         {
             let value = tool
                 .structured_content
@@ -540,7 +551,12 @@ fn tool_result(value: Value, failed: bool) -> CallToolResult {
     result
 }
 impl<E: QueryEngine> Handler<E> {
-    async fn run_tool(&self, name: &str, lease: Arc<Lease<E>>) -> Result<Value> {
+    async fn run_tool(
+        &self,
+        name: &str,
+        lease: Arc<Lease<E>>,
+        limits: ResultLimits,
+    ) -> Result<Value> {
         let raw = lease.arguments.as_deref();
         let args = match name {
             "execute_sql" => decode::<SqlArgs>(raw)?,
@@ -627,21 +643,25 @@ impl<E: QueryEngine> Handler<E> {
             }
             _ => return Err(Failure::bad("Unknown MCP tool")),
         };
-        self.execute(args, lease, name == "explain_sql").await
+        self.execute(args, lease, name == "explain_sql", limits)
+            .await
     }
     async fn execute(
         &self,
         args: SqlArgs,
         lease: Arc<Lease<E>>,
         explain_only: bool,
+        limits: ResultLimits,
     ) -> Result<Value> {
         let (session_id, id, request) = args.request();
         let id = tools::request_id(id)?;
         let (database, items, atomic, timeout) = request.items()?;
-        let timeout = timeout.unwrap_or(self.state.sql.config.default_timeout_ms);
-        if timeout == 0 || timeout > self.state.sql.config.max_timeout_ms {
-            return Err(Failure::bad("timeout_ms exceeds configured range"));
-        }
+        let timeout = self
+            .state
+            .sql
+            .config
+            .sql_timeout(timeout)
+            .ok_or_else(|| Failure::bad("timeout_ms exceeds configured range"))?;
         let admission = Arc::new(
             self.state
                 .inflight
@@ -678,8 +698,8 @@ impl<E: QueryEngine> Handler<E> {
             timeout,
             id.clone(),
             sql::OutputFormat::Structured {
-                max_rows: self.state.config.max_result_rows,
-                max_bytes: self.state.config.max_result_bytes - 4096,
+                max_rows: limits.rows,
+                max_bytes: limits.bytes - 4096,
                 explain_only,
             },
             sql::ExecutionResources::with_admission(input_memory, admission),

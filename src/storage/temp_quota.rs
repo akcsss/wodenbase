@@ -25,16 +25,11 @@ pub(crate) struct SessionTempQuota {
 }
 impl Default for SessionTempQuota {
     fn default() -> Self {
-        fn limit(name: &str, default: u64) -> u64 {
-            crate::util::env::var(name)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(default)
-        }
+        use crate::engine::sysvar::builtin::limits;
         Self::new(
-            limit("WB_SESSION_TEMP_TABLE_LIMIT", 1024),
-            limit("WB_SESSION_TEMP_STORAGE_LIMIT", 1024 * 1024 * 1024),
-            limit("WB_SESSION_TEMP_UNDO_LIMIT", 64 * 1024 * 1024),
+            limits::TEMP_TABLES.get(),
+            limits::TEMP_STORAGE.get(),
+            limits::TEMP_UNDO.get(),
         )
     }
 }

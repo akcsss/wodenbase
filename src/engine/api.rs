@@ -185,12 +185,8 @@ pub struct ResultMemory {
 
 pub(crate) fn session_result_limit() -> u64 {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        crate::util::env::var("WB_SESSION_RESULT_LIMIT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0)
-    })
+    let limit = &crate::engine::sysvar::builtin::limits::RESULT;
+    limit.get_or(*LIMIT.get_or_init(|| limit.startup()))
 }
 
 impl Drop for ResultMemory {

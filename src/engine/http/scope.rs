@@ -18,6 +18,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Effects {
     pub attempts: AtomicUsize,
+    pub call_limit: std::sync::OnceLock<usize>,
     pub outputs: std::sync::Mutex<Vec<super::runtime::Memory>>,
     pub ai_calls: parking_lot::Mutex<Option<crate::engine::ai::runtime::CallScope>>,
     ai_attempts: AtomicUsize,

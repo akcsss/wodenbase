@@ -240,6 +240,7 @@ impl PersistedVariables {
                 },
             );
         }
+        super::builtin::limits::check_persisted_timeouts(name, &candidate)?;
         self.flush_locked_with_database(&candidate, Some(db))
             .map_err(io_error)?;
         if let Err(error) = apply() {
@@ -268,8 +269,12 @@ impl PersistedVariables {
         self.check_writable()?;
         let mut guard = self.entries.lock().unwrap();
         let mut candidate = guard.clone();
-        let removed = candidate.remove(&canonical_name(name)).is_some();
+        let canonical = canonical_name(name);
+        let removed = candidate.remove(&canonical).is_some();
         if removed {
+            super::builtin::limits::check_persisted_timeouts(&canonical, &candidate).map_err(
+                |err| io::Error::new(io::ErrorKind::InvalidInput, err.message().to_owned()),
+            )?;
             self.flush_locked_with_database(&candidate, db)?;
             *guard = candidate;
         }
