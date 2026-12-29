@@ -139,13 +139,7 @@ impl<E: QueryEngine> RestServer<E> {
         let result = {
             let primary = async {
                 let result = self
-                    .accept_connections(
-                        &listener,
-                        self.tls.as_ref(),
-                        &router,
-                        &sockets,
-                        control_streams,
-                    )
+                    .accept_connections(&listener, true, &router, &sockets, control_streams)
                     .await;
                 drop(listener);
                 result
@@ -153,7 +147,7 @@ impl<E: QueryEngine> RestServer<E> {
             let local = async {
                 let result = match &loopback_http_listener {
                     Some(listener) => {
-                        self.accept_connections(listener, None, &router, &sockets, control_streams)
+                        self.accept_connections(listener, false, &router, &sockets, control_streams)
                             .await
                     }
                     None => future::pending().await,
@@ -206,7 +200,7 @@ impl<E: QueryEngine> RestServer<E> {
     async fn accept_connections(
         &self,
         listener: &TcpListener,
-        tls: Option<&tokio_rustls::TlsAcceptor>,
+        primary: bool,
         router: &Router,
         sockets: &Arc<Gate>,
         control_streams: usize,
@@ -259,7 +253,11 @@ impl<E: QueryEngine> RestServer<E> {
             let Ok(permit) = sockets.try_acquire() else {
                 continue;
             };
-            let tls = tls.cloned();
+            let tls = if primary {
+                crate::reload::rest(&self.tls)
+            } else {
+                None
+            };
             let app = router.clone();
             let config = self.state.config.clone();
             let state = self.state.clone();

@@ -183,6 +183,9 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    pub(super) fn active(&self) -> bool {
+        !self.tasks.is_empty()
+    }
     pub(super) fn push(
         &mut self,
         runner: &ChannelRunner,
@@ -204,8 +207,7 @@ impl Batch {
         if self.tasks.is_empty() {
             let available = runner
                 .runtime
-                .flush_policy
-                .workers
+                .workers()
                 .min(thread::available_parallelism().map_or(1, usize::from));
             self.limit = BatchLimits::capture(&runner.runtime, available);
             self.width = self.limit.width;
@@ -271,7 +273,7 @@ impl Batch {
         if self
             .pool
             .as_ref()
-            .is_some_and(|p| p.workers.len() < self.width)
+            .is_some_and(|p| p.workers.len() != self.width)
         {
             // No outstanding tasks at a wave boundary. Return the old
             // reservation before trying to acquire a wider pool.

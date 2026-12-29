@@ -113,7 +113,13 @@ impl Config {
 }
 
 pub fn config() -> Config {
-    crate::engine::sysvar::builtin::execution::current().workload
+    let mut cfg = crate::engine::sysvar::builtin::execution::current().workload;
+    cfg.enabled = enabled();
+    cfg
+}
+
+pub(crate) fn enabled() -> bool {
+    crate::engine::sysvar::builtin::systems::Key::Priority.flag(startup_config().enabled)
 }
 
 pub(crate) fn startup_config() -> Config {
@@ -166,7 +172,8 @@ pub struct Scheduler {
     active: AtomicUsize,
     queued: AtomicUsize,
     total_limit: usize,
-    low_pressure_limit: usize,
+    cpus: usize,
+    startup_degree: usize,
     retry_after_pressure: AtomicBool,
     #[cfg(test)]
     force_pressure: AtomicBool,
@@ -183,7 +190,8 @@ impl Scheduler {
             active: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             total_limit: workers,
-            low_pressure_limit: cpus.max(1).div_ceil(degree.max(1)).div_ceil(2),
+            cpus: cpus.max(1),
+            startup_degree: degree.max(1),
             retry_after_pressure: AtomicBool::new(false),
             #[cfg(test)]
             force_pressure: AtomicBool::new(false),
@@ -204,8 +212,24 @@ impl Scheduler {
     // queues on a cancellation tick, avoiding a lock per async waiter.
     fn claim_pressure_retry(&self) -> bool {
         self.retry_after_pressure.load(Ordering::Acquire)
-            && !self.under_pressure()
+            && (!self.under_pressure()
+                || self.counters[Priority::Low as usize]
+                    .active
+                    .load(Ordering::Acquire)
+                    < self.low_pressure_limit())
             && self.retry_after_pressure.swap(false, Ordering::AcqRel)
+    }
+
+    fn low_pressure_limit(&self) -> usize {
+        use crate::engine::sysvar::builtin::systems::{current, Key};
+        let policy = current();
+        let degree = match (policy.raw(Key::Disable), policy.raw(Key::Degree)) {
+            (Some(1), _) => 1,
+            (_, Some(0)) => 2,
+            (_, Some(n)) => n as usize,
+            (_, None) => self.startup_degree,
+        };
+        self.cpus.div_ceil(degree).div_ceil(2)
     }
 
     fn try_reserve(&self, priority: Priority) -> bool {
@@ -214,7 +238,7 @@ impl Scheduler {
         // Keep the existing LOW memory safeguard only during physical pressure.
         if priority == Priority::Low
             && self.under_pressure()
-            && self.counters[index].active.load(Ordering::Acquire) >= self.low_pressure_limit
+            && self.counters[index].active.load(Ordering::Acquire) >= self.low_pressure_limit()
         {
             self.retry_after_pressure.store(true, Ordering::Release);
             return false;
@@ -605,7 +629,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !startup_config().enabled {
+        if self.bypass || self.external_io || !enabled() {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {
@@ -644,7 +668,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !startup_config().enabled {
+        if self.bypass || self.external_io || !enabled() {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {

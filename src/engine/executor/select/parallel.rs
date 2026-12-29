@@ -2033,7 +2033,11 @@ fn execute_parallel_global_range(
 /// `default_parallel_degree()` so it matches the parallel SeqScan
 /// settings used elsewhere on the same install.
 fn index_multi_lookup_parallelism() -> u32 {
-    if crate::util::env::var("WB_PARALLEL_DISABLE").ok().as_deref() == Some("1") {
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
         return 1;
     }
     crate::util::env::var("WB_INDEX_MULTI_LOOKUP_PARALLELISM")

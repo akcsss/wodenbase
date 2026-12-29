@@ -284,32 +284,43 @@ pub(super) struct WorkerPriority {
 
 impl WorkerPriority {
     pub(super) fn new() -> Self {
-        let enabled = crate::util::workload::startup_config().enabled;
+        if !crate::util::workload::enabled() {
+            return Self { current: None };
+        }
+        Self::initialize()
+    }
+
+    fn initialize() -> Self {
         #[cfg(target_os = "macos")]
-        let managed = enabled && Policy::Baseline.apply();
+        let managed = Policy::Baseline.apply();
         #[cfg(target_os = "linux")]
-        let managed = enabled && unsafe { libc::sched_getscheduler(0) == libc::SCHED_OTHER };
+        let managed = unsafe { libc::sched_getscheduler(0) == libc::SCHED_OTHER };
         #[cfg(windows)]
-        let managed = enabled
-            && unsafe {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL,
-                };
-                GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
+        let managed = unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL,
             };
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        let managed = {
-            let _ = enabled;
-            false
+            GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL
         };
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let managed = false;
         Self {
             current: managed.then_some(Policy::Baseline),
         }
     }
 
     fn switch(&mut self, priority: Priority) {
+        // A live OFF transition must undo a cached LOW hint. A worker
+        // created while disabled can receive its first LOW task after ON.
+        let next = if priority == Priority::High || !crate::util::workload::enabled() {
+            Policy::Baseline
+        } else {
+            if self.current.is_none() {
+                *self = Self::initialize();
+            }
+            Policy::for_task(priority)
+        };
         let Some(current) = self.current else { return };
-        let next = Policy::for_task(priority);
         if next != current && next.apply() {
             self.current = Some(next);
         }
@@ -350,6 +361,28 @@ fn dedicated_worker_initializes_only_once_across_nested_entries() {
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
 mod worker_tests {
+    #[test]
+    fn live_priority_toggle_reuses_workers_created_while_disabled() {
+        use super::{Policy, WorkerPriority};
+        use crate::util::workload::Priority;
+        let disabled = &[("WB_WORKLOAD_PRIORITY_ENABLED", Some("off"))];
+        let enabled = &[("WB_WORKLOAD_PRIORITY_ENABLED", Some("on"))];
+        crate::util::thread_spawn::spawn(move || {
+            let mut worker = crate::util::env::with_vars(disabled, WorkerPriority::new);
+            assert!(worker.current.is_none());
+            for (settings, expected) in [
+                (enabled, Policy::Low),
+                (disabled, Policy::Baseline),
+                (enabled, Policy::Low),
+            ] {
+                crate::util::env::with_vars(settings, || worker.switch(Priority::Low));
+                assert!(worker.current == Some(expected));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn reused_worker_priority_is_restored_after_unwind() {
         use crate::util::workload::Priority;

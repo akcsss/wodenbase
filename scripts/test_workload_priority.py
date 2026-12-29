@@ -144,6 +144,14 @@ def main():
             explain = json.loads(statement(cur, "EXPLAIN FORMAT=JSON " + scan)[0][0])
             assert explain["query_block"]["workload"]["priority"] == "LOW", explain
             report["cursor_explain"] = explain["query_block"]["workload"]
+            # Use the same connection and plan across both live transitions.
+            statement(cur, "SET GLOBAL wb_workload_priority_enabled=OFF")
+            before = status(admin)["wb_workload_low_classified"]
+            assert len(statement(cur, scan)) == 20000
+            assert status(admin)["wb_workload_low_classified"] == before
+            statement(cur, "SET GLOBAL wb_workload_priority_enabled=ON")
+            assert len(statement(cur, scan)) == 20000
+            assert status(admin)["wb_workload_low_classified"] == before + 1
         # A large startup degree used to serialize even NO_PARALLEL scans.
         # Hold two LOW queries open, then finish a third before either releases.
         slow = "SELECT /*+ NO_PARALLEL */ SUM(SLEEP(0.01)) FROM wl_cursor"

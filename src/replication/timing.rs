@@ -263,6 +263,8 @@ pub(crate) fn metrics() -> Vec<(String, String)> {
             add("last_batch_txns_limit", batch.count);
             add("last_batch_bytes_limit", batch.bytes);
         }
+        add("apply_workers_target", rt.workers() as u64);
+        add("segment_bytes_target", rt.segment_bytes());
         if let Ok(s) = rt.relay_sync.lock() {
             let active = s.policy.unwrap_or_else(|| rt.flush_policy.relay());
             add("relay_version", active.version);

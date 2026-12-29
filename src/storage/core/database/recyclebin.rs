@@ -925,7 +925,7 @@ impl Database {
         let timeout = if background {
             Duration::ZERO
         } else {
-            crate::recyclebin::mdl_timeout(self.config.lock_wait)
+            crate::recyclebin::mdl_timeout(crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait))
         };
         let started = Instant::now();
         loop {
@@ -980,7 +980,7 @@ impl Database {
         let timeout = if background {
             Duration::ZERO
         } else {
-            crate::recyclebin::mdl_timeout(self.config.lock_wait)
+            crate::recyclebin::mdl_timeout(crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait))
         };
         let started = Instant::now();
         loop {

@@ -963,7 +963,7 @@ optimizer coefficients, physical plans, transaction isolation, or durability.
 
 Use these options in the `[wodenbase]` section of the explicit startup option file.
 The thresholds must be finite, non-negative, and strictly increasing. Invalid
-values fail startup. Only `workload_priority_enabled` is startup-only.
+values fail startup. `SET GLOBAL wb_workload_priority_enabled` changes scheduling for new work while old queues drain.
 The two `wb_workload_*_cost_limit` variables are dynamic GLOBAL defaults.
 New admissions use a single pair, including executions reusing a cached
 cost. Queued and running tickets retain their assigned class. The progress
@@ -993,7 +993,7 @@ MySQL catalog, to estimate work. Uncosted metadata scans use HIGH.
 The original filters and privilege checks still apply.
 
 All three classes share the funded blocking-worker capacity. Under normal
-memory conditions, neither CPU count nor startup parallel degree limits the
+memory conditions, neither CPU count nor global parallel degree limits the
 number of NORMAL or LOW statements. A later LOW statement can start while
 earlier LOW statements are still running. NORMAL and LOW together may use
 up to the worker ceiling minus one, reserving capacity for HIGH work and
@@ -1009,7 +1009,7 @@ uses independent workers. Network AI/HTTP calls without a cost estimate use
 HIGH and retain their separate provider and coordinator budgets.
 
 The parallel-read gate separately limits how many independent eligible
-statements can run multi-worker scans to `ceil(CPUs / startup parallel degree)`
+statements can run multi-worker scans to `ceil(CPUs / global parallel degree)`
 (default degree 2 for this calculation). When the gate is full, a new scan
 runs its ranges with one worker instead of waiting for another statement
 to finish. Nested scans can share an existing statement's grant. The
@@ -1034,7 +1034,7 @@ HIGH demand, so consecutive NORMAL tasks can require a policy change.
 
 When physical headroom drops to 5% or less of the sampled ordinary
 admission budget, `memory_pressure_backoff` becomes 1. New LOW admissions
-are then capped at `ceil(CPUs / (2 × startup parallel degree))` with a
+are then capped at `ceil(CPUs / (2 × global parallel degree))` with a
 minimum of one, and speculative scan prefetch pauses. Existing work keeps
 its leases. Queued LOW work rechecks eligibility after headroom recovers
 above 12.5%. Transaction progress and hard memory checks remain in force.

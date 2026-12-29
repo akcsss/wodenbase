@@ -3183,6 +3183,12 @@ pub fn verify_plaintext_auth_string(plugin: &str, stored: &str, password: &str) 
 }
 
 pub fn default_auth_plugin() -> String {
+    if crate::engine::sysvar::builtin::systems::Key::Plugin
+        .raw()
+        .is_some()
+    {
+        return crate::engine::sysvar::builtin::systems::plugin("caching_sha2_password").to_owned();
+    }
     static PLUGIN: OnceLock<String> = OnceLock::new();
     PLUGIN
         .get_or_init(|| {

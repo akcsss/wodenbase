@@ -16,6 +16,7 @@ pub(super) struct Limits {
     pub spool_limit_bytes: u64,
     pub freeze_budget_ms: u64,
     pub foreground_commit_target_us: u64,
+    pub percentages: [Option<u64>; 3],
 }
 fn number(name: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
     match crate::startup_config::var(name) {
@@ -38,6 +39,7 @@ impl Limits {
         let open_files = number("WB_BACKUP_OPEN_FILES", 64, 16, 4096)? as usize;
         let copy_threads = number("WB_BACKUP_COPY_THREADS", cpus as u64, 1, 64)? as usize;
         Ok(Self {
+            percentages: [None; 3],
             workers: number("WB_BACKUP_WORKERS", 2, 1, 8)? as usize,
             queue_capacity: number("WB_BACKUP_QUEUE_CAPACITY", 64, 1, 256)? as usize,
             copy_threads,
@@ -57,7 +59,7 @@ impl Limits {
         })
     }
 }
-fn startup() -> Result<&'static Limits, QueryError> {
+pub(super) fn startup() -> Result<&'static Limits, QueryError> {
     static LIMITS: OnceLock<Result<Limits, String>> = OnceLock::new();
     LIMITS
         .get_or_init(Limits::load)
@@ -66,6 +68,18 @@ fn startup() -> Result<&'static Limits, QueryError> {
 }
 fn live() -> Result<Limits, QueryError> {
     let mut out = *startup()?;
+    let system = crate::engine::sysvar::builtin::systems::current();
+    use crate::engine::sysvar::builtin::systems::Key as System;
+    out.percentages =
+        [System::BufferPct, System::ExecutorPct, System::QueryPct].map(|k| system.raw(k));
+    out.workers = system.get(
+        crate::engine::sysvar::builtin::systems::Key::BackupWorkers,
+        out.workers as u64,
+    ) as usize;
+    out.queue_capacity = system.get(
+        crate::engine::sysvar::builtin::systems::Key::BackupQueue,
+        out.queue_capacity as u64,
+    ) as usize;
     let p = tuning::read();
     out.open_files = p.get(Key::Files, out.open_files as u64) as usize;
     let threads = p.get(Key::Copies, out.copy_threads as u64) as usize;
@@ -288,10 +302,13 @@ fn task_slots() -> &'static Slots {
 pub(super) struct TaskPermit;
 impl TaskPermit {
     pub fn acquire() -> Result<Self, QueryError> {
-        let limit = limits()?.workers;
+        let limit = startup()?.workers;
         let slots = task_slots();
         let mut used = slots.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used >= limit {
+        while *used
+            >= crate::engine::sysvar::builtin::systems::Key::BackupWorkers.get(limit as u64)
+                as usize
+        {
             if cancelled() {
                 return Err(backup_err("backup cancelled before task admission"));
             }

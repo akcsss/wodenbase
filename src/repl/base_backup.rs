@@ -1051,7 +1051,7 @@ pub async fn perform_base_backup_into(
         master_port,
         replica_uuid,
         data_dir,
-        crate::repl::config::ReplConfig::from_env_checked()?,
+        crate::repl::config::ReplConfig::from_env_checked()?.effective(),
     )
     .await
 }

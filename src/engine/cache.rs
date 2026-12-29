@@ -1990,7 +1990,7 @@ impl PlanCache {
         // prepared templates, but never share a value-dependent physical proof.
         if entry.replan_partial_indexes
             || key.semantics.planning_version
-                != crate::engine::sysvar::builtin::tuning::read().plan_version
+                != crate::engine::sysvar::builtin::tuning::live_plan_version()
         {
             return Arc::new(entry);
         }
@@ -2376,7 +2376,7 @@ impl<T: PreparedDmlCacheEntry + Send + Sync + 'static> EpochDmlCache<T> {
 
     fn insert_entry(&self, key: StatementKey, plan: Arc<T>) -> Arc<T> {
         if key.semantics.planning_version
-            != crate::engine::sysvar::builtin::tuning::read().plan_version
+            != crate::engine::sysvar::builtin::tuning::live_plan_version()
         {
             return plan;
         }

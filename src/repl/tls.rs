@@ -141,23 +141,26 @@ fn should_use_tls(config: &ReplConfig, host: &str) -> IoResult<bool> {
     }
 }
 
-pub fn validate_endpoint(config: &ReplConfig, host: &str) -> IoResult<()> {
-    should_use_tls(config, host).map(|_| ())
+struct Bundle {
+    config: ReplConfig,
+    server: Option<Arc<ServerConfig>>,
+    client: Option<Arc<ClientConfig>>,
 }
-
-pub async fn accept(
-    stream: TcpStream,
-    config: &ReplConfig,
-    bind_host: &str,
-) -> IoResult<ReplStream> {
-    let reservation = reserve_connection()?;
-    if !should_use_tls(config, bind_host)? {
-        return Ok(ReplStream {
-            inner: ReplStreamInner::Plain(stream),
-            _reservation: reservation,
-        });
-    }
-    let roots = load_roots(config.tls_ca.as_deref().expect("validated"))?;
+static ACTIVE: arc_swap::ArcSwapOption<Bundle> = arc_swap::ArcSwapOption::const_empty();
+struct Identity {
+    roots: RootCertStore,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+fn identity(config: &ReplConfig) -> IoResult<Identity> {
+    Ok(Identity {
+        roots: load_roots(config.tls_ca.as_deref().expect("validated"))?,
+        chain: load_certs(config.tls_cert.as_deref().expect("validated"))?,
+        key: load_key(config.tls_key.as_deref().expect("validated"))?,
+    })
+}
+fn server(id: &Identity) -> IoResult<Arc<ServerConfig>> {
+    let roots = id.roots.clone();
     // Both AWS-LC (SQL server TLS) and ring are compiled into wodenbase. Native
     // replication retains its existing provider without a process-wide default.
     let provider = Arc::new(default_provider());
@@ -168,19 +171,105 @@ pub async fn accept(
         .with_safe_default_protocol_versions()
         .map_err(Error::other)?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            load_certs(config.tls_cert.as_deref().expect("validated"))?,
-            load_key(config.tls_key.as_deref().expect("validated"))?,
-        )
+        .with_single_cert(id.chain.clone(), id.key.clone_key())
         .map_err(|err| {
             Error::new(
                 ErrorKind::InvalidInput,
                 format!("server certificate: {err}"),
             )
         })?;
+    Ok(Arc::new(server))
+}
+fn client(id: Identity) -> IoResult<Arc<ClientConfig>> {
+    let roots = id.roots;
+    let client = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(Error::other)?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(id.chain, id.key)
+        .map_err(|err| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("client certificate: {err}"),
+            )
+        })?;
+    Ok(Arc::new(client))
+}
+
+// A restart and a managed rotation use the same CA, identity and transport
+// checks. Never publish the incoming and outgoing halves separately.
+pub(crate) fn switch(values: &crate::reload::Settings) -> IoResult<()> {
+    let mut config = ReplConfig::from_env();
+    config.tls_mode = values
+        .get("WB_REPL_TLS_MODE")
+        .map_or(Ok(ReplTlsMode::Auto), |s| {
+            ReplTlsMode::parse(s).ok_or_else(|| Error::other("invalid TLS mode"))
+        })?;
+    config.tls_ca = values.get("WB_REPL_TLS_CA").map(Into::into);
+    config.tls_cert = values.get("WB_REPL_TLS_CERT").map(Into::into);
+    config.tls_key = values.get("WB_REPL_TLS_KEY").map(Into::into);
+    config.tls_server_name = values.get("WB_REPL_TLS_SERVER_NAME").cloned();
+    install(config)
+}
+/// Pin startup credentials before the first connection so that an invalid
+/// in-place rotation cannot destroy the last working generation.
+pub fn initialize() -> IoResult<()> {
+    let config = ReplConfig::from_env();
+    if config.tls_ca.is_some() || config.tls_cert.is_some() || config.tls_key.is_some() {
+        install(config)?;
+    }
+    Ok(())
+}
+fn install(config: ReplConfig) -> IoResult<()> {
+    if let Some(name) = config.tls_server_name.as_ref() {
+        ServerName::try_from(name.as_str())
+            .map_err(|_| Error::other("invalid replication TLS name"))?;
+    }
+    should_use_tls(&config, &config.bind_host)?;
+    if let Some(host) = config.master_host.as_ref() {
+        should_use_tls(&config, host)?;
+    }
+    let id = config
+        .tls_ca
+        .as_ref()
+        .map(|_| identity(&config))
+        .transpose()?;
+    let server = id.as_ref().map(server).transpose()?;
+    let client = id.map(client).transpose()?;
+    ACTIVE.store(Some(Arc::new(Bundle {
+        server,
+        client,
+        config,
+    })));
+    Ok(())
+}
+
+pub fn validate_endpoint(config: &ReplConfig, host: &str) -> IoResult<()> {
+    let bundle = ACTIVE.load();
+    should_use_tls(bundle.as_ref().map_or(config, |b| &b.config), host).map(|_| ())
+}
+
+pub async fn accept(
+    stream: TcpStream,
+    config: &ReplConfig,
+    bind_host: &str,
+) -> IoResult<ReplStream> {
+    let bundle = ACTIVE.load_full();
+    let config = bundle.as_ref().map_or(config, |b| &b.config);
+    let reservation = reserve_connection()?;
+    if !should_use_tls(config, bind_host)? {
+        return Ok(ReplStream {
+            inner: ReplStreamInner::Plain(stream),
+            _reservation: reservation,
+        });
+    }
     let tls = tokio::time::timeout(
         Duration::from_secs(10),
-        TlsAcceptor::from(Arc::new(server)).accept(stream),
+        TlsAcceptor::from(match bundle.as_ref().and_then(|b| b.server.clone()) {
+            Some(v) => v,
+            None => server(&identity(config)?)?,
+        })
+        .accept(stream),
     )
     .await
     .map_err(|_| Error::new(ErrorKind::TimedOut, "replication TLS handshake timed out"))??;
@@ -191,6 +280,8 @@ pub async fn accept(
 }
 
 pub async fn connect(stream: TcpStream, config: &ReplConfig, host: &str) -> IoResult<ReplStream> {
+    let bundle = ACTIVE.load_full();
+    let config = bundle.as_ref().map_or(config, |b| &b.config);
     let reservation = reserve_connection()?;
     if !should_use_tls(config, host)? {
         return Ok(ReplStream {
@@ -198,21 +289,6 @@ pub async fn connect(stream: TcpStream, config: &ReplConfig, host: &str) -> IoRe
             _reservation: reservation,
         });
     }
-    let roots = load_roots(config.tls_ca.as_deref().expect("validated"))?;
-    let client = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(Error::other)?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            load_certs(config.tls_cert.as_deref().expect("validated"))?,
-            load_key(config.tls_key.as_deref().expect("validated"))?,
-        )
-        .map_err(|err| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                format!("client certificate: {err}"),
-            )
-        })?;
     let name = config
         .tls_server_name
         .as_deref()
@@ -226,7 +302,11 @@ pub async fn connect(stream: TcpStream, config: &ReplConfig, host: &str) -> IoRe
     })?;
     let tls = tokio::time::timeout(
         Duration::from_secs(10),
-        TlsConnector::from(Arc::new(client)).connect(server_name, stream),
+        TlsConnector::from(match bundle.as_ref().and_then(|b| b.client.clone()) {
+            Some(v) => v,
+            None => client(identity(config)?)?,
+        })
+        .connect(server_name, stream),
     )
     .await
     .map_err(|_| Error::new(ErrorKind::TimedOut, "replication TLS handshake timed out"))??;

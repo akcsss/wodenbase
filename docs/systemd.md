@@ -113,7 +113,9 @@ shutdown. `TimeoutStopSec=infinity` avoids a systemd timeout killing an in-progr
 checkpoint, but a stuck shutdown requires administrator intervention.
 
 Change startup settings with `sudoedit /etc/wodenbase/wodenbase.cnf`, then restart the
-service. wodenbase does not reload startup configuration on `SIGHUP`. After changing
+service for startup-only changes. For [managed file and TLS reload](configuration.md#managed-file-and-tls-reload),
+use `sudo systemctl kill --kill-who=main --signal=HUP wodenbase.service` and
+check the service log. After changing
 the unit itself, run `sudo systemctl daemon-reload` before restarting.
 
 ## Uninstall

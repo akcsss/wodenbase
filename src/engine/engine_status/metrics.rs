@@ -1178,6 +1178,9 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
     );
     rows.into_iter()
         .map(|(name, value)| (name.to_string(), value))
+        .chain(crate::reload::metrics())
+        .chain(crate::util::job_queue::metrics())
+        .chain(crate::engine::sysvar::builtin::systems::metrics(db))
         .chain(crate::util::workload::metrics())
         .chain(crate::binlog::semi_sync_status_pairs())
         .chain(hnsw_status_rows(db))

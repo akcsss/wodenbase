@@ -34,11 +34,11 @@ See [interface stability](configuration.md#interface-stability).
 | `backup_freeze_budget_ms` | `WB_BACKUP_FREEZE_BUDGET_MS` | `Integer 1..30000` | wb_backup_freeze_budget_ms | No |
 | `backup_key_file` | `WB_BACKUP_KEY_FILE` | `Nonempty string` | — | No |
 | `backup_open_files` | `WB_BACKUP_OPEN_FILES` | `Integer 16..4096` | wb_backup_open_files | No |
-| `backup_queue_capacity` | `WB_BACKUP_QUEUE_CAPACITY` | `Integer 1..256` | — | No |
+| `backup_queue_capacity` | `WB_BACKUP_QUEUE_CAPACITY` | `Integer 1..256` | wb_backup_queue_capacity | No |
 | `backup_remote_spool_dir` | `WB_BACKUP_REMOTE_SPOOL_DIR` | `Nonempty string` | — | No |
 | `backup_repository` | `WB_BACKUP_REPOSITORY` | `Nonempty string` | — | Yes |
 | `backup_spool_limit_bytes` | `WB_BACKUP_SPOOL_LIMIT_BYTES` | `Integer 4 << 20..u64::MAX` | wb_backup_spool_limit_bytes | No |
-| `backup_workers` | `WB_BACKUP_WORKERS` | `Integer 1..8` | — | No |
+| `backup_workers` | `WB_BACKUP_WORKERS` | `Integer 1..8` | wb_backup_workers | No |
 | `base` | `WB_BACKUP_BASE` | `Nonempty string` | — | Yes |
 | `binlog_base_name` | `WB_BINLOG_BASE_NAME` | `Nonempty string` | — | Yes |
 | `binlog_checksum` | `WB_BINLOG_CHECKSUM` | `One of: CRC32, NONE, OFF` | — | Yes |
@@ -48,20 +48,20 @@ See [interface stability](configuration.md#interface-stability).
 | `buffer_pool_decoded_cache` | `WB_BUFFER_POOL_DECODED_CACHE` | `Rejected: decoded cache has been removed` | — | No |
 | `buffer_pool_decoded_cache_max_pct` | `WB_BUFFER_POOL_DECODED_CACHE_MAX_PCT` | `Rejected: decoded cache has been removed` | — | No |
 | `buffer_pool_file_cache_max` | `WB_BUFFER_POOL_FILE_CACHE_MAX` | `Unsigned 64-bit integer` | wb_buffer_pool_file_cache_max | No |
-| `buffer_pool_io_threads` | `WB_BUFFER_POOL_IO_THREADS` | `Unsigned 64-bit integer` | — | No |
+| `buffer_pool_io_threads` | `WB_BUFFER_POOL_IO_THREADS` | `Unsigned 64-bit integer` | wb_buffer_pool_io_threads | No |
 | `buffer_pool_pages` | `WB_BUFFER_POOL_PAGES` | `Unsigned 64-bit integer` | wb_buffer_pool_pages | No |
-| `buffer_pool_pct` | `WB_BUFFER_POOL_PCT` | `Integer 1..100` | — | No |
+| `buffer_pool_pct` | `WB_BUFFER_POOL_PCT` | `Integer 1..100` | wb_buffer_pool_pct | No |
 | `buffer_pool_prefetch_pages` | `WB_BUFFER_POOL_PREFETCH_PAGES` | `Unsigned 64-bit integer` | wb_buffer_pool_prefetch_pages | No |
 | `buffer_pool_small_scan_pct` | `WB_BUFFER_POOL_SMALL_SCAN_PCT` | `Integer 0..100` | wb_buffer_pool_small_scan_pct | No |
 | `checkpoint_interval_ms` | `WB_CHECKPOINT_INTERVAL_MS` | `Unsigned 64-bit integer` | wb_checkpoint_interval_ms | No |
 | `checkpoint_wal_bytes` | `WB_CHECKPOINT_WAL_BYTES` | `Byte size` | wb_checkpoint_wal_bytes | No |
 | `data_dir` | `WB_DATA_DIR` | `Nonempty string` | datadir | Yes |
-| `default_auth_plugin` | `WB_DEFAULT_AUTH_PLUGIN` | `One of: caching_sha2_password, mysql_native_password, sha256_password` | — | No |
+| `default_auth_plugin` | `WB_DEFAULT_AUTH_PLUGIN` | `One of: caching_sha2_password, mysql_native_password, sha256_password` | wb_default_auth_plugin | No |
 | `disk_recovery_reserve_bytes` | `WB_DISK_RECOVERY_RESERVE_BYTES` | `Byte size` | — | No |
-| `disk_write_min_free_bytes` | `WB_DISK_WRITE_MIN_FREE_BYTES` | `Byte size` | — | No |
+| `disk_write_min_free_bytes` | `WB_DISK_WRITE_MIN_FREE_BYTES` | `Byte size` | wb_disk_write_min_free_bytes | No |
 | `durability` | `WB_DURABILITY` | `One of: strict, relaxed, memory` | — | No |
-| `event_workers` | `WB_EVENT_WORKERS` | `Integer 1..32` | — | No |
-| `executor_memory_pct` | `WB_EXECUTOR_MEMORY_PCT` | `Integer 1..100` | — | No |
+| `event_workers` | `WB_EVENT_WORKERS` | `Integer 1..32` | wb_event_workers | No |
+| `executor_memory_pct` | `WB_EXECUTOR_MEMORY_PCT` | `Integer 1..100` | wb_executor_memory_pct | No |
 | `executor_memory_target` | `WB_EXECUTOR_MEMORY_TARGET` | `MiB (bare number)` | wb_executor_memory_target_mb | No |
 | `general_log` | `WB_GENERAL_LOG` | `ON/OFF` | — | Yes |
 | `general_log_file` | `WB_GENERAL_LOG_FILE` | `Nonempty string` | — | Yes |
@@ -88,7 +88,7 @@ See [interface stability](configuration.md#interface-stability).
 | `idle_memory_reclaim` | `WB_IDLE_MEMORY_RECLAIM` | `ON/OFF` | wb_idle_memory_reclaim | No |
 | `init_connect` | `WB_INIT_CONNECT` | `String` | — | Yes |
 | `listen_backlog` | `WB_LISTEN_BACKLOG` | `Unsigned 64-bit integer` | — | No |
-| `lock_wait_ms` | `WB_LOCK_WAIT_MS` | `Unsigned 64-bit integer` | — | No |
+| `lock_wait_ms` | `WB_LOCK_WAIT_MS` | `Unsigned 64-bit integer` | wb_lock_wait_ms | No |
 | `log_bin` | `WB_LOG_BIN` | `ON/OFF` | — | Yes |
 | `log_error` | `WB_LOG_ERROR` | `Nonempty string` | — | Yes |
 | `log_error_verbosity` | `WB_LOG_ERROR_VERBOSITY` | `Integer 1..3` | — | Yes |
@@ -100,7 +100,7 @@ See [interface stability](configuration.md#interface-stability).
 | `long_query_time` | `WB_LONG_QUERY_TIME` | `NonNegativeFloat` | — | Yes |
 | `max_allowed_packet` | `WB_MAX_ALLOWED_PACKET` | `Bytes 1024..1024 * 1024 * 1024` | — | No |
 | `max_connections` | `WB_MAX_CONNECTIONS` | `Integer 1..1000000` | — | No |
-| `mcp_allowed_origins` | `WB_MCP_ALLOWED_ORIGINS` | `String` | — | Yes |
+| `mcp_allowed_origins` | `WB_MCP_ALLOWED_ORIGINS` | `String` | wb_mcp_allowed_origins | Yes |
 | `mcp_enabled` | `WB_MCP_ENABLED` | `ON/OFF` | — | Yes |
 | `mcp_max_inflight` | `WB_MCP_MAX_INFLIGHT` | `Integer 1..1073741824` | wb_mcp_max_inflight | Yes |
 | `mcp_max_result_bytes` | `WB_MCP_MAX_RESULT_BYTES` | `Integer 8192..1073741824` | wb_mcp_max_result_bytes | Yes |
@@ -111,15 +111,15 @@ See [interface stability](configuration.md#interface-stability).
 | `mysql80_expression_compat` | `WB_MYSQL80_EXPRESSION_COMPAT` | `ON/OFF` | — | No |
 | `object_store_config` | `WB_OBJECT_STORE_CONFIG` | `Nonempty string` | — | No |
 | `open_files_limit` | `WB_OPEN_FILES_LIMIT` | `Unsigned 64-bit integer` | — | No |
-| `parallel_degree` | `WB_PARALLEL_DEGREE` | `Unsigned 64-bit integer` | — | No |
-| `parallel_disable` | `WB_PARALLEL_DISABLE` | `ON/OFF` | — | No |
+| `parallel_degree` | `WB_PARALLEL_DEGREE` | `Unsigned 64-bit integer` | wb_parallel_degree | No |
+| `parallel_disable` | `WB_PARALLEL_DISABLE` | `ON/OFF` | wb_parallel_disable | No |
 | `parallel_min_pages` | `WB_PARALLEL_MIN_PAGES` | `Unsigned 64-bit integer` | wb_parallel_min_pages | No |
 | `parallel_threshold_rows` | `WB_PARALLEL_THRESHOLD_ROWS` | `Unsigned 64-bit integer` | wb_parallel_threshold_rows | No |
 | `plan_cache` | `WB_PLAN_CACHE` | `ON/OFF` | wb_plan_cache | No |
 | `port` | `WB_PORT` | `Integer 1..65535` | — | Yes |
 | `process_mem_limit_mb` | `WB_PROCESS_MEM_LIMIT_MB` | `MiB (bare number)` | wb_process_mem_limit_mb | No |
 | `query_mem_limit_mb` | `WB_QUERY_MEM_LIMIT_MB` | `MiB (bare number)` | wb_query_mem_limit_mb | No |
-| `query_mem_quota_pct` | `WB_QUERY_MEM_QUOTA_PCT` | `Integer 1..100` | — | No |
+| `query_mem_quota_pct` | `WB_QUERY_MEM_QUOTA_PCT` | `Integer 1..100` | wb_query_mem_quota_pct | No |
 | `recyclebin` | `WB_RECYCLEBIN` | `ON/OFF` | wb_recyclebin | No |
 | `recyclebin_gc_interval_ms` | `WB_RECYCLEBIN_GC_INTERVAL_MS` | `Integer 1000..3600000` | wb_recyclebin_gc_interval_ms | No |
 | `recyclebin_min_free_pct` | `WB_RECYCLEBIN_MIN_FREE_PCT` | `Integer 0..89` | wb_recyclebin_min_free_pct | No |
@@ -128,8 +128,8 @@ See [interface stability](configuration.md#interface-stability).
 | `redo_enabled` | `WB_REDO_ENABLED` | `ON/OFF` | — | No |
 | `repl_apply_batch_bytes` | `WB_REPL_APPLY_BATCH_BYTES` | `Bytes 1..1099511627776` | wb_repl_apply_batch_bytes | No |
 | `repl_apply_batch_txns` | `WB_REPL_APPLY_BATCH_TXNS` | `Integer 1..1000000` | wb_repl_apply_batch_txns | No |
-| `repl_apply_queue_bytes` | `WB_REPL_APPLY_QUEUE_BYTES` | `Byte size` | — | No |
-| `repl_apply_workers` | `WB_REPL_APPLY_WORKERS` | `Integer 1..16` | — | No |
+| `repl_apply_queue_bytes` | `WB_REPL_APPLY_QUEUE_BYTES` | `Byte size` | wb_repl_apply_queue_bytes | No |
+| `repl_apply_workers` | `WB_REPL_APPLY_WORKERS` | `Integer 1..16` | wb_repl_apply_workers | No |
 | `repl_auto_position` | `WB_REPL_AUTO_POSITION` | `ON/OFF` | — | No |
 | `repl_auto_start` | `WB_REPL_AUTO_START` | `ON/OFF` | — | No |
 | `repl_base_backup_disk_reserve_pct` | `WB_REPL_BASE_BACKUP_DISK_RESERVE_PCT` | `Unsigned 64-bit integer` | — | No |
@@ -137,29 +137,29 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_bind_host` | `WB_REPL_BIND_HOST` | `Nonempty string` | — | No |
 | `repl_bootstrap_max_attempts` | `WB_REPL_BOOTSTRAP_MAX_ATTEMPTS` | `Integer 0..4294967295` | — | No |
 | `repl_channel` | `WB_REPL_CHANNEL` | `String` | — | No |
-| `repl_chunk_bytes` | `WB_REPL_CHUNK_BYTES` | `Byte size` | — | No |
+| `repl_chunk_bytes` | `WB_REPL_CHUNK_BYTES` | `Byte size` | wb_repl_chunk_bytes | No |
 | `repl_connect_retry_ms` | `WB_REPL_CONNECT_RETRY_MS` | `Unsigned 64-bit integer` | — | No |
 | `repl_do_db` | `WB_REPL_DO_DB` | `String` | — | No |
-| `repl_heartbeat_ms` | `WB_REPL_HEARTBEAT_MS` | `Unsigned 64-bit integer` | — | No |
+| `repl_heartbeat_ms` | `WB_REPL_HEARTBEAT_MS` | `Unsigned 64-bit integer` | wb_repl_heartbeat_ms | No |
 | `repl_ignore_db` | `WB_REPL_IGNORE_DB` | `String` | — | No |
 | `repl_master_host` | `WB_REPL_MASTER_HOST` | `Nonempty string` | — | No |
 | `repl_master_port` | `WB_REPL_MASTER_PORT` | `Integer 0..65535` | — | No |
 | `repl_max_base_backups` | `WB_REPL_MAX_BASE_BACKUPS` | `Unsigned 64-bit integer` | wb_repl_max_base_backups | No |
 | `repl_max_connections` | `WB_REPL_MAX_CONNECTIONS` | `Unsigned 64-bit integer` | wb_repl_max_connections | No |
-| `repl_max_inflight_bytes` | `WB_REPL_MAX_INFLIGHT_BYTES` | `Byte size` | — | No |
+| `repl_max_inflight_bytes` | `WB_REPL_MAX_INFLIGHT_BYTES` | `Byte size` | wb_repl_max_inflight_bytes | No |
 | `repl_max_retained_bytes` | `WB_REPL_MAX_RETAINED_BYTES` | `Byte size` | — | No |
-| `repl_mode` | `WB_REPL_MODE` | `One of: async, asynchronous, semi_sync, semisync, semi-sync` | — | No |
+| `repl_mode` | `WB_REPL_MODE` | `One of: async, asynchronous, semi_sync, semisync, semi-sync` | wb_repl_mode | No |
 | `repl_password` | `WB_REPL_PASSWORD` | `String` | — | No |
 | `repl_port` | `WB_REPL_PORT` | `Integer 0..65535` | — | No |
 | `repl_progress_sync_interval_ms` | `WB_REPL_PROGRESS_SYNC_INTERVAL_MS` | `Integer 1..60000` | wb_repl_progress_sync_interval_ms | No |
 | `repl_progress_sync_txns` | `WB_REPL_PROGRESS_SYNC_TXNS` | `Integer 1..1000000` | wb_repl_progress_sync_txns | No |
-| `repl_reconnect_ms` | `WB_REPL_RECONNECT_MS` | `Unsigned 64-bit integer` | — | No |
-| `repl_relay_segment_bytes` | `WB_REPL_RELAY_SEGMENT_BYTES` | `Bytes 4096..1099511627776` | — | No |
+| `repl_reconnect_ms` | `WB_REPL_RECONNECT_MS` | `Unsigned 64-bit integer` | wb_repl_reconnect_ms | No |
+| `repl_relay_segment_bytes` | `WB_REPL_RELAY_SEGMENT_BYTES` | `Bytes 4096..1099511627776` | wb_repl_relay_segment_bytes | No |
 | `repl_relay_sync_interval_ms` | `WB_REPL_RELAY_SYNC_INTERVAL_MS` | `Integer 1..60000` | wb_repl_relay_sync_interval_ms | No |
 | `repl_relay_sync_txns` | `WB_REPL_RELAY_SYNC_TXNS` | `Integer 1..1000000` | wb_repl_relay_sync_txns | No |
-| `repl_require_secure_transport` | `WB_REPL_REQUIRE_SECURE_TRANSPORT` | `ON/OFF` | — | No |
-| `repl_semi_sync_timeout_ms` | `WB_REPL_SEMI_SYNC_TIMEOUT_MS` | `Unsigned 64-bit integer` | — | No |
-| `repl_semi_sync_wait_count` | `WB_REPL_SEMI_SYNC_WAIT_COUNT` | `Unsigned 64-bit integer` | — | No |
+| `repl_require_secure_transport` | `WB_REPL_REQUIRE_SECURE_TRANSPORT` | `ON/OFF` | wb_repl_require_secure_transport | No |
+| `repl_semi_sync_timeout_ms` | `WB_REPL_SEMI_SYNC_TIMEOUT_MS` | `Unsigned 64-bit integer` | wb_repl_semi_sync_timeout_ms | No |
+| `repl_semi_sync_wait_count` | `WB_REPL_SEMI_SYNC_WAIT_COUNT` | `Unsigned 64-bit integer` | wb_repl_semi_sync_wait_count | No |
 | `repl_server_id` | `WB_REPL_SERVER_ID` | `Integer 0..4294967295` | — | No |
 | `repl_slot_timeout_ms` | `WB_REPL_SLOT_TIMEOUT_MS` | `Unsigned 64-bit integer` | — | No |
 | `repl_source_host` | `WB_REPL_SOURCE_HOST` | `Nonempty string` | — | No |
@@ -202,7 +202,7 @@ See [interface stability](configuration.md#interface-stability).
 | `runtime_dir` | `WB_BACKUP_RUNTIME_DIR` | `Nonempty string` | — | Yes |
 | `sequence_sync_policy` | `WB_SEQUENCE_SYNC_POLICY` | `One of: local, remote_apply` | — | No |
 | `sequence_sync_replicas` | `WB_SEQUENCE_SYNC_REPLICAS` | `Nonempty string` | — | No |
-| `sequence_wal_batch` | `WB_SEQUENCE_WAL_BATCH` | `Integer 1..i64::MAX as u64` | — | No |
+| `sequence_wal_batch` | `WB_SEQUENCE_WAL_BATCH` | `Integer 1..i64::MAX as u64` | wb_sequence_wal_batch | No |
 | `server_id` | `WB_SERVER_ID` | `Integer 0..4294967295` | — | Yes |
 | `server_uuid` | `WB_SERVER_UUID` | `Nonempty string` | — | Yes |
 | `session_result_limit_bytes` | `WB_SESSION_RESULT_LIMIT` | `Byte size` | wb_session_result_limit_bytes | No |
@@ -241,5 +241,5 @@ See [interface stability](configuration.md#interface-stability).
 | `work_area_oversubscribe_pct` | `WB_WORK_AREA_OVERSUBSCRIBE_PCT` | `Integer 100..100000` | — | No |
 | `workload_high_cost_limit` | `WB_WORKLOAD_HIGH_COST_LIMIT` | `NonNegativeFloat` | wb_workload_high_cost_limit | No |
 | `workload_normal_cost_limit` | `WB_WORKLOAD_NORMAL_COST_LIMIT` | `NonNegativeFloat` | wb_workload_normal_cost_limit | No |
-| `workload_priority_enabled` | `WB_WORKLOAD_PRIORITY_ENABLED` | `ON/OFF` | — | No |
+| `workload_priority_enabled` | `WB_WORKLOAD_PRIORITY_ENABLED` | `ON/OFF` | wb_workload_priority_enabled | No |
 | `zone_map_enabled` | `WB_ZONE_MAP_ENABLED` | `ON/OFF` | wb_zone_map_enabled | No |

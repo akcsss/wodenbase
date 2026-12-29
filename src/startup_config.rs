@@ -122,11 +122,14 @@ macro_rules! spec {
 // it a supported option-file setting.  Registered GLOBAL sysvars are handled
 // separately below, using their registry metadata as the whitelist.
 static OPTION_SPECS: &[OptionSpec] = &[
-    spec!(
-        "workload_priority_enabled",
-        "WB_WORKLOAD_PRIORITY_ENABLED",
-        OptionKind::Bool
-    ),
+    OptionSpec {
+        name: "workload_priority_enabled",
+        env: "WB_WORKLOAD_PRIORITY_ENABLED",
+        kind: OptionKind::Bool,
+        aliases: &["wb_workload_priority_enabled"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "workload_high_cost_limit",
         env: "WB_WORKLOAD_HIGH_COST_LIMIT",
@@ -173,12 +176,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: true,
         sensitive: false,
     },
-    spec!(
-        cli,
-        "mcp_allowed_origins",
-        "WB_MCP_ALLOWED_ORIGINS",
-        OptionKind::String
-    ),
+    OptionSpec {
+        name: "mcp_allowed_origins",
+        env: "WB_MCP_ALLOWED_ORIGINS",
+        kind: OptionKind::String,
+        aliases: &["wb_mcp_allowed_origins"],
+        cli: true,
+        sensitive: false,
+    },
     spec!(cli, "rest_enabled", "WB_REST_ENABLED", OptionKind::Bool),
     spec!(cli, "rest_host", "WB_REST_HOST", OptionKind::IpAddr),
     spec!(cli, "rest_port", "WB_REST_PORT", OptionKind::U16),
@@ -565,7 +570,7 @@ static OPTION_SPECS: &[OptionSpec] = &[
         name: "event_workers",
         env: "WB_EVENT_WORKERS",
         kind: OptionKind::U64Range(1, 32),
-        aliases: &[],
+        aliases: &["wb_event_workers"],
         cli: false,
         sensitive: false,
     },
@@ -620,11 +625,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_DISK_RECOVERY_RESERVE_BYTES",
         OptionKind::Bytes
     ),
-    spec!(
-        "disk_write_min_free_bytes",
-        "WB_DISK_WRITE_MIN_FREE_BYTES",
-        OptionKind::Bytes
-    ),
+    OptionSpec {
+        name: "disk_write_min_free_bytes",
+        env: "WB_DISK_WRITE_MIN_FREE_BYTES",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_disk_write_min_free_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "checkpoint_interval_ms",
         env: "WB_CHECKPOINT_INTERVAL_MS",
@@ -641,7 +649,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!("lock_wait_ms", "WB_LOCK_WAIT_MS", OptionKind::U64),
+    OptionSpec {
+        name: "lock_wait_ms",
+        env: "WB_LOCK_WAIT_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_lock_wait_ms"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "group_commit_us",
         env: "WB_GROUP_COMMIT_US",
@@ -675,11 +690,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "executor_memory_pct",
-        "WB_EXECUTOR_MEMORY_PCT",
-        OptionKind::U64Range(1, 100)
-    ),
+    OptionSpec {
+        name: "executor_memory_pct",
+        env: "WB_EXECUTOR_MEMORY_PCT",
+        kind: OptionKind::U64Range(1, 100),
+        aliases: &["wb_executor_memory_pct"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "buffer_pool_pages",
         env: "WB_BUFFER_POOL_PAGES",
@@ -688,16 +706,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "buffer_pool_pct",
-        "WB_BUFFER_POOL_PCT",
-        OptionKind::U64Range(1, 100)
-    ),
-    spec!(
-        "buffer_pool_io_threads",
-        "WB_BUFFER_POOL_IO_THREADS",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "buffer_pool_pct",
+        env: "WB_BUFFER_POOL_PCT",
+        kind: OptionKind::U64Range(1, 100),
+        aliases: &["wb_buffer_pool_pct"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "buffer_pool_io_threads",
+        env: "WB_BUFFER_POOL_IO_THREADS",
+        kind: OptionKind::U64,
+        aliases: &["wb_buffer_pool_io_threads"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "buffer_pool_decoded_cache",
         "WB_BUFFER_POOL_DECODED_CACHE",
@@ -836,7 +860,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!("parallel_degree", "WB_PARALLEL_DEGREE", OptionKind::U64),
+    OptionSpec {
+        name: "parallel_degree",
+        env: "WB_PARALLEL_DEGREE",
+        kind: OptionKind::U64,
+        aliases: &["wb_parallel_degree"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "parallel_threshold_rows",
         env: "WB_PARALLEL_THRESHOLD_ROWS",
@@ -853,7 +884,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!("parallel_disable", "WB_PARALLEL_DISABLE", OptionKind::Bool),
+    OptionSpec {
+        name: "parallel_disable",
+        env: "WB_PARALLEL_DISABLE",
+        kind: OptionKind::Bool,
+        aliases: &["wb_parallel_disable"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "vectorized",
         env: "WB_VECTORIZED",
@@ -891,11 +929,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "query_mem_quota_pct",
-        "WB_QUERY_MEM_QUOTA_PCT",
-        OptionKind::U64Range(1, 100)
-    ),
+    OptionSpec {
+        name: "query_mem_quota_pct",
+        env: "WB_QUERY_MEM_QUOTA_PCT",
+        kind: OptionKind::U64Range(1, 100),
+        aliases: &["wb_query_mem_quota_pct"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "process_mem_limit_mb",
         env: "WB_PROCESS_MEM_LIMIT_MB",
@@ -1038,15 +1079,18 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: true,
     },
-    spec!(
-        "default_auth_plugin",
-        "WB_DEFAULT_AUTH_PLUGIN",
-        OptionKind::Enum(&[
+    OptionSpec {
+        name: "default_auth_plugin",
+        env: "WB_DEFAULT_AUTH_PLUGIN",
+        kind: OptionKind::Enum(&[
             "caching_sha2_password",
             "mysql_native_password",
-            "sha256_password"
-        ])
-    ),
+            "sha256_password",
+        ]),
+        aliases: &["wb_default_auth_plugin"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_source_host",
         "WB_REPL_SOURCE_HOST",
@@ -1083,11 +1127,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_REPL_CONNECT_RETRY_MS",
         OptionKind::U64
     ),
-    spec!(
-        "repl_relay_segment_bytes",
-        "WB_REPL_RELAY_SEGMENT_BYTES",
-        OptionKind::BytesRange(4096, 1_099_511_627_776)
-    ),
+    OptionSpec {
+        name: "repl_relay_segment_bytes",
+        env: "WB_REPL_RELAY_SEGMENT_BYTES",
+        kind: OptionKind::BytesRange(4096, 1_099_511_627_776),
+        aliases: &["wb_repl_relay_segment_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "repl_relay_sync_txns",
         env: "WB_REPL_RELAY_SYNC_TXNS",
@@ -1120,11 +1167,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "repl_apply_workers",
-        "WB_REPL_APPLY_WORKERS",
-        OptionKind::U64Range(1, 16)
-    ),
+    OptionSpec {
+        name: "repl_apply_workers",
+        env: "WB_REPL_APPLY_WORKERS",
+        kind: OptionKind::U64Range(1, 16),
+        aliases: &["wb_repl_apply_workers"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "repl_apply_batch_txns",
         env: "WB_REPL_APPLY_BATCH_TXNS",
@@ -1167,22 +1217,28 @@ static OPTION_SPECS: &[OptionSpec] = &[
     },
     spec!("repl_ssl_cipher", "WB_REPL_SSL_CIPHER", OptionKind::String),
     spec!("repl_auto_start", "WB_REPL_AUTO_START", OptionKind::Bool),
-    spec!(
-        "repl_require_secure_transport",
-        "WB_REPL_REQUIRE_SECURE_TRANSPORT",
-        OptionKind::Bool
-    ),
-    spec!(
-        "repl_mode",
-        "WB_REPL_MODE",
-        OptionKind::Enum(&[
+    OptionSpec {
+        name: "repl_require_secure_transport",
+        env: "WB_REPL_REQUIRE_SECURE_TRANSPORT",
+        kind: OptionKind::Bool,
+        aliases: &["wb_repl_require_secure_transport"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_mode",
+        env: "WB_REPL_MODE",
+        kind: OptionKind::Enum(&[
             "async",
             "asynchronous",
             "semi_sync",
             "semisync",
-            "semi-sync"
-        ])
-    ),
+            "semi-sync",
+        ]),
+        aliases: &["wb_repl_mode"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "role",
         "WB_ROLE",
@@ -1206,11 +1262,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_SEQUENCE_SYNC_REPLICAS",
         OptionKind::NonEmpty
     ),
-    spec!(
-        "sequence_wal_batch",
-        "WB_SEQUENCE_WAL_BATCH",
-        OptionKind::U64Range(1, i64::MAX as u64)
-    ),
+    OptionSpec {
+        name: "sequence_wal_batch",
+        env: "WB_SEQUENCE_WAL_BATCH",
+        kind: OptionKind::U64Range(1, i64::MAX as u64),
+        aliases: &["wb_sequence_wal_batch"],
+        cli: false,
+        sensitive: false,
+    },
     spec!("repl_bind_host", "WB_REPL_BIND_HOST", OptionKind::NonEmpty),
     spec!(
         "repl_master_host",
@@ -1219,29 +1278,59 @@ static OPTION_SPECS: &[OptionSpec] = &[
     ),
     spec!("repl_master_port", "WB_REPL_MASTER_PORT", OptionKind::U16),
     spec!("repl_port", "WB_REPL_PORT", OptionKind::U16),
-    spec!(
-        "repl_semi_sync_timeout_ms",
-        "WB_REPL_SEMI_SYNC_TIMEOUT_MS",
-        OptionKind::U64
-    ),
-    spec!(
-        "repl_semi_sync_wait_count",
-        "WB_REPL_SEMI_SYNC_WAIT_COUNT",
-        OptionKind::U64
-    ),
-    spec!("repl_heartbeat_ms", "WB_REPL_HEARTBEAT_MS", OptionKind::U64),
-    spec!("repl_reconnect_ms", "WB_REPL_RECONNECT_MS", OptionKind::U64),
-    spec!("repl_chunk_bytes", "WB_REPL_CHUNK_BYTES", OptionKind::Bytes),
+    OptionSpec {
+        name: "repl_semi_sync_timeout_ms",
+        env: "WB_REPL_SEMI_SYNC_TIMEOUT_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_repl_semi_sync_timeout_ms"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_semi_sync_wait_count",
+        env: "WB_REPL_SEMI_SYNC_WAIT_COUNT",
+        kind: OptionKind::U64,
+        aliases: &["wb_repl_semi_sync_wait_count"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_heartbeat_ms",
+        env: "WB_REPL_HEARTBEAT_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_repl_heartbeat_ms"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_reconnect_ms",
+        env: "WB_REPL_RECONNECT_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_repl_reconnect_ms"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "repl_chunk_bytes",
+        env: "WB_REPL_CHUNK_BYTES",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_repl_chunk_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_slot_timeout_ms",
         "WB_REPL_SLOT_TIMEOUT_MS",
         OptionKind::U64
     ),
-    spec!(
-        "repl_max_inflight_bytes",
-        "WB_REPL_MAX_INFLIGHT_BYTES",
-        OptionKind::Bytes
-    ),
+    OptionSpec {
+        name: "repl_max_inflight_bytes",
+        env: "WB_REPL_MAX_INFLIGHT_BYTES",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_repl_max_inflight_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_max_retained_bytes",
         "WB_REPL_MAX_RETAINED_BYTES",
@@ -1283,11 +1372,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "repl_apply_queue_bytes",
-        "WB_REPL_APPLY_QUEUE_BYTES",
-        OptionKind::Bytes
-    ),
+    OptionSpec {
+        name: "repl_apply_queue_bytes",
+        env: "WB_REPL_APPLY_QUEUE_BYTES",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_repl_apply_queue_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_bootstrap_max_attempts",
         "WB_REPL_BOOTSTRAP_MAX_ATTEMPTS",
@@ -1319,16 +1411,22 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_BACKUP_RUNTIME_DIR",
         OptionKind::NonEmpty
     ),
-    spec!(
-        "backup_workers",
-        "WB_BACKUP_WORKERS",
-        OptionKind::U64Range(1, 8)
-    ),
-    spec!(
-        "backup_queue_capacity",
-        "WB_BACKUP_QUEUE_CAPACITY",
-        OptionKind::U64Range(1, 256)
-    ),
+    OptionSpec {
+        name: "backup_workers",
+        env: "WB_BACKUP_WORKERS",
+        kind: OptionKind::U64Range(1, 8),
+        aliases: &["wb_backup_workers"],
+        cli: false,
+        sensitive: false,
+    },
+    OptionSpec {
+        name: "backup_queue_capacity",
+        env: "WB_BACKUP_QUEUE_CAPACITY",
+        kind: OptionKind::U64Range(1, 256),
+        aliases: &["wb_backup_queue_capacity"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "backup_copy_threads",
         env: "WB_BACKUP_COPY_THREADS",
@@ -1467,6 +1565,10 @@ pub fn bootstrap(args: &[String]) -> Result<StartupConfig, ConfigError> {
         None => err,
     })?;
     apply_cli(args, &mut resolved)?;
+    let mut fixed = env.clone();
+    apply_cli(args, &mut fixed)?;
+    fixed.retain(|k, _| crate::reload::OPTIONS.contains(&k.as_str()));
+    let _ = RELOAD_SOURCE.set((config_path.clone(), fixed));
     validate_cross_options(&resolved, &env)?;
 
     // Environment options are process-start configuration too, including
@@ -1519,6 +1621,25 @@ fn reject_legacy_environment(
         }
     }
     Ok(())
+}
+
+type Settings = BTreeMap<String, String>;
+static RELOAD_SOURCE: std::sync::OnceLock<(Option<PathBuf>, Settings)> = std::sync::OnceLock::new();
+
+/// Only startup-selected sources can supply a replacement. Nothing here
+/// updates the process environment or replays unrelated SQL assignments.
+pub(crate) fn reload_settings() -> Result<Settings, ConfigError> {
+    let (path, fixed) = RELOAD_SOURCE
+        .get()
+        .ok_or_else(|| ConfigError::new("startup source missing"))?;
+    let entries = path
+        .as_deref()
+        .map(read_option_file)
+        .transpose()?
+        .unwrap_or_default();
+    let mut resolved = resolve_fixed_entries(&entries, fixed)?;
+    resolved.retain(|k, _| crate::reload::OPTIONS.contains(&k.as_str()));
+    Ok(resolved)
 }
 
 fn snapshot_environment() -> Result<BTreeMap<String, String>, ConfigError> {

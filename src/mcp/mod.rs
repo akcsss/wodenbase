@@ -20,6 +20,17 @@ use axum::{
     Router,
 };
 pub use config::McpConfig;
+pub(crate) fn parse_allowed_origins(
+    s: &str,
+) -> std::result::Result<Vec<String>, crate::types::QueryError> {
+    let invalid =
+        || crate::error::catalog::ER_WRONG_VALUE_FOR_VAR.error("invalid MCP HTTP origin list");
+    let entries = serde_json::from_str::<Vec<String>>(s).map_err(|_| invalid())?;
+    if entries.iter().any(|v| config::parse_origin(v).is_none()) {
+        return Err(invalid());
+    }
+    Ok(entries)
+}
 use parking_lot::Mutex;
 use rmcp::{
     model::*,
@@ -310,13 +321,16 @@ async fn admit<E: QueryEngine>(
     {
         return Err(Failure::bad("HTTP header limit exceeded"));
     }
+    let allowed = crate::engine::sysvar::builtin::systems::current()
+        .origins
+        .clone();
     let origins = request.headers().get_all("origin");
     if origins.iter().count() > 1
         || origins.iter().any(|value| {
             value.to_str().ok().is_none_or(|v| {
-                !state
-                    .config
-                    .allowed_origins
+                !allowed
+                    .as_deref()
+                    .unwrap_or(&state.config.allowed_origins)
                     .iter()
                     .any(|allowed| same_origin(v, allowed))
             })

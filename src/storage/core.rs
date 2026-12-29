@@ -150,7 +150,7 @@ impl IndexBuildOptions {
     }
 
     pub fn from_environment() -> Self {
-        let disabled = crate::util::env::var("WB_PARALLEL_DISABLE")
+        let disabled = crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
             .ok()
             .is_some_and(|value| {
                 value == "1"
@@ -160,7 +160,7 @@ impl IndexBuildOptions {
         let degree = if disabled {
             1
         } else {
-            crate::util::env::var("WB_PARALLEL_DEGREE")
+            crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|degree| *degree >= 1)
@@ -4046,7 +4046,9 @@ struct BufferPool {
     log: Arc<crate::wal::LogMutex>,
     durability: DurabilityMode,
     lock_wait: Duration,
-    io_threads: usize,
+    io_threads: AtomicUsize,
+    io_layout: parking_lot::RwLock<()>,
+    pages_explicit: AtomicBool,
     /// Queued or running MRR helpers; bounded by the existing I/O degree.
     ordered_read_helpers: AtomicUsize,
     /// Configured base prefetch window — the construction-time value

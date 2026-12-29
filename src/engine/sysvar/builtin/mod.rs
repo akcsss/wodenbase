@@ -20,6 +20,7 @@ pub mod performance_schema;
 pub mod query;
 pub mod replication;
 pub mod server;
+pub(crate) mod systems;
 pub mod transaction;
 pub(crate) mod tuning;
 pub mod tz;
@@ -75,6 +76,7 @@ pub(crate) const VISIBLE_ALIASES: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn register_all(reg: &mut Registry) {
+    systems::register(reg);
     server::register(reg);
     performance_schema::register(reg);
     connection::register(reg);

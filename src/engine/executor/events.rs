@@ -25,9 +25,9 @@
 //! small bounded worker pool. Queue jobs carry a unified-governor reservation,
 //! so a burst of events cannot grow resident memory without bound.
 
+use crate::util::job_queue::Queue;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -176,7 +176,7 @@ struct EventJob {
 }
 
 struct EventWorkerPool {
-    sender: Option<SyncSender<EventJob>>,
+    sender: Option<Queue<EventJob>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     inner: Arc<EventSchedulerInner>,
 }
@@ -184,27 +184,17 @@ struct EventWorkerPool {
 impl EventWorkerPool {
     fn spawn(inner: Arc<EventSchedulerInner>) -> Self {
         let worker_count = event_worker_count();
-        let (sender, receiver) = sync_channel(worker_count.saturating_mul(2).max(1));
-        let receiver = Arc::new(Mutex::new(receiver));
-        let mut workers = Vec::with_capacity(worker_count);
-        for index in 0..worker_count {
-            let receiver = Arc::clone(&receiver);
-            let worker_inner = Arc::clone(&inner);
-            let env = crate::util::env::override_snapshot();
-            workers.push(
-                crate::util::thread_spawn::Builder::new()
-                    .name(format!("wodenbase-event-worker-{index}"))
-                    .spawn(move || {
-                        crate::util::env::with_override_snapshot(env, || {
-                            event_worker_loop(worker_inner, receiver)
-                        })
-                    })
-                    .expect("failed to spawn event scheduler worker"),
-            );
-        }
+        let worker_inner = inner.clone();
+        let sender = Queue::new(
+            crate::engine::sysvar::builtin::systems::Key::Event,
+            worker_count,
+            worker_count * 2,
+            move |job| run_event_job(&worker_inner, job),
+        )
+        .expect("failed to spawn event scheduler worker");
         Self {
             sender: Some(sender),
-            workers,
+            workers: Vec::new(),
             inner,
         }
     }
@@ -247,7 +237,7 @@ impl EventWorkerPool {
         };
         match sender.try_send(job) {
             Ok(()) => true,
-            Err(TrySendError::Full(job)) | Err(TrySendError::Disconnected(job)) => {
+            Err(job) => {
                 self.release_claim(&job.claim);
                 false
             }
@@ -274,7 +264,9 @@ impl EventWorkerPool {
         for process_id in active {
             self.inner.registry.cancel_background_query(process_id);
         }
-        self.sender.take();
+        if let Some(queue) = self.sender.take() {
+            self.workers.extend(queue.close());
+        }
         for worker in self.workers.drain(..) {
             // Never detach a writer before the final checkpoint. Repeat
             // cancellation to cover workers registering after the first scan.
@@ -337,47 +329,38 @@ fn event_job_capacity_bytes(event: &EventSchema) -> usize {
         .saturating_add(event.database_collation.capacity())
 }
 
-fn event_worker_loop(inner: Arc<EventSchedulerInner>, receiver: Arc<Mutex<Receiver<EventJob>>>) {
-    loop {
-        let job = receiver
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .recv();
-        let Ok(job) = job else {
+fn run_event_job(inner: &Arc<EventSchedulerInner>, job: EventJob) {
+    let panicked = run_event_claim(&inner.claims, &inner.notify, &job.claim, || {
+        if inner.shutdown.load(Ordering::Acquire) {
             return;
-        };
-        let panicked = run_event_claim(&inner.claims, &inner.notify, &job.claim, || {
-            if inner.shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            let event = &job.event;
-            let eligible = scheduler_state() == EventSchedulerState::On
-                && !inner.db.physical_replica_mode()
-                && !(matches!(event.schedule, EventScheduleSchema::Recurring { .. })
-                    && schedule_expired(&event.schedule, current_unix_ms() / 1000));
-            if !eligible
-                || !inner.db.run_current_event(event, job.fire_ms, || {
-                    fire_event(&inner, event, job.fire_ms);
-                })
-            {
-                // An OFF/ON cycle may make a skipped tick eligible again.
-                let key = (
-                    event.database.clone(),
-                    event.name.clone(),
-                    event.schema_version,
-                );
-                let mut fired = inner.fired.lock().unwrap_or_else(|e| e.into_inner());
-                if fired.get(&key) == Some(&job.fire_ms) {
-                    fired.remove(&key);
-                }
-            }
-        });
-        if panicked {
-            crate::util::logging::log_message(format_args!(
-                "event scheduler: worker recovered from panic while firing {}.{}",
-                job.event.database, job.event.name
-            ));
         }
+        let event = &job.event;
+        let eligible = scheduler_state() == EventSchedulerState::On
+            && !inner.db.physical_replica_mode()
+            && !(matches!(event.schedule, EventScheduleSchema::Recurring { .. })
+                && schedule_expired(&event.schedule, current_unix_ms() / 1000));
+        if !eligible
+            || !inner.db.run_current_event(event, job.fire_ms, || {
+                fire_event(&inner, event, job.fire_ms);
+            })
+        {
+            // An OFF/ON cycle may make a skipped tick eligible again.
+            let key = (
+                event.database.clone(),
+                event.name.clone(),
+                event.schema_version,
+            );
+            let mut fired = inner.fired.lock().unwrap_or_else(|e| e.into_inner());
+            if fired.get(&key) == Some(&job.fire_ms) {
+                fired.remove(&key);
+            }
+        }
+    });
+    if panicked {
+        crate::util::logging::log_message(format_args!(
+            "event scheduler: worker recovered from panic while firing {}.{}",
+            job.event.database, job.event.name
+        ));
     }
 }
 

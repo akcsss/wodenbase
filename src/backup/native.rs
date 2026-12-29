@@ -440,15 +440,32 @@ pub(super) fn finish(
         "WB_BUFFER_POOL_DECODED_CACHE_MAX_PCT",
         "WB_EXECUTOR_MEMORY_TARGET",
         "WB_EXECUTOR_MEMORY_PCT",
+        "WB_QUERY_MEM_QUOTA_PCT",
         "WB_QUERY_MEM_LIMIT_MB",
         "WB_UNDO_MEM_SOFT_LIMIT",
         "WB_TEMP_DISK_LIMIT",
         "WB_TEMP_DISK_RESERVE_PCT",
-        "WB_BACKUP_WORKERS",
-        "WB_BACKUP_QUEUE_CAPACITY",
     ] {
         if let Some(value) = crate::startup_config::var_os(key) {
             command.env(key, value);
+        }
+    }
+    for (key, value) in [
+        "WB_BUFFER_POOL_PCT",
+        "WB_EXECUTOR_MEMORY_PCT",
+        "WB_QUERY_MEM_QUOTA_PCT",
+    ]
+    .into_iter()
+    .zip(budgets.percentages)
+    {
+        match value {
+            Some(0) => {
+                command.env_remove(key);
+            }
+            Some(n) => {
+                command.env(key, n.to_string());
+            }
+            None => {}
         }
     }
     if let Some(ms) = freeze_budget_ms {
@@ -457,6 +474,11 @@ pub(super) fn finish(
     // A worker has its own process environment. Pass the parent task's
     // resource snapshot plus the permits actually acquired by the parent.
     command
+        .env("WB_BACKUP_WORKERS", budgets.workers.to_string())
+        .env(
+            "WB_BACKUP_QUEUE_CAPACITY",
+            budgets.queue_capacity.to_string(),
+        )
         .env("WB_BACKUP_OPEN_FILES", budgets.open_files.to_string())
         .env(
             "WB_BACKUP_CHUNK_MEMORY_BYTES",
