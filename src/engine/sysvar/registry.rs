@@ -135,7 +135,12 @@ impl Registry {
         self.provenance.read().get(canonical).cloned()
     }
 
-    fn startup_provenance(&self, name: &str, source: &'static str, path: Option<String>) {
+    pub(crate) fn startup_provenance(
+        &self,
+        name: &str,
+        source: &'static str,
+        path: Option<String>,
+    ) {
         if let Some(var) = self.get(name) {
             self.provenance.write().insert(
                 var.def.name,
@@ -585,6 +590,7 @@ impl Registry {
                 runtime.push((var.def.name, value));
             }
         }
+        systems::recovery::check_group(changes)?;
         let (limits, execution): (Vec<_>, Vec<_>) =
             runtime.iter().map(|(k, v)| (*k, v)).partition(|(name, _)| {
                 admission::is_setting(name) || tuning::is_setting(name) || systems::is_setting(name)
@@ -592,14 +598,27 @@ impl Registry {
         if !execution.is_empty() {
             execution::candidate(&execution)?;
         }
-        let recovery = if runtime.iter().any(|(n, _)| *n == "wb_repl_mode") {
-            crate::admin::context::before_change(Some(db), "wb_repl_mode")?
+        let recovery = if let Some((name, _)) = runtime
+            .iter()
+            .find(|(n, _)| *n == "wb_repl_mode" || systems::recovery::context(n))
+        {
+            crate::admin::context::before_change(Some(db), name)?
         } else {
             None
         };
-        let apply = || {
+        let apply = |save: &mut dyn FnMut() -> Result<(), QueryError>| {
+            if limits
+                .iter()
+                .any(|(key, _)| systems::recovery::special(key))
+            {
+                systems::publish_prepared(&limits, Some(db), || {}, save)?;
+            } else {
+                save()?;
+                if !runtime.is_empty() {
+                    execution::apply_after(&execution, || publish_settings(&limits, db))?;
+                }
+            }
             if !runtime.is_empty() {
-                execution::apply_after(&execution, || publish_settings(&limits, db))?;
                 for &(name, _) in &runtime {
                     self.record_global_write(name, session);
                 }
@@ -609,7 +628,7 @@ impl Registry {
         };
         let saved: Vec<_> = persisted.iter().map(|(k, v)| (*k, v)).collect();
         let result = if saved.is_empty() {
-            apply()
+            apply(&mut || Ok(()))
         } else {
             db.persisted_variables().upsert_group_and_apply(
                 &saved,
@@ -623,7 +642,11 @@ impl Registry {
         // Even a rejected candidate must restore the recovery context that
         // before_change marked pending. Always describe the actual mode.
         if let Some(change) = recovery {
-            change.finish_native(systems::current().configured(systems::Key::Mode) != 0)?;
+            if runtime.iter().any(|(n, _)| *n == "wb_repl_mode") {
+                change.finish_native(systems::current().configured(systems::Key::Mode) != 0)?;
+            } else {
+                change.finish()?;
+            }
         }
         result
     }
@@ -834,7 +857,7 @@ pub fn apply_persisted_on_startup(db: &Database) {
     // independently, then publish all valid admission settings together.
     let mut restored_admission = Vec::new();
     for entry in &entries {
-        if execution::is_cost(&entry.name) {
+        if execution::is_cost(&entry.name) || systems::recovery::replay_member(&entry.name) {
             continue;
         }
         let raw = SysVarValue::String(entry.value.clone());
@@ -891,6 +914,7 @@ pub fn apply_persisted_on_startup(db: &Database) {
         }
         super::bump_pfs_global_variable_epoch();
     }
+    systems::recovery::replay(db, &entries, &sys);
 }
 
 /// Apply validated option-file system variables before `mysqld-auto.cnf`.

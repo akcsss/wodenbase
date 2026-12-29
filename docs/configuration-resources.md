@@ -404,7 +404,8 @@ MiB values that overflow the internal byte range are rejected.
 
 ### SQL memory limit
 
-Use startup option `memory_limit` / `WB_MEMORY_LIMIT` to cap the combined
+Use [`SET GLOBAL wb_memory_limit_mb`](configuration.md#resize-memory-and-storage)
+or startup option `memory_limit` / `WB_MEMORY_LIMIT` to cap the combined
 controlled memory of ordinary SQL, including shared buffer pages. Omit it
 for automatic admission. A bare positive integer means MiB. Binary K/M/G/T
 suffixes must resolve to a positive whole number of MiB. An explicit buffer
@@ -1586,7 +1587,10 @@ to monitor backlog and reclamation.
 time-based expiry. The background task checks at least every 60 seconds while
 binary logging is enabled and wakes when the expiry setting changes. Age-based
 cleanup keeps the active writer file and files still being streamed by a dump.
-`WB_BINLOG_RETENTION_BYTES` separately controls the byte limit. After a semi-sync
+`WB_BINLOG_RETENTION_BYTES` sets the initial byte threshold.
+[Preview the impact](configuration.md#check-for-history-loss) before setting
+`wb_binlog_retention_bytes` online. Zero can retire every closed file.
+Use `'AUTO'` to remove this byte threshold. After a semi-sync
 wait times out, the source temporarily degrades to asynchronous to keep later
 commits from waiting repeatedly; semi-sync resumes once enough replica ACKs cover
 the timed-out position, and `Rpl_semi_sync_source_status` reflects the degraded

@@ -12,7 +12,7 @@ use std::time::Instant;
 
 const MIB: u64 = 1024 * 1024;
 const RECOVERY_RESERVE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
-const DEFAULT_RECOVERY_RESERVE_BYTES: u64 = if RECOVERY_RESERVE_SUPPORTED {
+pub(crate) const DEFAULT_RECOVERY_RESERVE_BYTES: u64 = if RECOVERY_RESERVE_SUPPORTED {
     1024 * MIB
 } else {
     0
@@ -52,9 +52,9 @@ impl VolumeSpace {
 #[derive(Debug)]
 pub(crate) struct DiskPressure {
     root: PathBuf,
-    reserve: u64,
+    reserve: AtomicU64,
     low: AtomicU64,
-    wal_segment: u64,
+    wal_segment: AtomicU64,
     started: AtomicBool,
     armed: AtomicBool,
     limited: AtomicBool,
@@ -67,6 +67,9 @@ pub(crate) struct DiskPressure {
     // lease first, so sampling must never block on the cleanup mutex.
     sampler: Mutex<Option<fs::File>>,
     cleanup: Mutex<()>,
+    // Exclude new cleanup leases during a layout handoff without marking
+    // the volume as under emergency cleanup to ordinary writers.
+    handoff: Mutex<()>,
 }
 
 pub(crate) struct CleanupLease<'a> {
@@ -93,7 +96,10 @@ impl DiskPressure {
         sample: Option<VolumeSpace>,
     ) -> Result<Option<Self>, QueryError> {
         let reserve_file = root.join(RESERVE_FILE);
-        let reserve = config_bytes("WB_DISK_RECOVERY_RESERVE_BYTES")?
+        use crate::engine::sysvar::builtin::systems::{recovery::early, Key};
+        recover_layout(&reserve_file)?;
+        let reserve = early(Key::Reserve)
+            .or(config_bytes("WB_DISK_RECOVERY_RESERVE_BYTES")?)
             .unwrap_or(DEFAULT_RECOVERY_RESERVE_BYTES);
         if reserve == 0 {
             // Changing the startup configuration must not strand reserved
@@ -101,34 +107,10 @@ impl DiskPressure {
             remove_reserve(&reserve_file)?;
             return Ok(None);
         }
-        if !RECOVERY_RESERVE_SUPPORTED {
-            return Err(ER_WRONG_VALUE.error("disk recovery reserves require Linux or macOS"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let actual_device = |path: &Path| {
-                fs::metadata(path).map(|meta| meta.dev()).map_err(|err| {
-                    crate::util::io_error::map_io_error("disk protection volume", err)
-                })
-            };
-            let device = actual_device(root)?;
-            for directory in [
-                "system",
-                "system/wal",
-                "system/undo",
-                "objects",
-                "system/catalog",
-            ] {
-                let path = root.join(directory);
-                if path.exists() && actual_device(&path)? != device {
-                    return Err(ER_WRONG_VALUE.error(
-                        "disk recovery reserves require data and WAL files on the same filesystem",
-                    ));
-                }
-            }
-        }
-        let low = config_bytes("WB_DISK_WRITE_MIN_FREE_BYTES")?
+        check_volume(root)?;
+        let low = early(Key::Disk)
+            .or(config_bytes("WB_DISK_WRITE_MIN_FREE_BYTES")?)
+            .filter(|v| *v != 0)
             .unwrap_or_else(|| wal_segment.saturating_mul(2).saturating_add(32 * MIB));
         if low < wal_segment.saturating_add(32 * MIB) {
             return Err(ER_WRONG_VALUE
@@ -144,15 +126,26 @@ impl DiskPressure {
         let mut armed = reserve_is_allocated(&reserve_file, reserve)?;
         // Only startup, under the directory lock, may spend the recovery
         // reserve. A second crash simply leaves the physical reserve absent.
-        if !armed || sampled_free.is_some_and(|free| free < reserve || free < low) {
+        // A differently sized but allocated reserve remains useful during
+        // recovery. Replace it only after the replacement is durable.
+        let usable_old = if !armed {
+            match fs::symlink_metadata(&reserve_file) {
+                Ok(meta) => meta.len() > 0 && reserve_is_allocated(&reserve_file, meta.len())?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(layout_io(e)),
+            }
+        } else {
+            true
+        };
+        if !usable_old || sampled_free.is_some_and(|free| free < reserve || free < low) {
             remove_reserve(&reserve_file)?;
             armed = false;
         }
         Ok(Some(Self {
             root: root.to_owned(),
-            reserve,
+            reserve: AtomicU64::new(reserve),
             low: AtomicU64::new(low),
-            wal_segment,
+            wal_segment: AtomicU64::new(wal_segment),
             started: AtomicBool::new(false),
             armed: AtomicBool::new(armed),
             limited: AtomicBool::new(true),
@@ -163,11 +156,15 @@ impl DiskPressure {
             test_space: None,
             sampler: Mutex::new(None),
             cleanup: Mutex::new(()),
+            handoff: Mutex::new(()),
         }))
     }
 
     pub(crate) fn start(&self) {
         self.started.store(true, Ordering::Release);
+        if self.reserve_bytes() == 0 {
+            return;
+        }
         if self.refresh(0, None) {
             self.log_write_pause();
         }
@@ -177,12 +174,15 @@ impl DiskPressure {
         self.low.load(Ordering::Acquire)
     }
     pub(crate) fn validate_floor(&self, n: u64, dirty: u64) -> Result<u64, QueryError> {
+        if self.reserve_bytes() == 0 {
+            return Err(ER_WRONG_VALUE.error("disk protection is disabled"));
+        }
         let n = if n == 0 {
-            self.wal_segment.saturating_mul(2).saturating_add(32 * MIB)
+            self.segment().saturating_mul(2).saturating_add(32 * MIB)
         } else {
             n
         };
-        if n < self.wal_segment.saturating_add(32 * MIB) {
+        if n < self.segment().saturating_add(32 * MIB) {
             return Err(ER_WRONG_VALUE.error("disk floor must cover one WAL segment plus 32 MiB"));
         }
         let resume = n
@@ -212,7 +212,7 @@ impl DiskPressure {
     fn cleanup_capacity(&self) -> u64 {
         // The purge decision and asynchronous file retirement each need
         // room for WAL rotation, even if the first consumes a full segment.
-        self.wal_segment.saturating_mul(2).saturating_add(32 * MIB)
+        self.segment().saturating_mul(2).saturating_add(32 * MIB)
     }
 
     pub(crate) fn cleanup_reserved_bytes(&self) -> u64 {
@@ -225,12 +225,16 @@ impl DiskPressure {
 
     pub(crate) fn limited(&self, dirty_bytes: u64) -> bool {
         self.started.load(Ordering::Acquire)
+            && self.reserve_bytes() != 0
             && (self.refresh(dirty_bytes, None) || self.cleanup.is_locked())
     }
 
     #[cfg(unix)]
     pub(crate) fn spill_floor(&self, path: &Path, dirty_bytes: u64) -> u64 {
         use std::os::unix::fs::MetadataExt;
+        if self.reserve_bytes() == 0 {
+            return 0;
+        }
         let data_dev = fs::metadata(&self.root).map(|metadata| metadata.dev());
         let spill_dev = fs::metadata(path).map(|metadata| metadata.dev());
         if matches!((data_dev, spill_dev), (Ok(a), Ok(b)) if a != b) {
@@ -251,13 +255,14 @@ impl DiskPressure {
     }
 
     pub(crate) fn allows_wal_preallocation(&self, dirty_bytes: u64) -> bool {
-        !self.limited(dirty_bytes)
-            && self.available()
-                >= self
-                    .low
-                    .load(Ordering::Acquire)
-                    .saturating_add(dirty_bytes)
-                    .saturating_add(self.wal_segment)
+        self.reserve_bytes() == 0
+            || !self.limited(dirty_bytes)
+                && self.available()
+                    >= self
+                        .low
+                        .load(Ordering::Acquire)
+                        .saturating_add(dirty_bytes)
+                        .saturating_add(self.segment())
     }
 
     pub(crate) fn cleanup(
@@ -270,10 +275,15 @@ impl DiskPressure {
         if !self.started.load(Ordering::Acquire) {
             return Ok(None);
         }
+        let layout = self.handoff.lock();
         let guard = self
             .cleanup
             .try_lock()
             .ok_or_else(|| limited_error("another cleanup is running"))?;
+        drop(layout);
+        if self.reserve_bytes() == 0 {
+            return Ok(None);
+        }
         let binlog = if binlogged_ddl {
             crate::binlog::budget_low_space_ddl()?
         } else {
@@ -283,7 +293,7 @@ impl DiskPressure {
         // effects of a bounded object retirement, plus pending data pages.
         // Inodes are checked by the volume probe even for small objects.
         let mut required = self
-            .wal_segment
+            .segment()
             .saturating_add(24 * MIB)
             .saturating_add(manifest_bytes.saturating_mul(16))
             .saturating_add((files as u64).saturating_mul(64 * 1024))
@@ -338,6 +348,9 @@ impl DiskPressure {
             return self.limited.load(Ordering::Acquire);
         }
         let mut reserve = self.sampler.lock();
+        if self.reserve_bytes() == 0 {
+            return false;
+        }
         if !force && now < self.sampled_until.load(Ordering::Acquire) {
             return self.limited.load(Ordering::Acquire);
         }
@@ -360,7 +373,8 @@ impl DiskPressure {
             }
         }
         if self.is_armed()
-            && !reserve_is_allocated(&self.root.join(RESERVE_FILE), self.reserve).unwrap_or(false)
+            && !reserve_is_allocated(&self.root.join(RESERVE_FILE), self.reserve_bytes())
+                .unwrap_or(false)
         {
             self.armed.store(false, Ordering::Release);
         }
@@ -371,7 +385,7 @@ impl DiskPressure {
         if !force && (!self.is_armed() || reserve.is_none()) {
             let mut needed = resume;
             if !self.is_armed() {
-                needed = needed.saturating_add(self.reserve);
+                needed = needed.saturating_add(self.reserve_bytes());
             }
             if reserve.is_none() {
                 needed = needed.saturating_add(self.cleanup_capacity());
@@ -410,13 +424,15 @@ impl DiskPressure {
     }
 
     fn create_cleanup_reserve(&self) -> io::Result<fs::File> {
+        self.allocate_cleanup(self.cleanup_capacity())
+    }
+    fn allocate_cleanup(&self, bytes: u64) -> io::Result<fs::File> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             // No persistent name or recovery dependency. Process exit also
             // returns these blocks before startup performs WAL recovery.
             let file = tempfile::tempfile_in(self.root.join("system"))?;
-            let bytes = self.cleanup_capacity();
             crate::wal::allocate_physical_range(&file, bytes)?;
             if file.metadata()?.blocks().saturating_mul(512) < bytes {
                 return Err(io::Error::other(
@@ -438,7 +454,24 @@ impl DiskPressure {
 
     fn rearm(&self) {
         let path = self.root.join(RESERVE_FILE);
-        let result = create_reserve(&path, self.reserve);
+        let result = (|| {
+            if !path.try_exists().map_err(layout_io)? {
+                return create_reserve(&path, self.reserve_bytes());
+            }
+            if reserve_is_allocated(&path, self.reserve_bytes())? {
+                return Ok(());
+            }
+            // A persisted size change may have reached disk just before
+            // shutdown. Keep the old blocks while rebuilding after redo.
+            let stage = path.with_extension("reserve.staged");
+            create_reserve(&stage, self.reserve_bytes())?;
+            if let Err(e) = replace_allocation(&path, true) {
+                let _ = remove_reserve(&stage);
+                return Err(e);
+            }
+            remove_reserve(&path.with_extension("reserve.retiring"))?;
+            Ok(())
+        })();
         match result {
             Ok(()) => {
                 self.armed.store(true, Ordering::Release);
@@ -453,6 +486,42 @@ impl DiskPressure {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase6_startup_preserves_old_blocks_until_rearm() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        fs::create_dir(dir.path().join("system")).unwrap();
+        let path = dir.path().join(RESERVE_FILE);
+        create_reserve(&path, 2 * MIB).unwrap();
+        std::env::set_var("WB_DISK_RECOVERY_RESERVE_BYTES", (3 * MIB).to_string());
+        let pressure = DiskPressure::open(dir.path(), MIB).unwrap().unwrap();
+        std::env::remove_var("WB_DISK_RECOVERY_RESERVE_BYTES");
+        assert!(reserve_is_allocated(&path, 2 * MIB).unwrap());
+        pressure.start();
+        assert!(pressure.is_armed());
+        assert!(reserve_is_allocated(&path, 3 * MIB).unwrap());
+    }
+    #[test]
+    fn phase6_reserve_rename_rollback_and_crash_reconciliation() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let path = dir.path().join("disk-recovery.reserve");
+        let old = path.with_extension("reserve.retiring");
+        let stage = path.with_extension("reserve.staged");
+        create_reserve(&path, 2 * MIB).unwrap();
+        // A missing candidate fails after moving the old allocation aside.
+        assert!(replace_allocation(&path, true).is_err());
+        assert!(reserve_is_allocated(&path, 2 * MIB).unwrap());
+        create_reserve(&stage, 3 * MIB).unwrap();
+        fs::rename(&path, &old).unwrap();
+        recover_layout(&path).unwrap();
+        assert!(reserve_is_allocated(&path, 2 * MIB).unwrap());
+        assert!(!stage.exists());
+        create_reserve(&stage, 3 * MIB).unwrap();
+        replace_allocation(&path, true).unwrap();
+        recover_layout(&path).unwrap();
+        assert!(reserve_is_allocated(&path, 3 * MIB).unwrap());
+        assert!(!old.exists());
+    }
 
     #[test]
     fn full_volume_allows_one_cleanup_but_keeps_ordinary_writes_paused() {
@@ -685,4 +754,272 @@ fn create_reserve(path: &Path, bytes: u64) -> Result<(), QueryError> {
         remove_reserve(path)?;
     }
     result
+}
+
+fn check_volume(root: &Path) -> Result<(), QueryError> {
+    if !RECOVERY_RESERVE_SUPPORTED {
+        return Err(ER_WRONG_VALUE.error("disk recovery reserves require Linux or macOS"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let actual_device = |path: &Path| {
+            fs::metadata(path)
+                .map(|meta| meta.dev())
+                .map_err(|err| crate::util::io_error::map_io_error("disk protection volume", err))
+        };
+        let device = actual_device(root)?;
+        for directory in [
+            "system",
+            "system/wal",
+            "system/undo",
+            "objects",
+            "system/catalog",
+        ] {
+            let path = root.join(directory);
+            if path.exists() && actual_device(&path)? != device {
+                return Err(ER_WRONG_VALUE.error(
+                    "disk recovery reserves require data and WAL files on the same filesystem",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_layout(
+    segment: u64,
+    reserve: u64,
+    requested: u64,
+) -> Result<(u64, u64), QueryError> {
+    if segment < 128 || segment > i64::MAX as u64 || reserve > i64::MAX as u64 {
+        return Err(ER_WRONG_VALUE.error("invalid WAL segment or reserve size"));
+    }
+    let cleanup = segment
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(32 * MIB))
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or_else(|| ER_WRONG_VALUE.error("WAL cleanup reserve overflow"))?;
+    if reserve == 0 {
+        return Ok((0, 0));
+    }
+    if !RECOVERY_RESERVE_SUPPORTED {
+        return Err(ER_WRONG_VALUE.error("disk recovery reserves require Linux or macOS"));
+    }
+    let low = if requested == 0 { cleanup } else { requested };
+    if low < segment + 32 * MIB
+        || low
+            .checked_add((low / 8).max(4 * MIB))
+            .and_then(|n| n.checked_add(cleanup))
+            .and_then(|n| n.checked_add(reserve))
+            .is_none()
+    {
+        return Err(ER_WRONG_VALUE.error("invalid disk floor or recovery headroom"));
+    }
+    Ok((low, cleanup))
+}
+
+fn layout_io(err: io::Error) -> QueryError {
+    crate::util::io_error::map_io_error("disk reserve replacement", err)
+}
+
+// Private siblings are only used during the rename window. The original
+// file is restored if a crash occurred before publication. Startup can
+// safely spend an allocation under the existing recovery rules.
+fn recover_layout(path: &Path) -> Result<(), QueryError> {
+    let old = path.with_extension("reserve.retiring");
+    let stage = path.with_extension("reserve.staged");
+    if old.try_exists().map_err(layout_io)? {
+        if path.try_exists().map_err(layout_io)? {
+            remove_reserve(&old)?;
+        } else {
+            if !fs::symlink_metadata(&old).map_err(layout_io)?.is_file() {
+                return Err(ER_WRONG_VALUE.error("invalid retiring reserve"));
+            }
+            fs::rename(&old, path).map_err(layout_io)?;
+            crate::platform::fs::sync_path(path.parent().unwrap()).map_err(layout_io)?;
+        }
+    }
+    if stage.try_exists().map_err(layout_io)? {
+        remove_reserve(&stage)?;
+    }
+    Ok(())
+}
+
+fn replace_allocation(path: &Path, enabled: bool) -> Result<(), QueryError> {
+    let old = path.with_extension("reserve.retiring");
+    let stage = path.with_extension("reserve.staged");
+    let dir = path.parent().unwrap();
+    if old.try_exists().map_err(layout_io)? {
+        return Err(limited_error("previous reserve retirement incomplete"));
+    }
+    let had_file = path.try_exists().map_err(layout_io)?;
+    if had_file {
+        fs::rename(path, &old).map_err(layout_io)?;
+    }
+    let mut installed = false;
+    let result = (|| -> io::Result<()> {
+        crate::platform::fs::sync_path(dir)?;
+        if enabled {
+            fs::rename(&stage, path)?;
+            installed = true;
+            crate::platform::fs::sync_path(dir)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        if installed {
+            fs::rename(path, &stage).map_err(layout_io)?;
+        }
+        if had_file {
+            fs::rename(&old, path).map_err(layout_io)?;
+        }
+        crate::platform::fs::sync_path(dir).map_err(layout_io)?;
+        return Err(layout_io(err));
+    }
+    Ok(())
+}
+
+impl DiskPressure {
+    pub(crate) fn disabled(root: &Path, segment: u64) -> Self {
+        Self {
+            root: root.to_owned(),
+            reserve: AtomicU64::new(0),
+            low: AtomicU64::new(0),
+            wal_segment: AtomicU64::new(segment),
+            started: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            limited: AtomicBool::new(false),
+            available: AtomicU64::new(0),
+            sampled_until: AtomicU64::new(0),
+            clock: Instant::now(),
+            #[cfg(test)]
+            test_space: None,
+            sampler: Mutex::new(None),
+            cleanup: Mutex::new(()),
+            handoff: Mutex::new(()),
+        }
+    }
+    pub(crate) fn segment(&self) -> u64 {
+        self.wal_segment.load(Ordering::Acquire)
+    }
+    pub(crate) fn reserve_bytes(&self) -> u64 {
+        self.reserve.load(Ordering::Acquire)
+    }
+    pub(crate) fn change_layout(
+        &self,
+        segment: u64,
+        reserve: u64,
+        requested: u64,
+        pending: impl Fn() -> u64,
+        log: &crate::wal::LogMutex,
+        save: &mut dyn FnMut() -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let (low, cleanup) = validate_layout(segment, reserve, requested)?;
+        let previous = self.reserve_bytes();
+        if previous == reserve && self.segment() == segment && self.floor() == low {
+            return save();
+        }
+        let dirty = pending();
+        if previous > 0 && self.limited(dirty) {
+            return Err(limited_error(
+                "cannot replace reserves while writes are paused",
+            ));
+        }
+        if reserve > 0 {
+            check_volume(&self.root)?;
+        }
+        let path = self.root.join(RESERVE_FILE);
+        let stage = path.with_extension("reserve.staged");
+        let replace = reserve != previous;
+        let replace_cleanup = segment != self.segment() || previous == 0;
+        let need = low
+            .checked_add((low / 8).max(4 * MIB))
+            .and_then(|n| n.checked_add(dirty))
+            .ok_or_else(|| limited_error("disk layout overflow"))?;
+        let extra = if replace { reserve } else { 0 };
+        let peak = need
+            .checked_add(extra)
+            .and_then(|n| n.checked_add(if replace_cleanup { cleanup } else { 0 }))
+            .ok_or_else(|| limited_error("disk layout overflow"))?;
+        if reserve > 0 && volume_available(&self.root).is_none_or(|n| n < peak) {
+            return Err(limited_error(
+                "insufficient space for concurrent disk reserves",
+            ));
+        }
+        // The systems writer serializes preparations. Ordinary traffic can
+        // use the old reserves while the candidate is allocated.
+        let new_cleanup = if reserve > 0 && replace_cleanup {
+            Some(self.allocate_cleanup(cleanup).map_err(layout_io)?)
+        } else {
+            None
+        };
+        if replace && reserve > 0 {
+            create_reserve(&stage, reserve)?;
+        }
+        let result = (|| {
+            save()?;
+            let _layout = self.handoff.lock();
+            if self.cleanup.is_locked() {
+                return Err(limited_error("disk cleanup in progress"));
+            }
+            let mut file = self.sampler.lock();
+            if previous > 0
+                && (!self.is_armed()
+                    || file.is_none()
+                    || self.limited.load(Ordering::Acquire)
+                    || !reserve_is_allocated(&path, previous)?)
+            {
+                return Err(limited_error("old recovery reserves not available"));
+            }
+            // Concurrent commits can dirty more pages during allocation.
+            // Even an explicit disable must not bypass an intervening pause.
+            let pending = pending();
+            let current_floor = self.floor().saturating_add(pending);
+            let required = if reserve == 0 {
+                current_floor.max(segment)
+            } else {
+                (need - dirty).saturating_add(pending).max(current_floor)
+            };
+            if RECOVERY_RESERVE_SUPPORTED
+                && volume_available(&self.root).is_none_or(|n| n < required)
+            {
+                return Err(limited_error("disk headroom changed during preparation"));
+            }
+            if replace {
+                if let Err(err) = replace_allocation(&path, reserve > 0) {
+                    if previous > 0 && !reserve_is_allocated(&path, previous).unwrap_or(false) {
+                        self.armed.store(false, Ordering::Release);
+                        self.limited.store(true, Ordering::Release);
+                    }
+                    return Err(err);
+                }
+            }
+            // All fallible I/O is complete. Keep cleanup excluded and the
+            // old allocation alive through the WAL threshold handoff.
+            log.lock().change_segment_limit(segment);
+            self.wal_segment.store(segment, Ordering::Release);
+            self.low.store(low, Ordering::Release);
+            if reserve == 0 || replace_cleanup {
+                *file = new_cleanup;
+            }
+            self.armed.store(reserve > 0, Ordering::Release);
+            self.limited.store(false, Ordering::Release);
+            self.sampled_until.store(0, Ordering::Release);
+            self.reserve.store(reserve, Ordering::Release);
+            Ok(())
+        })();
+        if result.is_err() && replace && reserve > 0 {
+            let _ = remove_reserve(&stage);
+        }
+        if result.is_ok() && replace && previous > 0 {
+            if let Err(e) = remove_reserve(&path.with_extension("reserve.retiring")) {
+                crate::util::logging::log_message(format_args!(
+                    "retiring disk reserve cleanup deferred: {}",
+                    e.code()
+                ));
+            }
+        }
+        result
+    }
 }

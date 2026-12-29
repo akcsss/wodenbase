@@ -74,7 +74,12 @@ def start(binary, artifact, data=None, repository=None, base=None, key=None):
                  '--runtime-dir', str(artifact.parent / (artifact.stem + '-runtime'))]
     else:
         env['WB_DATA_DIR'] = str(data)
-    if key:
+    if key and os.name == "posix":
+        config = artifact.with_suffix(".cnf")
+        config.write_text(f"[wodenbase]\nbackup_key_file={key}\n")
+        config.chmod(0o600)
+        args += ["--config", str(config)]
+    elif key:
         env['WB_BACKUP_KEY_FILE'] = str(key)
     began = time.perf_counter()
     with artifact.open('wb') as output:
@@ -335,6 +340,29 @@ def scenario(binary, cli, root, rows, pairs, encrypted):
     # First enabled full must hand E+1 retention to the new stream.
     sql(c,f"ALTER WB BACKUP TO 'file://{repository}' SET WAL_ARCHIVE=MANUAL")
     assert status(c)['Lifecycle']=='WAITING_BASE'
+    if encrypted and os.name == "posix":
+        import signal
+        replacement = work / "replacement.keys"
+        def metric(name):
+            return int(sql(c, "SELECT METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS "
+                           f"WHERE METRIC_NAME='config_reload_{name}'")[0][0])
+        def reload_backup(material):
+            replacement.write_text(json.dumps({"keys": {"acceptance": material}}))
+            replacement.chmod(0o600)
+            (work / "source.cnf").write_text(f"[wodenbase]\nbackup_key_file={replacement}\n")
+            before = metric("attempts")
+            p.send_signal(signal.SIGHUP)
+            deadline = time.monotonic() + 20
+            while metric("attempts") == before:
+                assert time.monotonic() < deadline
+                time.sleep(.02)
+        reload_backup(key.read_text())
+        assert metric("backup_keys_version") == 1
+        reload_backup(os.urandom(32).hex())
+        assert metric("backup_keys_version") == 1 and metric("failures") == 1
+        # The on-disk candidate is still wrong. The running archiver must
+        # continue with its last valid key through backup and restoration.
+        metrics["checks"].append("encrypted_backup_key_reload")
     writer_stop=threading.Event();writer_errors=[];writer_samples=[];writer_ledger=[]
     def writer():
         w=connect(port);n=0

@@ -243,11 +243,19 @@ fn parse_extension(sql: &str, allow_target: bool) -> Result<Option<Statement>, P
     }
     let alter =
         token.kind == SqlTokenKind::Word && cursor.text(&token).eq_ignore_ascii_case("ALTER");
-    if !alter && !matches!(format, Some(ExplainFormat::Traditional)) {
+    let settings =
+        token.kind == SqlTokenKind::Word && cursor.text(&token).eq_ignore_ascii_case("SET");
+    if settings && (analyze || format.is_some()) {
+        return Err(cursor.expected("EXPLAIN SET GLOBAL"));
+    }
+    if !settings && !alter && !matches!(format, Some(ExplainFormat::Traditional)) {
         return Ok(None);
     }
     let target = parse_statement(&sql[start..])
         .map_err(|err| SourceMap::slice(sql, start..sql.len()).error(sql, err))?;
+    if settings && !matches!(&target, Statement::Set(_)) {
+        return Err(cursor.expected("EXPLAIN SET GLOBAL"));
+    }
     if alter {
         if !matches!(&target, Statement::AlterTable(_)) {
             return Ok(None);

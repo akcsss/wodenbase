@@ -1249,6 +1249,9 @@ impl Database {
         let Some(pressure) = &self.disk_pressure else {
             return Ok(None);
         };
+        if pressure.reserve_bytes() == 0 {
+            return Ok(None);
+        }
         if !binlogged_ddl && !self.disk_space_limited() {
             return Ok(None);
         }
@@ -2765,8 +2768,32 @@ impl Database {
         Ok(with_baseline(TxnView::historical(snapshot_scn)))
     }
 
+    pub(crate) fn retention_snapshot(&self) -> (u64, Vec<crate::wal::WalSegmentInfo>) {
+        let log = self.log.lock();
+        (log.last_lsn(), log.segment_snapshot())
+    }
     pub(crate) fn admin_wal_segment_bytes(&self) -> u64 {
-        self.config.wal_segment_bytes
+        self.disk_pressure
+            .as_ref()
+            .map_or(self.config.wal_segment_bytes, |p| p.segment())
+    }
+    pub(crate) fn apply_disk_layout(
+        &self,
+        s: u64,
+        r: u64,
+        low: u64,
+        save: &mut dyn FnMut() -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let pressure = self.disk_pressure.as_ref().ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+                "requires writable durable storage",
+            )
+        })?;
+        pressure.change_layout(s, r, low, || self.disk_pending_page_bytes(), &self.log, save)
+    }
+    pub(crate) fn recovery_reserve(&self) -> u64 {
+        self.disk_pressure.as_ref().map_or(0, |p| p.reserve_bytes())
     }
 
     pub fn undo_segment_bytes(&self) -> u64 {
@@ -2892,6 +2919,48 @@ impl Database {
         }
         Ok(())
     }
+    pub(crate) fn change_memory_limit(
+        &self,
+        mb: u64,
+        pct: u64,
+        save: &mut dyn FnMut() -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget as budget;
+        let _resize = pool_resize_lock().lock();
+        let (cap, target) = budget::candidate_limits(mb)?;
+        let old = self.buffer_pool_pages();
+        let bytes = if pct == 0 {
+            default_buffer_pool_bytes(target as u64)
+        } else {
+            (target as u64).saturating_mul(pct) / 100
+        };
+        let pages = if self.pages_explicit() {
+            old
+        } else {
+            (bytes / PAGE_SIZE as u64).max(1024)
+        };
+        let page_bytes = pages.saturating_mul(PAGE_SIZE as u64);
+        if page_bytes > cap as u64 {
+            return Err(error(
+                crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+                "buffer pool exceeds the proposed memory limit",
+            ));
+        }
+        if budget::controlled_bytes() > cap {
+            self.reclaim_for_memory_target(cap)?;
+        }
+        if pages != old {
+            self.resize_buffer_pages_checked(pages, None, Some(cap))?;
+        }
+        if let Err(err) = save().and_then(|_| budget::install_limit(mb, pages)) {
+            if pages != old {
+                self.resize_buffer_pages(old, None)?;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(crate) fn pages_explicit(&self) -> bool {
         self.buffer_pool.pages_explicit.load(Ordering::Acquire)
     }
@@ -2914,27 +2983,28 @@ impl Database {
     }
 
     fn resize_buffer_pages(&self, pages: u64, explicit: Option<bool>) -> Result<(), QueryError> {
-        static RESIZE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        self.resize_buffer_pages_checked(pages, explicit, None)
+    }
+    fn resize_buffer_pages_checked(
+        &self,
+        pages: u64,
+        explicit: Option<bool>,
+        proposed_limit: Option<usize>,
+    ) -> Result<(), QueryError> {
         if pages == 0 {
             return Err(error(
                 crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
                 "variable 'wb_buffer_pool_pages' cannot be set to 0",
             ));
         }
-        let _resize_guard = RESIZE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| {
-                error(
-                    crate::error::catalog::ER_GET_ERRNO,
-                    "buffer pool resize lock poisoned",
-                )
-            })?;
+        let _resize_guard = pool_resize_lock().lock();
         if explicit.is_none() && self.pages_explicit() {
             return Ok(());
         }
         let old_pages = self.buffer_pool_pages();
-        crate::engine::executor::mem_budget::validate_controlled_memory_split(pages)?;
+        if proposed_limit.is_none() {
+            crate::engine::executor::mem_budget::validate_controlled_memory_split(pages)?;
+        }
         crate::engine::executor::mem_budget::set_controlled_buffer_limit_pages(pages);
         // BUG-3 - bound the resize wait. A shrink blocked by pinned pages
         // should fail promptly (the operator can retry) rather than idle
@@ -5869,7 +5939,7 @@ impl Database {
             durability_requests: durability_stats.requests,
             durability_batch_max: durability_stats.batch_max,
             wal_syncs,
-            wal_segment_bytes: self.config.wal_segment_bytes,
+            wal_segment_bytes: self.admin_wal_segment_bytes(),
             buffer_pool_pages: buffer_pool.capacity_pages,
             row_migrations,
             undo_bytes,
@@ -8282,4 +8352,9 @@ mod audit1031_checkpoint_interval_tests {
 impl Database {
     /// Native cached heap handles, including opened partition heaps.
     pub(crate) fn open_table_handle_count(&self)->u64 {self.heap_cache.read().len() as u64}
+}
+
+fn pool_resize_lock() -> &'static parking_lot::ReentrantMutex<()> {
+    static LOCK: parking_lot::ReentrantMutex<()> = parking_lot::const_reentrant_mutex(());
+    &LOCK
 }

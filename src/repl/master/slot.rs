@@ -513,8 +513,31 @@ impl SlotRegistry {
             Some(h) => h,
             None => return Ok(()),
         };
-        let snap = handle.snapshot();
-        let path = slot_path(&self.dir, replica_uuid);
+        self.persist_state(&handle.snapshot())
+    }
+
+    // Do not make a slot stop pinning WAL before its new state is durable.
+    // The registry lock alone cannot exclude ACKs through a cloned handle.
+    pub(crate) fn persist_transition(
+        &self,
+        expected: &SlotState,
+        status: SlotStatus,
+    ) -> Result<bool, QueryError> {
+        let Some(handle) = self.slots.get(&expected.replica_uuid) else {
+            return Ok(false);
+        };
+        let mut live = handle.state.lock();
+        if &*live != expected {
+            return Ok(false);
+        }
+        let mut next = expected.clone();
+        next.status = status;
+        self.persist_state(&next)?;
+        *live = next;
+        Ok(true)
+    }
+    fn persist_state(&self, snap: &SlotState) -> Result<(), QueryError> {
+        let path = slot_path(&self.dir, &snap.replica_uuid);
         let tmp = path.with_extension("slot.tmp");
         let bytes = crate::storage::metadata::encode(
             crate::storage::metadata::SLOT,
@@ -638,6 +661,42 @@ mod tests {
 
     fn open_reg(dir: &TempDir) -> SlotRegistry {
         SlotRegistry::open(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn phase6_retention_cannot_publish_stale_or_uncommitted_slot_changes() {
+        let dir = TempDir::new().unwrap();
+        let mut reg = open_reg(&dir);
+        let slot = reg.create_or_get("guard", 100);
+        slot.record_ack(42, 110);
+        reg.persist("guard").unwrap();
+        let before = slot.snapshot();
+        slot.record_ack(43, 112);
+        assert!(!reg
+            .persist_transition(&before, SlotStatus::Abandoned)
+            .unwrap());
+        reg.persist("guard").unwrap();
+        // The writer creates a uniquely suffixed temporary file. Force
+        // ENOTDIR without relying on its name or permission checks.
+        let actual_dir = reg.dir.clone();
+        reg.dir = slot_path(&actual_dir, "guard");
+        assert!(reg.dir.is_file());
+        assert!(reg
+            .persist_transition(&slot.snapshot(), SlotStatus::Invalidated)
+            .is_err());
+        assert_eq!(slot.snapshot().status, SlotStatus::Active);
+        assert_eq!(
+            open_reg(&dir).get("guard").unwrap().snapshot().status,
+            SlotStatus::Active
+        );
+        reg.dir = actual_dir;
+        assert!(reg
+            .persist_transition(&slot.snapshot(), SlotStatus::Invalidated)
+            .unwrap());
+        assert_eq!(
+            open_reg(&dir).get("guard").unwrap().snapshot().status,
+            SlotStatus::Invalidated
+        );
     }
 
     #[test]

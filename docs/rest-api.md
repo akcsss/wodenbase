@@ -109,7 +109,14 @@ error, never a reason to generate a replacement for existing credentials.
 
 To rotate, deploy a new candidate while retaining the old keys. With an
 environment candidate, `rest_previous_keys_file` points to the previous
-keyring. Run from a privileged TLS MySQL session:
+keyring. On Unix, [reload the previous keyring](configuration.md#managed-file-and-tls-reload)
+after changing its contents or path. This operation requires
+`WB_REST_ENCRYPT_KEY` and does not rotate that key. The server checks all
+stored credentials before replacing the ring. Removing the previous file
+reference while an envelope still needs it fails. A running server keeps
+its last validated ring until a successful reload or process exit.
+
+Run the following in a privileged TLS MySQL session.
 
 ```sql
 ALTER INSTANCE ROTATE API KEY MASTER KEY;

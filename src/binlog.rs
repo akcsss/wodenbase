@@ -852,6 +852,8 @@ pub struct BinlogSourceManager {
     sync_binlog: AtomicU64,
     rotate_bytes: AtomicU64,
     retention_seconds: AtomicU64,
+    live_bytes: arc_swap::ArcSwapOption<Option<u64>>,
+    retention_paused: AtomicBool,
     active_dump_leases: AtomicUsize,
     dump_file_pins: parking_lot::Mutex<HashMap<String, usize>>,
     reset_generation: AtomicU64,
@@ -1613,6 +1615,23 @@ fn init_global_with_retention(
         None
     };
     if let Some(manager) = &manager {
+        if crate::engine::sysvar::builtin::systems::recovery::retention_unreadable() {
+            manager.retention_paused.store(true, Ordering::Release);
+        }
+        // Opening can expose a persisted reduction that was staged before
+        // we could inspect file pins or recovered GTID history.
+        if let Some(limit) = manager.config.retention_bytes {
+            let startup = crate::util::env::var("WB_BINLOG_RETENTION_BYTES")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok());
+            if Some(limit) != startup
+                && limit < startup.unwrap_or(u64::MAX)
+                && manager.preview_bytes(Some(limit)) > manager.preview_bytes(startup)
+            {
+                manager.retention_paused.store(true, Ordering::Release);
+                crate::util::logging::log_message("automatic binlog purge paused: persisted byte limit would remove existing history");
+            }
+        }
         // open() restores the durable UUID. Report the same identity that
         // subsequent GTID events actually use.
         config = manager.config.clone();
@@ -1639,7 +1658,7 @@ fn init_global_with_retention(
                     }
                     drop(stopped);
                     if manager.retention_seconds.load(Ordering::Acquire) == 0
-                        && manager.config.retention_bytes.is_none()
+                        && manager.byte_limit().is_none()
                     {
                         continue;
                     }
@@ -1747,6 +1766,57 @@ fn update_runtime_config(f: impl FnOnce(&mut BinlogConfig)) -> Result<(), QueryE
         // A committer may be parked waiting for a quorum that just shrank (e.g.
         // wait_count lowered or semi-sync disabled); re-evaluate promptly.
         ss.notify_ack();
+    }
+    Ok(())
+}
+
+pub(crate) fn preview_retention(value: Option<u64>) -> serde_json::Value {
+    let Some(manager) = manager() else {
+        return serde_json::json!({"active":false});
+    };
+    let state = manager.state.lock();
+    let pins = manager.dump_file_pins.lock();
+    let old = if manager.retention_paused.load(Ordering::Acquire) {
+        0
+    } else {
+        BinlogSourceManager::prefix_for_limit(&state, manager.byte_limit())
+    };
+    let count = BinlogSourceManager::prefix_for_limit(&state, value);
+    let prefix = &state.files[..count];
+    let pinned = prefix.iter().position(|f| pins.contains_key(&f.name));
+    let bytes = prefix.iter().map(|f| f.size).sum::<u64>();
+    serde_json::json!({"active":true,"eligible_files":count,"additional_files":count.saturating_sub(old),"eligible_bytes":bytes,
+        "first_pin":pinned.map(|i|&prefix[i].name),"unblocked_files":pinned.unwrap_or(count),
+        "first_file":prefix.first().map(|f|&f.name),"last_file":prefix.last().map(|f|&f.name),
+        "first_gtids":prefix.first().map(|f|f.gtids.as_ref()),"last_gtids":prefix.last().map(|f|f.gtids.as_ref())})
+}
+pub(crate) fn retention_paused() -> bool {
+    manager().is_some_and(|m| m.retention_paused.load(Ordering::Acquire))
+}
+pub(crate) fn set_retention_bytes(value: Option<u64>) -> Result<(), QueryError> {
+    let _retention = RETENTION_GATE.lock();
+    let _gate = commit_gate();
+    if let Some(manager) = manager() {
+        let state = manager.state.lock();
+        let paused = manager.retention_paused.load(Ordering::Acquire);
+        let old = if paused {
+            0
+        } else {
+            BinlogSourceManager::prefix_for_limit(&state, manager.byte_limit())
+        };
+        let next = BinlogSourceManager::prefix_for_limit(&state, value);
+        if next > old {
+            return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR.error(format!("byte limit would retire {} additional binlog file(s), review and purge history first",next-old)));
+        }
+        update_runtime_config(|c| c.retention_bytes = value)?;
+        manager.live_bytes.store(Some(Arc::new(value)));
+        manager.retention_paused.store(false, Ordering::Release);
+    } else {
+        update_runtime_config(|c| c.retention_bytes = value)?;
+    }
+    if let Some(worker) = RETENTION_WORKER.lock().as_ref() {
+        let _stop = worker.stop.0.lock();
+        worker.stop.1.notify_one();
     }
     Ok(())
 }
@@ -3457,6 +3527,8 @@ impl BinlogSourceManager {
             sync_binlog,
             rotate_bytes,
             retention_seconds,
+            live_bytes: arc_swap::ArcSwapOption::empty(),
+            retention_paused: AtomicBool::new(false),
             active_dump_leases: AtomicUsize::new(0),
             dump_file_pins: parking_lot::Mutex::new(HashMap::new()),
             reset_generation: AtomicU64::new(0),
@@ -4644,7 +4716,7 @@ impl BinlogSourceManager {
         let configured_limit = Some(
             self.rotate_bytes
                 .load(Ordering::Relaxed)
-                .min(self.config.retention_bytes.unwrap_or(u64::MAX))
+                .min(self.byte_limit().unwrap_or(u64::MAX))
                 .max(4),
         );
         let should_rotate = configured_limit.is_some_and(|limit| {
@@ -4759,7 +4831,7 @@ impl BinlogSourceManager {
         let configured_limit = Some(
             self.rotate_bytes
                 .load(Ordering::Relaxed)
-                .min(self.config.retention_bytes.unwrap_or(u64::MAX))
+                .min(self.byte_limit().unwrap_or(u64::MAX))
                 .max(4),
         );
         let would_cross_configured = configured_limit.is_some_and(|limit| {
@@ -5420,6 +5492,37 @@ impl BinlogSourceManager {
         self.retire_prefix(state, None)
     }
 
+    fn byte_limit(&self) -> Option<u64> {
+        self.live_bytes
+            .load()
+            .as_deref()
+            .copied()
+            .unwrap_or(self.config.retention_bytes)
+    }
+    fn prefix_for_limit(state: &BinlogState, limit: Option<u64>) -> usize {
+        let Some(max) = limit else { return 0 };
+        let mut total = state
+            .files
+            .iter()
+            .fold(0u64, |n, f| n.saturating_add(f.size));
+        // Count even temporarily pinned files. A subsequent reader exit
+        // must not turn a rejected reduction into a destructive purge.
+        state
+            .files
+            .iter()
+            .take_while(|info| {
+                if info.name == state.active_file || total <= max {
+                    return false;
+                }
+                total = total.saturating_sub(info.size);
+                true
+            })
+            .count()
+    }
+    fn preview_bytes(&self, limit: Option<u64>) -> usize {
+        Self::prefix_for_limit(&self.state.lock(), limit)
+    }
+
     fn retire_prefix(
         &self,
         state: &mut BinlogState,
@@ -5427,7 +5530,10 @@ impl BinlogSourceManager {
     ) -> Result<(), QueryError> {
         let seconds = self.retention_seconds.load(Ordering::Acquire);
         let expiration = now.filter(|_| seconds != 0);
-        let limit = self.config.retention_bytes;
+        if self.retention_paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let limit = self.byte_limit();
         if limit.is_none() && expiration.is_none() {
             return Ok(());
         }

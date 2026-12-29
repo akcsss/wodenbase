@@ -30,6 +30,8 @@ pub(crate) const OPTIONS: &[&str] = &[
     "WB_REST_SSL_CERT",
     "WB_REST_SSL_KEY",
     "WB_REST_TLS_MODE",
+    "WB_BACKUP_KEY_FILE",
+    "WB_REST_PREVIOUS_KEYS_FILE",
 ];
 
 struct Listeners {
@@ -100,15 +102,17 @@ fn listeners(values: &Settings) -> Result<()> {
     Ok(())
 }
 
-const GROUPS: [&str; 6] = [
+const GROUPS: [&str; 8] = [
     "ai",
     "http",
     "spool",
     "object_store",
     "repl_tls",
     "listener_tls",
+    "backup_keys",
+    "rest_previous_keys",
 ];
-static VERSIONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static VERSIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn metrics() -> Vec<(String, String)> {
@@ -162,7 +166,9 @@ fn apply() {
         let keys = match i {
             0..=3 => &OPTIONS[i..=i],
             4 => &OPTIONS[4..9],
-            _ => &OPTIONS[9..],
+            5 => &OPTIONS[9..16],
+            6 => &OPTIONS[16..17],
+            _ => &OPTIONS[17..],
         };
         if VERSIONS[i].load(Ordering::Acquire) == 0
             && !keys.iter().any(|key| {
@@ -179,7 +185,18 @@ fn apply() {
             2 => crate::backup::switch_spool(path().map(Into::into)).is_ok(),
             3 => crate::object_store::switch(path().map(Into::into)).is_ok(),
             4 => crate::repl::tls::switch(&values).is_ok(),
-            _ => listeners(&values).is_ok(),
+            5 => listeners(&values).is_ok(),
+            _ => DATABASE
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|db| {
+                    let file = values.get(keys[0]).map(Path::new);
+                    if i == 6 {
+                        crate::backup::switch_keys(&db, file).is_ok()
+                    } else {
+                        crate::engine::access_keys::switch_previous(&db, file).is_ok()
+                    }
+                }),
         };
         if ok {
             VERSIONS[i].fetch_add(1, Ordering::Release);
@@ -195,4 +212,22 @@ fn apply() {
     }
     let n = ATTEMPTS.fetch_add(1, Ordering::Release) + 1;
     log_message(format_args!("SIGHUP reload {n} completed, errors={failed}"));
+}
+
+static DATABASE: std::sync::OnceLock<std::sync::Weak<crate::storage::Database>> =
+    std::sync::OnceLock::new();
+pub(crate) fn initialize_keys(
+    db: &Arc<crate::storage::Database>,
+) -> std::result::Result<(), crate::types::QueryError> {
+    DATABASE.set(Arc::downgrade(db)).map_err(|_| {
+        crate::error::catalog::ER_WRONG_VALUE_FOR_VAR.error("managed keys already initialized")
+    })?;
+    if let Ok(path) = crate::startup_config::var("WB_BACKUP_KEY_FILE") {
+        crate::backup::initialize_keys(Path::new(&path))?;
+    }
+    if crate::startup_config::var_os("WB_REST_ENCRYPT_KEY").is_some() {
+        let path = crate::startup_config::var("WB_REST_PREVIOUS_KEYS_FILE").ok();
+        crate::engine::access_keys::switch_previous(db, path.as_deref().map(Path::new))?;
+    }
+    Ok(())
 }

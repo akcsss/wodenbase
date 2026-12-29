@@ -549,3 +549,21 @@ pub(crate) fn validate_keys(db: &Database) -> Result<(), QueryError> {
     }
     Ok(())
 }
+
+pub(crate) fn switch_previous(
+    db: &Database,
+    path: Option<&std::path::Path>,
+) -> Result<(), QueryError> {
+    let candidate = crypto::candidate(path)?;
+    // Credential DDL takes this same lock before deriving new envelopes.
+    // File I/O is already complete. Validate every record before publishing.
+    let _guard = crate::engine::auth::catalog_mutation_lock()
+        .lock()
+        .map_err(|_| error("auth catalog unavailable"))?;
+    let catalog = db.auth_catalog();
+    for record in catalog.api_keys.values() {
+        crypto::decrypt(&candidate, &record.id, &record.envelope)?;
+    }
+    crypto::ACTIVE.store(Some(Arc::new(candidate)));
+    Ok(())
+}

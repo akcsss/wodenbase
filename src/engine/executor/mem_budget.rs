@@ -593,8 +593,8 @@ fn charge_controlled_once(
     }
     // Reserve against stable capacity first. The physical gate can then
     // refresh an expired (including zero) dynamic ceiling before finalizing.
-    // The configured cap is immutable. Reuse it across the physical check,
-    // but always reload the live capacity before accepting the reservation.
+    // This is a provisional check. The final admission below rechecks both
+    // the physical capacity and a concurrent change to the configured cap.
     let configured = configured_memory_limit_bytes();
     let stable = effective_memory_limit_bytes();
     let limit = reservation_limit(stable, configured, critical);
@@ -676,11 +676,8 @@ fn charge_controlled_once(
         let dynamic = DYNAMIC_CAPACITY.load(Ordering::Acquire);
         let effective = effective_memory_limit_bytes();
         let capacity = dynamic.min(effective);
-        let fresh = if capacity == stable {
-            limit
-        } else {
-            reservation_limit(capacity, configured, critical)
-        };
+        let _publication=LIMIT_PUBLICATION.read();
+        let fresh=reservation_limit(capacity, configured_memory_limit_bytes(), critical);
         let pfs_limit = effective.saturating_mul(PERFORMANCE_SCHEMA_MEMORY_PCT) / 100;
         let (boundary, used, ceiling) = if total > fresh {
             ("refreshed controlled memory", total.saturating_sub(bytes), fresh)
@@ -1890,10 +1887,65 @@ pub(crate) fn operational_limit_for_target(target: usize) -> usize {
     target - target.div_ceil(5)
 }
 
+// 0 means automatic, usize::MAX means inherit the process startup value.
+// User limits are whole MiB and cannot collide with the sentinel.
+static OVERRIDE_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static LIMIT_PUBLICATION: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 #[inline]
 pub(crate) fn configured_memory_limit_bytes() -> Option<usize> {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
-    *LIMIT.get_or_init(|| parse_mb_env("WB_MEMORY_LIMIT"))
+    match OVERRIDE_LIMIT.load(Ordering::Acquire) {
+        0 => None,
+        usize::MAX => *LIMIT.get_or_init(|| parse_mb_env("WB_MEMORY_LIMIT")),
+        n => Some(n),
+    }
+}
+
+pub(crate) fn stage_hard_limit(mb: u64) {
+    OVERRIDE_LIMIT.store((mb as usize) << 20, Ordering::Release);
+    invalidate_derived_limits();
+}
+
+pub(crate) fn candidate_limits(mb: u64) -> Result<(usize, usize), QueryError> {
+    let bytes = usize::try_from(mb)
+        .ok()
+        .and_then(|v| v.checked_mul(1 << 20))
+        .ok_or_else(|| {
+            crate::error::catalog::ER_WRONG_VALUE_FOR_VAR.error("memory limit overflow")
+        })?;
+    let stable = reservation_limit(
+        effective_memory_limit_bytes(),
+        (bytes != 0).then_some(bytes),
+        false,
+    );
+    let _ = memory_target_bytes();
+    Ok((
+        stable,
+        MEMORY_TARGET_BYTES.load(Ordering::Acquire).min(stable),
+    ))
+}
+
+// Every admission either completes before the final count check or checks
+// the new limit after it. Never hold the publication lock during eviction.
+pub(crate) fn install_limit(mb: u64, pages: u64) -> Result<(), QueryError> {
+    let _update = BUDGET_UPDATE.lock();
+    let _publish = LIMIT_PUBLICATION.write();
+    let bytes = (mb as usize) << 20;
+    let cap = (bytes != 0).then_some(bytes);
+    let stable = reservation_limit(effective_memory_limit_bytes(), cap, false);
+    let current = reservation_limit(dynamic_capacity_bytes(), cap, false);
+    if pages.saturating_mul(crate::storage::PAGE_SIZE as u64) > stable as u64
+        || ((current < operational_memory_limit_bytes()
+            || stable < stable_operational_limit_bytes())
+            && controlled_bytes() > current)
+    {
+        return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+            .error("memory limit cannot cover outstanding reservations or buffer pages"));
+    }
+    OVERRIDE_LIMIT.store(bytes, Ordering::Release);
+    refresh_controlled_buffer_total_limit();
+    invalidate_derived_limits();
+    Ok(())
 }
 
 #[inline]

@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod recovery;
 const PLUGINS: &[&str] = &[
     "caching_sha2_password",
     "mysql_native_password",
@@ -25,6 +26,7 @@ enum Kind {
     Switch,
     Choice(&'static [&'static str]),
     DegreeValue,
+    ByteLimit,
     OriginList,
 }
 use Kind::*;
@@ -69,11 +71,22 @@ settings! {
     Timeout => ("repl_semi_sync_timeout_ms", "WB_REPL_SEMI_SYNC_TIMEOUT_MS", 10000, Number(1,u64::MAX)),
     WaitCount => ("repl_semi_sync_wait_count", "WB_REPL_SEMI_SYNC_WAIT_COUNT", 1, Number(1,1024)),
     Disk => ("disk_write_min_free_bytes", "WB_DISK_WRITE_MIN_FREE_BYTES", 0, Auto(u64::MAX)),
+    Retained => ("repl_max_retained_bytes","WB_REPL_MAX_RETAINED_BYTES",16 << 30,Number(0,u64::MAX)),
+    SlotTimeout => ("repl_slot_timeout_ms","WB_REPL_SLOT_TIMEOUT_MS",300_000,Number(1,u64::MAX)),
+    BinlogBytes => ("binlog_retention_bytes","WB_BINLOG_RETENTION_BYTES",0,ByteLimit),
+    HardLimit => ("memory_limit_mb","WB_MEMORY_LIMIT",0,Auto((usize::MAX >> 20) as u64)),
+    WalSize => ("wal_segment_bytes","WB_WAL_SEGMENT_BYTES",256 << 20,Number(128,i64::MAX as u64)),
+    Reserve => ("disk_recovery_reserve_bytes","WB_DISK_RECOVERY_RESERVE_BYTES",crate::storage::disk_pressure::DEFAULT_RECOVERY_RESERVE_BYTES,Number(0,i64::MAX as u64)),
     Sequence => ("sequence_wal_batch", "WB_SEQUENCE_WAL_BATCH", 32, Number(1,i64::MAX as u64)),
 }
 use Key::*;
 
 fn find(name: &str) -> Option<&'static Spec> {
+    let name = if matches!(name, "wb_memory_limit" | "memory_limit") {
+        "memory_limit_mb"
+    } else {
+        name
+    };
     SPECS
         .iter()
         .find(|s| s.name == name || s.aliases.contains(&name))
@@ -85,7 +98,7 @@ pub(crate) fn is_setting(name: &str) -> bool {
     find(name).is_some()
 }
 pub(crate) fn is_auto(name: &str) -> bool {
-    find(name).is_some_and(|s| matches!(s.kind, Auto(_) | DegreeValue))
+    find(name).is_some_and(|s| matches!(s.kind, Auto(_) | DegreeValue | ByteLimit))
 }
 pub(crate) fn coerce_auto(name: &str, value: SysVarValue) -> Result<SysVarValue, QueryError> {
     let s = find(name).unwrap();
@@ -98,9 +111,14 @@ pub(crate) fn coerce_auto(name: &str, value: SysVarValue) -> Result<SysVarValue,
     let max = match s.kind {
         Auto(n) => n,
         DegreeValue => 256,
+        ByteLimit => u64::MAX,
         _ => unreachable!(),
     };
-    let v = DataType::UInt { min: 1, max }.coerce(name, value)?;
+    let v = DataType::UInt {
+        min: if s.key == BinlogBytes { 0 } else { 1 },
+        max,
+    }
+    .coerce(name, value)?;
     if s.key == Degree {
         Ok(v)
     } else {
@@ -139,6 +157,8 @@ impl Key {
                 .position(|v| value.eq_ignore_ascii_case(v))
                 .unwrap_or(0) as u64,
             OriginList => 0,
+            _ if self == SlotTimeout => value.parse::<u64>().unwrap_or(s.default).max(1),
+            _ if self == WalSize => value.parse::<u64>().unwrap_or(s.default).max(128),
             _ => value.parse::<u64>().unwrap_or(s.default),
         }
     }
@@ -147,6 +167,7 @@ impl Key {
             Switch => SysVarValue::Bool(n != 0),
             Choice(list) => SysVarValue::String(list[n as usize].into()),
             Auto(_) => SysVarValue::String(if n == 0 { "AUTO".into() } else { n.to_string() }),
+            ByteLimit => SysVarValue::String(n.to_string()),
             DegreeValue if n == 0 => SysVarValue::String("AUTO".into()),
             OriginList => SysVarValue::String("[]".into()),
             _ => SysVarValue::UInt(n),
@@ -160,6 +181,7 @@ pub(crate) struct Policy {
     pub version: u64,
     pub plan_version: u64,
     pub handshake_version: u64,
+    binlog_unlimited: bool,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -169,6 +191,7 @@ impl Default for Policy {
             version: 0,
             plan_version: 0,
             handshake_version: 0,
+            binlog_unlimited: false,
         }
     }
 }
@@ -203,6 +226,9 @@ impl Policy {
         }
     }
     pub(crate) fn assign(&mut self, key: Key, value: &SysVarValue) -> Result<(), QueryError> {
+        if key == BinlogBytes {
+            self.binlog_unlimited = value.as_str() == Some("AUTO");
+        }
         let n = match key.spec().kind {
             Switch => u64::from(value.as_bool().unwrap()),
             Choice(list) => list
@@ -217,7 +243,7 @@ impl Policy {
                 )?));
                 0
             }
-            Auto(_) | DegreeValue if value.as_str() == Some("AUTO") => 0,
+            Auto(_) | DegreeValue | ByteLimit if value.as_str() == Some("AUTO") => 0,
             _ => value
                 .as_u64()
                 .ok_or_else(|| invalid("expected unsigned value"))?,
@@ -307,6 +333,14 @@ pub(crate) fn publish(
     db: Option<&Database>,
     other: impl FnOnce(),
 ) -> Result<(), QueryError> {
+    publish_prepared(changes, db, other, &mut || Ok(()))
+}
+pub(crate) fn publish_prepared(
+    changes: &[(&str, &SysVarValue)],
+    db: Option<&Database>,
+    other: impl FnOnce(),
+    save: &mut dyn FnMut() -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
     if !changes
         .iter()
         .any(|(k, _)| *k == CONNECTIONS || is_setting(k))
@@ -337,6 +371,11 @@ pub(crate) fn publish(
     if changed(Secure) && p.raw(Secure) == Some(1) {
         crate::replication::validate_secure_channels()?;
     }
+    let physical = changes.iter().any(|(k, _)| recovery::special(k));
+    if physical {
+        let db = db.ok_or_else(|| invalid("requires a database"))?;
+        recovery::apply(db, changes, &p, save)?;
+    }
     let negotiation = changed(QueueBytes) || changed(Chunk) || changed(Heartbeat);
     let planning = changed(Degree) || changed(Disable) || changed(Priority);
     let memory = changed(ExecutorPct) || changed(QueryPct) || changed(BufferPct);
@@ -348,7 +387,11 @@ pub(crate) fn publish(
         .map_err(|e| invalid(&format!("worker resize failed: {e}")))?;
     if let Some(db) = db {
         let update = |k| p.raw(k).filter(|_| changed(k));
-        db.adjust_resources(update(Io), update(BufferPct), update(Disk))?;
+        db.adjust_resources(
+            update(Io),
+            update(BufferPct),
+            if physical { None } else { update(Disk) },
+        )?;
     }
     if let Some(pools) = &mut prepared {
         pools.activate();
@@ -383,7 +426,7 @@ pub(super) fn register(reg: &mut Registry) {
             Number(min, max) => DataType::UInt { min, max },
             Switch => DataType::Bool,
             Choice(values) => DataType::Enum { values },
-            Auto(_) => DataType::String { max_len: None },
+            Auto(_) | ByteLimit => DataType::String { max_len: None },
             DegreeValue => DataType::UInt { min: 1, max: 256 },
             OriginList => DataType::StrictString {
                 max_len: Some(65536),
@@ -396,7 +439,11 @@ pub(super) fn register(reg: &mut Registry) {
             Scope::Global
         };
         let def = SysVarDef::new(s.name, scope, ty)
-            .with_aliases(s.aliases)
+            .with_aliases(if key == HardLimit {
+                &["memory_limit", "wb_memory_limit", "memory_limit_mb"]
+            } else {
+                s.aliases
+            })
             .with_scope_access(Access::ReadWrite, Access::SuperReadWrite);
         let mut var = SysVar::settable(
             def,
@@ -417,6 +464,9 @@ pub(super) fn register(reg: &mut Registry) {
                             }),
                     );
                 }
+                if key == BinlogBytes && p.binlog_limit().is_none() {
+                    return SysVarValue::String("AUTO".into());
+                }
                 key.value(p.configured(key))
             },
             move |ctx, v| {
@@ -428,7 +478,9 @@ pub(super) fn register(reg: &mut Registry) {
                 publish(&[(s.name, &v)], ctx.db, || {})
             },
         )
-        .with_default(if key == Degree {
+        .with_default(if key == BinlogBytes {
+            SysVarValue::String("AUTO".into())
+        } else if key == Degree {
             key.value(0)
         } else {
             key.value(s.default)
@@ -446,17 +498,14 @@ pub(super) fn register(reg: &mut Registry) {
                     v.as_str().ok_or_else(|| invalid("expected a JSON array"))?,
                 )?;
             }
-            if key == Disk {
-                if let Some(db) = ctx.db {
-                    db.validate_disk_floor(v.as_u64().unwrap_or(0))?;
-                }
-            }
             if let Some(session) = ctx.session.filter(|s| !s.internal_system_session) {
                 use crate::engine::auth::{Privilege, PrivilegeScope, RequiredPrivilege};
                 let privi = match key {
                     Origins => Privilege::Dynamic("API_KEY_ADMIN".into()),
                     Plugin => Privilege::CreateUser,
-                    Secure | Mode | WaitCount | Timeout => {
+                    BinlogBytes => Privilege::Dynamic("BINLOG_ADMIN".into()),
+                    Reserve | WalSize => Privilege::Reload,
+                    Secure | Mode | WaitCount | Timeout | Retained | SlotTimeout => {
                         Privilege::Dynamic("REPLICATION_SLAVE_ADMIN".into())
                     }
                     _ => return Ok(()),
@@ -555,6 +604,18 @@ pub(crate) fn metrics(db: &Database) -> Vec<(String, String)> {
         ),
         ("repl_links_pending_reconnect".into(), pending.to_string()),
         ("systems_policy_version".into(), p.version.to_string()),
+        (
+            "disk_recovery_reserve_bytes".into(),
+            db.recovery_reserve().to_string(),
+        ),
+        (
+            "repl_retention_pending".into(),
+            u8::from(crate::repl::retention_pending()).to_string(),
+        ),
+        (
+            "binlog_retention_paused".into(),
+            u8::from(crate::binlog::retention_paused()).to_string(),
+        ),
         ("disk_write_floor_bytes".into(), db.disk_floor().to_string()),
         (
             "buffer_pool_pct_overridden".into(),

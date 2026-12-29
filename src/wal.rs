@@ -1345,6 +1345,7 @@ pub struct LogManager {
     /// off-lock, so a second poll tick does not start a duplicate create for
     /// the same slot.
     next_segment_prep_in_flight: bool,
+    layout_epoch: u64,
     /// Whether the active segment's preallocated tail was overwritten with
     /// zeros ([`SegmentFill::Zero`]). A reservation-only active segment is
     /// replaced by a zero-filled successor as soon as the background preparer
@@ -1792,6 +1793,7 @@ impl LogManager {
                 write_buffer_bytes,
                 next_segment: None,
                 next_segment_prep_in_flight: false,
+                layout_epoch: 0,
                 active_fill: SegmentFill::Reserve,
                 fill_sample: (0, 0, 0),
                 reserve_sync_us: None,
@@ -2031,6 +2033,7 @@ impl LogManager {
             write_buffer_bytes,
             next_segment: None,
             next_segment_prep_in_flight: false,
+            layout_epoch: 0,
             active_fill: SegmentFill::Reserve,
             fill_sample: (0, 0, 0),
             reserve_sync_us: None,
@@ -2122,6 +2125,19 @@ impl LogManager {
         }
     }
 
+    /// The current file may contain committed frames past the new limit.
+    /// Change only the next rotation decision, never truncate the file.
+    pub(crate) fn change_segment_limit(&mut self, bytes: u64) {
+        if self.max_segment_bytes == bytes {
+            return;
+        }
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.max_segment_bytes = bytes;
+        if let Some(stale) = self.next_segment.take() {
+            drop(stale.file);
+            let _ = fs::remove_file(stale.tmp_path);
+        }
+    }
     pub fn write_buffer_bytes(&self) -> u64 {
         self.write_buffer_bytes as u64
     }
@@ -2548,9 +2564,11 @@ impl LogManager {
     /// prepared or the active segment is far from rotation. Driven by the
     /// background checkpointer poll (see `Database::maybe_checkpoint`'s worker).
     pub fn ensure_next_segment(log: &Arc<LogMutex>) -> Result<(), QueryError> {
-        let Some((next_id, tmp_path, prealloc, fill)) = ({
+        let Some(((next_id, tmp_path, prealloc, fill), epoch)) = ({
             let mut guard = log.lock();
-            guard.plan_next_segment_prep()
+            guard
+                .plan_next_segment_prep()
+                .map(|plan| (plan, guard.layout_epoch))
         }) else {
             return Ok(());
         };
@@ -2566,6 +2584,14 @@ impl LogManager {
         })();
         let mut guard = log.lock();
         match built {
+            Ok(file) if guard.layout_epoch != epoch => {
+                // No other preparer can use the shared temporary name until
+                // this worker has retired its file and released the mutex.
+                drop(file);
+                let _ = fs::remove_file(tmp_path);
+                guard.next_segment_prep_in_flight = false;
+                Ok(())
+            }
             Ok(file) => guard.install_prepared_segment(next_id, tmp_path, file, fill),
             Err(err) => {
                 // Let a later poll retry; the partial temp file (if any) is
