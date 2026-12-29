@@ -391,6 +391,9 @@ impl Database {
         }
         // Hold the directory lock across admission, WAL recovery and normal service.
         let dir_lock = crate::storage::dir_lock::DataDirLock::acquire(&data_dir)?;
+        let progress = StartupProgress::new(
+            config.durability != DurabilityMode::Memory && startup_progress_logging_enabled(),
+        );
         let control = crate::storage::control::Control::validate_existing(&data_dir)?;
         if snapshot_read_only && control.is_none() {
             return Err(error(
@@ -490,8 +493,11 @@ impl Database {
         }
         let t = Instant::now();
         let recovery_result = if snapshot_read_only {
-            let scan =
-                LogManager::scan_replay_with_mode(&data_dir, crate::wal::WalReadMode::ReadOnly)?;
+            let scan = LogManager::scan_replay_with_progress(
+                &data_dir,
+                crate::wal::WalReadMode::ReadOnly,
+                Some(&progress),
+            )?;
             let source = crate::storage::snapshot::SourceVisibility::from_wal(&scan.records)?;
             let image = crate::storage::image::inspect(&data_dir)?.ok_or_else(|| {
                 error(
@@ -529,6 +535,7 @@ impl Database {
                 config.startup_validation != StartupValidationMode::Off
                     && config.startup_validate_indexes,
                 context,
+                &progress,
             )?
         };
         let wal_recovery_us = t.elapsed().as_micros() as u64;
@@ -542,9 +549,14 @@ impl Database {
                 // The match scrutinee otherwise retains the old payloads
                 // throughout the rescan after REDO/UNDO appended WAL.
                 drop(stale_scan);
-                LogManager::scan_replay_with_mode(&data_dir, context.wal_read_mode())?
+                LogManager::scan_replay_with_progress(
+                    &data_dir,
+                    context.wal_read_mode(),
+                    Some(&progress),
+                )?
             }
         };
+        progress.stage("storage_metadata");
         // WAL replay can restore the persisted system file. Resolve the policy
         // from that recovered image before filtering undo, checkpointing or
         // touching the baseline. The SQL registry reuses this exact snapshot.
@@ -1123,6 +1135,7 @@ impl Database {
         // rows use ordinary transaction visibility, so active/rolled-back DD
         // writers are ignored while the committed catalog is opened. A fresh
         // directory is bootstrapped with one incremental catalog transaction.
+        progress.stage("catalog_open");
         let runtime_init_us = runtime_init_started.elapsed().as_micros() as u64;
         let t = Instant::now();
         if physical_replica && recovery.skipped_index_redo_records != 0 {
@@ -1202,6 +1215,7 @@ impl Database {
         // recovery has already settled page images and the authoritative DD
         // catalog is now loaded, so schema_version unambiguously selects
         // rollback (old generation) or roll-forward (new generation).
+        progress.stage("transaction_recovery");
         let recovered_incomplete = if !snapshot_read_only {
             db.recover_alter_copy_intents()?;
             // CTAS defers its DD generation until the row-load transaction has
@@ -1224,7 +1238,9 @@ impl Database {
         db.run_startup_validation(
             &mut recovery,
             clean_checkpoint_startup && !recovered_incomplete,
+            &progress,
         )?;
+        progress.stage("runtime_initialization");
         // DD property lookups require the dictionary indexes repaired above.
         db.imported_gtid_set()?;
         db.initialize_auto_increment_counters()?;
@@ -1437,6 +1453,7 @@ impl Database {
             db.lob_reclaim_spool.lock().pending =
                 db.lob_reclaim_dir().try_exists().map_err(io_err)?;
         }
+        drop(progress);
         db.last_recovery.total_startup_us = startup_started
             .elapsed()
             .as_micros()

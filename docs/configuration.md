@@ -26,12 +26,34 @@ Startup output begins with the wodenbase product version, MySQL compatibility
 version, build date, and Unicode text banner. The complete server version string is
 also available with `wodenbase --version` or `wodenbase -V` without starting the server.
 
-By default, startup reports one recovery summary followed by the MySQL listening
+Startup reports a recovery summary followed by the MySQL listening
 address, total server startup time, TLS mode, binary logging state, and slow SQL
 threshold. The final startup line is `wodenbase startup complete; ready for connections`.
 The total server startup time includes configuration, authentication
 initialization, storage recovery, replication initialization, and TLS setup up to
 the point where the MySQL accept loop is about to start.
+
+While opening persistent storage, both `summary` and `debug` log
+`wodenbase startup progress` every 10 seconds. Short opens produce no
+periodic lines. `elapsed_s` measures time since storage startup began and
+`phase_s` measures time in the current phase. The timer continues during
+long I/O waits, so counters may repeat.
+
+| Phase | How to read the counters |
+| --- | --- |
+| `wal_scan` | WAL segments scanned |
+| `wal_analysis`, `undo_analysis` | WAL records examined |
+| `redo_data`, `redo_indexes` | Records processed from each replay plan, including records skipped after prechecks |
+| `undo` | Records visited and current log sequence number (LSN). Undo chains can skip records, so there is no percentage. |
+| `heap_validation` | Files completed and pages checked across all workers |
+| `index_validation` | B-tree files checked |
+| `index_rebuild` | Tables repaired out of the tables requiring repair, and current table ID |
+
+Percentages apply only to the named phase. Readiness still requires the
+final startup line. An empty heap can have uninitialized local B-tree
+files. Startup summarizes their initialization once after successful repair.
+Missing indexes on populated tables and damaged files retain individual
+diagnostics.
 
 Set `startup_log_detail=debug` in `[wodenbase]`, or
 `WB_STARTUP_LOG_DETAIL=debug`, to include WAL scan, REDO/UNDO phase, zone summary,

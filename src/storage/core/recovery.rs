@@ -129,7 +129,9 @@ fn recover_from_wal(
     data_dir: &Path,
     durability: DurabilityMode,
 ) -> Result<RecoveryResult, QueryError> {
-    recover_from_wal_with_options(data_dir, durability, false, RecoveryContext::default())
+    recover_from_wal_with_options(
+        data_dir, durability, false, RecoveryContext::default(), &StartupProgress::new(false),
+    )
 }
 
 // A native base copy starts without source WAL. Only the installed seed
@@ -233,6 +235,7 @@ fn recover_from_wal_with_options(
     durability: DurabilityMode,
     precheck_indexes: bool,
     context: RecoveryContext,
+    progress: &StartupProgress,
 ) -> Result<RecoveryResult, QueryError> {
     let mut summary = RecoverySummary::default();
     if durability == DurabilityMode::Memory {
@@ -248,7 +251,10 @@ fn recover_from_wal_with_options(
     if startup_progress_logging_enabled() {
         log_startup_debug("wodenbase recovery: scanning WAL...");
     }
-    let mut scan = LogManager::scan_replay_with_mode(data_dir, context.wal_read_mode())?;
+    let mut scan = LogManager::scan_replay_with_progress(
+        data_dir, context.wal_read_mode(), Some(progress),
+    )?;
+    progress.phase("wal_analysis", "records", Some(scan.records.len()), "");
     context.validate_source_range(&scan.records)?;
     let physical_replica = crate::repl::role::physical_replica_on_disk(data_dir);
     if !context.is_restore() {
@@ -282,6 +288,7 @@ fn recover_from_wal_with_options(
     let mut prepared = RecoveryTxnSet::for_scan(&scan);
     for index in 0..scan.records.len() {
         let header = scan.records.header(index)?;
+        progress.advance(1);
         let txn_id = header.txn_id;
         if txn_id != 0 && !all_txns.contains(&txn_id) {
             if sparse_txns {
@@ -349,7 +356,7 @@ fn recover_from_wal_with_options(
         redo_cutoff = redo_cutoff.min(backup_floor);
     }
     let total_records = scan.records.len();
-    let redo_started = Instant::now();
+    progress.stage("redo_planning");
     // Partition redo records by target file. Heap / data / page
     // redo is self-contained file read-modify-write (page-LSN gated, no
     // shared log), so different files are fully independent and each file's
@@ -386,6 +393,12 @@ fn recover_from_wal_with_options(
     }
 
     // --- Pass 1: heap / data / page redo (parallel or serial) ---
+    progress.phase(
+        "redo_data",
+        "records",
+        Some(heap_partitions.values().map(Vec::len).sum()),
+        "",
+    );
     if !parallel {
         let mut state = RedoState::with_context(None, context);
         for &rec_idx in heap_partitions.values().flatten() {
@@ -397,6 +410,7 @@ fn recover_from_wal_with_options(
                 physical_replica,
                 &mut state,
             )?;
+            progress.advance(1);
         }
         summary.redone_records += state.redone_records;
     } else {
@@ -449,6 +463,7 @@ fn recover_from_wal_with_options(
                                 *first_err.lock().unwrap() = Some(err);
                                 break 'outer;
                             }
+                            progress.advance(1);
                         }
                     }
                     if let Err(err) = _recovery_io.finish() {
@@ -473,6 +488,12 @@ fn recover_from_wal_with_options(
     // --- Pass 2: index redo, ordered per file and parallel across files ---
     let mut recovery_log: Option<Arc<crate::wal::LogMutex>> = None;
     if has_index_redo {
+        progress.phase(
+            "redo_indexes",
+            "records",
+            Some(index_partitions.values().map(Vec::len).sum()),
+            "",
+        );
         let worker_count = recovery_worker_count(index_partitions.len());
         let index_parallel = worker_count > 1;
         if !index_parallel {
@@ -488,6 +509,7 @@ fn recover_from_wal_with_options(
             }
             for &rec_idx in index_partitions.values().flatten() {
                 if skip_prechecked_index_record(&published, rec_idx, &mut state)? {
+                    progress.advance(1);
                     continue;
                 }
                 let record = published.record(rec_idx)?;
@@ -499,6 +521,7 @@ fn recover_from_wal_with_options(
                     physical_replica,
                     &mut state,
                 )?;
+                progress.advance(1);
             }
             state.finish()?;
             summary.redone_records += state.redone_records;
@@ -555,7 +578,10 @@ fn recover_from_wal_with_options(
                             }
                             for &rec_idx in partition.iter() {
                                 match skip_prechecked_index_record(records, rec_idx, &mut state) {
-                                    Ok(true) => continue,
+                                    Ok(true) => {
+                                        progress.advance(1);
+                                        continue;
+                                    }
                                     Ok(false) => {}
                                     Err(err) => {
                                         *first_err.lock().unwrap() = Some(err);
@@ -575,6 +601,7 @@ fn recover_from_wal_with_options(
                                     *first_err.lock().unwrap() = Some(err);
                                     break 'outer;
                                 }
+                                progress.advance(1);
                             }
                         }
                         if let Err(err) = state.finish() {
@@ -601,7 +628,7 @@ fn recover_from_wal_with_options(
             recovery_log = Some(shared_log);
         }
     }
-    let _ = redo_started;
+    progress.stage("undo_planning");
 
     let losers = if physical_replica {
         // In-flight master transactions are NOT losers on a replica —
@@ -651,7 +678,10 @@ fn recover_from_wal_with_options(
         };
         let mut lsns_by_txn: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut skipped_by_txn: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        progress.phase("undo_analysis", "records", Some(scan.records.len()), "transactions");
+        progress.detail(losers.len() as u64);
         for record_index in 0..scan.records.len() {
+            progress.advance(1);
             let header = scan.records.header(record_index)?;
             if header.txn_id == 0 || committed.contains(&header.txn_id) {
                 use crate::wal::WalRecordType as T;
@@ -774,7 +804,12 @@ fn recover_from_wal_with_options(
         }
         // Full-page before images must be undone in reverse global WAL order.
         // Draining one transaction at a time can resurrect another loser's image.
+        // Undo walks predecessor chains and can skip whole intervals. An
+        // LSN is a cursor, not a denominator for a completion percentage.
+        progress.phase("undo", "records_visited", None, "current_lsn");
         while let Some((lsn, txn_id)) = undo_queue.pop() {
+            progress.detail(lsn);
+            progress.advance(1);
             if let Some((_, &(end, predecessor))) = skip_maps[&txn_id].range(..lsn).next_back() {
                 if lsn <= end {
                     if predecessor != 0 {
@@ -1092,16 +1127,19 @@ fn recover_from_wal_with_options(
         for file in spatial_files.values() {
             file.flush()?;
         }
+        progress.phase("undo_finish", "transactions", Some(losers.len()), "");
         let mut end_lsn = 0;
         for txn_id in losers {
             summary.undone_transactions += 1;
             end_lsn = log.lock().append(txn_id, WalPayload::EndTxn)?;
+            progress.advance(1);
         }
         // One barrier covers the entire compensation suffix and all endings.
         if end_lsn != 0 {
             LogManager::sync_durable_to(&log, end_lsn)?;
         }
     }
+    progress.stage("recovery_finalize");
     if !physical_replica {
         // A replica may have prepared a fresh binding before receiving the
         // source decision. Promotion/local loser recovery removes only the

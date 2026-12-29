@@ -33,6 +33,7 @@ pub(crate) use schema::DmlRowImages;
 pub(crate) mod schema;
 pub(crate) mod sequence;
 pub(crate) mod snapshot;
+pub(crate) mod startup_progress;
 mod stats;
 mod stats_codec;
 mod stats_store;
