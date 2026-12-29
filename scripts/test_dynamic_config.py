@@ -264,9 +264,11 @@ def services(cluster):
         cur.execute("CREATE API KEY 'limits'")
         token = list(cur.fetchone().values())[6]
 
-    def call(sql, mcp=False, **opts):
+    def call(sql, mcp=False, origin=None, **opts):
         data = {"sql": sql, **opts}
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        if origin:
+            headers["Origin"] = origin
         if mcp:
             headers.update({"accept": "application/json, text/event-stream",
                             "mcp-protocol-version": "2026-07-28",
@@ -280,6 +282,9 @@ def services(cluster):
             client.request("POST", "/mcp" if mcp else "/api/v1/sql", json.dumps(data), headers)
             resp = client.getresponse()
             body = resp.read().decode()
+            if origin and resp.status == 403:
+                assert "ORIGIN_DENIED" in body
+                return None
             if resp.getheader("Content-Type", "").startswith("text/event-stream"):
                 body = next(line[5:] for line in body.splitlines() if line.startswith("data:") and '"result"' in line)
             value = json.loads(body)
@@ -311,6 +316,12 @@ def services(cluster):
         assert call("SELECT 1", mcp)["results"]
     cluster.query(1, "SET GLOBAL wb_rest_max_json_response_bytes=1024")
     assert call("SELECT REPEAT('x',4096)")["error"]["code"] == "RESULT_TOO_LARGE"
+    origin = "https://console.example.org"
+    assert call("SELECT 1", True, origin=origin) is None
+    cluster.query(1, f"SET GLOBAL mcp_allowed_origins='{json.dumps([origin])}'")
+    assert call("SELECT 1", True, origin=origin)["results"]
+    cluster.query(1, "SET GLOBAL mcp_allowed_origins=DEFAULT")
+    assert call("SELECT 1", True, origin=origin) is None
     cluster.query(1, "SET GLOBAL wb_mcp_max_result_rows=1")
     assert call("SELECT 1 UNION ALL SELECT 2", True)["error"]["code"] == "RESULT_TOO_LARGE"
     cluster.query(1, "SET GLOBAL wb_mcp_max_result_bytes=8192")
@@ -378,20 +389,20 @@ def native_backup(cluster):
         assert cluster.query(2, "SELECT id FROM drain_t") == [{"id": 1}]
 
 
-def start_with_file(cluster, contents, *args, **settings):
+def start_with_file(cluster, contents, *args, node=1, **settings):
     import os
     import subprocess
-    path = cluster.root / "limits.cnf"
+    path = cluster.root / ("limits.cnf" if node == 1 else "replica.cnf")
     path.write_text("[wodenbase]\n" + contents)
     path.chmod(0o600)
     env = {k: v for k, v in os.environ.items() if not k.startswith("WB_")}
-    with (cluster.root / "node-1.log").open("ab") as log:
-        cluster.nodes[1] = subprocess.Popen([
+    with (cluster.root / f"node-{node}.log").open("ab") as log:
+        cluster.nodes[node] = subprocess.Popen([
             cluster.binary, "--config", str(path), "--host", "127.0.0.1",
-            "--port", str(cluster.ports[1][0]), "--data-dir", str(cluster.root / "1"), *args,
+            "--port", str(cluster.ports[node][0]), "--data-dir", str(cluster.root / str(node)), *args,
         ], env=dict(env, WB_TOKIO_WORKERS="2", WB_MEMORY_TARGET="768M", **settings),
             stdout=log, stderr=log)
-    cluster.until(lambda: cluster.query(1, "SELECT 1"))
+    cluster.until(lambda: cluster.query(node, "SELECT 1"))
 
 
 def file_cache(cluster):
@@ -1065,6 +1076,303 @@ def tuning_plans(cluster):
         cur.execute("DEALLOCATE PREPARE q")
 
 
+def system_metrics(cluster, node=1):
+    return {row["METRIC_NAME"]: row["METRIC_VALUE"] for row in cluster.query(
+        node, "SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS")}
+
+
+def systems_settings(cluster):
+    mib = 1 << 20
+    settings = {
+        "buffer_pool_pct": (25, 101), "executor_memory_pct": (25, 0),
+        "query_mem_quota_pct": (25, 101), "parallel_degree": (6, 257),
+        "parallel_disable": ("OFF", 2), "event_workers": (3, 33),
+        "backup_queue_capacity": (3, 257), "backup_workers": (4, 9),
+        "lock_wait_ms": (1700, -1), "repl_apply_workers": (4, 17),
+        "repl_relay_segment_bytes": (8192, 4095), "repl_reconnect_ms": (250, 0),
+        "workload_priority_enabled": ("OFF", 2), "buffer_pool_io_threads": (3, 17),
+        "repl_apply_queue_bytes": (mib, 65535), "repl_chunk_bytes": (2*mib, 4095),
+        "repl_heartbeat_ms": (250, 0), "repl_max_inflight_bytes": (65536, 4095),
+        "repl_require_secure_transport": ("ON", 2),
+        "default_auth_plugin": ("mysql_native_password", "'unknown'"),
+        "mcp_allowed_origins": ('["https://example.org"]', "'[1]'"),
+        "disk_write_min_free_bytes": (2048*mib, 0), "sequence_wal_batch": (7, 0),
+        "repl_mode": ("semi_sync", "'unknown'"), "repl_semi_sync_wait_count": (2, 0),
+        "repl_semi_sync_timeout_ms": (40, 0),
+    }
+    start(cluster)
+    def run(sql):
+        return cluster.query(1, sql)
+
+    defaults = {r["Variable_name"]: r["Value"] for r in run("SHOW GLOBAL VARIABLES")
+                if r["Variable_name"].removeprefix("wb_") in settings}
+    assert len(defaults) == 26, defaults
+    expected = {"wb_" + k: v[0] for k, v in settings.items()}
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        for name, (_, invalid) in settings.items():
+            if name != "parallel_degree":
+                rejected(cur.execute, f"SET SESSION wb_{name}=DEFAULT", 1229)
+            rejected(cur.execute, f"SET PERSIST_ONLY {name}={invalid}", 1231)
+        cur.execute("CREATE USER 'limited'@'%' IDENTIFIED BY 'pw'")
+    with cluster.connect(1, user="limited", password="pw", database=None) as conn, conn.cursor() as cur:
+        for name in settings:
+            rejected(cur.execute, f"SET GLOBAL {name}=DEFAULT", 1227)
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        cur.execute("SET SESSION wb_parallel_degree=7")
+        run("SET PERSIST " + ", ".join(f"{k}='{v[0]}'" for k, v in settings.items()))
+        cur.execute("SELECT @@session.wb_parallel_degree AS degree")
+        assert cur.fetchone()["degree"] == 7
+        cur.execute("SET SESSION wb_parallel_degree=DEFAULT")
+        cur.execute("SELECT @@session.wb_parallel_degree AS degree")
+        assert cur.fetchone()["degree"] == 6
+    check_values(cluster, expected)
+    with cluster.connect(1) as fresh:
+        assert fresh._auth_plugin_name == "mysql_native_password", fresh._auth_plugin_name
+    run("CREATE USER 'new_plugin'@'%' IDENTIFIED BY 'sample-pass'")
+    with cluster.connect(1, user="new_plugin", password="sample-pass", database=None) as fresh:
+        assert fresh._auth_plugin_name == "mysql_native_password"
+    run("SET GLOBAL default_auth_plugin='caching_sha2_password'")
+    with cluster.connect(1, user="new_plugin", password="sample-pass", database=None) as fresh:
+        assert fresh._auth_plugin_name == "caching_sha2_password"
+    run("SET GLOBAL default_auth_plugin='mysql_native_password'")
+    assert run("SELECT @@session.wb_parallel_degree AS degree")[0]["degree"] == 6
+    metrics = system_metrics(cluster)
+    for name, value in {
+        "buffer_pool_pages": 12288, "executor_memory_target_bytes": 192*mib,
+        "query_mem_limit_bytes": 48*mib, "buffer_pool_io_threads": 3,
+        "lock_wait_ms": 1700, "repl_next_chunk_bytes": mib,
+        "repl_next_max_inflight_bytes": mib,
+    }.items():
+        assert int(metrics[name]) == value, (name, metrics[name], value)
+    assert {r["VARIABLE_NAME"] for r in run(
+        "SELECT VARIABLE_NAME FROM performance_schema.persisted_variables")} == set(expected)
+    restart(cluster)
+    check_values(cluster, expected)
+    run("SET PERSIST_ONLY parallel_degree='AUTO', buffer_pool_io_threads=DEFAULT")
+    check_values(cluster, expected)
+    cluster.stop(1, crash=True)
+    start(cluster, WB_PARALLEL_DEGREE=9, WB_BUFFER_POOL_IO_THREADS=2)
+    check_values(cluster, dict(expected, wb_parallel_degree=4, wb_buffer_pool_io_threads="AUTO"))
+    run("SET GLOBAL " + ", GLOBAL ".join(f"wb_{k}=DEFAULT" for k in settings))
+    check_values(cluster, defaults)
+    for name in settings:
+        run(f"RESET PERSIST {name}")
+    restart(cluster)
+    check_values(cluster, defaults)
+
+
+def managed_reload(cluster):
+    import os
+    import signal
+    import socket
+    import ssl
+    import subprocess
+    if os.name != "posix":
+        return
+    port = available_port()
+    root = cluster.root.resolve()
+    source = root / "limits.cnf"
+    base = f"rest_enabled=ON\nrest_port={port}\n"
+    plain = "ssl_mode=disabled\nrest_tls_mode=disabled\n"
+    start_with_file(cluster, base + plain)
+    for name in ("main", "http"):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-days", "2", "-subj", "/CN=localhost",
+                        "-keyout", str(root / f"{name}.key"), "-out", str(root / f"{name}.crt")],
+                       check=True, capture_output=True)
+    for name, obj in [("ai", {"version": 1}), ("http", {"version": 1}), ("store", {"buckets": []})]:
+        path = root / f"{name}.json"
+        path.write_text(json.dumps(obj))
+        path.chmod(0o600)
+    def hup(contents):
+        previous = int(system_metrics(cluster)["config_reload_attempts"])
+        source.write_text("[wodenbase]\n" + base + contents)
+        cluster.nodes[1].send_signal(signal.SIGHUP)
+        cluster.until(lambda: int(system_metrics(cluster)["config_reload_attempts"]) > previous)
+        return system_metrics(cluster)
+
+    def cert(name):
+        return ssl.PEM_cert_to_DER_cert((root / f"{name}.crt").read_text())
+
+    def rest_cert():
+        with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
+            with ssl._create_unverified_context().wrap_socket(sock, server_hostname="localhost") as tls:
+                return tls.getpeercert(binary_form=True)
+
+    def mysql_cert():
+        with cluster.connect(1, ssl={"check_hostname": False}) as conn:
+            return conn._sock.getpeercert(binary_form=True) if conn._secure else None
+
+    files = (f"ai_local_config={root}/ai.json\nhttp_local_config={root}/http.json\n"
+             f"object_store_config={root}/store.json\nbackup_remote_spool_dir={root}/spool\n")
+    native = (f"repl_tls_mode=verify_identity\nrepl_tls_ca={root}/main.crt\n"
+              f"repl_tls_cert={root}/main.crt\nrepl_tls_key={root}/main.key\n"
+              "repl_tls_server_name=localhost\n")
+    shared = (f"ssl_mode=auto\nssl_ca={root}/main.crt\nssl_cert={root}/main.crt\n"
+              f"ssl_key={root}/main.key\nrest_tls_mode=required\n")
+    separate = f"rest_ssl_cert={root}/http.crt\nrest_ssl_key={root}/http.key\n"
+    assert mysql_cert() is None
+    with cluster.connect(1) as old, old.cursor() as cur:
+        metrics = hup(files + native + shared)
+        for group in ["ai", "http", "object_store", "spool", "repl_tls", "listener_tls"]:
+            assert int(metrics[f"config_reload_{group}_version"]) == 1, group
+        assert (root / "spool").is_dir()
+        assert mysql_cert() == rest_cert() == cert("main")
+        cur.execute("SELECT 1")
+        hup(files + native + shared + separate)
+        assert mysql_cert() == cert("main") and rest_cert() == cert("http")
+        invalid = (files.replace("ai.json", "absent.json").replace("http.json", "absent.json")
+                   .replace("store.json", "absent.json").replace("/spool", "/1/tmp")
+                   + native.replace("main.key", "http.key")
+                   + shared + separate.replace("http.key", "main.key"))
+        metrics = hup(invalid)
+        assert int(metrics["config_reload_failures"]) == 1
+        for group in ["ai", "http", "object_store", "spool", "repl_tls", "listener_tls"]:
+            assert int(metrics[f"config_reload_{group}_version"]) == 2, group
+        assert mysql_cert() == cert("main") and rest_cert() == cert("http")
+    with cluster.connect(1, ssl={"check_hostname": False}) as old, old.cursor() as cur:
+        hup(plain)
+        assert mysql_cert() is None
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            client.request("GET", "/")
+            assert client.getresponse().status >= 200
+        cur.execute("SELECT 1")
+    cluster.stop(1)
+    start_with_file(cluster, base + shared + separate + files + native)
+    assert mysql_cert() == cert("main") and rest_cert() == cert("http")
+
+
+def systems_replication(cluster):
+    import os
+    import signal
+    import subprocess
+    if os.name != "posix":
+        return
+    root = cluster.root.resolve()
+
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, check=True, capture_output=True)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-subj", "/CN=TestRoot", "-keyout", "ca.key", "-out", "ca.crt")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+            "-keyout", "node.key", "-out", "node.csr")
+    (root / "extensions").write_text("subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n"
+                                     "extendedKeyUsage=clientAuth,serverAuth\n")
+    openssl("x509", "-req", "-in", "node.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "2", "-out", "node.crt", "-extfile", "extensions")
+    common = dict(WB_REPL_AUTH_TOKEN="config-regression-token-on-loopback",
+                  WB_REPL_BIND_HOST="127.0.0.1")
+    start_with_file(cluster, "repl_tls_mode=disabled\n", WB_ROLE="master",
+                    WB_REPL_PORT=str(cluster.ports[1][1]), **common)
+    cluster.query(1, "CREATE TABLE native_data(id INT PRIMARY KEY, v VARBINARY(8192))")
+    start_with_file(cluster, "repl_tls_mode=disabled\n", node=2, WB_ROLE="replica",
+                    WB_REPL_MASTER_HOST="127.0.0.1", WB_REPL_MASTER_PORT=str(cluster.ports[1][1]),
+                    WB_REPL_PORT=str(cluster.ports[2][1]), **common)
+    cluster.caught_up(1, 2)
+    cluster.query(1, "SET GLOBAL repl_semi_sync_wait_count=2, GLOBAL repl_mode=semi_sync, "
+                     "GLOBAL repl_max_connections=2, GLOBAL repl_semi_sync_timeout_ms=50")
+    rejected(lambda sql: cluster.query(1, sql), "SET GLOBAL repl_max_connections=1", 1231)
+    cluster.query(1, "SET GLOBAL repl_max_connections=1, GLOBAL repl_semi_sync_wait_count=1, "
+                     "GLOBAL repl_semi_sync_timeout_ms=3000, GLOBAL repl_max_inflight_bytes=8192")
+    for node in [1, 2]:
+        cluster.query(node, "SET GLOBAL repl_chunk_bytes=8192, GLOBAL repl_heartbeat_ms=150, "
+                            "GLOBAL repl_apply_queue_bytes=65536, GLOBAL repl_reconnect_ms=100")
+        (root / ("limits.cnf" if node == 1 else "replica.cnf")).write_text(
+            f"[wodenbase]\nrepl_tls_mode=verify_identity\nrepl_tls_ca={root}/ca.crt\n"
+            f"repl_tls_cert={root}/node.crt\nrepl_tls_key={root}/node.key\n"
+            "repl_tls_server_name=localhost\n")
+        cluster.nodes[node].send_signal(signal.SIGHUP)
+        cluster.until(lambda: int(system_metrics(cluster, node)["config_reload_repl_tls_version"]) == 1)
+    for node in [1, 2]:
+        assert int(system_metrics(cluster, node)["repl_links_pending_reconnect"]) > 0
+    # The existing socket continues streaming until explicitly reconnected.
+    cluster.query(1, "INSERT INTO native_data VALUES(1,REPEAT('x',8000))")
+    cluster.caught_up(1, 2)
+    cluster.query(2, "STOP WB REPLICATION")
+    cluster.until(lambda: cluster.master(1)["Connected_Senders"] == 0)
+    cluster.query(2, "START WB REPLICATION")
+    cluster.until(lambda: cluster.master(1)["Connected_Senders"] == 1)
+    cluster.caught_up(1, 2)
+    for node in [1, 2]:
+        assert int(system_metrics(cluster, node)["repl_links_pending_reconnect"]) == 0
+    before = cluster.master(1)["Semi_Sync_Acked_Commits"]
+    for i in range(2, 7):
+        cluster.query(1, f"INSERT INTO native_data VALUES({i},REPEAT('x',8000))")
+    cluster.caught_up(1, 2)
+    assert cluster.master(1)["Semi_Sync_Acked_Commits"] > before
+    assert cluster.query(2, "SELECT SUM(LENGTH(v)) AS n FROM native_data")[0]["n"] == 48000
+    cluster.query(1, "SET GLOBAL repl_mode=async")
+
+
+def systems_resources(cluster):
+    import concurrent.futures
+    mib = 1 << 20
+    start(cluster, WB_BUFFER_POOL_PAGES=4096, WB_QUERY_MEM_LIMIT_MB=32,
+          WB_EXECUTOR_MEMORY_TARGET=128, WB_REPL_APPLY_QUEUE_BYTES=65536,
+          WB_REPL_CHUNK_BYTES=2*mib)
+    def run(sql):
+        return cluster.query(1, sql)
+
+    run("SET PERSIST buffer_pool_pct=25, executor_memory_pct=25, query_mem_quota_pct=25")
+    metrics = system_metrics(cluster)
+    assert int(metrics["buffer_pool_pages"]) == 4096
+    assert int(metrics["executor_memory_target_bytes"]) == 128*mib
+    assert int(metrics["query_mem_limit_bytes"]) == 32*mib
+    for key in ["buffer_pool_pct", "executor_memory_pct", "query_mem_quota_pct"]:
+        assert metrics[key + "_overridden"] == "1"
+    assert int(metrics["repl_next_chunk_bytes"]) == 65536
+    run(f"SET GLOBAL repl_apply_queue_bytes={4*mib}")
+    assert int(system_metrics(cluster)["repl_next_chunk_bytes"]) == 2*mib
+    for name in ["wb_buffer_pool_pages", "wb_executor_memory_target_mb", "wb_query_mem_limit_mb"]:
+        run(f"SET PERSIST {name}='AUTO'")
+    metrics = system_metrics(cluster)
+    assert int(metrics["buffer_pool_pages"]) == 12288
+    assert int(metrics["executor_memory_target_bytes"]) == 192*mib
+    assert int(metrics["query_mem_limit_bytes"]) == 48*mib
+    # Group validation must compare the durable and running pairs separately.
+    run("SET GLOBAL repl_max_connections=20")
+    rejected(run, "SET PERSIST repl_mode=semi_sync, repl_semi_sync_wait_count=19", 1231)
+    run("SET PERSIST_ONLY repl_max_connections=20, repl_mode=semi_sync, repl_semi_sync_wait_count=19")
+    check_values(cluster, {"wb_repl_mode": "async"})
+    run("SET GLOBAL repl_max_connections=2")
+    rejected(run, "SET GLOBAL backup_workers=5, GLOBAL buffer_pool_io_threads=1, "
+                  "GLOBAL repl_mode=semi_sync, GLOBAL repl_semi_sync_wait_count=3", 1231)
+    assert int(system_metrics(cluster)["buffer_pool_io_threads"]) == int(metrics["buffer_pool_io_threads"])
+    check_values(cluster, {"wb_backup_workers": 2, "wb_repl_mode": "async"})
+    run("SET PERSIST_ONLY repl_mode=async")
+    run("CREATE SEQUENCE positive")
+    run("CREATE SEQUENCE negative INCREMENT BY -1 MINVALUE 1 MAXVALUE 999 START WITH 999")
+    for i, batch in enumerate([2, 1, 20, 5]):
+        run(f"SET GLOBAL sequence_wal_batch={batch}")
+        assert run("SELECT NEXTVAL('positive') AS n")[0]["n"] == i+1
+        assert run("SELECT NEXTVAL('negative') AS n")[0]["n"] == 999-i
+    cluster.stop(1, crash=True)
+    start(cluster, WB_BUFFER_POOL_PAGES=4096, WB_QUERY_MEM_LIMIT_MB=32, WB_EXECUTOR_MEMORY_TARGET=128)
+    assert run("SELECT NEXTVAL('positive') AS n")[0]["n"] > 4
+    assert run("SELECT NEXTVAL('negative') AS n")[0]["n"] < 996
+    metrics = system_metrics(cluster)
+    assert int(metrics["buffer_pool_pages"]) == 12288
+    assert int(metrics["executor_memory_target_bytes"]) == 192*mib
+    assert int(metrics["query_mem_limit_bytes"]) == 48*mib
+    run("CREATE TABLE io_changes(id INT PRIMARY KEY, v INT)")
+    def writer():
+        with cluster.connect(1) as conn, conn.cursor() as cur:
+            for i in range(50):
+                cur.execute("INSERT INTO io_changes VALUES (%s,%s)", (i, i))
+    def resize():
+        with cluster.connect(1) as conn, conn.cursor() as cur:
+            for n in [1, 4, 2, 5, 1]:
+                cur.execute(f"SET GLOBAL buffer_pool_io_threads={n}, GLOBAL backup_workers={n}, "
+                            f"GLOBAL event_workers={n}, GLOBAL workload_priority_enabled={n%2}")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [pool.submit(fn) for fn in [writer, resize, resize]]
+        for job in jobs:
+            job.result(timeout=60)
+    restart(cluster)
+    assert run("SELECT SUM(v) AS total FROM io_changes")[0]["total"] == sum(range(50))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -1073,7 +1381,7 @@ def main():
         binlog, semi_sync_aliases, replication_aliases, limits, sessions, services, outbound, native_backup,
         diagnostics, file_cache, workload, phase_two_settings, policy_concurrency, hnsw,
         hash_join_row, hash_join_vector, admission_startup, admission_settings, admission_sessions,
-        admission_sequence, admission_replication, tuning_settings, tuning_requests, tuning_backup, tuning_plans,
+        admission_sequence, admission_replication, tuning_settings, tuning_requests, tuning_backup, tuning_plans, systems_settings, systems_resources, systems_replication, managed_reload,
     ]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))

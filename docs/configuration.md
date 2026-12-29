@@ -362,6 +362,139 @@ SELECT @@GLOBAL.wb_workload_high_cost_limit, @@GLOBAL.wb_hash_join_mem_limit_mb;
 SET GLOBAL hash_join_mem_limit_mb = DEFAULT;
 ```
 
+### Online resource, worker and replication policies
+
+These 26 settings accept `SET GLOBAL`, `SET PERSIST` and `SET PERSIST_ONLY`.
+Use the names below or omit the `wb_` prefix. Both forms use one persisted
+key. Numeric ranges here apply to SQL. Existing startup options retain
+their own validation, including CPU and shard caps. `DEFAULT` restores
+the compiled choice. `RESET PERSIST` removes the saved key and keeps the
+running value. The exception to GLOBAL-only scope is `wb_parallel_degree`,
+which also has a session value.
+
+| SQL variable | Default | Valid SQL values | Effective boundary |
+| --- | ---: | --- | --- |
+| `wb_buffer_pool_pct` | AUTO | 'AUTO' or 1–100 | After page resizing succeeds, at least 1024 pages |
+| `wb_executor_memory_pct` | 30 | 1–100 | Next work-area calculation |
+| `wb_query_mem_quota_pct` | 42 | 1–100 | New query budgets, as a percentage of the executor target |
+| `wb_parallel_degree` | AUTO | 'AUTO' or 1–256 | New sessions and tasks, automatic planner default 4 |
+| `wb_parallel_disable` | OFF | ON or OFF | New plans and maintenance work, preserving session requests |
+| `wb_backup_workers` | 2 | 1–8 | New task permits and idle workers |
+| `wb_backup_queue_capacity` | 64 | 1–256 | New submissions |
+| `wb_event_workers` | AUTO | 'AUTO' or 1–32 | Next dispatch, automatic CPU count capped at 4 |
+| `wb_lock_wait_ms` | 30000 | Unsigned milliseconds | New storage waits, session and internal deadlines still take precedence |
+| `wb_repl_apply_workers` | 1 | 1–16 | Next logical apply batch, subject to CPU, ordering and memory limits |
+| `wb_repl_relay_segment_bytes` | 33554432 | 4096–1099511627776 | Next complete transaction boundary, existing segments stay readable |
+| `wb_repl_reconnect_ms` | 1000 | 1–60000 | Next native retry calculation, with jitter and exponential backoff |
+| `wb_workload_priority_enabled` | ON | ON or OFF | New admission, with queued work still serviced |
+| `wb_buffer_pool_io_threads` | AUTO | 'AUTO' or 1–16 | After reassignment of IO stripes, capped by shard count |
+| `wb_repl_apply_queue_bytes` | 16777216 | 65536–1073741824 | Next native receiver negotiation |
+| `wb_repl_chunk_bytes` | 1048576 | 4096–67107840 | Next native transfer, subject to local and peer limits |
+| `wb_repl_heartbeat_ms` | 1000 | 1–60000 | Next native handshake |
+| `wb_repl_max_inflight_bytes` | 33554432 | At least 4096 | Next sender budget check, at least one negotiated chunk |
+| `wb_repl_require_secure_transport` | OFF | ON or OFF | New logical replica connections |
+| `wb_default_auth_plugin` | caching_sha2_password | caching_sha2_password, mysql_native_password, sha256_password | New handshakes and accounts created without an explicit plugin |
+| `wb_mcp_allowed_origins` | [] | JSON array of HTTP(S) origins | Next MCP request, replacing the whole allow-list |
+| `wb_disk_write_min_free_bytes` | AUTO | 'AUTO' or at least one WAL segment plus 32 MiB | Next disk pressure check on a protected volume |
+| `wb_sequence_wal_batch` | 32 | 1–9223372036854775807 | New reservation windows only |
+| `wb_repl_mode` | async | async or semi_sync | Next native commit |
+| `wb_repl_semi_sync_wait_count` | 1 | 1–1024 | New native confirmation waits |
+| `wb_repl_semi_sync_timeout_ms` | 10000 | Positive, representable milliseconds | New native waits including remote sequence confirmation |
+
+```sql
+SET GLOBAL wb_executor_memory_pct=25, GLOBAL wb_query_mem_quota_pct=25;
+SET GLOBAL wb_buffer_pool_pages='AUTO';
+SET SESSION wb_parallel_degree=DEFAULT;
+SET PERSIST wb_repl_max_connections=4, wb_repl_mode='semi_sync',
+            wb_repl_semi_sync_wait_count=2, wb_repl_semi_sync_timeout_ms=500;
+SET PERSIST_ONLY wb_mcp_allowed_origins='["https://console.example.org"]';
+```
+
+Explicit `wb_buffer_pool_pages`, `wb_executor_memory_target_mb` and
+`wb_query_mem_limit_mb` take precedence. Assign `'AUTO'` to each absolute
+setting to resume percentage-based sizing, including when an explicit
+startup value exists. Zero remains invalid. A blocked pool shrink can
+fail. Check `information_schema.WB_ENGINE_STATUS` for `buffer_pool_pages`,
+`executor_memory_target_bytes`, `query_mem_limit_bytes` and the three
+`*_pct_overridden` indicators. Reducing queue capacity never discards
+accepted jobs. Excess workers finish their current job before retiring.
+Track `event_workers_live`, `backup_workers_live`, `event_jobs_queued`,
+`backup_jobs_queued` and `buffer_pool_io_threads`. Backup workers are
+created lazily. The IO automatic target is half the available CPU count,
+rounded down with a minimum of one.
+
+Global writes require the usual system-variable administration rights.
+Origin changes additionally require `API_KEY_ADMIN`, plugin changes
+`CREATE USER`, and transport enforcement and native confirmation changes
+`REPLICATION_SLAVE_ADMIN`. Existing accounts keep their credentials.
+Secure or stop running plaintext logical channels before enforcing TLS.
+For semi-sync, update the wait count and connection cap together if
+needed. The running and next-start combinations are checked separately.
+First-time physical bootstrap precedes persisted SQL replay and still
+uses startup settings.
+
+Monitor `systems_policy_version` and `repl_next_chunk_bytes`,
+`repl_next_apply_queue_bytes` and `repl_next_max_inflight_bytes` for local
+targets. `repl_handshake_target_version`, `repl_handshake_oldest_version`
+and `repl_links_pending_reconnect` track native attempts using older
+chunk, queue or heartbeat settings. Existing connections are kept.
+For an immediate change, first check replication health and ACK capacity,
+then stop and start one replica at a time and verify catch-up. Logical
+channel metrics include `apply_workers_target`, `segment_bytes_target`
+and `last_batch_width_limit`. SQL changes do not rewrite existing relay
+segments, revoke issued sequence values or recall in-flight frames.
+
+To roll back, record the current GLOBAL values, explicit overrides and
+`performance_schema.persisted_variables` before the change. Restore the
+running settings, then use `SET PERSIST_ONLY` for previously saved keys and
+`RESET PERSIST` only for newly created keys. Check `variables_info` for
+the source and confirm the effective limits after each step.
+
+### Managed file and TLS reload
+
+On Unix, a process operator can replace the original `--config` file and
+send `kill -HUP <server-pid>`. With no option file the server can still
+reread configured certificate and policy files. Use a trusted directory,
+write a complete replacement with the original permissions, and rename
+it atomically. Original environment and command-line overrides still
+win. Omitting a setting from the new file restores its startup default
+unless an override applies. Keep the previous file and all referenced
+materials until the new handshakes and requests have been verified.
+
+| Group | Reloaded options | Behavior |
+| --- | --- | --- |
+| `ai` | `ai_local_config` | Validate the new policy and advance the generation checked by active calls |
+| `http` | `http_local_config` | Replace the validated HTTP policy and invalidate old requests |
+| `spool` | `backup_remote_spool_dir` | Require a writable absolute directory outside the data directory. Active captures keep their workspace |
+| `object_store` | `object_store_config` | Build the bucket map before replacement. Existing store handles retain their client |
+| `repl_tls` | `repl_tls_ca`, `repl_tls_cert`, `repl_tls_key`, `repl_tls_mode`, `repl_tls_server_name` | Replace both halves of the native TLS configuration for future connections. Non-loopback endpoints require mTLS |
+| `listener_tls` | `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_mode`, `rest_ssl_cert`, `rest_ssl_key`, `rest_tls_mode` | Replace the MySQL and REST/MCP acceptors together. A REST-specific pair overrides inheritance |
+
+A malformed option file prevents the reload. After parsing, each group
+is independent. A rejected group keeps its last active version and other
+valid groups can advance. Check the server log and the metrics below.
+A failed reload leaves the edited file on disk. Correct or restore it
+before restarting and signal again. A successful reload cannot guarantee
+trust by the remote peer. Verify a new client connection and replication
+progress before retiring old keys. Existing sockets retain their
+negotiated transport. A mode change keeps the same listening addresses.
+Plaintext REST requires loopback and cannot replace the primary HTTPS
+listener while an additional loopback HTTP listener is configured.
+
+```sql
+SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS
+ WHERE METRIC_NAME LIKE 'config_reload_%';
+```
+
+`config_reload_attempts` counts completed passes. `config_reload_failures`
+counts passes with errors. `config_reload_<group>_version` counts successful
+publications for that group. These counters reset on process restart.
+The 16 options use the startup file for persistence. SQL compatibility
+variables such as `ssl_cert` do not rotate server credentials. The existing
+`ALTER SYSTEM RELOAD AI CONFIG` and `ALTER SYSTEM RELOAD HTTP CONFIG`
+commands reread the currently active path. Other startup-only changes
+and changes on platforms without `SIGHUP` require a restart.
+
 ### Changing runtime policies
 
 Use a grouped assignment when updating related settings. For example,
@@ -448,7 +581,7 @@ The override order from lowest to highest is:
 The config file and environment variables are never written back. When `RESTART`
 executes, the new process rereads the files using the original command line, so
 changes to the files take effect after the restart. Static options such as
-storage layout, listening address, and thread counts require a restart; dynamic
+storage layout and listening addresses require a restart. Dynamic
 system variables can be changed with `SET GLOBAL` and persisted with
 `SET PERSIST`. `mysqld-auto.cnf` is managed only by `SET PERSIST`,
 `SET PERSIST_ONLY`, and `RESET PERSIST` and should not be edited by hand.
@@ -556,7 +689,7 @@ client stops reading, `net_write_timeout` bounds that wait; `KILL CONNECTION`
 can close immediately.
 
 - `SIGINT`, `SIGTERM`, SQL `SHUTDOWN`, and `RESTART` all perform a controlled
-  shutdown; `SIGHUP` logs that configuration reload is unsupported and does not
+  shutdown. `SIGHUP` requests a [managed reload](#managed-file-and-tls-reload) and does not
   trigger shutdown. A failed final checkpoint cancels the restart and causes a
   non-zero exit. An SQL OK acknowledges the request. Check the process status
   and logs for the outcome.
@@ -807,7 +940,7 @@ or worker scheduling. The unsigned counters `sync_source_info`,
 ### Parallel MySQL replication
 
 Use `repl_apply_workers` in the startup file or `WB_REPL_APPLY_WORKERS`
-to set the per-channel worker limit from 1 to 16. The default is 1. With
+to set the per-channel worker limit from 1 to 16. Use `SET GLOBAL wb_repl_apply_workers` for live changes. The default is 1. With
 multiple workers, independent GTID row transactions can execute concurrently
 and commit in source order. The read-only global variables `replica_parallel_workers`
 and `slave_parallel_workers` report the configured limit.
