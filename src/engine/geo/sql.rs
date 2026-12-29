@@ -2161,12 +2161,16 @@ fn st_length(name: &str, values: &[Value]) -> Result<Value, QueryError> {
     check_range(name, values, 1, 2)?;
     let g = geom_value(&values[0], name)?;
     let srs = super::srs::require(g.srid, name)?;
-    reject_geographic_srs(name, srs)?;
-    let length = match &g.geom {
-        Geom::LineString(_) | Geom::MultiLineString(_) => algo::length(&g.geom),
-        _ => return Ok(Value::Null),
-    };
+    if !matches!(g.geom, Geom::LineString(_) | Geom::MultiLineString(_)) {
+        return Ok(Value::Null);
+    }
     let scale = measurement_unit_scale(name, srs, values.get(1))?;
+    let length = if srs.kind == super::srs::SrsKind::Geographic {
+        algo::geographic_length_checked(&g.geom, srs, crate::engine::cancel::check_cancelled)?
+            .ok_or_else(|| invalid_gis_data(name))?
+    } else {
+        algo::length(&g.geom)
+    };
     Ok(Value::Double(length * scale))
 }
 

@@ -545,14 +545,15 @@ inclusion differs between contains/within and MBR covers/covered-by. A rectangle
 relationship is not proof of exact geometry containment.
 
 The supported GIS scope covers geometry construction, properties, Cartesian
-measurements, topological and MBR predicates, and projection transforms.
+measurements, geographic line lengths, topological and MBR predicates, and projection transforms.
 Capabilities outside this scope return explicit unsupported errors rather
 than silently degraded results:
 
 | Capability | Current support |
 | --- | --- |
 | Cartesian/projected planar measurements | Supported with stated geometry/unit constraints |
-| Geographic ST_AREA/ST_LENGTH/ST_DISTANCE | Explicit unsupported error |
+| Geographic [ST_LENGTH](st_length.md) | LineString and MultiLineString lengths in metres or the requested linear unit |
+| Geographic ST_AREA/ST_DISTANCE | Explicit unsupported error |
 | ST_DISTANCE_SPHERE | Spherical Point/MultiPoint calculation; default radius 6370986 metres |
 | ST_TRANSFORM | Built-in 4326 to/from 3857 and additional EPSG and text CRS conversions with PROJ |
 | ST_TRANSFORMPIPELINE and ST_INVERSETRANSFORMPIPELINE | Explicit PROJ operations on XY coordinates |

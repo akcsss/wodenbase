@@ -36,6 +36,12 @@ pub struct AngularUnit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spheroid {
+    pub semi_major_metres: f64,
+    pub flattening: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinearUnit {
     pub metres_per_unit: f64,
 }
@@ -354,6 +360,7 @@ pub struct SrsDefinition {
     pub kind: SrsKind,
     pub axis_order: AxisOrder,
     pub angular_unit: Option<AngularUnit>,
+    pub spheroid: Option<Spheroid>,
     pub linear_unit: Option<LinearUnit>,
 }
 
@@ -399,12 +406,24 @@ pub fn load_definitions() -> Result<Vec<SrsDefinition>, String> {
             SrsKind::Projected
         };
         let axis_order = infer_axis_order(kind, &definition);
+        // A PROJCS embeds a GEOGCS whose angular unit belongs to the base
+        // system. Only the outer CRS determines the input coordinate units.
+        let (angular_unit, spheroid) = if kind == SrsKind::Geographic {
+            let unit = angular_unit(&definition)
+                .ok_or_else(|| format!("missing angular unit for geographic SRS {id}"))?;
+            let model = parse_spheroid(&definition)
+                .ok_or_else(|| format!("invalid spheroid for geographic SRS {id}"))?;
+            (Some(unit), Some(model))
+        } else {
+            (None, None)
+        };
         definitions.push(SrsDefinition {
             id,
             name,
             organization,
             organization_coordsys_id,
-            angular_unit: angular_unit(&definition),
+            angular_unit,
+            spheroid,
             linear_unit: linear_unit(kind, &definition),
             definition,
             description,
@@ -442,7 +461,28 @@ fn infer_axis_order(kind: SrsKind, definition: &str) -> AxisOrder {
 
 fn angular_unit(definition: &str) -> Option<AngularUnit> {
     unit_factor_after(definition, "UNIT[\"degree\",")
+        .or_else(|| unit_factor_after(definition, "UNIT[\"grad\","))
         .map(|radians_per_unit| AngularUnit { radians_per_unit })
+}
+
+// The immutable WKT1 seed encodes a sphere with inverse flattening zero.
+fn parse_spheroid(definition: &str) -> Option<Spheroid> {
+    let (_, body) = definition.split_once("SPHEROID[\"")?;
+    let (_, parameters) = body.split_once("\",")?;
+    let mut fields = parameters.split([',', ']']);
+    let semi_major_metres = fields.next()?.parse::<f64>().ok()?;
+    let inverse = fields.next()?.parse::<f64>().ok()?;
+    if !semi_major_metres.is_finite()
+        || semi_major_metres <= 0.0
+        || !inverse.is_finite()
+        || (inverse != 0.0 && inverse <= 1.0)
+    {
+        return None;
+    }
+    Some(Spheroid {
+        semi_major_metres,
+        flattening: if inverse == 0.0 { 0.0 } else { inverse.recip() },
+    })
 }
 
 fn linear_unit(kind: SrsKind, definition: &str) -> Option<LinearUnit> {

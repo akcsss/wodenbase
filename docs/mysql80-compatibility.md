@@ -1110,8 +1110,11 @@ window extension for XY line networks. Computing the forest requires GEOS
 
 `ST_Buffer_Strategy` returns MySQL-format 12-byte tokens. `ST_Buffer`,
 `ST_Union`, `ST_Intersection`, `ST_Difference`, and `ST_SymDifference` are
-available for [supported planar inputs](function/spatial/README.md#planar-constructive-functions). `ST_Area`,
-`ST_Length`, and `ST_Distance` reject geographic SRS input with 3618.
+available for [supported planar inputs](function/spatial/README.md#planar-constructive-functions).
+[`ST_Length`](function/spatial/st_length.md) measures geographic LineString and
+MultiLineString inputs in metres by default, using the SRS spheroid and
+MySQL-compatible first-order approximation. `ST_Area` and `ST_Distance`
+reject geographic SRS input with 3618.
 `ST_Distance_Sphere` supports Point and MultiPoint inputs within its
 documented SRID rules.
 
@@ -1724,7 +1727,7 @@ degenerate into no-ops.
 - MERGE, PostgreSQL `ON CONFLICT`, UPDATE FROM, and data-modifying CTEs.
 - Non-SQL LANGUAGE for stored routines and UNDO handlers; triggers have no `FOR EACH STATEMENT`
   (MySQL 8.0 itself also lacks the latter two).
-- GIS gaps include geographic `ST_Area`, `ST_Length`, and `ST_Distance`,
+- GIS gaps include geographic `ST_Area` and `ST_Distance`,
   geographic buffers and overlays. Mixed-dimension overlays and further EPSG conversions may require [optional libraries](configuration.md#optional-spatial-libraries).
 
 **Transactions and Storage**

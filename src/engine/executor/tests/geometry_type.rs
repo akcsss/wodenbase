@@ -3569,17 +3569,122 @@ fn measurement_and_construction() {
 }
 
 #[test]
-fn geographic_measurements_fail_explicitly_without_a_geodesic_kernel() {
+fn geographic_length_matches_mysql() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    assert_eq!(
+        scalar(
+            &engine,
+            "ROUND(ST_Length(ST_GeomFromText('LINESTRING(0 0,2 2,4 4,6 6,8 8,10 10,10 10)',4326)),7)"
+        ),
+        "1565127.2549243"
+    );
+    // MySQL 8.0.46 reference values. Include distinct axes, datums, angular
+    // units, a sphere, and paths crossing the antimeridian.
+    for (input, expected) in [
+        ("'LINESTRING(0 0,1 0)',4326", 110573.13812782218),
+        ("'LINESTRING(45 0,45.0000001 0)',4326", 0.011113287881),
+        ("'LINESTRING(0 0,0 0.000001)',4326", 0.09504164755344391),
+        ("'LINESTRING(10 179,10 -179)',4326", 219278.426214494),
+        (
+            "'LINESTRING(179 10,-179 10)',4326,'axis-order=long-lat'",
+            219278.426214494,
+        ),
+        (
+            "'MULTILINESTRING((0 0,0 1),(40 30,42 31))',4326",
+            348825.34161941335,
+        ),
+        ("'LINESTRING(0 0,1 1)',4047", 157249.55404632026),
+        ("'LINESTRING(0 0,1 1)',4267", 156893.64108881302),
+        ("'LINESTRING(0 0,95 0)',4807", 9499217.409818027),
+        ("'LINESTRING(120 20,123 25)',7035", 633846.7183016768),
+        ("'LINESTRING(0 0,0 180)',4326", 20037508.342789244),
+        ("'LINESTRING(90 0,-90 0)',4326", 20003917.356955886),
+        ("'LINESTRING(90 0,90 180)',4326", 0.0),
+        ("'LINESTRING(10 10,10 10)',4326", 0.0),
+    ] {
+        let sql = format!("SELECT ST_Length(ST_GeomFromText({input}))");
+        let result = rows(&engine, &sql);
+        let Value::Double(length) = result[0][0] else {
+            panic!("{sql}: {result:?}")
+        };
+        assert!((length - expected).abs() < 1e-6, "{sql}: {length}");
+    }
+}
+
+#[test]
+fn geographic_length_units_nulls_and_stored_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    // Empty lines are accepted by the wodenbase constructor extension.
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT ST_Length(ST_GeomFromText('LINESTRING EMPTY',4326))"
+        ),
+        vec![vec![Value::Double(0.0)]]
+    );
+    engine
+        .execute("CREATE TABLE routes (id INT PRIMARY KEY, g GEOMETRY SRID 4326)")
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO routes VALUES
+        (1, ST_GeomFromText('LINESTRING(0 0,0 1)',4326)),
+        (2, ST_GeomFromText('POINT(1 2)',4326)),
+        (3, ST_GeomFromText('GEOMETRYCOLLECTION(LINESTRING(0 0,3 4))',4326)),
+        (4, NULL)",
+        )
+        .unwrap();
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT ROUND(ST_Length(g,'kilometre'),6) FROM routes ORDER BY id"
+        ),
+        vec![
+            vec![Value::Double(111.319491)],
+            vec![Value::Null],
+            vec![Value::Null],
+            vec![Value::Null]
+        ]
+    );
+    assert_eq!(
+        cell(
+            &engine,
+            "SELECT ST_Length(g,NULL) IS NULL FROM routes WHERE id=1"
+        ),
+        "1"
+    );
+    for (sql, code) in [
+        ("SELECT ST_Length(g,'bad') FROM routes WHERE id=1", 3902),
+        (
+            "SELECT ST_Length(ST_GeomFromText('LINESTRING(0 0,1 1)'),'metre')",
+            3882,
+        ),
+        (
+            "SELECT ST_Length(ST_GeomFromText('LINESTRING(0 0,101 0)',4807))",
+            3732,
+        ),
+    ] {
+        assert_eq!(engine.execute(sql).unwrap_err().code(), code, "{sql}");
+    }
+    assert_eq!(
+        scalar(
+            &engine,
+            "ST_Length(ST_GeomFromText('LINESTRING(0 0,3 4)',3857),'kilometre')"
+        ),
+        "0.005"
+    );
+}
+
+#[test]
+fn geographic_area_and_distance_fail_explicitly() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     for sql in [
         "SELECT ST_Distance(
             ST_GeomFromText('POINT(0 0)',4326),
             ST_GeomFromText('POINT(0 1)',4326),
-            'kilometre'
-        )",
-        "SELECT ST_Length(
-            ST_GeomFromText('LINESTRING(0 0,0 1)',4326),
             'kilometre'
         )",
         "SELECT ST_Area(ST_GeomFromText(
@@ -5450,6 +5555,19 @@ fn spatial_optional_engines_preserve_srid_and_group_semantics() {
             "1"
         );
         assert_eq!(cell(&e,&format!("SELECT ST_DistanceSpheroid(ST_Transform({transform},4326),ST_GeomFromText('POINT(0 3)',4326))<0.001")),"1");
+        // EPSG:27572 uses metres, with a base geographic CRS in grads.
+        let lambert = "ST_Transform(ST_GeomFromText('POINT(48 2)',4326),27572)";
+        assert_eq!(cell(&e, &format!("SELECT ST_SRID({lambert})")), "27572");
+        assert_eq!(
+            cell(
+                &e,
+                &format!(
+                    "SELECT ST_DistanceSpheroid(ST_Transform({lambert},4326),
+                    ST_GeomFromText('POINT(48 2)',4326)) < 1"
+                )
+            ),
+            "1"
+        );
     } else {
         assert_eq!(
             e.execute(&format!("SELECT {transform}"))

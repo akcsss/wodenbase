@@ -417,6 +417,72 @@ fn spatial_regression_incidence_and_distance_agree() {
 }
 
 #[test]
+fn geographic_length_distinguishes_projected_and_geographic_units() {
+    let definitions = srs::load_definitions().unwrap();
+    let find = |id| definitions.iter().find(|s| s.id == id).unwrap();
+    // Lambert zone II has metre axes even though its base NTF (Paris) uses grads.
+    let lambert = find(27572);
+    assert_eq!(lambert.linear_unit.unwrap().metres_per_unit, 1.0);
+    assert!(lambert.angular_unit.is_none());
+    let ntf = find(4807);
+    assert!(
+        (ntf.angular_unit.unwrap().radians_per_unit * 200.0 - std::f64::consts::PI).abs() < 1e-14
+    );
+    for s in &definitions {
+        assert_eq!(
+            s.angular_unit.is_some(),
+            s.kind == srs::SrsKind::Geographic,
+            "SRID {}",
+            s.id
+        );
+    }
+}
+
+#[test]
+fn geographic_length_near_coincident_and_antipodal_points() {
+    let definitions = srs::load_definitions().unwrap();
+    let wgs84 = definitions.iter().find(|s| s.id == 4326).unwrap();
+    let length = |a, b| {
+        let line = g(&format!("LINESTRING({a},{b})"));
+        algo::geographic_length_checked(&line, wgs84, || Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap()
+    };
+    // The last bit of the central cosine is platform-dependent at these
+    // separations. Reference values are from MySQL 8.0.46 on Apple Silicon.
+    for (a, b, expected) in [
+        ("38 0", "38.0000003 0.0000001", 0.09516243086866182),
+        ("-45 0", "45.0000015 180", 20020712.714798357),
+        ("-25 0", "25.000003013 180", 20002872.895840786),
+    ] {
+        let actual = length(a, b);
+        assert_eq!(actual, length(b, a));
+        assert!(actual.is_finite() && actual >= 0.0);
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert!((actual - expected).abs() < 1e-6, "{a}, {b}: {actual}");
+        }
+    }
+}
+
+#[test]
+fn geographic_length_polls_across_short_components() {
+    let definitions = srs::load_definitions().unwrap();
+    let wgs84 = definitions.iter().find(|s| s.id == 4326).unwrap();
+    let line = vec![Coord { x: 10., y: 20. }, Coord { x: 11., y: 21. }];
+    let geom = Geom::MultiLineString(vec![line; 1000]);
+    let mut checks = 0;
+    let result = algo::geographic_length_checked(&geom, wgs84, || {
+        checks += 1;
+        if checks == 2 {
+            Err("cancelled")
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(result, Err("cancelled"));
+}
+
+#[test]
 fn spatial_regression_pairwise_distance_polls_during_traversal() {
     let a = Geom::MultiPoint(
         (0..100)

@@ -1,4 +1,4 @@
-//! Planar geometric algorithms: area, length, distance (planar + spherical),
+//! Geometric algorithms: area, length (planar + geographic), distance (planar + spherical),
 //! centroid, envelope, convex hull, plus the point-in-polygon and
 //! segment-intersection primitives shared with the topological-relation
 //! engine in [`super::relate`].
@@ -304,6 +304,107 @@ pub fn length(geom: &Geom) -> f64 {
         Geom::GeometryCollection(gs) => gs.iter().map(length).fold(0.0, |a, b| a + b),
         _ => 0.0,
     }
+}
+
+/// MySQL-compatible geographic line length in metres. Coordinates follow the
+/// SRS axes. Each component starts a new path, even if two endpoints coincide.
+pub fn geographic_length_checked<E>(
+    geom: &Geom,
+    srs: &super::srs::SrsDefinition,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<Option<f64>, E> {
+    let (Some(unit), Some(model)) = (srs.angular_unit, srs.spheroid) else {
+        return Ok(None);
+    };
+    let lines = match geom {
+        Geom::LineString(line) => std::slice::from_ref(line),
+        Geom::MultiLineString(lines) => lines.as_slice(),
+        _ => return Ok(None),
+    };
+    let radians = |p: &Coord| {
+        let (lat, lon) = match srs.axis_order {
+            super::srs::AxisOrder::LatLong => (p.x, p.y),
+            _ => (p.y, p.x),
+        };
+        (lat * unit.radians_per_unit, lon * unit.radians_per_unit)
+    };
+    let mut total = 0.0;
+    let mut segments = 0usize;
+    for line in lines {
+        let mut points = line.iter().map(radians);
+        let Some(mut prev) = points.next() else {
+            continue;
+        };
+        let mut length = 0.0;
+        for next in points {
+            if segments % 256 == 0 {
+                check()?;
+            }
+            segments += 1;
+            length += andoyer_distance(prev, next, model);
+            prev = next;
+        }
+        total += length;
+    }
+    Ok(Some(total))
+}
+
+// On macOS LLVM can lower sin_cos to either two scalar calls or a paired
+// call depending on optimization. A one-ulp change near +/-1 can switch
+// the singular branch in Andoyer. Use the paired operation MySQL uses.
+#[cfg(target_os = "macos")]
+fn latitude_sin_cos(lat: f64) -> (f64, f64) {
+    #[repr(C)]
+    struct SinCos {
+        sin: f64,
+        cos: f64,
+    }
+    // SAFETY: Darwin math.h declares this as returning two doubles in
+    // sine, cosine order. It accepts every double and takes no pointers.
+    unsafe extern "C" {
+        safe fn __sincos_stret(x: f64) -> SinCos;
+    }
+    let pair = __sincos_stret(lat);
+    (pair.sin, pair.cos)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn latitude_sin_cos(lat: f64) -> (f64, f64) {
+    lat.sin_cos()
+}
+
+// First-order Andoyer approximation. ST_LengthSpheroid uses a different,
+// higher-order geodesic calculation and gives observably different lengths.
+fn andoyer_distance(
+    (lat1, lon1): (f64, f64),
+    (lat2, lon2): (f64, f64),
+    model: super::srs::Spheroid,
+) -> f64 {
+    let a = model.semi_major_metres;
+    let f = model.flattening;
+    if lon1 == lon2 {
+        // The meridian arc avoids losing short segments to acos(1).
+        let arc = |lat: f64| a * ((1.0 - f / 2.0) * lat - 0.75 * f * (2.0 * lat).sin());
+        return (arc(lat2) - arc(lat1)).abs();
+    }
+    let (s1, c1) = latitude_sin_cos(lat1);
+    let (s2, c2) = latitude_sin_cos(lat2);
+    let cos_d = s1
+        .mul_add(s2, c1 * c2 * (lon2 - lon1).cos())
+        .clamp(-1.0, 1.0);
+    let d = cos_d.acos();
+    // At coincident and antipodal points the corresponding quotient is singular.
+    let ratio = |s: f64, denominator: f64| {
+        if denominator <= f64::EPSILON {
+            0.0
+        } else {
+            s * s / denominator
+        }
+    };
+    let sum = ratio(s1 + s2, 1.0 + cos_d);
+    let diff = ratio(s1 - s2, 1.0 - cos_d);
+    let correction = (sum + diff) * d - 3.0 * (sum - diff) * d.sin();
+    a * (d - f * correction / 4.0)
 }
 
 // ---------------------------------------------------------------------------
