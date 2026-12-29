@@ -1058,6 +1058,13 @@ impl Database {
         self.visible_frontier.load(Ordering::Acquire)
     }
 
+    /// A released row lock can precede publication of the contiguous SCN
+    /// frontier. Only use this predicate to decide whether a locking read
+    /// needs the current-read sentinel. The allocator is never a read view.
+    pub(crate) fn commit_may_exceed_snapshot(&self, snapshot: u64) -> bool {
+        self.next_scn_atomic.load(Ordering::Acquire).saturating_sub(1) > snapshot
+    }
+
     fn publish_visible_frontier(&self, frontier: u64) {
         // SeqCst pairs with waiter registration and its predicate recheck:
         // either the waiter observes publication or the publisher observes

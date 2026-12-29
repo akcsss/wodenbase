@@ -1254,6 +1254,18 @@ impl<'a> GraphStore<'a> {
         view
     }
 
+    /// Use only after locking the target. A writer can have committed and
+    /// released its lock while an earlier SCN still holds back RC snapshots.
+    /// As in SELECT FOR UPDATE, the sentinel reads the latest committed row
+    /// (and our own writes), never another transaction's uncommitted version.
+    fn locked_current(&self) -> TxnView {
+        let mut view = self.current();
+        if self.db.commit_may_exceed_snapshot(view.snapshot_scn) {
+            view.snapshot_scn = u64::MAX;
+        }
+        view
+    }
+
     fn prefix(&self, index: &str, key: IndexKey, txn: TxnView) -> Result<Vec<RowId>, QueryError> {
         self.db
             .prefix_index_visible(&self.table, self.index(index), key, txn)
@@ -3110,7 +3122,7 @@ impl<'a> GraphStore<'a> {
         self.db
             .acquire_row_lock_blocking(self.txn.txn_id, self.table.id, entry.row, mode)?;
         let still_current = self
-            .read_at(entry.row, self.current())?
+            .read_at(entry.row, self.locked_current())?
             .is_some_and(|row| uint(&row.values[ID]).is_ok_and(|id| id == entry.id));
         if !still_current {
             return Err(invalid(
@@ -3155,8 +3167,8 @@ impl<'a> GraphStore<'a> {
                 crate::storage::LockMode::Exclusive,
             )?;
         }
-        let current = self.current();
-        if self.txn.snapshot_scn == current.snapshot_scn {
+        let current = self.locked_current();
+        if current.snapshot_scn != u64::MAX && self.txn.snapshot_scn == current.snapshot_scn {
             return Ok(false);
         }
         if can_recheck {
@@ -3201,7 +3213,7 @@ impl<'a> GraphStore<'a> {
         value: Option<Json>,
         label: bool,
     ) -> Result<(), QueryError> {
-        let Some(current) = self.read_at(entry.row, self.current())? else {
+        let Some(current) = self.read_at(entry.row, self.locked_current())? else {
             return Err(invalid("Graph element is no longer available"));
         };
         if element(&current)? != entry {
@@ -3241,7 +3253,7 @@ impl<'a> GraphStore<'a> {
         }
         let mut props = payload(&current.values[PAYLOAD])?;
         if label {
-            let mut labels = self.node_labels(entry, self.current())?;
+            let mut labels = self.node_labels(entry, self.locked_current())?;
             let old = labels.iter().position(|(_, old_label)| old_label == key);
             if value.is_some() && old.is_none() {
                 self.insert_node_labels(entry, &[key.to_owned()])?;
@@ -3300,7 +3312,7 @@ impl<'a> GraphStore<'a> {
         detach: bool,
         removed: &mut HashSet<u64>,
     ) -> Result<bool, QueryError> {
-        let current = self.current();
+        let current = self.locked_current();
         let Some(record) = self.read_at(entry.row, current)? else {
             return Ok(false);
         };
