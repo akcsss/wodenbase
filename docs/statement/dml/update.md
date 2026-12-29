@@ -20,11 +20,14 @@ Modifies rows that match the condition. Supports single-table and joined/multi-t
 ## Behavior and Limitations
 
 - Joined forms support INNER/CROSS/LEFT/RIGHT chains. ON clauses retain their original source scope, and NULL-padded outer rows never become writable targets.
+- A two-table `LEFT JOIN` can use a unique-key lookup on the preserved table for simple qualified equality filters. An integer equality in `ON` can then drive a unique-key lookup on the other table. A missing match or a NULL join key still preserves the left row.
 - Uncorrelated derived SELECTs, including column aliases, aggregates and set operations, are read-only join sources. Updating or deleting a derived result returns 1288; LATERAL DML sources remain explicitly unsupported.
 - USING/NATURAL merged columns are available to WHERE and assignment reads using the preserving side of an outer join; write targets still resolve independently.
 
 - Single-table ORDER BY/LIMIT determines the order and cap of update candidates; UPDATE LIMIT does not support an offset.
+- In a single-table update, a column in an `IN` subquery resolves to the inner table first. If only the target table has that column, the reference is correlated. For eligible positive `WHERE primary_key IN (SELECT ...)` predicates, the engine can evaluate the inner keys once and recheck the target-only integer equality conditions on each locked row. A NULL comparison does not qualify the row.
 - The multi-table form can join to filter rows and update the declared targets; RETURNING is supported only for execution forms that actually modify a single target table.
+- A joined update can use one correlated `EXISTS` or `NOT EXISTS` term in a top-level `WHERE` conjunction. The supported subquery selects constants from one base table and uses qualified references to one outer participant. For example, `EXISTS (SELECT 1 FROM permit p WHERE p.id = y.id AND p.enabled = 1)` checks each candidate and is rechecked against the current joined row after locking. Nested subqueries, grouping, ordering, limits and locking clauses are outside this form.
 - Assignments honor column types, sql_mode, generated columns, CHECK, foreign keys, triggers, and unique key constraints.
 - `IGNORE` downgrades only row-level errors that are permitted to become warnings.
 - Column conversion errors and warnings report one-based input positions. An unordered single-table scan counts rows examined even when a residual `WHERE` condition rejects them. An ordered update counts rows in update order. A join uses the first matching joined row for each target. The access plan can change which rows are examined, so positions may differ between plans.

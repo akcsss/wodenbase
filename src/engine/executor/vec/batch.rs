@@ -2857,6 +2857,28 @@ impl ColumnAccumulator {
         }
     }
 
+    // CASE can advertise DECIMAL while individual branches still produce
+    // signed or unsigned integers. These values have scale zero, not the
+    // result column's scale. Never narrow them by wrapping or emitting NULL.
+    fn scaled_integer<T: TryFrom<i128>>(value: &Value, scale: u8) -> Option<T> {
+        let integer = match value {
+            Value::Int(v) => i128::from(*v),
+            Value::UInt(v) => i128::from(*v),
+            _ => return None,
+        };
+        let factor = crate::util::decimal::pow10_i128(u32::from(scale))?;
+        integer.checked_mul(factor)?.try_into().ok()
+    }
+
+    #[cold]
+    fn retain_wide_integer(&mut self, value: &Value) {
+        let old = std::mem::replace(self, Self::Generic { values: Vec::new() }).finish();
+        let mut values = Vec::with_capacity(old.len() + 1);
+        values.extend((0..old.len()).map(|i| old.value_at(i)));
+        values.push(value.clone());
+        *self = Self::Generic { values };
+    }
+
     /// Push a single value. The value is borrowed — raw data is extracted
     /// and written directly into the typed buffer without cloning.
     #[inline]
@@ -3026,7 +3048,13 @@ impl ColumnAccumulator {
                         let aligned = align_decimal_magnitude(*mag as i128, *s, *stored_scale);
                         data.push(aligned as i32);
                     }
-                    Value::Int(x) => data.push(*x as i32),
+                    Value::Int(_) | Value::UInt(_) => {
+                        if let Some(m) = Self::scaled_integer(value, *stored_scale) {
+                            data.push(m);
+                        } else {
+                            self.retain_wide_integer(value);
+                        }
+                    }
                     _ => {
                         data.push(0);
                         nulls.set_null_growing(idx);
@@ -3051,7 +3079,13 @@ impl ColumnAccumulator {
                         let aligned = align_decimal_magnitude(*mag as i128, *s, *stored_scale);
                         data.push(aligned as i64);
                     }
-                    Value::Int(x) => data.push(*x),
+                    Value::Int(_) | Value::UInt(_) => {
+                        if let Some(m) = Self::scaled_integer(value, *stored_scale) {
+                            data.push(m);
+                        } else {
+                            self.retain_wide_integer(value);
+                        }
+                    }
                     _ => {
                         data.push(0);
                         nulls.set_null_growing(idx);
@@ -3112,14 +3146,12 @@ impl ColumnAccumulator {
                             *any_null = true;
                         }
                     }
-                    // Legacy Decimal(String) — fall through to generic would
-                    // be safest, but for now try to keep the typed lane.
-                    Value::Int(x) => {
-                        let m = *x as i128;
-                        data.push(m);
-                        let abs = m.unsigned_abs();
-                        if abs > *max_abs {
-                            *max_abs = abs;
+                    Value::Int(_) | Value::UInt(_) => {
+                        if let Some(m) = Self::scaled_integer::<i128>(value, scale.unwrap_or(0)) {
+                            data.push(m);
+                            *max_abs = (*max_abs).max(m.unsigned_abs());
+                        } else {
+                            self.retain_wide_integer(value);
                         }
                     }
                     _ => {
@@ -4428,6 +4460,47 @@ mod tests {
             Value::DecimalCompact(5678, 4),
         ]);
         assert!(matches!(col, ColumnVector::Generic { .. }));
+    }
+
+    #[test]
+    fn decimal_accumulator_preserves_signed_unsigned_scale_and_overflow() {
+        for precision in [9, 18, 25] {
+            let mut a = ColumnAccumulator::for_type(
+                ColumnType::Decimal {
+                    precision,
+                    scale: 2,
+                },
+                5,
+            );
+            for value in [
+                Value::Null,
+                Value::Int(-7),
+                Value::UInt(94),
+                Value::DecimalCompact(111, 2),
+            ] {
+                a.push(&value);
+            }
+            let column = a.finish();
+            assert_eq!(column.value_at(0), Value::Null);
+            for (i, text) in ["-7.00", "94.00", "1.11"].into_iter().enumerate() {
+                assert_eq!(column.value_at(i + 1).to_display_string(), text);
+            }
+        }
+        for (precision, scale) in [(9, 0), (18, 0), (38, 20)] {
+            let mut a = ColumnAccumulator::for_type(ColumnType::Decimal { precision, scale }, 4);
+            a.push(&Value::Null);
+            a.push(&Value::Int(1));
+            a.push(&Value::UInt(u64::MAX));
+            a.push(&Value::Int(-1));
+            let column = a.finish();
+            assert_eq!(column.value_at(0), Value::Null);
+            assert_eq!(
+                column.value_at(1).to_display_string().split('.').next(),
+                Some("1")
+            );
+            assert_eq!(column.value_at(2), Value::UInt(u64::MAX));
+            assert_eq!(column.value_at(3), Value::Int(-1));
+        }
     }
 
     #[test]

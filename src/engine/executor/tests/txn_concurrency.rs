@@ -530,3 +530,405 @@ fn fulltext_locking_point_join_and_serializable_score_assignment() {
     run(&db, &mut a, "ROLLBACK");
     assert!(run(&db, &mut b, "SELECT id FROM docs WHERE score<>0").is_empty());
 }
+
+#[test]
+fn multi_write_unique_probe_rechecks_guards_and_rolls_back() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(&db,&mut a,"CREATE TABLE u (id VARCHAR(10) PRIMARY KEY, k INT, v INT, UNIQUE KEY pair(k,v)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO u VALUES ('a',1,10),('1',1,20),('01',1,30),('c',NULL,10)",
+    );
+    let update = "UPDATE u x JOIN tb y ON x.k=y.id SET x.v=x.v+1,y.v=y.v+1 WHERE 'A'=x.id AND y.id=1 AND (x.v=10 OR x.v=15)";
+    let plan = run(&db, &mut a, &format!("EXPLAIN {update}"));
+    assert_eq!(plan.len(), 2);
+    assert!(
+        plan.iter().all(|r| r[4].to_display_string() == "const"),
+        "{plan:?}"
+    );
+    run(&db, &mut a, "BEGIN");
+    run(&db, &mut a, update);
+    run(&db, &mut a, update);
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM u WHERE id='a'"),
+        vec![vec![Value::Int(11)]]
+    );
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM tb WHERE id=1"),
+        vec![vec![Value::Int(11)]]
+    );
+    assert_eq!(
+        run(&db, &mut b, "SELECT v FROM tb WHERE id=1"),
+        vec![vec![Value::Int(10)]]
+    );
+    reject(&db, &mut b, "UPDATE tb SET v=20 WHERE id=1", 1205);
+    run(&db, &mut a, "ROLLBACK");
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM u WHERE id='a'"),
+        vec![vec![Value::Int(10)]]
+    );
+    reject(
+        &db,
+        &mut a,
+        "UPDATE u x,tb y SET y.v=42,x.v=20 WHERE x.id='a' AND y.id=1",
+        1062,
+    );
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM tb WHERE id=1"),
+        vec![vec![Value::Int(10)]]
+    );
+    run(&db, &mut a, "BEGIN");
+    run(
+        &db,
+        &mut a,
+        "DELETE x FROM u x JOIN tb y ON x.k=y.id WHERE x.k=1 AND x.v=10 AND y.id=1",
+    );
+    assert!(run(&db, &mut a, "SELECT v FROM u WHERE id='a'").is_empty());
+    run(&db, &mut a, "ROLLBACK");
+    let mixed = "UPDATE u x,tb y SET x.v=x.v+1 WHERE x.id=1 AND y.id=1";
+    run(&db, &mut a, "SET sql_mode='STRICT_TRANS_TABLES'");
+    reject(&db, &mut a, mixed, 1292);
+    run(&db, &mut a, "SET sql_mode=''");
+    run(&db, &mut a, mixed);
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM u ORDER BY v"),
+        [10, 10, 21, 31].map(|i| vec![Value::Int(i)])
+    );
+    run(
+        &db,
+        &mut a,
+        "UPDATE u x,tb y SET x.v=42 WHERE (x.id='a' OR x.id='c') AND y.id=1",
+    );
+    assert_eq!(run(&db, &mut a, "SELECT v FROM u WHERE v=42").len(), 2);
+}
+
+#[test]
+fn locking_clock_rebinds_at_execution_and_skips_locked_rows() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE jobs(id INT PRIMARY KEY,s INT,d DATETIME(6), KEY due(s,d,id))",
+    );
+    run(&db,&mut a,"INSERT INTO jobs VALUES(1,1,'2020-01-01'),(2,1,'2022-01-01'),(3,1,NULL),(4,2,'2019-01-01')");
+    let q =
+        "SELECT id FROM jobs WHERE s=1 AND d<=NOW(6) ORDER BY d,id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    run(&db, &mut a, "SET timestamp=1546300800");
+    assert!(run(&db, &mut a, q).is_empty());
+    run(&db, &mut a, "SET timestamp=1609459200");
+    run(&db, &mut a, "BEGIN");
+    assert_eq!(run(&db, &mut a, q), vec![vec![Value::Int(1)]]);
+    run(&db, &mut b, "SET timestamp=1672531200");
+    run(&db, &mut b, "BEGIN");
+    assert_eq!(run(&db, &mut b, q), vec![vec![Value::Int(2)]]);
+    run(&db, &mut b, "ROLLBACK");
+    run(&db, &mut a, "ROLLBACK");
+    assert_eq!(
+        run(
+            &db,
+            &mut b,
+            &q.replace("d<=NOW(6)", "CURRENT_TIMESTAMP(6)>=d")
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn ordered_group_runs_preserve_collation_and_count() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    run(&db,&mut a,"CREATE TABLE grp(id INT PRIMARY KEY, k VARCHAR(64), v INT, KEY kv(k,v)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+    run(&db,&mut a,"INSERT INTO grp VALUES(1,NULL,2),(2,NULL,2),(3,'red',2),(4,'red',2),(5,'RED',2),(6,'red',3),(7,'blue',2)");
+    let r = run(
+        &db,
+        &mut a,
+        "SELECT count(*) FROM grp FORCE INDEX(kv) GROUP BY k,v HAVING count(*)>1 ORDER BY count(*)",
+    );
+    assert_eq!(
+        r.iter()
+            .map(|v| v[0].to_display_string())
+            .collect::<Vec<_>>(),
+        ["2", "3"]
+    );
+}
+
+#[test]
+fn enum_filter_rebinds_text_ordinal_and_null() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    run(&db,&mut a,"CREATE TABLE states(id INT PRIMARY KEY,s ENUM('blue','1','red'),KEY by_state(s)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO states VALUES(1,'blue'),(2,'1'),(3,'red'),(4,NULL)",
+    );
+    run(
+        &db,
+        &mut a,
+        "PREPARE find_state FROM 'SELECT id FROM states WHERE s=? OR s=? ORDER BY id'",
+    );
+    for (x, y, ids) in [
+        ("'1'", "'RED'", vec![2, 3]),
+        ("1", "NULL", vec![1]),
+        ("NULL", "NULL", vec![]),
+        ("'BLUE'", "2", vec![1, 2]),
+    ] {
+        run(&db, &mut a, &format!("SET @x={x},@y={y}"));
+        assert_eq!(
+            run(&db, &mut a, "EXECUTE find_state USING @x,@y"),
+            ids.into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn multi_write_uses_direct_on_keys_with_residuals() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    run(&db,&mut a,"CREATE TABLE jobs(id BIGINT UNSIGNED PRIMARY KEY,aid INT,active ENUM('ready','done'),doc LONGTEXT,lease DATETIME(3))");
+    run(
+        &db,
+        &mut a,
+        r#"INSERT INTO jobs VALUES(1,1,'ready','{"v":"x"}','2099-01-01'), (2,2,'done',NULL,NULL)"#,
+    );
+    let q="UPDATE ta x STRAIGHT_JOIN tb y FORCE INDEX(PRIMARY) ON y.id=1 STRAIGHT_JOIN jobs z ON z.id=y.id AND z.aid=x.id SET y.v=y.v+1 WHERE x.id=1 AND IFNULL(x.k,0)=100 AND z.id=1 AND z.active IN ('ready','done') AND (z.doc IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(z.doc,'$.v'))='x') AND z.lease>NOW(3)";
+    let plan = run(&db, &mut a, &format!("EXPLAIN {q}"));
+    assert_eq!(plan.len(), 3);
+    assert!(
+        plan.iter().all(|r| r[4].to_display_string() == "const"),
+        "{plan:?}"
+    );
+    run(&db, &mut a, "BEGIN");
+    run(&db, &mut a, q);
+    run(&db, &mut a, &q.replace("'x'", "'bad'"));
+    run(&db, &mut a, &q.replace("ON y.id=1", "ON y.id=2"));
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM tb ORDER BY id"),
+        [11, 20, 30].map(|v| vec![Value::Int(v)])
+    );
+    run(&db, &mut a, "ROLLBACK");
+    assert_eq!(
+        run(&db, &mut a, "SELECT v FROM tb WHERE id=1"),
+        vec![vec![Value::Int(10)]]
+    );
+}
+
+#[test]
+fn nullable_datetime_upper_bound_with_an_active_writer() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE due(id INT PRIMARY KEY, k INT,d DATETIME(3),KEY idx(k,d,id))",
+    );
+    run(&db,&mut a,"INSERT INTO due VALUES (1,2,NULL),(2,2,'1999-01-01'),(3,2,'2099-01-01'),(4,1,'2000-01-01'),(5,2,'2000-01-01')");
+    run(&db, &mut b, "BEGIN");
+    run(&db, &mut b, "UPDATE due SET d=NULL WHERE id=2");
+    run(&db, &mut a, "BEGIN");
+    let q =
+        "SELECT id FROM due WHERE k=2 AND d<=NOW(3) ORDER BY d,id LIMIT 3 FOR UPDATE SKIP LOCKED";
+    assert_eq!(run(&db, &mut a, q), vec![vec![Value::Int(5)]]);
+    run(&db, &mut b, "ROLLBACK");
+    assert_eq!(
+        run(&db, &mut a, q),
+        vec![vec![Value::Int(2)], vec![Value::Int(5)]]
+    );
+    run(&db, &mut a, "DELETE FROM due WHERE k=2 AND d<'2000-01-01'");
+    assert_eq!(
+        run(&db, &mut a, "SELECT id FROM due WHERE k=2 ORDER BY id"),
+        [1, 3, 5].map(|i| vec![Value::Int(i)])
+    );
+    run(&db, &mut a, "ROLLBACK");
+}
+
+#[test]
+fn locking_constant_input_keeps_only_real_origins() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    let q = "SELECT r.tag,x.id,y.k FROM (SELECT 2 AS id,'ok' AS tag) r STRAIGHT_JOIN ta x FORCE INDEX(PRIMARY) ON x.id=r.id STRAIGHT_JOIN tb y FORCE INDEX(PRIMARY) ON y.id=x.id WHERE y.v=20 FOR UPDATE SKIP LOCKED";
+    run(&db, &mut a, "BEGIN");
+    let rows = run(&db, &mut a, q);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_display_string(), "ok");
+    assert_eq!(rows[0][2], Value::Int(200));
+    run(&db, &mut b, "BEGIN");
+    for table in ["ta", "tb"] {
+        let locked = run(
+            &db,
+            &mut b,
+            &format!("SELECT id FROM {table} ORDER BY id FOR UPDATE SKIP LOCKED"),
+        );
+        assert_eq!(locked, vec![vec![Value::Int(1)], vec![Value::Int(3)]]);
+    }
+    assert!(run(&db, &mut b, q).is_empty());
+    run(&db, &mut a, "ROLLBACK");
+    assert_eq!(run(&db, &mut b, q), rows);
+    run(&db, &mut b, "ROLLBACK");
+    assert!(run(&db, &mut a, &q.replace("2 AS id", "NULL AS id")).is_empty());
+    reject(&db, &mut a, &q.replace("PRIMARY", "missing_index"), 1176);
+}
+
+#[test]
+fn multi_update_rechecks_correlated_exists_per_input() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE permit(id INT PRIMARY KEY,k INT,deleted INT)",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO permit VALUES(1,100,NULL),(2,200,1),(3,NULL,0)",
+    );
+    let q = "UPDATE ta x JOIN tb y ON x.id=y.id SET x.v=x.v+1 WHERE y.v>0 AND EXISTS(SELECT 1 FROM permit p WHERE p.id=y.id AND p.k=y.k AND IFNULL(p.deleted,0)=0) AND x.id>0";
+    let read = "SELECT v FROM ta ORDER BY id";
+    let expected = |vals: [i64; 3]| {
+        vals.into_iter()
+            .map(|v| vec![Value::Int(v)])
+            .collect::<Vec<_>>()
+    };
+    run(&db, &mut a, "BEGIN");
+    run(&db, &mut a, q);
+    assert_eq!(run(&db, &mut a, read), expected([11, 20, 30]));
+    run(&db, &mut a, "UPDATE permit SET deleted=0 WHERE id=2");
+    run(&db, &mut a, q);
+    assert_eq!(run(&db, &mut a, read), expected([12, 21, 30]));
+    run(&db, &mut a, &q.replace("AND EXISTS", "AND NOT EXISTS"));
+    assert_eq!(run(&db, &mut a, read), expected([12, 21, 31]));
+    run(&db, &mut a, "ROLLBACK");
+    assert_eq!(run(&db, &mut a, read), expected([10, 20, 30]));
+    reject(&db, &mut a, &q.replace("p.id=y.id", "p.id=y.missing"), 1054);
+    assert_eq!(run(&db, &mut a, read), expected([10, 20, 30]));
+}
+
+#[test]
+fn locking_literal_probes_rebind_and_skip_real_signed_keys() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(&db,&mut a,"CREATE TABLE jobs(id BIGINT UNSIGNED PRIMARY KEY, org VARCHAR(12),state ENUM('queued','running'))");
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO jobs VALUES(1,'blue','running'),(2,'green','running'),(3,'blue','queued')",
+    );
+    run(&db,&mut a,"PREPARE pick FROM 'SELECT j.id FROM (SELECT ? AS task) r STRAIGHT_JOIN jobs j ON r.task=j.id STRAIGHT_JOIN ta x ON x.id=j.id WHERE x.v>0 FOR UPDATE SKIP LOCKED'");
+    run(&db, &mut b, "BEGIN");
+    run(&db, &mut b, "UPDATE ta SET v=5 WHERE id=2");
+    for (key, expected) in [
+        ("1", Some(1)),
+        ("2", None),
+        ("3", Some(3)),
+        ("NULL", None),
+        ("-1", None),
+        ("'01'", Some(1)),
+    ] {
+        run(&db, &mut a, &format!("SET @id={key}"));
+        let got = run(&db, &mut a, "EXECUTE pick USING @id");
+        assert_eq!(
+            got.iter()
+                .map(|r| r[0].to_display_string())
+                .collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+    run(&db, &mut b, "ROLLBACK");
+    run(&db,&mut a,"CREATE TABLE allow_org(org VARCHAR(12) PRIMARY KEY) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+    run(&db, &mut a, "INSERT INTO allow_org VALUES('blue')");
+    let q="UPDATE ta x JOIN jobs j ON j.id=x.id SET x.v=50 WHERE EXISTS(SELECT 1 FROM allow_org p WHERE p.org=j.org) AND j.id=1 AND j.state='running'";
+    run(&db, &mut a, q);
+    run(&db, &mut a, &q.replace("j.id=1", "j.id=2"));
+    assert_eq!(
+        run(&db, &mut a, "SELECT id FROM ta WHERE v=50"),
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn nonnull_range_preserves_snapshot_and_order() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE events(id INT PRIMARY KEY, ts DATETIME(3), KEY ix(ts))",
+    );
+    run(
+        &db,
+        &mut a,
+        "INSERT INTO events VALUES(1,NULL),(2,'2026-01-01'),(3,'2026-01-01'),(4,NULL)",
+    );
+    let q = "SELECT id FROM events FORCE INDEX(ix) WHERE ts IS NOT NULL ORDER BY id";
+    run(
+        &db,
+        &mut a,
+        "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+    );
+    run(&db, &mut a, "BEGIN");
+    let expected = vec![vec![Value::Int(2)], vec![Value::Int(3)]];
+    assert_eq!(run(&db, &mut a, q), expected);
+    run(&db, &mut b, "UPDATE events SET ts=NULL WHERE id=2");
+    run(&db, &mut b, "UPDATE events SET ts='2026-01-02' WHERE id=1");
+    assert_eq!(run(&db, &mut a, q), expected);
+    run(&db, &mut a, "COMMIT");
+    assert_eq!(
+        run(&db, &mut a, q),
+        vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
+    assert_eq!(
+        run(&db, &mut a, &q.replace("FORCE", "IGNORE")),
+        run(&db, &mut a, q)
+    );
+}
+
+#[test]
+fn sql_execute_enum_domain_uses_index_and_rebinds() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    run(&db,&mut a,"CREATE TABLE palette(id INT PRIMARY KEY,k INT,s ENUM('blue','1','red','green'),KEY ks(k,s)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+    run(&db,&mut a,"INSERT INTO palette SELECT n,0,IF(n=1,'blue',IF(n=2,'1',IF(n=3,'red','green'))) FROM generate_series(1,1000) AS g(n)");
+    run(
+        &db,
+        &mut a,
+        "PREPARE enum_probe FROM 'SELECT id FROM palette WHERE (s=? OR s=?) AND k=? ORDER BY id'",
+    );
+    for (x, y, expected) in [
+        ("'1'", "'RED'", vec![2, 3]),
+        ("1", "NULL", vec![1]),
+        ("NULL", "NULL", vec![]),
+        ("'BLUE'", "'red'", vec![1, 3]),
+    ] {
+        run(&db, &mut a, &format!("SET @x={x},@y={y},@k=0"));
+        assert_eq!(
+            run(&db, &mut a, "EXECUTE enum_probe USING @x,@y,@k"),
+            expected
+                .into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>()
+        );
+        if x == "'1'" {
+            let metrics=run(&db,&mut a,"SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST_TEXT LIKE 'EXECUTE %enum_probe%'");
+            assert_eq!(metrics.len(), 1);
+            assert!(
+                metrics[0][0].to_display_string().parse::<u64>().unwrap() < 100,
+                "{metrics:?}"
+            );
+        }
+    }
+}

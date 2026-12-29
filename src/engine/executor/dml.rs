@@ -183,6 +183,31 @@ fn lock_select_rows_attempt(
         };
         db.try_acquire_row_locks_nowait(txn, &table, &[], mode)?;
     }
+    let bound_clock;
+    let stmt = if !stmt.order_by.is_empty()
+        && stmt.limit.is_some()
+        && stmt.offset.is_none()
+        && stmt
+            .selection
+            .as_ref()
+            .is_some_and(|expr| !crate::planner::expr_is_deterministic(expr))
+    {
+        if let Some(selection) = stmt
+            .selection
+            .as_ref()
+            .and_then(|expr| bind_lock_clock(&table, expr))
+        {
+            bound_clock = Select {
+                selection: Some(selection),
+                ..stmt.clone()
+            };
+            &bound_clock
+        } else {
+            stmt
+        }
+    } else {
+        stmt
+    };
     let fulltext = super::select::fulltext_row::Providers::new(db, txn, &table, stmt)?;
     let candidates_table = crate::planner::locking_read_indexes(&table, stmt, false);
     // Fast path: unique-key exact match (the common SELECT pk = ? FOR UPDATE
@@ -455,6 +480,71 @@ pub(super) fn apply_lock_clause(
     }
 }
 
+/// Bind only direct DATETIME comparisons against the statement clock.
+/// This temporary expression belongs to one locking read, never its cached
+/// plan. Leave SYSDATE, invalid precision, and timezone conversions alone.
+fn bind_lock_clock(table: &TableSchema, selection: &Expr) -> Option<Expr> {
+    use crate::parser::BinaryOp;
+    let mut changed = false;
+    let result = crate::parser::visit::try_map_value_expr(selection, &mut |node| {
+        let Expr::Binary {
+            left,
+            op: op @ (BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq | BinaryOp::Eq),
+            right,
+        } = node
+        else {
+            return Ok::<_, ()>(None);
+        };
+        let (column, clock, reversed) = if let Some(name) = expr_column_name(left) {
+            (name, &**right, false)
+        } else if let Some(name) = expr_column_name(right) {
+            (name, &**left, true)
+        } else {
+            return Ok(None);
+        };
+        let Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } = clock
+        else {
+            return Ok(None);
+        };
+        if !["NOW", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP"]
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f))
+            || !matches!(
+                args.as_slice(),
+                [] | [Expr::Literal(Literal::Int(0..=6) | Literal::UInt(0..=6))]
+            )
+            || !table.find_column_index(column).is_some_and(|i| {
+                matches!(
+                    table.columns[i].data_type,
+                    crate::storage::DataTypeKind::DateTime { .. }
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let value = Box::new(Expr::BoundValue(
+            crate::engine::expr::eval_const_runtime(clock).map_err(|_| ())?,
+        ));
+        let (left, right) = if reversed {
+            (value, right.clone())
+        } else {
+            (left.clone(), value)
+        };
+        changed = true;
+        Ok(Some(Expr::Binary {
+            left,
+            op: *op,
+            right,
+        }))
+    })
+    .ok()?;
+    changed.then_some(result)
+}
+
 pub(super) fn ordered_select_for_update_candidates(
     db: &Arc<Database>,
     txn: TxnView,
@@ -654,6 +744,144 @@ pub(super) fn validate_assignment_qualifier(
     Ok(())
 }
 
+/// A positive WHERE membership test can factor out a conjunct that depends
+/// only on the target row. Keep it on the write predicate so it is evaluated
+/// again on the locked current row. Never do this for NOT IN or nested
+/// expressions: the distinction between FALSE and UNKNOWN matters there.
+fn split_guarded_write_in(
+    db: &Arc<Database>,
+    outer: &TableSchema,
+    alias: Option<&str>,
+    predicate: &Expr,
+) -> Option<(Expr, Expr)> {
+    let Expr::InSubquery {
+        expr,
+        subquery,
+        negated: false,
+    } = predicate
+    else {
+        return None;
+    };
+    let [source] = subquery.from.as_slice() else {
+        return None;
+    };
+    let [SelectItem::Expr {
+        expr: projected, ..
+    }] = subquery.projection.as_slice()
+    else {
+        return None;
+    };
+    if subquery.for_update
+        || subquery.lock_clause.is_some()
+        || subquery.sql_calc_found_rows
+        || subquery.derived.is_some()
+        || subquery.json_table.is_some()
+        || subquery.values.is_some()
+        || !subquery.joins.is_empty()
+        || !subquery.group_by.is_empty()
+        || !subquery.grouping_sets.is_empty()
+        || subquery.having.is_some()
+        || subquery.limit.is_some()
+        || subquery.offset.is_some()
+        || !subquery.order_by.is_empty()
+        || !subquery.named_windows.is_empty()
+        || subquery.rls_security_context.is_some()
+        || subquery.rls_expression_settings.is_some()
+        || source.sample.is_some()
+        || source.system_time.is_some()
+        || source.generate_series.is_some()
+        || source.graph_table.is_some()
+        || !source.column_aliases.is_empty()
+    {
+        return None;
+    }
+    let inner = db.table(&source.name).ok()?;
+    if inner.system
+        || inner.id == outer.id
+        || inner.row_security.enabled
+        || outer.row_security.enabled
+    {
+        return None;
+    }
+    // Restrict movement to direct, lossless key comparisons. In particular,
+    // evaluating a cast or a mixed numeric/text comparison earlier can change
+    // the first error or warning even if the final set of rows is unchanged.
+    let column = |e: &Expr, table: &TableSchema, qualifier: Option<&str>| {
+        let name = match e {
+            Expr::Identifier(name) => name,
+            Expr::CompoundIdentifier(path)
+                if path.len() == 2
+                    && path[0].eq_ignore_ascii_case(qualifier.unwrap_or(&table.name)) =>
+            {
+                &path[1]
+            }
+            _ => return None,
+        };
+        table.column_index(name).ok()
+    };
+    let target = &outer.columns[column(expr, outer, alias)?];
+    let key = &inner.columns[column(projected, &inner, source.alias.as_deref())?];
+    if target.data_type != key.data_type
+        || target.unsigned != key.unsigned
+        || !(target.data_type.is_integer()
+            || matches!(target.data_type, DataTypeKind::VarChar { .. }))
+        || !outer.iter_queryable_indexes().any(|i| {
+            i.primary && i.columns.len() == 1 && i.columns[0].eq_ignore_ascii_case(&target.name)
+        })
+    {
+        return None;
+    }
+    let mut local = Vec::new();
+    let mut guards = Vec::new();
+    for term in planner::expr_conjuncts(subquery.selection.as_ref()?) {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = term
+        else {
+            return None;
+        };
+        let value = crate::engine::expr::expr_literal_value(right)?;
+        // Resolve in the inner scope first, including shadowed names.
+        let (field, predicates) = if let Some(idx) = column(left, &inner, source.alias.as_deref()) {
+            (&inner.columns[idx], &mut local)
+        } else {
+            if let Expr::CompoundIdentifier(parts) = left.as_ref() {
+                if parts.len() != 2
+                    || parts[0].eq_ignore_ascii_case(source.alias.as_deref().unwrap_or(&inner.name))
+                {
+                    return None;
+                }
+            }
+            let field = &outer.columns[column(left, outer, alias)?];
+            if !field.data_type.is_integer() {
+                return None;
+            }
+            (field, &mut guards)
+        };
+        match value {
+            Value::Null => {}
+            Value::Int(_) | Value::UInt(_) if field.data_type.is_integer() => {}
+            Value::String(_) | Value::SmallString(_)
+                if matches!(field.data_type, DataTypeKind::VarChar { .. }) => {}
+            _ => return None,
+        }
+        predicates.push(term.clone());
+    }
+    let guard = planner::combine_conjuncts(guards)?;
+    let mut probe = subquery.clone();
+    probe.selection = Some(planner::combine_conjuncts(local)?);
+    Some((
+        Expr::InSubquery {
+            expr: expr.clone(),
+            subquery: probe,
+            negated: false,
+        },
+        guard,
+    ))
+}
+
 pub(super) fn execute_update(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -727,7 +955,7 @@ pub(super) fn execute_update(
     for assignment in &stmt.assignments {
         validate_assignment_qualifier(assignment, &stmt.table, outer_alias.as_deref())?;
     }
-    let selection_is_correlated = stmt.selection.as_ref().is_some_and(|selection| {
+    let mut selection_is_correlated = stmt.selection.as_ref().is_some_and(|selection| {
         expr_has_correlated_subquery(
             db,
             selection,
@@ -736,9 +964,23 @@ pub(super) fn execute_update(
             &table.columns,
         )
     });
-    if !selection_is_correlated {
-        if let Some(selection) = &mut stmt.selection {
+    if let Some(selection) = &mut stmt.selection {
+        if !selection_is_correlated {
             materialize_subqueries(db, txn, &mut literals, selection)?;
+        } else if let Some((mut probe, guard)) =
+            split_guarded_write_in(db, &table, outer_alias.as_deref(), selection)
+        {
+            materialize_subqueries(db, txn, &mut literals, &mut probe)?;
+            *selection = if matches!(&probe, Expr::InList {list,..} if list.is_empty()) {
+                probe
+            } else {
+                Expr::Binary {
+                    left: Box::new(probe),
+                    op: BinaryOp::And,
+                    right: Box::new(guard),
+                }
+            };
+            selection_is_correlated = false;
         }
     }
     if let Some(check_predicate) = &mut stmt.view_check_predicate {
@@ -4248,7 +4490,27 @@ fn execute_quantified_subquery_values(
         .collect())
 }
 
-fn execute_exists_subquery(
+/// Use the same collation-aware substitution as single-table writes when
+/// the comparison domain is not suitable for a reusable lateral plan.
+pub(super) fn bind_join_exists(
+    db: &Arc<Database>,
+    query: &Select,
+    alias: &str,
+    table: &TableSchema,
+    values: &[Value],
+) -> Select {
+    let mut query = query.clone();
+    let outer = UpdateOuterRow {
+        alias: Some(alias),
+        table_name: alias,
+        table,
+        values,
+    };
+    substitute_outer_in_select(db, &mut query, &outer);
+    query
+}
+
+pub(super) fn execute_exists_subquery(
     db: &Arc<Database>,
     txn: TxnView,
     subquery: &Select,

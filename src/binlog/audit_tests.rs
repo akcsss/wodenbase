@@ -885,7 +885,7 @@ fn audit_binlog_read_benchmark() {
         manager.commit_order.finish_wal(commit.order);
         manager.publish_txn_commit(Some(commit)).unwrap();
     }
-    let executed = manager.state.lock().gtid_executed.clone();
+    let executed = manager.state.lock().gtid_executed.as_str().to_owned();
     let expected = manager.current_position().unwrap();
     for cold in [false, true] {
         let started = Instant::now();

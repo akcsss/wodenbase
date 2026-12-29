@@ -2,13 +2,16 @@
 //! Input validation remains the responsibility of each protocol boundary.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+type IntervalMap = BTreeMap<String, Vec<(u64, u64)>>;
 
 // SID blocks transmit the exclusive upper bound as a signed 64-bit value.
 pub(crate) const MAX_GNO: u64 = i64::MAX as u64 - 1;
 
 /// A normalized set reused across a dump connection or a history scan.
 #[derive(Debug, Default)]
-pub(crate) struct GtidSet(BTreeMap<String, Vec<(u64, u64)>>);
+pub(crate) struct GtidSet(IntervalMap);
 
 impl GtidSet {
     pub(crate) fn parse(value: &str) -> Self {
@@ -127,8 +130,8 @@ pub(crate) fn parse_single_gtid(gtid: &str) -> Option<(String, u64)> {
     Some((uuid, gno))
 }
 
-pub(crate) fn parse_gtid_interval_map(set: &str) -> BTreeMap<String, Vec<(u64, u64)>> {
-    let mut out: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+pub(crate) fn parse_gtid_interval_map(set: &str) -> IntervalMap {
+    let mut out = IntervalMap::new();
     for sid in set
         .split(',')
         .map(str::trim)
@@ -168,25 +171,62 @@ pub(crate) fn merge_intervals(intervals: &mut Vec<(u64, u64)>) {
     *intervals = merged;
 }
 
-pub(crate) fn format_gtid_interval_map(map: &BTreeMap<String, Vec<(u64, u64)>>) -> String {
-    map.iter()
-        .filter(|(_, intervals)| !intervals.is_empty())
-        .map(|(uuid, intervals)| {
-            let intervals = intervals
-                .iter()
-                .map(|(lo, hi)| {
-                    if lo == hi {
-                        lo.to_string()
-                    } else {
-                        format!("{lo}-{hi}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(":");
-            format!("{uuid}:{intervals}")
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+pub(crate) fn format_gtid_interval_map(map: &IntervalMap) -> String {
+    // Fragmented histories can have tens of thousands of intervals. Format
+    // directly into the result instead of allocating a String per interval.
+    let mut out = String::new();
+    for (uuid, intervals) in map {
+        if intervals.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(uuid);
+        for (lo, hi) in intervals {
+            write!(out, ":{lo}").unwrap();
+            if lo != hi {
+                write!(out, "-{hi}").unwrap();
+            }
+        }
+    }
+    out
+}
+
+/// Build both exported sets from the same input histories. Receiver GTIDs
+/// absent from the local binlog are unavailable to downstream replicas.
+/// Compute that difference before adding receiver or imported transactions.
+pub(crate) fn snapshot_sets(
+    local: &str,
+    purged: &str,
+    replicated: &str,
+    imported: &str,
+) -> (String, String) {
+    fn include(target: &mut IntervalMap, source: &IntervalMap) {
+        for (sid, ranges) in source {
+            let existing = target.entry(sid.clone()).or_default();
+            if existing == ranges {
+                continue;
+            }
+            existing.extend_from_slice(ranges);
+            merge_intervals(existing);
+        }
+    }
+
+    let mut executed = parse_gtid_interval_map(local);
+    let mut unavailable = parse_gtid_interval_map(purged);
+    let received = parse_gtid_interval_map(replicated);
+    let mut missing = received.clone();
+    subtract_intervals(&mut missing, &executed);
+    include(&mut unavailable, &missing);
+    include(&mut executed, &received);
+    let imported = parse_gtid_interval_map(imported);
+    include(&mut executed, &imported);
+    include(&mut unavailable, &imported);
+    (
+        format_gtid_interval_map(&executed),
+        format_gtid_interval_map(&unavailable),
+    )
 }
 
 #[cfg(test)]
@@ -214,6 +254,43 @@ mod tests {
             }
         }
         assert_eq!(subtract("a:1-3:7-9,b:1-5", "a:2-7,c:1-10"), "a:1:8-9,b:1-5");
+    }
+
+    #[test]
+    fn gtid_snapshot_matches_independent_union_and_difference() {
+        let sets = [
+            "",
+            "a:1-7:12:16-21",
+            "b:1:5,a:3-10:14-17",
+            "a:2-4:7:10:16:9223372036854775806,c:1",
+        ];
+        for local in sets {
+            for purged in sets {
+                for replicated in sets {
+                    for imported in sets {
+                        assert_eq!(
+                            snapshot_sets(local, purged, replicated, imported),
+                            (
+                                union(&union(local, replicated), imported),
+                                union(&union(purged, imported), &subtract(replicated, local))
+                            ),
+                            "{local} / {purged} / {replicated} / {imported}"
+                        );
+                    }
+                }
+            }
+        }
+        let fragmented = (0..27_198).fold(String::from("a"), |mut out, i| {
+            write!(out, ":{}-{}", 3 * i + 1, 3 * i + 2).unwrap();
+            out
+        });
+        let (executed, purged) = snapshot_sets("a:1-81594", "", &fragmented, "");
+        assert_eq!(executed, "a:1-81594");
+        assert!(purged.is_empty());
+        assert_eq!(
+            snapshot_sets("", "", &fragmented, ""),
+            (fragmented.clone(), fragmented)
+        );
     }
 
     #[test]
@@ -260,7 +337,12 @@ pub(crate) fn intersects(left: &str, right: &str) -> bool {
 pub(crate) fn subtract(left: &str, right: &str) -> String {
     let right = parse_gtid_interval_map(right);
     let mut result = parse_gtid_interval_map(left);
-    for (sid, intervals) in &mut result {
+    subtract_intervals(&mut result, &right);
+    format_gtid_interval_map(&result)
+}
+
+fn subtract_intervals(result: &mut IntervalMap, right: &IntervalMap) {
+    for (sid, intervals) in result.iter_mut() {
         let Some(remove) = right.get(sid) else {
             continue;
         };
@@ -292,7 +374,6 @@ pub(crate) fn subtract(left: &str, right: &str) -> String {
         *intervals = keep;
     }
     result.retain(|_, ranges| !ranges.is_empty());
-    format_gtid_interval_map(&result)
 }
 
 /// Validate the external GTID-set boundary; internal interval readers are lenient.

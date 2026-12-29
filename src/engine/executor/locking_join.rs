@@ -179,6 +179,39 @@ fn bind_match_columns(
     Ok(scores)
 }
 
+/// A single literal tuple has no row to lock. Keep it in the original
+/// join (including its types and aliases), but give it no origin slot.
+fn constant_source(stmt: &Select) -> bool {
+    let Some(SubQuery::Select(s)) = stmt.derived.as_ref() else {
+        return false;
+    };
+    !stmt.joins.is_empty()
+        && s.table.is_none()
+        && s.from.is_empty()
+        && s.values.is_none()
+        && s.derived.is_none()
+        && s.json_table.is_none()
+        && s.joins.is_empty()
+        && s.selection.is_none()
+        && s.having.is_none()
+        && s.group_by.is_empty()
+        && s.order_by.is_empty()
+        && s.limit.is_none()
+        && s.offset.is_none()
+        && !s.for_update
+        && !s.sql_calc_found_rows
+        && s.rls_security_context.is_none()
+        && s.projection.iter().all(|item| {
+            matches!(
+                item,
+                SelectItem::Expr {
+                    expr: Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_),
+                    ..
+                }
+            )
+        })
+}
+
 /// Limit private provenance stores to the two exact input keys only when
 /// the ordinary planner has proved both point lookups. Re-run the original
 /// predicates and join after locking, just like a full source scan.
@@ -252,7 +285,7 @@ fn bind_source(
     skipped: &HashSet<(usize, crate::storage::DmlRowRef)>,
     require_update: bool,
     scores: &[(String, Expr)],
-    points: Option<&[(u64, IndexKey); 2]>,
+    points: Option<&[(u64, IndexKey)]>,
 ) -> Result<String, QueryError> {
     let alias = visible_name(reference);
     if let Some(derived) = derived {
@@ -320,6 +353,10 @@ fn bind_source(
         return Err(unsupported());
     }
     let table = db.table(&reference.name)?;
+    // A materialized origin store has no catalog indexes. Validate hints
+    // against the real relation before replacing it with the private CTE.
+    crate::planner::validate_table_index_hints(reference, &table)?;
+    reference.index_hints.clear();
     let read = crate::engine::rls::binding(db, &table, crate::parser::rls::Command::Select, false)?;
     let write = if require_update {
         crate::engine::rls::binding(db, &table, crate::parser::rls::Command::Update, false)?
@@ -437,12 +474,14 @@ fn bind_source(
             table
                 .indexes
                 .iter()
-                .find(|i| i.primary)
+                .find(|i| i.primary && txn.snapshot_scn >= i.readable_from_scn)
                 .map(|index| (index, key))
         });
     if let Some((index, key)) = point {
         for row_id in db.lookup_index_visible(&table, index, key.clone(), txn)? {
             if let Some(row) = db.read_row_at(&table, table.id, row_id, txn)? {
+                // A prepared probe may still contain parameter slots.
+                // Recheck the original predicates on the joined values.
                 append(
                     crate::storage::DmlRowRef {
                         storage_id: table.id,
@@ -588,6 +627,10 @@ pub(super) fn execute(
         .chain(stmt.joins.iter().map(|join| &join.table))
         .map(|reference| clause.for_reference(reference))
         .collect();
+    let literal = constant_source(stmt);
+    if literal && (!clause.targets.is_empty() && clauses[0].is_some() || aggregate) {
+        return Err(unsupported());
+    }
     let skip_locked = clauses
         .iter()
         .flatten()
@@ -620,7 +663,43 @@ pub(super) fn execute(
     // MATCH binds per-source scores at the locking snapshot. The plain
     // point plan runs before that binding and cannot prove those inputs.
     let points = if !has_match && !aggregate && !has_subquery && !txn.dirty_read {
-        point_inputs(db, stmt)?
+        if literal && stmt.from[0].column_aliases.is_empty() {
+            let inner = stmt.derived.as_ref().and_then(SubQuery::as_select).unwrap();
+            let tables = stmt
+                .joins
+                .iter()
+                .map(|j| {
+                    if j.derived.is_some() || super::cte::lookup_cte(&j.table.name).is_some() {
+                        return None;
+                    }
+                    Some((visible_name(&j.table), db.table(&j.table.name).ok()?))
+                })
+                .collect::<Option<Vec<_>>>();
+            tables.map(|tables| {
+                let refs = tables
+                    .iter()
+                    .map(|(a, t)| (a.as_str(), t.as_ref()))
+                    .collect::<Vec<_>>();
+                let keys = super::multi_table::integer_join_keys(
+                    &refs,
+                    &stmt.joins,
+                    stmt.selection.as_ref(),
+                    Some((&visible_name(&stmt.from[0]), &inner.projection)),
+                );
+                tables
+                    .iter()
+                    .zip(keys)
+                    .filter_map(|((_, t), k)| {
+                        if tables.iter().filter(|(_, other)| other.id == t.id).count() > 1 {
+                            return None;
+                        }
+                        Some((t.id, k?))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            point_inputs(db, stmt)?.map(Vec::from)
+        }
     } else {
         None
     };
@@ -698,30 +777,32 @@ pub(super) fn execute(
         };
         let mut sources = Vec::new();
         let mut stores = HashMap::new();
-        let alias = visible_name(&query.from[0]);
-        let token = bind_source(
-            db,
-            if clauses[0].is_some() {
-                lock_view
-            } else {
-                current
-            },
-            &mut query.from[0],
-            &mut query.derived,
-            &mut sources,
-            &mut stores,
-            &skipped,
-            clauses[0]
-                .as_ref()
-                .is_some_and(|clause| clause.mode == crate::parser::LockClauseMode::ForUpdate),
-            scores.first().map_or(&[], Vec::as_slice),
-            points.as_ref(),
-        )?;
-        query.table = Some(query.from[0].name.clone());
-        query.projection.push(SelectItem::Expr {
-            expr: Expr::CompoundIdentifier(vec![alias, token.clone()]),
-            alias: Some(token),
-        });
+        if !literal {
+            let alias = visible_name(&query.from[0]);
+            let token = bind_source(
+                db,
+                if clauses[0].is_some() {
+                    lock_view
+                } else {
+                    current
+                },
+                &mut query.from[0],
+                &mut query.derived,
+                &mut sources,
+                &mut stores,
+                &skipped,
+                clauses[0]
+                    .as_ref()
+                    .is_some_and(|clause| clause.mode == crate::parser::LockClauseMode::ForUpdate),
+                scores.first().map_or(&[], Vec::as_slice),
+                points.as_deref(),
+            )?;
+            query.table = Some(query.from[0].name.clone());
+            query.projection.push(SelectItem::Expr {
+                expr: Expr::CompoundIdentifier(vec![alias, token.clone()]),
+                alias: Some(token),
+            });
+        }
         for (index, join) in query.joins.iter_mut().enumerate() {
             let alias = visible_name(&join.table);
             let token = bind_source(
@@ -740,13 +821,14 @@ pub(super) fn execute(
                     .as_ref()
                     .is_some_and(|clause| clause.mode == crate::parser::LockClauseMode::ForUpdate),
                 scores.get(index + 1).map_or(&[], Vec::as_slice),
-                points.as_ref(),
+                points.as_deref(),
             )?;
             query.projection.push(SelectItem::Expr {
                 expr: Expr::CompoundIdentifier(vec![alias, token.clone()]),
                 alias: Some(token),
             });
         }
+        let clauses = &clauses[usize::from(literal)..];
         let aggregate_query = aggregate.then(|| {
             let mut final_query = query.clone();
             final_query.projection.truncate(visible_width);

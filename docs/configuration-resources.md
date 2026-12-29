@@ -560,6 +560,13 @@ still short. An explicit buffer pool must fit the stable ordinary ceiling. The
 record SQL-level OOM terminations and actual process pressure rejections
 respectively.
 
+On Linux cgroup v1, the pressure estimate counts clean pages on both the
+active and inactive file lists as reclaimable. This includes files recently
+read during recovery. When the controller lacks dirty or writeback counters,
+the estimate reserves pending writes from the host's `/proc/meminfo` before
+crediting active file pages. If that sample is unavailable, active pages
+remain charged. The SQL memory limit and the process limit still apply.
+
 B-tree bulk-build scratch pre-reclamation also discounts reclaimable Linux
 file cache and slab. Anonymous memory, shared memory, dirty/writeback pages,
 and the requested scratch space still consume headroom. A large clean kernel

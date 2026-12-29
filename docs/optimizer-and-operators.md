@@ -164,6 +164,13 @@ private aliases to conflicting inputs. The optimizer keeps the subquery boundary
 cannot prove the binding or when moving the predicate could change
 warnings, errors, or volatile evaluation. Use `EXPLAIN ANALYZE` to distinguish a join from `Apply`.
 
+For a multi-table `NOT EXISTS`, an equality between an inner text column
+and `CAST(outer_integer AS CHAR)` can also participate in an anti join
+when the text comparison and the inner key set use the same collation.
+The probe retains the cast, so a key such as `'09'` stays distinct from
+the decimal rendering of 9. A length-limited cast is ineligible for this
+transformation.
+
 An integer comparison on `DATEDIFF` between a DATE or DATETIME column
 and a statement clock such as `NOW()` or `CURDATE()` can reduce a join
 input early. The optimizer first checks which inputs can be filtered
@@ -232,6 +239,19 @@ Aggregate; if the input is already ordered by the group key, Streaming can be
 chosen directly. Per-group state size is estimated from the actual aggregate
 functions; `COUNT(*)`, `GROUP_CONCAT`, and DISTINCT aggregates cannot share a
 single fixed width.
+
+On eligible covering index scans the reader can reuse the validated
+encoding of a repeated leading text value within a leaf. The scan still
+examines each index entry. Dictionary aggregation can reuse the group
+of an identical adjacent visible key and accumulate runs for `COUNT(*)`.
+Different byte sequences still use the column's grouping collation.
+
+On Linux, an unbounded covering scan of a text or binary key can give
+the OS read-ahead hints when fetching a leaf is slow. The hints cover at
+most 32 siblings and respect the configured prefetch depth. The reader
+skips these hints during memory pressure backoff and for direct or remote
+reads. Looking up sibling IDs can add index page reads. The scan still
+follows the leaf links and checks visibility as usual.
 
 | Operator | Applicable condition | Memory and ordering |
 | --- | --- | --- |

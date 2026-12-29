@@ -275,6 +275,25 @@ fn candidate_row_ids_with_wait(
     selection: Option<&Expr>,
     wait: crate::parser::LockWaitMode,
 ) -> Result<Option<WriteIds>, QueryError> {
+    // Materialized IN subqueries can yield no values or only NULLs.
+    // Neither can make a positive WHERE membership test true. Return an
+    // explicit empty candidate set: None would buffer the entire target.
+    // Require a resolved column and the whole predicate so we never skip
+    // evaluation of other expressions, including errors or side effects.
+    if let Some(Expr::InList {
+        expr,
+        list,
+        negated: false,
+    }) = selection
+    {
+        if list
+            .iter()
+            .all(|item| matches!(item, Expr::BoundValue(Value::Null)))
+            && crate::engine::expr::expr_column_index(expr, table).is_some()
+        {
+            return WriteIds::adopt(Vec::new()).map(Some);
+        }
+    }
     if let Some(candidates) = selection
         .map(|expr| super::rowid::candidates(table, expr))
         .transpose()?
@@ -750,7 +769,7 @@ fn best_index_access_in<'a>(
             }) {
                 continue;
             }
-            let Some((low, high)) = crate::planner::index_bounds::build_range_bounds(
+            let Some((mut low, high)) = crate::planner::index_bounds::build_range_bounds(
                 index,
                 &parts,
                 range_pos,
@@ -760,6 +779,26 @@ fn best_index_access_in<'a>(
             ) else {
                 continue;
             };
+            // A one-sided DATETIME comparison cannot match NULL. Keep
+            // NULL keys out of both the ordered cursor and the ordinary
+            // visibility-repair scan when other transactions are writing.
+            if range.low.is_none()
+                && range.high.is_some()
+                && range.like_prefix.is_none()
+                && range.like_param.is_none()
+                && matches!(range_target, crate::storage::ParamTarget::DateTime)
+                && index.column_direction(range_pos) == crate::storage::IndexColumnDirection::Asc
+                && index.key_expression(range_pos).is_none()
+                && table
+                    .find_column_index(&index.columns[range_pos])
+                    .is_some_and(|i| table.columns[i].nullable)
+            {
+                parts.push(KeyPart::Null);
+                low = Some(IndexBound {
+                    key: IndexKey::from(parts),
+                    inclusive: false,
+                });
+            }
             if score > best_score {
                 best_score = score;
                 best = Some((index, EngineIndexAccess::Range { low, high }));

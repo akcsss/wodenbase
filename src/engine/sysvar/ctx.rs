@@ -18,6 +18,8 @@ pub struct ReadCtx<'a> {
     /// `Both`-scope vars this picks the right storage; for `Session`/
     /// `Global`-only vars the backend ignores this.
     pub scope: Scope,
+    /// Shared only by the readers of a single registry enumeration.
+    pub(super) binlog: Option<&'a super::builtin::binlog::Snapshot>,
 }
 
 impl<'a> ReadCtx<'a> {
@@ -26,7 +28,12 @@ impl<'a> ReadCtx<'a> {
         db: Option<&'a Database>,
         scope: Scope,
     ) -> Self {
-        Self { session, db, scope }
+        Self {
+            session,
+            db,
+            scope,
+            binlog: None,
+        }
     }
 
     #[cfg(test)]
@@ -35,6 +42,7 @@ impl<'a> ReadCtx<'a> {
             session: None,
             db,
             scope: Scope::Global,
+            binlog: None,
         }
     }
 
@@ -43,6 +51,7 @@ impl<'a> ReadCtx<'a> {
             session: Some(session),
             db,
             scope: Scope::Session,
+            binlog: None,
         }
     }
 }

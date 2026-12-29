@@ -1,6 +1,5 @@
-//! Binlog / GTID variables. Mostly read-only at runtime (set at server
-//! startup); we expose the current values via the `binlog::variables_snapshot`
-//! pipeline.
+//! Binlog configuration reads are independent of GTID history.
+use std::cell::OnceCell;
 
 use crate::engine::sysvar::backend::SysVar;
 use crate::engine::sysvar::ctx::{ReadCtx, WriteCtx};
@@ -45,21 +44,58 @@ pub(crate) fn config_name(name: &str) -> &str {
     name
 }
 
-/// Read a binlog / GTID variable's current value out of the
-/// `binlog::variables_snapshot` pipeline (single source of truth).
-fn snapshot_value(canon: &str) -> SysVarValue {
-    match canon {
-        "log_bin" => return SysVarValue::Bool(crate::binlog::enabled()),
-        "log_replica_updates" => {
-            return SysVarValue::Bool(crate::binlog::config_snapshot().log_replica_updates);
-        }
-        _ => {}
+/// A snapshot belongs to one registry walk, never to a session or an epoch.
+/// Commits and receiver progress do not bump the system variable epoch.
+#[derive(Default)]
+pub(in crate::engine::sysvar) struct Snapshot {
+    config: OnceCell<crate::binlog::BinlogConfig>,
+    gtids: OnceCell<Result<(String, String), QueryError>>,
+}
+
+fn snapshot_value(ctx: &ReadCtx<'_>, canon: &str) -> SysVarValue {
+    if canon == "log_bin" {
+        return SysVarValue::Bool(crate::binlog::enabled());
     }
-    crate::binlog::variables_snapshot()
-        .into_iter()
-        .find(|(n, _)| (*n).eq_ignore_ascii_case(canon))
-        .map(|(_, v)| SysVarValue::String(v))
-        .unwrap_or(SysVarValue::String(String::new()))
+    let current;
+    let config = match ctx.binlog {
+        Some(snapshot) => snapshot.config.get_or_init(crate::binlog::config_snapshot),
+        None => {
+            current = crate::binlog::config_snapshot();
+            &current
+        }
+    };
+    if canon == "log_replica_updates" {
+        return SysVarValue::Bool(config.log_replica_updates);
+    }
+    SysVarValue::String(config.variable(canon))
+}
+
+fn read_gtid(ctx: &ReadCtx<'_>, name: &str) -> Result<SysVarValue, QueryError> {
+    let read = || match ctx.db {
+        Some(db) => crate::binlog::gtid_snapshot(db),
+        None => Ok(crate::binlog::protocol_gtid_snapshot()),
+    };
+    let executed = name == "gtid_executed";
+    let value = if let Some(snapshot) = ctx.binlog {
+        let pair = snapshot
+            .gtids
+            .get_or_init(read)
+            .as_ref()
+            .map_err(Clone::clone)?;
+        if executed {
+            pair.0.clone()
+        } else {
+            pair.1.clone()
+        }
+    } else {
+        let pair = read()?;
+        if executed {
+            pair.0
+        } else {
+            pair.1
+        }
+    };
+    Ok(SysVarValue::String(value))
 }
 
 pub(crate) fn register(reg: &mut Registry) {
@@ -90,7 +126,7 @@ pub(crate) fn register(reg: &mut Registry) {
         reg.register(SysVar::settable(
             def.with_access(Access::ReadOnly)
                 .with_doc("Binlog / GTID configuration (configured at server startup)."),
-            move |_ctx| snapshot_value(canon),
+            move |ctx| snapshot_value(ctx, canon),
             move |_ctx: &mut WriteCtx<'_>, _v: SysVarValue| -> Result<(), QueryError> {
                 Err(crate::engine::sysvar::errors::read_only_variable(canon))
             },
@@ -136,7 +172,7 @@ pub(crate) fn register(reg: &mut Registry) {
                 })
                 .without_persistence()
                 .with_doc("Durable executed or purged GTID history."),
-                move |_ctx| snapshot_value(name),
+                |_| SysVarValue::String(String::new()),
                 move |ctx, value| {
                     let db = ctx
                         .db
@@ -144,17 +180,7 @@ pub(crate) fn register(reg: &mut Registry) {
                     crate::binlog::set_gtid_purged(db, &value.to_display_string())
                 },
             )
-            .with_fallible_read(move |ctx| {
-                let Some(db) = ctx.db else {
-                    return Ok(snapshot_value(name));
-                };
-                let (executed, purged) = crate::binlog::gtid_snapshot(db)?;
-                Ok(SysVarValue::String(if name == "gtid_executed" {
-                    executed
-                } else {
-                    purged
-                }))
-            }),
+            .with_fallible_read(move |ctx| read_gtid(ctx, name)),
         );
     }
 
@@ -214,7 +240,7 @@ pub(crate) fn register(reg: &mut Registry) {
         )
         .with_access(Access::SuperReadWrite)
         .with_doc("wodenbase always writes FULL table metadata."),
-        |_| snapshot_value("binlog_row_metadata"),
+        |ctx| snapshot_value(ctx, "binlog_row_metadata"),
         |_, value| crate::binlog::validate_binlog_row_metadata(&value.to_display_string()),
     ));
 
@@ -233,7 +259,7 @@ pub(crate) fn register(reg: &mut Registry) {
             "How often the binary log is synced to disk (0 = rely on OS, N = every N \
              commit groups). Runtime-writable; env WB_SYNC_BINLOG is the startup default.",
         ),
-        move |_ctx| snapshot_value("sync_binlog"),
+        move |ctx| snapshot_value(ctx, "sync_binlog"),
         move |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
             let n = v
                 .as_u64()
@@ -255,7 +281,7 @@ pub(crate) fn register(reg: &mut Registry) {
         .with_doc(
             "Soft binlog rotation threshold in bytes; transactions are never split across files.",
         ),
-        move |_ctx| snapshot_value("max_binlog_size"),
+        move |ctx| snapshot_value(ctx, "max_binlog_size"),
         move |_ctx: &mut WriteCtx<'_>, value: SysVarValue| {
             let bytes = value.as_u64().ok_or_else(|| {
                 crate::engine::sysvar::errors::wrong_type_for_var("max_binlog_size")
@@ -272,7 +298,7 @@ pub(crate) fn register(reg: &mut Registry) {
                 "Whether changes applied by the MySQL-replica applier are re-logged to this \
                  server's binary log (chained replication). Runtime-writable.",
             ),
-        move |_ctx| snapshot_value("log_replica_updates"),
+        move |ctx| snapshot_value(ctx, "log_replica_updates"),
         move |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
             crate::binlog::set_log_replica_updates(v.as_bool().unwrap_or(true))
         },
@@ -308,7 +334,7 @@ pub(crate) fn register(reg: &mut Registry) {
             SysVarDef::new(canon, Scope::Global, DataType::Bool)
                 .with_access(Access::SuperReadWrite)
                 .with_doc("Master-side semi-sync replication toggle."),
-            move |_ctx| snapshot_value(canon),
+            move |ctx| snapshot_value(ctx, canon),
             move |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
                 setter(v.as_bool().unwrap_or(false))
             },
@@ -348,7 +374,7 @@ pub(crate) fn register(reg: &mut Registry) {
             )
             .with_access(Access::SuperReadWrite)
             .with_doc("Master-side semi-sync replication tuning."),
-            move |_ctx| snapshot_value(canon),
+            move |ctx| snapshot_value(ctx, canon),
             move |_ctx: &mut WriteCtx<'_>, v: SysVarValue| -> Result<(), QueryError> {
                 let n = v
                     .as_u64()

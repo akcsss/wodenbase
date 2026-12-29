@@ -670,3 +670,29 @@ fn zone_map_shared_pool_quota_compiled_default_is_zero() {
         Some(SysVarValue::UInt(0))
     );
 }
+
+#[test]
+fn autocommit_publishes_incrementally_with_process_metadata() {
+    let mut session = SessionContext::default();
+    let registry = crate::engine::session_registry::SessionRegistry::new();
+    let handle = registry.register(90, "reader".into(), "localhost".into(), "test".into());
+    for enabled in [false, true] {
+        session.mark_pfs_variables_published();
+        write_var(
+            "autocommit",
+            SetScope::Session,
+            &mut session,
+            None,
+            SysVarValue::Bool(enabled),
+        )
+        .unwrap();
+        assert_eq!(session.pfs_incremental_variable(), Some("autocommit"));
+        let value = SysVarValue::Bool(enabled).to_display_string();
+        handle.publish_pfs_variable("autocommit", value.clone());
+        assert_eq!(registry.snapshot()[0].autocommit, enabled);
+        assert_eq!(
+            registry.variable_snapshots(Some(90), None, Some("autocommit"))[0].1[0].1,
+            value
+        );
+    }
+}

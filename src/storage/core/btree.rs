@@ -1950,7 +1950,9 @@ mod raw_internal_route_tests {
                 unreachable!()
             };
             assert_eq!(
-                header.decode_bytes_part_at(&mut cursor, 1, false).unwrap(),
+                header
+                    .decode_bytes_part_at(&mut cursor, 1, false, &mut None)
+                    .unwrap(),
                 Some(expected.as_slice()),
             );
             assert_eq!(cursor, end);
@@ -15823,12 +15825,14 @@ impl<'a> LeafPayloadHeader<'a> {
 
     /// Borrow a string/bytes projection while still validating every part of
     /// the stored key. No reference escapes the pinned leaf's read latch.
-    fn decode_bytes_part_at(
-        &self,
+    #[inline]
+    fn decode_bytes_part_at<'b>(
+        &'b self,
         cursor: &mut usize,
         position: usize,
         utf8: bool,
-    ) -> Result<Option<&[u8]>, QueryError> {
+        previous: &mut Option<(&'b [u8], &'b [u8])>,
+    ) -> Result<Option<&'b [u8]>, QueryError> {
         let count = read_u8_checked(self.payload, cursor)? as usize;
         if position >= count {
             return Err(error(
@@ -15836,8 +15840,18 @@ impl<'a> LeafPayloadHeader<'a> {
                 "byte projection exceeds index key width",
             ));
         }
+        // The leading text of a composite key often repeats across a leaf.
+        // Match the entire validated encoding (tag, collation, length and
+        // bytes). Always validate the suffix and read each row ID separately.
+        let first = *cursor;
         let mut value = None;
-        for part in 0..count {
+        if let Some((encoded, text)) = *previous {
+            if self.payload[first..].starts_with(encoded) {
+                *cursor += encoded.len();
+                value = Some(text);
+            }
+        }
+        for part in usize::from(value.is_some())..count {
             let tag = read_u8_checked(self.payload, cursor)?;
             match tag {
                 0 => {}
@@ -15857,6 +15871,9 @@ impl<'a> LeafPayloadHeader<'a> {
                         validate_index_string(bytes)?;
                     }
                     if part == position {
+                        if part == 0 && utf8 {
+                            *previous = Some((&self.payload[first..*cursor], bytes));
+                        }
                         value = Some(bytes);
                     }
                 }
@@ -19634,6 +19651,8 @@ impl<T> ObservedCursorRows for (Vec<T>,u64,usize,usize) {fn observed_rows(&self)
 #[derive(Debug)]
 pub(crate) struct IndexRangeCursor {
     index: IndexHandle,
+    #[cfg(target_os = "linux")]
+    advised_leaves: u8,
     observation: Option<Arc<crate::engine::perf_io::Entry>>,
     low: Option<IndexBound>,
     high: Option<IndexBound>,
@@ -19754,6 +19773,8 @@ impl IndexRangeCursor {
         Ok(Self {
             observation: None,
             index,
+            #[cfg(target_os = "linux")]
+            advised_leaves: 0,
             low,
             high,
             leaf_id: Some(leaf_id),
@@ -19777,6 +19798,8 @@ impl IndexRangeCursor {
         Self {
             observation: None,
             index,
+            #[cfg(target_os = "linux")]
+            advised_leaves: 0,
             low: None,
             high: None,
             leaf_id: None,
@@ -20023,6 +20046,78 @@ impl IndexRangeCursor {
         Ok((entries, u64::MAX))
     }
 
+    /// A cold sibling chain exposes only one page at a time. The parent
+    /// already contains the sibling IDs in key order, even after splits
+    /// have scattered them across the file. Use them solely as OS hints.
+    /// The cursor always follows the validated next_leaf link for demand I/O.
+    #[cfg(any(target_os = "linux", test))]
+    fn sibling_hints(&self, next: u64, depth: usize) -> Option<smallvec::SmallVec<[u64; 32]>> {
+        if depth < 2 || self.low.is_some() || self.high.is_some() || self.repairs.is_some() {
+            return None;
+        }
+        let resume = self.resume_after.as_ref()?;
+        let index = self.index.try_read()?;
+        let _structure = index.structure_lock.try_read_recursive()?;
+        let mut path = Vec::new();
+        let leaf = index.find_leaf_for_entry(resume, &mut path).ok()?;
+        if Some(leaf) != self.leaf_id {
+            return None;
+        }
+        let &(parent, slot) = path.last()?;
+        let page = index.read_page(parent).ok()?;
+        let IndexPage::Internal(node) = page.as_ref() else {
+            return None;
+        };
+        let siblings = node.children.get(slot + 1..)?;
+        if siblings.first() != Some(&next) {
+            return None;
+        }
+        Some(siblings.iter().take(depth.min(32)).copied().collect())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn advise_cold_siblings(&self, next: u64) -> Option<u8> {
+        use std::os::fd::AsRawFd;
+        if crate::engine::memory_reclaimer::pressure_backoff() {
+            return None;
+        }
+        let (file, depth) = {
+            let index = self.index.try_read()?;
+            let pool = &index.buffer_pool;
+            // OS hints do not enqueue or reserve buffer frames. Respect
+            // the configured cap, including zero, independently of the
+            // adaptive queue depth for buffer-pool worker requests.
+            let depth = pool.prefetch_base_pages();
+            let files = pool.file_cache.try_read().ok()?;
+            let file = files.get(index.file_key.as_ref())?;
+            if file.remote.is_some() || file.direct_read.is_some() {
+                return None;
+            }
+            (Arc::clone(file), depth)
+        };
+        let pages = self.sibling_hints(next, depth)?;
+        // No structure, page or file-cache locks span these calls. A stale
+        // hint cannot install a frame, return bytes or change cursor state.
+        for &id in &pages {
+            let offset = id.checked_mul(PAGE_SIZE as u64)?;
+            if offset.checked_add(PAGE_SIZE as u64)? > file.len() {
+                break;
+            }
+            let offset = libc::off_t::try_from(offset).ok()?;
+            // SAFETY: the Arc keeps the file open and this non-binding hint
+            // covers one complete page. Failure leaves ordinary reads intact.
+            unsafe {
+                libc::posix_fadvise(
+                    file.file.as_raw_fd(),
+                    offset,
+                    PAGE_SIZE as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                );
+            }
+        }
+        Some(pages.len() as u8)
+    }
+
     /// Project one all-visible leaf directly into a borrowed-byte consumer.
     /// Declining the visibility/layout proof consumes no entries. Callers
     /// must also guard against retired-key/rollback activity across the pull,
@@ -20042,6 +20137,8 @@ impl IndexRangeCursor {
             return Ok(None);
         }
         loop {
+            #[cfg(target_os = "linux")]
+            let started = std::time::Instant::now();
             let pulled = read_raw_leaf!(self, |buf| {
                 let hdr = parse_leaf_payload_header(buf)?;
                 if hdr.key_layout != KEY_LAYOUT_GENERIC || !all_visible(hdr.page_max_trx_id) {
@@ -20057,9 +20154,11 @@ impl IndexRangeCursor {
                     let start = entry_idx;
                     let mut last_row_id = self.last_row_id;
                     let mut count = 0;
+                    let mut previous = None;
                     while entry_idx < end && count < soft_cap {
                         let mut offset = hdr.read_slot_offset(entry_idx);
-                        let value = hdr.decode_bytes_part_at(&mut offset, position, utf8)?;
+                        let value =
+                            hdr.decode_bytes_part_at(&mut offset, position, utf8, &mut previous)?;
                         let row_id =
                             decode_row_id_v7_from(hdr.payload, &mut offset, hdr.page_table_id)?;
                         entry_idx += 1;
@@ -20109,6 +20208,18 @@ impl IndexRangeCursor {
                     self.finished = true;
                     self.leaf_id = None;
                 } else {
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Skip the extra traversal on hot scans and avoid
+                        // advising overlapping windows on consecutive misses.
+                        if self.advised_leaves != 0 {
+                            self.advised_leaves -= 1;
+                        } else if started.elapsed().as_micros() >= 100 {
+                            self.advised_leaves = next
+                                .and_then(|id| self.advise_cold_siblings(id))
+                                .unwrap_or(0);
+                        }
+                    }
                     self.prefetch_after_leaf(next);
                     self.leaf_id = next;
                     self.entry_idx = 0;
@@ -21782,6 +21893,38 @@ mod logged_delete_batch_tests {
 #[cfg(test)]
 mod range_cursor_topology_tests {
     use super::*;
+
+    #[test]
+    fn sibling_hints_match_leaf_order_without_advancing_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(parking_lot::Mutex::new(
+            crate::wal::LogManager::open(&dir.path().join("wal")).unwrap(),
+        ));
+        let file = IndexFile::open(dir.path().join("siblings.idx"), log).unwrap();
+        let entries = (0..4096u16)
+            .map(|n| IndexEntry {
+                key: IndexKey::from(vec![KeyPart::String(format!("{n:05}{}", "x".repeat(64)))]),
+                row_id: RowId { page_id: 1, slot_id: n },
+            })
+            .collect::<Vec<_>>();
+        file.bulk_load_sorted(txn_id_for_ddl(), entries.clone()).unwrap();
+        let index = Arc::new(parking_lot::RwLock::new(file));
+        let mut cursor = IndexRangeCursor::new(index.clone(), false, None, None).unwrap();
+        let leaves = index.read().range_leaf_ids_locked(None, None).unwrap();
+        assert!(leaves.len() >= 4);
+        cursor.resume_after = Some(entries[0].clone());
+        assert!(cursor.sibling_hints(leaves[1], 0).is_none());
+        assert!(cursor.sibling_hints(leaves[2], 8).is_none());
+        let hints = cursor.sibling_hints(leaves[1], 2).unwrap();
+        assert_eq!(&hints[..], &leaves[1..3]);
+        assert_eq!(cursor.leaf_id, Some(leaves[0]));
+        assert_eq!(cursor.entry_idx, 0);
+        cursor.high = Some(IndexBound {
+            key: entries[1].key.clone(),
+            inclusive: true,
+        });
+        assert!(cursor.sibling_hints(leaves[1], 8).is_none());
+    }
 
     #[test]
     fn raw_byte_cursor_preserves_composite_bounds_nulls_and_declined_visibility() {

@@ -172,7 +172,7 @@ impl ParserMemoryGuard {
                 };
                 units = units.saturating_add(2 * operators);
             }
-            if units > 1_048_576 {
+            if units > super::PARSER_NODE_LIMIT {
                 return Err(parse_error_at_zero(
                     "SQL syntax exceeds the parser node budget",
                 ));
@@ -216,6 +216,7 @@ impl ParserMemoryGuard {
         if self.syntax_prepaid || self._charge.is_none() {
             return Ok(None);
         }
+        let sql = sql.trim_end().strip_suffix(';').unwrap_or(sql);
         let Some(layout) = literal_bulk_layout(sql) else {
             return Ok(None);
         };
@@ -227,8 +228,8 @@ impl ParserMemoryGuard {
                 error.message(),
             )
         })?;
-        // Literal rows never build an upstream AST/token tape. Five Expr
-        // slots per value cover first-row Vec growth and boxed unary minus.
+        // Later rows reserve their exact width. Cover geometric growth of
+        // the first row plus boxed operands and introducer arguments.
         // Row descriptors cover span capacity, worker results and output.
         // Nested function/vector decoders are excluded by the preflight.
         let row_bytes = 2 * std::mem::size_of::<(usize, usize)>()
@@ -238,7 +239,9 @@ impl ParserMemoryGuard {
             .saturating_add(
                 layout
                     .values
-                    .saturating_mul(5 * std::mem::size_of::<Expr>()),
+                    .saturating_add(layout.first_width.saturating_mul(2).max(4))
+                    .saturating_add(layout.extra_nodes)
+                    .saturating_mul(std::mem::size_of::<Expr>()),
             )
             .saturating_add(layout.rows.saturating_mul(row_bytes))
             .saturating_add(sql.len());

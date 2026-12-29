@@ -1384,3 +1384,30 @@ fn nested_json_lob_survives_update_rollback_and_reopen() {
         original
     );
 }
+
+#[test]
+fn lateral_after_plain_left_join_keeps_residual_and_null_extension() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE msgs(id BIGINT UNSIGNED PRIMARY KEY, sid INT, KEY by_sid(sid))",
+        "CREATE TABLE ext(mid BIGINT PRIMARY KEY, doc LONGTEXT)",
+        "CREATE TABLE owners(id BIGINT PRIMARY KEY)",
+        "INSERT INTO msgs VALUES (1,7),(2,7),(3,8),(4,7)",
+        "INSERT INTO ext VALUES(1,'[1,2]'),(3,'[3]'),(4,'[4]')",
+        "INSERT INTO owners VALUES(1),(2),(3)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let query = "SELECT m.id, j.v FROM msgs m LEFT JOIN ext c ON c.mid=m.id LEFT JOIN JSON_TABLE(c.doc,'$[*]' COLUMNS(v INT PATH '$')) j ON TRUE WHERE m.sid=7 AND (j.v=2 OR c.mid IS NULL OR j.v=4) AND EXISTS(SELECT 1 FROM owners o WHERE o.id=m.id) AND m.id IN (1,2,3,4) ORDER BY m.id";
+    let result = rows(&db, query);
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0][0].to_display_string(), "1");
+    assert_eq!(result[0][1].to_display_string(), "2");
+    assert_eq!(result[1][0].to_display_string(), "2");
+    assert_eq!(result[1][1], Value::Null);
+    let anti = rows(&db, &query.replace("AND EXISTS", "AND NOT EXISTS"));
+    assert_eq!(anti.len(), 1);
+    assert_eq!(anti[0][0].to_display_string(), "4");
+    assert_eq!(anti[0][1].to_display_string(), "4");
+}

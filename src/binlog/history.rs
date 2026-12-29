@@ -165,7 +165,7 @@ impl BinlogSourceManager {
                 &self.config,
                 &state.active_file,
                 state.published_position(),
-                &state.gtid_executed,
+                state.gtid_executed.as_str(),
                 &purged,
                 state.next_gno,
                 state.sequence_number,

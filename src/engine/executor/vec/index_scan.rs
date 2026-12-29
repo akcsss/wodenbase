@@ -1729,6 +1729,11 @@ impl IndexBatchStream {
             heap_rows,
             heap_page_probes,
         );
+        // Index-only batches bypass the heap reads that normally update
+        // the statement digest. Account once, alongside EXPLAIN ANALYZE.
+        if self.covering {
+            crate::engine::perf_events::record_rows_examined(index_entries);
+        }
         if let Some(progress) = &mut self.parallel_progress {
             progress.advance(index_entries);
         }

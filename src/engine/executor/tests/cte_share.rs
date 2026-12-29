@@ -208,3 +208,102 @@ fn single_consumer_cte_join_skips_cache_and_matches_oracle() {
     );
     assert_eq!(actual.len(), 5, "expected 5 even-keyed matches");
 }
+
+#[test]
+fn sibling_cte_workers_preserve_prepared_join_parameters_on_rebind() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE labels(kind VARCHAR(16),obj VARCHAR(16),tag INT)",
+        "CREATE TABLE items(id INT PRIMARY KEY,org INT,source_id VARCHAR(16),obj VARCHAR(16))",
+        "INSERT INTO labels VALUES ('item','a',10),('item','b',94),('source','s',10),('item','a',94)",
+        "INSERT INTO items VALUES (1,1,'s','a'),(2,1,'s','b'),(3,1,'s','c'),(4,2,'u','a')",
+        "PREPARE p FROM 'WITH src AS (
+            SELECT kind,obj,MAX(tag) AS t FROM labels GROUP BY kind,obj
+         ), a AS (
+            SELECT i.id FROM src JOIN items i ON i.org=? AND i.obj=src.obj WHERE src.kind=''item''
+         ), b AS (
+            SELECT obj FROM src WHERE kind=''source''
+         ), m AS (
+            SELECT id FROM a UNION ALL SELECT i.id FROM b JOIN items i ON i.source_id=b.obj
+            LEFT JOIN a ON a.id=i.id WHERE a.id IS NULL
+         ) SELECT id FROM m ORDER BY id'",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    for (org, expected) in [("1", 3), ("2", 4), ("NULL", 3), ("2", 4)] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @org={org}"))
+            .unwrap();
+        let rows = extract_rows(
+            engine
+                .execute_with_session(&mut session, "EXECUTE p USING @org")
+                .unwrap()
+                .materialize()
+                .unwrap(),
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| r[0].to_display_string())
+                .collect::<Vec<_>>(),
+            (1..=expected).map(|i| i.to_string()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn cte_case_unsigned_min_survives_join_materialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE lab(k VARCHAR(16),tag BIGINT UNSIGNED)",
+        "CREATE TABLE objects(id INT PRIMARY KEY,k VARCHAR(16))",
+        "INSERT INTO lab VALUES ('a',10),('a',94),('b',94),('c',NULL)",
+        "INSERT INTO objects VALUES (1,'a'),(2,'b'),(3,'c')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let result = rows(
+        &engine,
+        "WITH tags AS (
+        SELECT k,CASE WHEN MAX(tag=10)=1 THEN 10 ELSE MIN(tag) END AS tag FROM lab GROUP BY k
+    ), scope AS (
+        SELECT tags.tag, objects.id FROM tags JOIN objects ON tags.k=objects.k
+    ) SELECT id,tag FROM scope ORDER BY id",
+    );
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0][1].to_display_string(), "10");
+    assert_eq!(result[1][1].to_display_string(), "94");
+    assert_eq!(result[2][1], Value::Null);
+}
+
+#[test]
+fn union_cte_validates_only_published_names() {
+    let _guard = test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for mode in ["on", "off"] {
+        with_test_env(&[("WB_CTE_UNION_BRANCH_PARALLEL", Some(mode))], || {
+            for sql in [
+                "WITH t AS (SELECT 1 AS id,1 AS a,1 AS b UNION ALL SELECT 2,0,0) SELECT * FROM t ORDER BY id",
+                "WITH t(id,a,b) AS (SELECT 1,1,1 UNION ALL SELECT 2,0,0) SELECT * FROM t ORDER BY id",
+                "WITH t AS (SELECT 1 AS id,1 AS a,1 AS b UNION ALL SELECT 2,0 AS v,0 AS v) SELECT id,MAX(a),MAX(b) FROM t GROUP BY id ORDER BY id",
+            ] {
+                assert_eq!(rows(&engine,sql),vec![
+                    vec![Value::Int(1),Value::Int(1),Value::Int(1)],
+                    vec![Value::Int(2),Value::Int(0),Value::Int(0)]],"{mode} {sql}");
+            }
+            for sql in [
+                "WITH t AS (SELECT 1 AS x,2 AS X UNION ALL SELECT 1,2) SELECT * FROM t",
+                "WITH t(x,X) AS (SELECT 1,2 UNION ALL SELECT 3,4) SELECT * FROM t",
+            ] {
+                assert_eq!(
+                    engine.execute(sql).unwrap_err().code(),
+                    1060,
+                    "{mode} {sql}"
+                );
+            }
+        });
+    }
+}

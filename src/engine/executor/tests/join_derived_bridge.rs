@@ -2695,3 +2695,47 @@ fn empty_driver_skips_safe_disjunction_but_validates_bindings() {
         1054
     );
 }
+
+#[test]
+fn anti_join_lifts_exact_integer_char_cast_without_numeric_coercion() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE outer_items(seq INT PRIMARY KEY,n BIGINT,scope VARCHAR(10)) COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TABLE memberships(k VARCHAR(64),scope VARCHAR(10),label INT) COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TABLE labels(id INT PRIMARY KEY,enabled INT)",
+        "INSERT INTO outer_items VALUES(1,-8,'x'),(2,9,'x'),(3,NULL,'x'),(4,9,NULL),(5,9223372036854775807,'x'),(6,12,'x')",
+        "INSERT INTO memberships VALUES('-8','X',1),('-8','x',1),('09','x',1),('9','x',2),(NULL,'x',1),('9223372036854775807','X',1),('12',NULL,1)",
+        "INSERT INTO labels VALUES(1,1),(2,0)",
+    ] { e.execute(sql).unwrap(); }
+    let run = |q: &str| rows_of(e.execute(q).unwrap().materialize().unwrap());
+    let sql = "SELECT a.seq FROM outer_items a WHERE NOT EXISTS
+        (SELECT 1 FROM memberships m JOIN labels l ON l.id=m.label
+         WHERE m.scope=a.scope AND m.k=CAST(a.n AS CHAR) AND l.enabled=1) ORDER BY a.seq";
+    let expected = [2, 3, 4, 6].map(|i| vec![Value::Int(i)]).to_vec();
+    for query in [
+        sql.to_owned(),
+        sql.replace("m.k=CAST(a.n AS CHAR)", "CAST(a.n AS CHAR)=m.k"),
+    ] {
+        assert_eq!(run(&query), expected);
+        let tree = run(&format!("EXPLAIN FORMAT=TREE {query}"))[0][0].to_display_string();
+        // The build-side join can independently use Apply for its own
+        // filters. Check the operator directly below Sort and both probe
+        // keys, so an unrelated anti join cannot satisfy this assertion.
+        let probe = tree.lines().nth(1).unwrap();
+        assert!(
+            probe.contains("Hash anti join")
+                && probe.contains("a.scope=__sj_exists")
+                && probe.contains("CAST(a.n,'CHAR')=__sj_exists")
+                && !tree.split("CTE scan").next().unwrap().contains("Apply"),
+            "{tree}"
+        );
+    }
+    let truncated = sql.replace("AS CHAR)", "AS CHAR(1))");
+    let tree = run(&format!("EXPLAIN FORMAT=TREE {truncated}"))[0][0].to_display_string();
+    assert!(tree.lines().nth(1).unwrap().contains("Apply"), "{tree}");
+    assert_eq!(
+        run(&truncated),
+        (1..=6).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>()
+    );
+}

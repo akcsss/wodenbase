@@ -888,3 +888,57 @@ fn fuzz_nul_compound_identifiers_are_rejected() {
         }
     }
 }
+
+#[test]
+fn flat_bulk_upsert_accounts_rows_and_validates_the_complete_tail() {
+    let head = "INSERT INTO t(a,b,c) VALUES ";
+    let tail = " ON DUPLICATE KEY UPDATE b=VALUES(b), c=VALUES(c)";
+    for bits in [0, crate::engine::api::SQL_MODE_NO_BACKSLASH_ESCAPES] {
+        let _mode = ParserSqlModeGuard::activate(bits);
+        let rows = "(1,-1,'a,(x)'),(2,NULL,_binary X'01')";
+        let sql = format!("{head}{rows}{tail}");
+        let layout = literal_bulk_layout(&sql).unwrap();
+        assert_eq!((layout.rows, layout.values, layout.extra_nodes), (2, 6, 4));
+        assert!(
+            layout.header_units
+                > literal_bulk_layout(&format!("{head}{rows}"))
+                    .unwrap()
+                    .header_units
+        );
+        assert_eq!(
+            try_parse_bulk_insert(&sql).unwrap(),
+            parse_statement_via_sqlparser_legacy(&sql).unwrap()
+        );
+        let expression = format!("{head}{rows}{tail} + 1");
+        assert!(try_parse_bulk_insert(&expression).is_none());
+        assert_eq!(
+            parse_statement(&expression).unwrap(),
+            parse_statement_via_sqlparser_legacy(&expression).unwrap()
+        );
+        rejects(&format!("{sql},"));
+    }
+    // The separator tokens alone used to force generic syntax admission.
+    let tuple = format!("({})", vec!["1"; 25].join(","));
+    let sql = format!(
+        "INSERT INTO t VALUES {} ON DUPLICATE KEY UPDATE b=VALUES(b);",
+        vec![tuple.as_str(); 20500].join(",")
+    );
+    let Statement::Insert(insert) = parse_statement(&sql).unwrap() else {
+        panic!("insert")
+    };
+    let InsertSource::Values(rows) = insert.source else {
+        panic!("values")
+    };
+    assert_eq!(rows.len(), 20500);
+    assert!(rows.iter().all(|r| r.len() == 25));
+    assert_eq!(insert.on_duplicate_key_update.unwrap().len(), 1);
+    let over = format!(
+        "INSERT INTO t VALUES {}",
+        vec![tuple.as_str(); 41000].join(",")
+    );
+    assert!(literal_bulk_layout(&over).is_none());
+    assert!(parse_statement(&over)
+        .unwrap_err()
+        .to_string()
+        .contains("parser node budget"));
+}
