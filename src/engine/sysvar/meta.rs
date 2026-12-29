@@ -426,6 +426,9 @@ impl DataType {
                     canonical
                 }))
             }
+            DataType::String { .. } if name == super::builtin::admission::PER_KEY => {
+                super::builtin::admission::coerce_per_key(raw)
+            }
             DataType::String { .. } if name == super::builtin::execution::MEMORY => {
                 super::builtin::execution::coerce_memory(raw)
             }

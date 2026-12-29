@@ -7,6 +7,7 @@
 
 use super::registry::Registry;
 
+pub(crate) mod admission;
 pub mod binlog;
 pub mod cbo;
 pub mod charset;
@@ -33,6 +34,7 @@ pub(crate) fn register_all(reg: &mut Registry) {
     tz::register(reg);
     replication::register(reg);
     execution::register(reg);
+    admission::register(reg);
     limits::register(reg);
     logging::register(reg);
     binlog::register(reg);

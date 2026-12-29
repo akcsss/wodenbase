@@ -581,20 +581,23 @@ fn execute_set_statement_validated(
                     name,
                     set_scope,
                     coerced,
-                } if sysvar::builtin::execution::is_setting(name) => {
+                } if sysvar::builtin::execution::is_setting(name)
+                    || sysvar::builtin::admission::is_setting(name) =>
+                {
                     Some((name.as_str(), *set_scope, coerced))
                 }
                 _ => None,
             })
             .collect();
         if !group.is_empty() {
-            sysvar::registry().write_execution_group(&group, session, db)?;
+            sysvar::registry().write_policy_group(&group, session, db)?;
             for &(name, _, _) in &group {
                 track_sysvar_session_change(session, db, name);
             }
             prepared.retain(|step| match step {
                 PreparedSet::SystemDefault { name, .. } | PreparedSet::SystemValue { name, .. } => {
                     !sysvar::builtin::execution::is_setting(name)
+                        && !sysvar::builtin::admission::is_setting(name)
                 }
                 _ => true,
             });

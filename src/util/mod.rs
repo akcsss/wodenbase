@@ -1,3 +1,4 @@
+pub mod admission;
 pub mod blocking_pool;
 pub mod cache_pad;
 pub mod catalog_admission;
