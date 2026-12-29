@@ -619,7 +619,13 @@ can close immediately.
   accept SQL. After `RESET WB REPLICATION`, remove the startup source if the
   replica should stay detached. Otherwise startup can install a new base backup.
   See [native replication administration](native-replication.md#status-and-administration).
-- Environment variables for logical replication are used only to initialize the
+- Set `skip_replica_start=ON` (alias `skip_slave_start`) in the option file,
+  pass `--skip-replica-start`, or set `WB_SKIP_REPLICA_START=1` to load
+  persisted MySQL channels without automatically starting their threads.
+  Both SQL names are read-only globals. The legacy environment flag
+  `WB_REPL_NO_AUTOSTART=1` also suppresses automatic startup. Leave
+  `WB_REPL_START` unset to avoid explicitly starting the default channel.
+- Environment variables for source connection details initialize the
   channel the first time. Persisted configuration takes precedence; `RESET
   REPLICA ALL` stores a deletion marker so a restart does not recreate the
   channel from the same environment variables. An explicit
@@ -770,6 +776,33 @@ restart before checking the effective settings.
 persistence, with a range of 1..65535, and affect real auto-increment value
 allocation; when the offset is greater than the increment, allocation uses offset
 1.
+
+### MySQL variable aliases
+
+Both spellings below are visible to `SHOW VARIABLES`, `SELECT @@` and
+Performance Schema. A pair shares one value, default, privilege check and
+configuration source. For writable settings, `SET PERSIST`, `SET PERSIST_ONLY`
+and `RESET PERSIST` use the current name as the key. When loading an older
+file containing both names, the newer timestamp wins. A tie favors the
+current name.
+
+| Current name | Legacy name | Effect |
+| --- | --- | --- |
+| `log_replica_updates` | `log_slave_updates` | Log applied MySQL events to the local binlog when enabled |
+| `replica_exec_mode` | `slave_exec_mode` | Choose STRICT or IDEMPOTENT row execution |
+| `replica_transaction_retries` | `slave_transaction_retries` | Set the retry count for transient apply errors |
+| `source_verify_checksum` | `master_verify_checksum` | Compatibility value |
+| `sync_source_info` | `sync_master_info` | Compatibility counter |
+| `replica_net_timeout` | `slave_net_timeout` | Compatibility timeout in seconds |
+| `rpl_stop_replica_timeout` | `rpl_stop_slave_timeout` | Compatibility timeout in seconds |
+| `replica_load_tmpdir` | `slave_load_tmpdir` | Startup-only compatibility path |
+| `max_delayed_threads` | `max_insert_delayed_threads` | Global and session compatibility value |
+
+Compatibility values retain the configured settings without changing
+replication transport timeouts, checksum enforcement, disk synchronization,
+or worker scheduling. The unsigned counters `sync_source_info`,
+`sync_relay_log` and `sync_relay_log_info` default to 10000 and accept
+0 through 4294967295. Older persisted ON and OFF values load as 1 and 0.
 
 ### Parallel MySQL replication
 

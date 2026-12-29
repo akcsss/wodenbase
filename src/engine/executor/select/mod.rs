@@ -9675,7 +9675,7 @@ fn estimate_system_rows_capacity_bytes(
             let vars = if request.equalities.iter().any(|(k, _)| k == "variable_name") {
                 1
             } else {
-                crate::engine::sysvar::registry().iter().count()
+                crate::engine::sysvar::registry().visible_names().len()
             };
             return estimate(threads.saturating_mul(vars));
         }

@@ -654,6 +654,8 @@ fn print_help() {
          \x20 --log-output VALUE             FILE|TABLE|FILE,TABLE|NONE\n\
          \x20 --log-bin --server-id N        Enable row binlog source\n\
          \x20 --binlog-checksum CRC32|NONE   Binlog checksum\n\
+         \x20 --log-replica-updates ON|OFF   Log applied MySQL events to the local binlog\n\
+         \x20 --skip-replica-start ON|OFF    Suppress automatic startup of saved MySQL channels\n\
          \x20 --sync-binlog N                Binlog fsync interval\n\
          \nOptions accept both --name VALUE and --name=VALUE. Configuration files are\n\
          read only when --config is specified; [wodenbase] overrides [mysqld].\n\

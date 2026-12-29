@@ -73,6 +73,61 @@ def binlog(cluster):
     check_values(cluster, initial)
 
 
+def replication_aliases(cluster):
+    start(cluster, WB_LOG_BIN=1, WB_SKIP_REPLICA_START=1)
+    check_values(cluster, {"skip_slave_start": "ON", "skip_replica_start": "ON"})
+    cluster.query(1, "CREATE USER 'alias_client'@'%' IDENTIFIED BY 'pw'")
+    with cluster.connect(1, user="alias_client", password="pw", database=None) as conn, conn.cursor() as cur:
+        for name in ("log_slave_updates", "log_replica_updates", "slave_exec_mode",
+                     "replica_exec_mode", "sync_source_info", "sync_master_info",
+                     "source_verify_checksum", "master_verify_checksum"):
+            rejected(cur.execute, f"SET GLOBAL {name}=DEFAULT", 1227)
+
+    # The session snapshot that another thread reads must refresh both names.
+    with cluster.connect(1) as conn, conn.cursor() as cur:
+        cur.execute("SELECT CONNECTION_ID() AS id")
+        thread = cur.fetchone()["id"]
+        cur.execute("SET SESSION max_insert_delayed_threads=0")
+        for name in ("max_insert_delayed_threads", "max_delayed_threads"):
+            sql = ("SELECT VARIABLE_VALUE FROM performance_schema.variables_by_thread "
+                   f"WHERE THREAD_ID={thread} AND VARIABLE_NAME='{name}'")
+            cur.execute(sql)
+            assert cur.fetchone()["VARIABLE_VALUE"] == "0", name
+            assert cluster.query(1, sql)[0]["VARIABLE_VALUE"] == "0", name
+
+    expected = {}
+    for old, new, first, last in [
+        ("slave_exec_mode", "replica_exec_mode", "IDEMPOTENT", "STRICT"),
+        ("log_replica_updates", "log_slave_updates", "ON", "OFF"),
+        ("master_verify_checksum", "source_verify_checksum", "OFF", "ON"),
+        ("sync_source_info", "sync_master_info", "1", "123"),
+        ("slave_net_timeout", "replica_net_timeout", "75", "87"),
+        ("rpl_stop_slave_timeout", "rpl_stop_replica_timeout", "111", "121"),
+        ("slave_transaction_retries", "replica_transaction_retries", "10", "11"),
+        ("max_delayed_threads", "max_insert_delayed_threads", "20", "19"),
+    ]:
+        cluster.query(1, f"SET PERSIST {old}='{first}'")
+        cluster.query(1, f"SET PERSIST {new}='{last}'")
+        expected.update({old: last, new: last})
+    check_values(cluster, expected)
+    cluster.query(1, "SET PERSIST_ONLY slave_net_timeout=95")
+    check_values(cluster, expected)
+    restart(cluster, WB_LOG_BIN=1)
+    expected.update(slave_net_timeout="95", replica_net_timeout="95")
+    check_values(cluster, expected)
+    overrides = cluster.query(1, "SELECT VARIABLE_NAME FROM performance_schema.persisted_variables")
+    assert {row["VARIABLE_NAME"] for row in overrides} == {
+        "replica_exec_mode", "log_replica_updates", "source_verify_checksum", "sync_source_info",
+        "replica_net_timeout", "rpl_stop_replica_timeout", "replica_transaction_retries",
+        "max_delayed_threads",
+    }, overrides
+    cluster.query(1, "RESET PERSIST slave_net_timeout")
+    cluster.query(1, "RESET PERSIST log_replica_updates")
+    restart(cluster, WB_LOG_BIN=1)
+    check_values(cluster, dict(replica_net_timeout=60, slave_net_timeout=60,
+                               log_slave_updates="ON", log_replica_updates="ON"))
+
+
 def semi_sync_aliases(cluster):
     start(cluster, WB_LOG_BIN=1)
     aliases = [
@@ -1015,7 +1070,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
     for test in [
-        binlog, semi_sync_aliases, limits, sessions, services, outbound, native_backup,
+        binlog, semi_sync_aliases, replication_aliases, limits, sessions, services, outbound, native_backup,
         diagnostics, file_cache, workload, phase_two_settings, policy_concurrency, hnsw,
         hash_join_row, hash_join_vector, admission_startup, admission_settings, admission_sessions,
         admission_sequence, admission_replication, tuning_settings, tuning_requests, tuning_backup, tuning_plans,

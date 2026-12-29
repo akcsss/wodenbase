@@ -921,7 +921,7 @@ pub fn maybe_start_from_env(manager: &Arc<ReplicationManager>) -> Result<(), Que
 /// Startup-only equivalent of MySQL `skip_replica_start`: when set, persisted
 /// channels are loaded into memory (so they report in SHOW REPLICA STATUS) but
 /// not auto-started. Default OFF (auto-resume), matching MySQL.
-fn skip_replica_start() -> bool {
+pub(crate) fn skip_replica_start() -> bool {
     env_bool("WB_SKIP_REPLICA_START") || env_bool("WB_REPL_NO_AUTOSTART")
 }
 
