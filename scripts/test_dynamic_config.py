@@ -736,7 +736,11 @@ def admission_sessions(cluster):
         held.request("GET", "/api/v1/status", headers={"Authorization": "Bearer " + keys[0]})
         assert json.loads(held.getresponse().read())["connections_limit"] == 1
         cluster.query(1, "SET GLOBAL rest_max_connections=2")
-        close_session(1, create(1))
+        created = create(1)
+        # Closing the POST socket is asynchronous at the server. With
+        # one long-lived connection the next DELETE needs that slot.
+        cluster.until(lambda: int(admission_metrics(cluster)["rest_max_connections_used"]) == 1)
+        close_session(1, created)
 
 
 def admission_sequence(cluster):
@@ -774,6 +778,12 @@ def admission_replication(cluster):
     assert cluster.master(1)["Semi_Sync_Acked_Commits"] > before["Semi_Sync_Acked_Commits"]
     cluster.query(2, "STOP WB REPLICATION")
     cluster.until(lambda: int(admission_metrics(cluster)["repl_max_connections_used"]) == 0)
+    import time
+    time.sleep(0.05)
+    effect = json.loads(cluster.query(1, "EXPLAIN SET GLOBAL repl_slot_timeout_ms=1")[0]["Retention_preview"])
+    assert effect["additional_losses"] == 1, effect
+    rejected(lambda q:cluster.query(1, q), "SET GLOBAL repl_slot_timeout_ms=1", 1231)
+    check_values(cluster, {"wb_repl_slot_timeout_ms":300000})
     cluster.query(2, "START WB REPLICATION")
     cluster.caught_up(1, 2)
     cluster.query(2, "SET GLOBAL repl_max_connections=3, GLOBAL repl_max_base_backups=2")
@@ -1387,6 +1397,284 @@ def systems_resources(cluster):
     assert run("SELECT SUM(v) AS total FROM io_changes")[0]["total"] == sum(range(50))
 
 
+def recovery_policies(cluster):
+    mib = 1 << 20
+    options = dict(WB_WAL_SEGMENT_BYTES="4M", WB_MEMORY_LIMIT="512M")
+    start(cluster, **options)
+
+    def run(sql):
+        return cluster.query(1, sql)
+
+    def layout(segment, reserve, floor):
+        m = system_metrics(cluster)
+        assert int(m["wal_segment_bytes"]) == segment*mib, m["wal_segment_bytes"]
+        assert int(m["disk_write_floor_bytes"]) == floor*mib
+        assert int(m["disk_recovery_reserve_bytes"]) == reserve*mib
+        status = {r["Variable_name"]: int(r["Value"]) for r in run("SHOW GLOBAL STATUS LIKE 'Wb_disk_%'")}
+        assert status["Wb_disk_recovery_reserve_armed"] == int(reserve > 0), status
+        assert status["Wb_disk_cleanup_reserved_bytes"] == ((2*segment+32)*mib if reserve else 0)
+        path = cluster.root / "1/system/disk-recovery.reserve"
+        if reserve:
+            stat = path.stat()
+            assert stat.st_size == reserve*mib and stat.st_blocks*512 >= stat.st_size
+        else:
+            assert not path.exists()
+
+    initial = dict(wb_memory_limit_mb=512, wb_repl_max_retained_bytes=16384*mib,
+                   wb_repl_slot_timeout_ms=300000, wb_binlog_retention_bytes="AUTO",
+                   wb_wal_segment_bytes=4*mib, wb_disk_recovery_reserve_bytes=2*mib)
+    check_values(cluster, initial)
+    layout(4, 2, 40)
+    run("CREATE USER 'resource_limited'@'%' IDENTIFIED BY 'pw'")
+    with cluster.connect(1, user="resource_limited", password="pw", database=None) as conn, conn.cursor() as cur:
+        for name in initial:
+            rejected(cur.execute, f"SET GLOBAL {name}=DEFAULT", 1227)
+    run("GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO 'resource_limited'@'%'")
+    with cluster.connect(1, user="resource_limited", password="pw", database=None) as conn, conn.cursor() as cur:
+        for name in ["binlog_retention_bytes", "repl_max_retained_bytes", "repl_slot_timeout_ms"]:
+            rejected(cur.execute, f"SET GLOBAL {name}=DEFAULT", 1142)
+        for name in ["wal_segment_bytes", "disk_recovery_reserve_bytes"]:
+            rejected(cur.execute, f"SET GLOBAL {name}=DEFAULT", 1227)
+        rejected(cur.execute, "EXPLAIN SET GLOBAL binlog_retention_bytes=0", 1142)
+    for name, invalid in [("memory_limit", 0), ("repl_slot_timeout_ms", 0),
+                          ("wal_segment_bytes", 127), ("disk_recovery_reserve_bytes", -1),
+                          ("repl_max_retained_bytes", -1), ("binlog_retention_bytes", -1)]:
+        rejected(run, f"SET SESSION {name}=DEFAULT", 1229)
+        rejected(run, f"SET PERSIST_ONLY {name}={invalid}", 1231)
+    rejected(run, "SET GLOBAL memory_limit=256, GLOBAL repl_slot_timeout_ms=1", 1231)
+    rejected(run, f"SET PERSIST wal_segment_bytes={16*mib}, disk_write_min_free_bytes={40*mib}", 1231)
+    assert not run("SELECT * FROM performance_schema.persisted_variables")
+    check_values(cluster, initial)
+    run("CREATE TABLE phase6_rows(id INT PRIMARY KEY, v VARBINARY(8192))")
+    run("INSERT INTO phase6_rows VALUES(1,REPEAT('x',8000))")
+    run("SET PERSIST memory_limit=640")
+    for cap in [384, 640]:
+        run(f"SET GLOBAL wb_memory_limit={cap}")
+        m = system_metrics(cluster)
+        assert int(m["sql_memory_hard_limit_bytes"]) == cap*mib
+        assert int(m["process_memory_hard_limit_bytes"]) == cap*mib*9//8
+        assert int(m["buffer_pool_pages"]) == cap*mib//5//16384
+    run("SET GLOBAL wb_buffer_pool_pages=4096")
+    rejected(run, "SET GLOBAL memory_limit=32", 1231)
+    rejected(run, "SET PERSIST memory_limit=32", 1231)
+    assert system_metrics(cluster)["sql_memory_hard_limit_bytes"] == str(640*mib)
+    run("SET GLOBAL wb_buffer_pool_pages='AUTO'")
+    run("SET PERSIST repl_max_retained_bytes=5242880, repl_slot_timeout_ms=120000")
+    run("SET PERSIST_ONLY binlog_retention_bytes=0")
+    run(f"SET PERSIST wal_segment_bytes={8*mib}, disk_recovery_reserve_bytes={3*mib}")
+    layout(8, 3, 48)
+    for size in [2, 0, 3]:
+        run(f"SET GLOBAL disk_recovery_reserve_bytes={size*mib}")
+        layout(8, size, 48 if size else 0)
+    run(f"SET GLOBAL disk_write_min_free_bytes={50*mib}")
+    run(f"SET GLOBAL wal_segment_bytes={4*mib}, GLOBAL disk_write_min_free_bytes={36*mib}")
+    layout(4, 3, 36)
+    run("SET GLOBAL disk_write_min_free_bytes=DEFAULT")
+    layout(4, 3, 40)
+    # Refuse an allocation larger than the volume without touching the old file.
+    impossible = (1 << 61)
+    try:
+        run(f"SET PERSIST disk_recovery_reserve_bytes={impossible}")
+    except pymysql.MySQLError as err:
+        assert "space" in str(err).lower(), err
+    else:
+        raise AssertionError("unbounded reserve accepted")
+    layout(4, 3, 40)
+    run("SET PERSIST_ONLY memory_limit_mb=512")
+    check_values(cluster, {"wb_memory_limit_mb":640, "wb_binlog_retention_bytes":"AUTO"})
+    run("INSERT INTO phase6_rows VALUES(2,REPEAT('y',8000))")
+    cluster.stop(1, crash=True)
+    start(cluster, **options)
+    layout(8, 3, 48)
+    check_values(cluster, dict(initial, wb_wal_segment_bytes=8*mib, wb_disk_recovery_reserve_bytes=3*mib,
+                               wb_repl_max_retained_bytes=5*mib, wb_repl_slot_timeout_ms=120000,
+                               wb_binlog_retention_bytes=0))
+    assert run("SELECT SUM(LENGTH(v)) AS n FROM phase6_rows")[0]["n"] == 16000
+    run("SET PERSIST memory_limit='AUTO'")
+    run("SET PERSIST binlog_retention_bytes='AUTO'")
+    restart(cluster, **options)
+    check_values(cluster, {"wb_memory_limit_mb":"AUTO", "wb_binlog_retention_bytes":"AUTO"})
+    for key in initial:
+        run(f"RESET PERSIST {key}")
+    restart(cluster, **options)
+    layout(4, 2, 40)
+    check_values(cluster, initial)
+
+
+def retention_history(cluster):
+    start(cluster, WB_LOG_BIN=1, WB_BINLOG_ROTATE_BYTES="1M", WB_BINLOG_RETENTION_HOURS=0)
+
+    def run(sql):
+        return cluster.query(1, sql)
+
+    def files():
+        return [r["Log_name"] for r in run("SHOW BINARY LOGS")]
+
+    run("CREATE TABLE log_limits(id INT PRIMARY KEY, v VARBINARY(2048))")
+    run("SET GLOBAL binlog_retention_bytes=8192")
+    for i in range(12):
+        run(f"INSERT INTO log_limits VALUES({i},REPEAT('x',1800))")
+    assert int(files()[-1].split(".")[-1]) > 1
+    run("SET GLOBAL binlog_retention_bytes='AUTO'")
+    for _ in range(3):
+        run("FLUSH BINARY LOGS")
+    before = files()
+    assert len(before) >= 3
+    preview = json.loads(run("EXPLAIN SET GLOBAL binlog_retention_bytes=0")[0]["Retention_preview"])
+    assert preview["additional_files"] == len(before)-1, preview
+    assert files() == before
+    rejected(run, "SET PERSIST binlog_retention_bytes=0", 1231)
+    assert files() == before
+    check_values(cluster, {"wb_binlog_retention_bytes":"AUTO"})
+    assert not run("SELECT * FROM performance_schema.persisted_variables")
+    run("SET PERSIST_ONLY binlog_retention_bytes=0")
+    restart(cluster, WB_LOG_BIN=1, WB_BINLOG_RETENTION_HOURS=0)
+    assert set(before).issubset(files())
+    assert int(system_metrics(cluster)["binlog_retention_paused"]) == 1
+    run("SET GLOBAL binlog_retention_bytes=DEFAULT")
+    assert int(system_metrics(cluster)["binlog_retention_paused"]) == 0
+    run("RESET PERSIST binlog_retention_bytes")
+    assert run("SELECT COUNT(*) AS n FROM log_limits")[0]["n"] == 12
+
+
+def key_source_reload(cluster):
+    import os
+    import signal
+    if os.name != "posix":
+        return
+    root = cluster.root.resolve()
+    source = root / "limits.cnf"
+    # Let the server create the original mode-0600 ring and an envelope.
+    start_with_file(cluster, "")
+    with cluster.connect(1, ssl={"check_hostname": False}) as conn, conn.cursor() as cur:
+        cur.execute("CREATE API KEY 'historical'")
+        original = list(cur.fetchone().values())[6]
+    cluster.stop(1)
+    previous = root / "1/rest-keys.wodenbase"
+    second = root / "prior.json"
+    second.write_bytes(previous.read_bytes())
+    second.chmod(0o600)
+    key = root / "archive"
+    key.write_text(os.urandom(32).hex())
+    key.chmod(0o600)
+    next_key = root / "archive-next"
+    next_key.write_text(json.dumps({"keys": {"archive": key.read_text()}}))
+    next_key.chmod(0o600)
+    settings = {"WB_REST_ENCRYPT_KEY": "hex:" + os.urandom(32).hex()}
+
+    def options(backup, old):
+        return f"backup_key_file={backup}\n" + (f"rest_previous_keys_file={old}\n" if old else "")
+
+    def hup(backup, old):
+        n = int(system_metrics(cluster)["config_reload_attempts"])
+        source.write_text("[wodenbase]\n" + options(backup, old))
+        cluster.nodes[1].send_signal(signal.SIGHUP)
+        cluster.until(lambda: int(system_metrics(cluster)["config_reload_attempts"]) > n)
+        m = system_metrics(cluster)
+        return tuple(int(m[k]) for k in ["config_reload_backup_keys_version",
+                                         "config_reload_rest_previous_keys_version",
+                                         "config_reload_failures"])
+
+    start_with_file(cluster, options(key, previous), **settings)
+    with cluster.connect(1, ssl={"check_hostname": False}) as conn, conn.cursor() as cur:
+        def verify():
+            cur.execute("SHOW API KEY 'historical'")
+            if list(cur.fetchone().values())[6] != original:
+                raise AssertionError("credential changed during key source reload")
+        verify()
+        assert hup(next_key, second) == (1, 1, 0)
+        previous.unlink()
+        key.unlink()
+        verify()
+        assert hup(next_key, None) == (2, 1, 1)
+        verify()
+        next_key.chmod(0o644)
+        second.write_text("malformed")
+        assert hup(next_key, second) == (2, 1, 2)
+        verify()
+        next_key.chmod(0o600)
+        cur.execute("ALTER INSTANCE ROTATE API KEY MASTER KEY")
+        assert hup(next_key, None) == (3, 2, 2)
+        verify()
+    cluster.stop(1, crash=True)
+    start_with_file(cluster, options(next_key, None), **settings)
+    with cluster.connect(1, ssl={"check_hostname": False}) as conn, conn.cursor() as cur:
+        verify()
+    persisted = root / "1/system/mysqld-auto.cnf"
+    if persisted.exists():
+        assert b"previous_keys_file" not in persisted.read_bytes()
+        assert b"backup_key_file" not in persisted.read_bytes()
+
+
+def recovery_failures(cluster):
+    import concurrent.futures
+    import random
+    mib = 1 << 20
+    start_with_file(cluster, "wb_memory_limit_mb=512\nwb_wal_segment_bytes=4M\n"
+                    "wb_disk_recovery_reserve_bytes=2M\nwb_repl_slot_timeout_ms=4000\n"
+                    "wb_repl_max_retained_bytes=16M\nwb_binlog_retention_bytes=1M\n")
+    check_values(cluster, dict(wb_memory_limit_mb=512, wb_repl_slot_timeout_ms=4000,
+                               wb_wal_segment_bytes=4*mib, wb_repl_max_retained_bytes=16*mib,
+                               wb_disk_recovery_reserve_bytes=2*mib, wb_binlog_retention_bytes=mib))
+
+    def run(sql):
+        return cluster.query(1, sql)
+    system = cluster.root / "1/system"
+    before = system_metrics(cluster)
+    staging = system / "mysqld-auto.cnf.tmp"
+    staging.mkdir()
+    try:
+        for assignment in ["memory_limit=384", f"disk_recovery_reserve_bytes={3*mib}",
+                           "wal_segment_bytes=65536", "repl_slot_timeout_ms=9000",
+                           "binlog_retention_bytes='AUTO'"]:
+            try:
+                run("SET PERSIST " + assignment)
+            except pymysql.MySQLError as exc:
+                assert "persist" in str(exc).lower(), exc
+            else:
+                raise AssertionError(assignment)
+    finally:
+        staging.rmdir()
+    after = system_metrics(cluster)
+    for name in ["memory_limit_configured_bytes", "sql_memory_hard_limit_bytes", "buffer_pool_pages",
+                 "wal_segment_bytes", "disk_write_floor_bytes", "disk_recovery_reserve_bytes"]:
+        assert before[name] == after[name], name
+    assert not run("SELECT * FROM performance_schema.persisted_variables")
+    assert not (system / "disk-recovery.reserve.staged").exists()
+    assert (system / "disk-recovery.reserve").stat().st_size == 2*mib
+    run("CREATE TABLE live_wal(k INT PRIMARY KEY, body VARBINARY(8192))")
+    run("SET GLOBAL wal_segment_bytes=65536")
+    initial_id = int(system_metrics(cluster)["wal_active_segment_id"])
+    rng = random.Random(2026)
+    rows = [rng.randbytes(4096) for _ in range(128)]
+
+    def write():
+        with cluster.connect(1) as conn, conn.cursor() as cur:
+            for n, body in enumerate(rows):
+                cur.execute(f"INSERT INTO live_wal VALUES({n},UNHEX('{body.hex()}'))")
+
+    def adjust():
+        with cluster.connect(1) as conn, conn.cursor() as cur:
+            for size in [131072, 65536, 262144, 65536]:
+                cur.execute(f"SET GLOBAL wal_segment_bytes={size}")
+                cur.execute("SET GLOBAL memory_limit=448")
+                cur.execute("SET GLOBAL memory_limit=512")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(fn) for fn in (write, adjust)]
+        for job in jobs:
+            job.result(timeout=90)
+    assert int(system_metrics(cluster)["wal_active_segment_id"]) > initial_id
+    run("SET PERSIST wal_segment_bytes=131072, disk_recovery_reserve_bytes=0")
+    cluster.stop(1, crash=True)
+    start(cluster)
+    assert not (system / "disk-recovery.reserve").exists()
+    check_values(cluster, {"wb_wal_segment_bytes":131072, "wb_disk_recovery_reserve_bytes":0})
+    assert [r["body"] for r in run("SELECT body FROM live_wal ORDER BY k")] == rows
+    run(f"SET PERSIST disk_recovery_reserve_bytes={2*mib}")
+    restart(cluster)
+    assert (system / "disk-recovery.reserve").stat().st_size == 2*mib
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -1398,6 +1686,9 @@ def main():
         admission_sequence, admission_replication, tuning_settings, tuning_requests,
         tuning_backup, tuning_plans, systems_settings, systems_resources, systems_replication,
         managed_reload,
+        recovery_failures,
+        key_source_reload,
+        recovery_policies, retention_history,
     ]:
         with tempfile.TemporaryDirectory() as tmp:
             cluster = Cluster(args.binary, Path(tmp))
