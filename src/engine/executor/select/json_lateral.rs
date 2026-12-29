@@ -242,6 +242,155 @@ pub(super) fn take_scan_filter(db: &Database, stmt: &mut Select) -> Option<Expr>
     Some(pushed)
 }
 
+/// Restrict a physical input of a lateral join to keys that can still
+/// match the materialized prefix. In particular a decorrelated EXISTS
+/// must not copy a wide JSON row once per row of an unrelated full scan.
+/// The original ON stays in place, including its non-key conjuncts.
+pub(super) fn keyed_input_filter(
+    db: &Database,
+    base: &TableRef,
+    join: &crate::parser::Join,
+    rows: &[PlanRow],
+) -> Option<Expr> {
+    use crate::parser::BinaryOp;
+    use crate::storage::DataTypeKind;
+    // Called only after take_scan_filter has validated all the join
+    // sources, their aliases, visibility barriers and join directions.
+    let left = db.table(&base.name).ok()?;
+    let right = db.table(&join.table.name).ok()?;
+    if left.is_partitioned()
+        || right.is_partitioned()
+        || crate::engine::rls::might_require_binding(db, &left)
+        || join.derived.is_some()
+        || !matches!(
+            join.join_type,
+            JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti
+        )
+    {
+        return None;
+    }
+    fn alias(t: &TableRef) -> &str {
+        t.alias
+            .as_deref()
+            .unwrap_or_else(|| t.name.rsplit('.').next().unwrap_or(&t.name))
+    }
+    fn column<'a>(e: &'a Expr, t: &TableRef) -> Option<&'a str> {
+        let Expr::CompoundIdentifier(parts) = e else {
+            return None;
+        };
+        let [q, c] = parts.as_slice() else {
+            return None;
+        };
+        q.eq_ignore_ascii_case(alias(t)).then_some(c)
+    }
+    let mut terms = Vec::new();
+    collect_top_level_and(join.condition.as_ref()?, &mut terms);
+    for term in terms {
+        let Expr::Binary {
+            left: a,
+            op: BinaryOp::Eq,
+            right: b,
+        } = term
+        else {
+            continue;
+        };
+        let (l, r) = if let Some(pair) = column(a, base)
+            .zip(column(b, &join.table))
+            .or_else(|| column(b, base).zip(column(a, &join.table)))
+        {
+            pair
+        } else {
+            continue;
+        };
+        let lc = &left.columns[left.column_index(l).ok()?];
+        let rc = &right.columns[right.column_index(r).ok()?];
+        if lc.invisible
+            || rc.invisible
+            || lc.generated_expr.is_some()
+            || rc.generated_expr.is_some()
+            || !right.iter_queryable_indexes().any(|i| {
+                i.unique
+                    && i.supports_scalar_access()
+                    && !i.expanded_unique()
+                    && i.predicate.is_none()
+                    && matches!(i.columns.as_slice(), [name] if name.eq_ignore_ascii_case(r))
+                    && !i.column_prefix_lengths.iter().any(Option::is_some)
+                    && !i.key_expressions.iter().any(Option::is_some)
+            })
+        {
+            continue;
+        }
+        // Restrict only exact equality domains. Never turn a mixed
+        // numeric/text comparison into a lookup with different coercion.
+        let text = matches!(lc.data_type, DataTypeKind::VarChar { .. })
+            && matches!(rc.data_type, DataTypeKind::VarChar { .. })
+            && lc.collation.as_ref().unwrap_or(&left.collation)
+                == rc.collation.as_ref().unwrap_or(&right.collation)
+            && lc.charset.as_ref().unwrap_or(&left.charset)
+                == rc.charset.as_ref().unwrap_or(&right.charset);
+        if !text
+            && !(lc.data_type.is_integer()
+                && lc.data_type == rc.data_type
+                && (lc.unsigned == rc.unsigned || lc.data_type == DataTypeKind::BigInt))
+        {
+            continue;
+        }
+        let mut keys = Vec::new();
+        let mut bytes = 0;
+        for row in rows {
+            let value = eval::resolve_plan_field(row, Some(alias(base)), l)
+                .ok()?
+                .value_ref();
+            match value {
+                Value::Null => continue,
+                Value::Int(_) | Value::UInt(_) if !text => {}
+                Value::String(_) | Value::SmallString(_) if text => {}
+                _ => return None,
+            }
+            // Mixed BIGINT signedness is safe only within the common
+            // range. Bind in the index domain or use the original join.
+            let converted;
+            let value = match (value, rc.unsigned) {
+                (Value::UInt(n), false) => {
+                    converted = Value::Int(i64::try_from(*n).ok()?);
+                    &converted
+                }
+                (Value::Int(n), true) => {
+                    converted = Value::UInt(u64::try_from(*n).ok()?);
+                    &converted
+                }
+                _ => value,
+            };
+            if keys
+                .iter()
+                .any(|k| matches!(k, Expr::BoundValue(v) if v == value))
+            {
+                continue;
+            }
+            bytes += crate::types::value_str(value).map_or(8, str::len);
+            if keys.len() >= 128 || bytes > 16384 {
+                return None;
+            }
+            keys.push(Expr::BoundValue(value.clone()));
+        }
+        let key = Box::new(Expr::Identifier(rc.name.clone()));
+        return Some(match keys.len() {
+            0 => Expr::Literal(crate::parser::Literal::Bool(false)),
+            1 => Expr::Binary {
+                left: key,
+                op: BinaryOp::Eq,
+                right: Box::new(keys.pop()?),
+            },
+            _ => Expr::InList {
+                expr: key,
+                list: keys,
+                negated: false,
+            },
+        });
+    }
+    None
+}
+
 /// A final, non-aggregating join can write these outputs without ever
 /// materializing the (often much larger) concatenated row. Bind against the
 /// normal joined schema, including aliases and ambiguity checks.

@@ -832,3 +832,43 @@ fn binlog_flush_commits_and_purge_keeps_transaction_open() {
     };
     assert_eq!(rs.rows, vec![vec![Value::Int(1)]]);
 }
+
+#[test]
+fn locking_union_all_only_logs_committed_changes() {
+    let fixture = BinlogFixture::open_strict();
+    let db = &fixture.engine;
+    db.execute("CREATE TABLE jobs(id BIGINT PRIMARY KEY,v INT)")
+        .unwrap();
+    db.execute("INSERT INTO jobs VALUES(1,10),(2,20)").unwrap();
+    let before = fixture.events().len();
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        db.execute_with_session(&mut session, sql)
+            .and_then(QueryResponse::materialize)
+            .unwrap()
+    };
+    for (write, end) in [(false, "COMMIT"), (true, "ROLLBACK"), (true, "COMMIT")] {
+        run("BEGIN");
+        let QueryResponse::ResultSet(result) = run("SELECT j.id FROM (SELECT 1 AS id UNION ALL SELECT 2) r JOIN jobs j ON j.id=r.id FOR UPDATE") else {panic!("missing locked rows")};
+        assert_eq!(result.rows.len(), 2);
+        if write {
+            run("UPDATE jobs SET v=v+1 WHERE id=2");
+        }
+        run(end);
+        if !write || end == "ROLLBACK" {
+            assert_eq!(fixture.events().len(), before);
+        }
+    }
+    let events = fixture.events();
+    let tail = &events[before..];
+    for event in [GTID_EVENT, UPDATE_ROWS_EVENT_V2, XID_EVENT] {
+        assert_eq!(count_type(tail, event), 1, "{:?}", event_types(tail));
+    }
+    let QueryResponse::ResultSet(result) = run("SELECT v FROM jobs ORDER BY id") else {
+        panic!("missing values")
+    };
+    assert_eq!(
+        result.rows,
+        vec![vec![Value::Int(10)], vec![Value::Int(21)]]
+    );
+}

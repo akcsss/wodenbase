@@ -235,6 +235,16 @@ restartpoints whose trim point is always
 `min(replica_applied_lsn, wal_durable_lsn)`, and all applied data files are
 synced first.
 
+During an orderly shutdown a sharp checkpoint can itself produce catalog WAL
+when it persists sequence or auto-increment state. With clean pages and no
+retention pins, shutdown allows one additional sharp pass for this WAL within
+the existing eight-pass limit. Each pass checks durability and retention
+independently. A retained history still uses normal recovery. For local storage
+in automatic validation mode, only a single checkpoint end record with no
+redo or undo qualifies for `clean_fast`. Explicit full validation still scans
+heap pages. Inspect `last_recovery_summary` in
+`information_schema.WB_ENGINE_STATUS` to see the path and page counts.
+
 `redo_enabled` / `WB_REDO_ENABLED` / `wb_redo_enabled` defaults to `ON`. It
 is a safe reduction switch aimed at bulk imports and offline index builds, not an
 absolute zero-WAL mode: `OFF` omits per-row data redo for newly allocated heap
@@ -985,6 +995,9 @@ including unsupported whole-graph envelopes, stored-function bodies, triggers,
 and blocking scalar calls, use the HIGH fallback. No user rows or
 routine bodies are evaluated to classify a request.
 Short, simple session SET statements that qualify for inline execution use HIGH.
+Bare `SHOW DATABASES` and `SHOW SCHEMAS`, including their `LIKE` forms, use
+the number of catalog schemas plus one as their estimated cost. A `WHERE`
+expression keeps the HIGH fallback. Schema visibility still depends on grants.
 Simple identity projections of `information_schema.COLUMNS` can use the known
 width of an exact system relation, or a bounded column-name filter on the
 MySQL catalog, to estimate work. Uncosted metadata scans use HIGH.
@@ -1506,7 +1519,14 @@ When a transaction also needs local binlog publication, the SQL applier finishes
 
 Source row encoding takes place before the ordered commit section. For in-memory row events of at least 32 KiB the server also copies the payload and computes its CRC outside the gate. The ordered section assigns positions and combines the header and body checksums. `SHOW GLOBAL STATUS LIKE 'Wb_binlog_%'` exposes `Wb_binlog_preframed_bytes` and cumulative `Wb_binlog_prepare_ns`, `Wb_binlog_commit_gate_wait_ns` and `Wb_binlog_commit_gate_hold_ns` for successful staging. Each corresponding `_buckets` variable contains 24 comma-separated counts in microsecond ranges [0,1), [1,2), [2,4) and successive powers of two, with the last bucket open-ended. Use differences over the same workload interval. Durability waits occur after gate release.
 
-On Unix the server can reuse validated binlog history once between pre-checkpoint recovery and source initialization during a single exclusive open. A changed directory generation or configuration requires a new validation. A changed WAL generation requires a strict reference scan and any surviving binlog references force a full reopen. Enable `WB_STARTUP_LOG_DETAIL=debug` to observe the pre-checkpoint time and reuse decision.
+On Unix the server can reuse validated binlog history once between
+pre-checkpoint recovery and source initialization during a single exclusive
+open. Each directory digest covers at most 8 MiB. Larger binlog directories
+use the normal open and validation path. A changed directory generation or
+configuration also requires a new validation. An unavailable or changed WAL
+digest requires a strict reference scan and any surviving binlog references
+force a full reopen. Enable `WB_STARTUP_LOG_DETAIL=debug` to observe the
+pre-checkpoint time, reuse or reopen, and full heap and index validation times.
 
 Row-only pending transactions with at least 8 MiB of accounted memory use quota-controlled temporary storage for the encoded body. The original row images remain available until staging succeeds. A single large event still requires memory for encoding and can fail admission.
 

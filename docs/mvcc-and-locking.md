@@ -46,6 +46,10 @@ transaction end.
 
 - An ordinary RC or RR `SELECT` takes no row locks. It can follow undo past an uncommitted version. A `SERIALIZABLE` read can wait for a conflicting table lock.
 - `SELECT ... FOR UPDATE`, `FOR SHARE`, `UPDATE`, and `DELETE` are current reads. Candidate rows may first be found via snapshot/index, but after acquiring locks the current heap version must be re-read and WHERE re-evaluated, avoiding lost updates or modification of rows that no longer match after changes during the wait.
+- When a prepared range UPDATE checks an individual candidate under a new
+  row lock and rejects it, the full-row fallback releases that lock just as
+  the projected update path does. A matching row retains its lock even if
+  the assigned value is unchanged. Locks held before the probe are preserved.
 - Batch updates and deletes can reuse the physical layout observed during a locked current read of a direct heap row. This avoids a second lookup for inline values and reserved undo slots. Forwarded rows and uncertain layouts use the regular storage checks. Each modified row keeps its own undo history.
 - With transaction WAL buffering enabled, a batch of locked rows on the same heap page can share a page latch for fixed-size updates or inline tombstones. Sparse updates recheck the original bytes after preparing undo. If a previous rollback left compact row headers, the engine can repack the page once to accommodate their undo pointers. Slot IDs stay fixed. Changes to the encoded value length, migration and changes to external chains use the ordinary write paths. Each change retains its own redo and undo identity. The page stays pinned until the buffered redo has been published. This does not change row visibility or savepoint boundaries.
 - For a single-table `DELETE` on an unpartitioned table, another transaction can replace a candidate with a new physical row under the same non-NULL unique key. The delete rechecks the replacement against the full predicate. This also applies when the search uses only a prefix of a composite unique key. Only successful deletions count toward `LIMIT`. A search that finds no candidate does not reserve a missing key for a later `INSERT`.
@@ -137,12 +141,23 @@ wait policy applies when an IN subquery could otherwise supply index keys.
 A self-join can refer to a single physical row through several aliases.
 Paging with `SKIP LOCKED` retains a lock needed by any selected lock target.
 
-A locking join can start with a single row of constants or parameters,
-such as `FROM (SELECT ? AS id) r JOIN jobs j ON j.id = r.id`. The
-constant row has no physical lock. The joined base rows still follow
-the requested wait policy, including `SKIP LOCKED`. A named lock
-target must refer to a lockable source. This form does not cover
-grouped locking queries or a derived list of multiple parameter rows.
+A locking join can start with a tableless SELECT of literals or parameters,
+or with multiple such rows combined by `UNION ALL`.
+
+```sql
+SELECT j.id
+FROM (SELECT ? AS id UNION ALL SELECT ?) AS r
+JOIN jobs AS j ON j.id = r.id
+FOR UPDATE OF j SKIP LOCKED;
+```
+
+Repeated input keys preserve duplicate results. Only physical rows can
+be locked or named as lock targets. The joined rows follow the requested
+wait policy and predicates are rechecked after a wait. An inner join on
+an integer primary key can use distinct point lookups when all keys are
+exact. The ordinary set-operation branch limit still applies. This form
+excludes grouped locking queries, branches that read tables, and ordering
+or paging inside the derived input.
 
 For single-table aggregates, grouping and DISTINCT, locking precedes result
 paging. For example, `SELECT SUM(amount) FROM invoice LIMIT 1 FOR UPDATE`
@@ -167,8 +182,15 @@ Deadlock detection covers transactional row, table, and unique-key locks.
 A table wait can depend on several incompatible holders. The detector checks
 the effective request mode, including upgrades, against live holders before
 choosing a victim.
-A detected deadlock returns 1213/40001; retry the transaction. MDL has separate
+A detected deadlock returns 1213/40001 and ends the victim transaction.
+Retry the complete transaction after rechecking its inputs. MDL has separate
 wait handling.
+
+For transactions that modify a parent and its children, acquire the parent
+row with a unique-key `SELECT ... FOR UPDATE` before either write in every
+code path. Use the same connection and explicit transaction throughout.
+If the parent is absent, recheck the business precondition before continuing.
+For several parents, lock them in a consistent order across callers.
 
 `innodb_deadlock_detect` (alias `wb_deadlock_detect`) is a dynamic GLOBAL
 boolean, default `ON`. Both names control the same detector for all sessions,

@@ -20885,6 +20885,43 @@ fn write_in_lookup_preserves_comparison(
     })
 }
 
+/// A client may bind an integer ID as decimal text. Only use a single
+/// integer key when both exact and floating-point comparisons agree on
+/// that one integer. At 2^53 even its successor can compare equal.
+/// This is a per-execution lookup hint, never a rewrite of the predicate
+/// or a value stored in a reusable plan.
+fn multi_write_constraint(
+    expr: &Expr,
+    target: crate::storage::ParamTarget,
+) -> Option<PlanConstraintValue> {
+    use crate::storage::ParamTarget;
+    let constraint = expr_to_plan_constraint(expr)?;
+    if !matches!(target, ParamTarget::Int | ParamTarget::UInt) {
+        return Some(constraint);
+    }
+    let text_integer = |value: &Value| {
+        let text = crate::types::value_str(value)?;
+        // Reject fractions, exponents, whitespace, trailing junk and
+        // overflows without issuing conversion warnings during planning.
+        if text.len() > 17 {
+            return None;
+        }
+        let n = text.parse::<i64>().ok()?;
+        if n.unsigned_abs() >= (1_u64 << 53) || (n < 0 && target == ParamTarget::UInt) {
+            return None;
+        }
+        Some(PlanConstraintValue::Concrete(Value::Int(n)))
+    };
+    let normalized = match &constraint {
+        PlanConstraintValue::Concrete(value) => text_integer(value),
+        PlanConstraintValue::Param(i) => {
+            crate::engine::params::with_current_param(*i, |v| v.and_then(text_integer))
+        }
+        PlanConstraintValue::Statement(_) => None,
+    };
+    Some(normalized.unwrap_or(constraint))
+}
+
 /// A mandatory, qualified equality on every part of a unique key can
 /// restrict a multi-writer's input before materialization. Do not propagate
 /// across join equalities: the two column domains need not be identical.
@@ -20958,7 +20995,7 @@ pub(crate) fn multi_write_probe<'a>(
                     {
                         return None;
                     }
-                    let value = expr_to_plan_constraint(value)?;
+                    let value = multi_write_constraint(value, target)?;
                     if !write_in_lookup_preserves_comparison(target, std::slice::from_ref(&value)) {
                         return None;
                     }

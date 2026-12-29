@@ -179,14 +179,23 @@ fn bind_match_columns(
     Ok(scores)
 }
 
-/// A single literal tuple has no row to lock. Keep it in the original
-/// join (including its types and aliases), but give it no origin slot.
-fn constant_source(stmt: &Select) -> bool {
-    let Some(SubQuery::Select(s)) = stmt.derived.as_ref() else {
-        return false;
+/// Only tableless constant branches have no physical origin. Reject
+/// qualifiers at every set node, including nested UNION DISTINCT.
+fn constant_source(input: &SubQuery) -> bool {
+    let s = match input {
+        SubQuery::Select(s) => s,
+        SubQuery::SetOp(set) => {
+            return set.op == crate::parser::SetOp::Union
+                && set.all
+                && set.order_by.is_empty()
+                && set.limit.is_none()
+                && set.offset.is_none()
+                && constant_source(&set.left)
+                && constant_source(&set.right)
+        }
+        _ => return false,
     };
-    !stmt.joins.is_empty()
-        && s.table.is_none()
+    s.table.is_none()
         && s.from.is_empty()
         && s.values.is_none()
         && s.derived.is_none()
@@ -210,6 +219,206 @@ fn constant_source(stmt: &Select) -> bool {
                 }
             )
         })
+}
+
+/// A homogeneous integer UNION ALL needs neither a physical plan for every
+/// prefix nor per-level batch coercion. Use the ordinary set descriptor and
+/// spill budget. Mixed domains and unresolved parameters use the set engine.
+fn integer_union(
+    db: &Database,
+    input: &SubQuery,
+) -> Result<Option<crate::engine::api::CteResult>, QueryError> {
+    use crate::parser::Literal;
+    fn integer(item: &SelectItem) -> Option<Value> {
+        let SelectItem::Expr { expr, .. } = item else {
+            return None;
+        };
+        match expr {
+            Expr::Literal(Literal::Int(n)) | Expr::BoundValue(Value::Int(n)) => {
+                Some(Value::Int(*n))
+            }
+            Expr::Literal(Literal::UInt(n)) | Expr::BoundValue(Value::UInt(n)) => {
+                Some(Value::UInt(*n))
+            }
+            Expr::Placeholder(i) => {
+                crate::engine::params::with_current_param(*i, |value| match value {
+                    Some(v @ (Value::UInt(_) | Value::Int(_))) => Some(v.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+    // Called only after constant_source has validated the entire tree.
+    let Some(first) = input.leftmost_select() else {
+        return Ok(None);
+    };
+    if !first.projection.iter().all(|item| integer(item).is_some()) {
+        return Ok(None);
+    }
+    let columns = super::select::describe_subquery_columns(db, input)?;
+    if columns
+        .iter()
+        .any(|c| c.column_type != ColumnType::LongLong || c.source.dynamic_parameter)
+    {
+        return Ok(None);
+    }
+    let mut pending = vec![input];
+    let mut builder =
+        super::cte::CteSpillBuilder::new(columns.clone(), db.data_dir().to_path_buf());
+    while let Some(branch) = pending.pop() {
+        match branch {
+            SubQuery::SetOp(set) => {
+                pending.push(&set.right);
+                pending.push(&set.left);
+            }
+            SubQuery::Select(select) => {
+                crate::engine::cancel::check_cancelled()?;
+                if select.projection.len() != columns.len() || !select.query_hints.is_empty() {
+                    return Ok(None);
+                }
+                let mut row = Vec::with_capacity(columns.len());
+                for (item, column) in select.projection.iter().zip(&columns) {
+                    let Some(value) = integer(item) else {
+                        return Ok(None);
+                    };
+                    let unsigned = column.source.flags & crate::mysql::protocol::UNSIGNED_FLAG != 0;
+                    if unsigned != matches!(value, Value::UInt(_)) {
+                        return Ok(None);
+                    }
+                    row.push(value);
+                }
+                builder.push(row)?;
+            }
+            _ => return Ok(None),
+        }
+    }
+    builder.finish().map(Some)
+}
+
+/// Keep every referenced name across both sides, including ambiguous ones.
+/// Restrict pruning to scalar, fully understood expression shapes. The
+/// normal binder still resolves aliases, predicates and output metadata.
+fn point_columns(stmt: &Select) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    let mut collect = |expr: &Expr| {
+        !crate::parser::visit::any_expr_matching(
+            expr,
+            |node| {
+                let name = match node {
+                    Expr::Identifier(name) => name,
+                    Expr::CompoundIdentifier(parts) if parts.len() == 2 => &parts[1],
+                    Expr::Binary { .. }
+                    | Expr::Literal(_)
+                    | Expr::BoundValue(_)
+                    | Expr::Placeholder(_) => return false,
+                    _ => return true,
+                };
+                names.insert(name.to_ascii_lowercase());
+                false
+            },
+            |_| true,
+        )
+    };
+    for item in &stmt.projection {
+        let SelectItem::Expr { expr, .. } = item else {
+            return None;
+        };
+        if !collect(expr) {
+            return None;
+        }
+    }
+    if stmt
+        .selection
+        .iter()
+        .chain(stmt.joins.iter().filter_map(|join| join.condition.as_ref()))
+        .chain(stmt.order_by.iter().map(|order| &order.expr))
+        .all(collect)
+    {
+        Some(names)
+    } else {
+        None
+    }
+}
+
+/// Infer each input's probes from the actual UNION result, after parameter
+/// binding and set type coercion. A missing proof for even one tuple forces
+/// a full scan of that table. Only the probes are deduplicated.
+fn literal_points(
+    db: &Database,
+    stmt: &Select,
+    union: Option<&crate::engine::api::CteResult>,
+    memory: &mut super::mem_budget::ScopedCharge,
+) -> Result<Vec<(u64, IndexKey)>, QueryError> {
+    use super::multi_table::LiteralRow;
+    let mut tables = Vec::new();
+    for join in &stmt.joins {
+        if join.derived.is_some() || super::cte::lookup_cte(&join.table.name).is_some() {
+            return Ok(Vec::new());
+        }
+        tables.push((visible_name(&join.table), db.table(&join.table.name)?));
+    }
+    let refs = tables
+        .iter()
+        .map(|(a, t)| (a.as_str(), t.as_ref()))
+        .collect::<Vec<_>>();
+    let alias = visible_name(&stmt.from[0]);
+    let mut eligible = tables
+        .iter()
+        .map(|(_, t)| tables.iter().filter(|(_, other)| other.id == t.id).count() == 1)
+        .collect::<Vec<_>>();
+    let mut points = Vec::new();
+    let mut add = |row: LiteralRow<'_>| -> Result<(), QueryError> {
+        let keys = super::multi_table::integer_join_keys(
+            &refs,
+            &stmt.joins,
+            stmt.selection.as_ref(),
+            Some((&alias, row)),
+        );
+        for ((allowed, (_, table)), key) in eligible.iter_mut().zip(&tables).zip(keys) {
+            if !*allowed {
+                continue;
+            }
+            if let Some(key) = key {
+                if points.len() == points.capacity() {
+                    let extra = points.capacity().max(4);
+                    memory.add_non_spillable(
+                        extra.saturating_mul(std::mem::size_of::<(u64, IndexKey)>()),
+                    )?;
+                    super::mem_budget::try_reserve_vec_exact(
+                        &mut points,
+                        extra,
+                        "locking join probes",
+                    )?;
+                }
+                points.push((table.id, key));
+            } else {
+                *allowed = false;
+            }
+        }
+        Ok(())
+    };
+    if let Some(result) = union {
+        if result.spill.is_some() {
+            return Ok(Vec::new());
+        }
+        for index in 0..result.store.nrows() {
+            crate::engine::cancel::check_cancelled()?;
+            let row = result.store.copy_row(index)?.ok_or_else(unsupported)?;
+            add(LiteralRow::Materialized(&result.columns, &row))?;
+        }
+    } else if let Some(SubQuery::Select(inner)) = &stmt.derived {
+        add(LiteralRow::Projection(&inner.projection))?;
+    }
+    points.retain(|(id, _)| {
+        tables
+            .iter()
+            .zip(&eligible)
+            .any(|((_, table), allowed)| table.id == *id && *allowed)
+    });
+    points.sort_unstable();
+    points.dedup();
+    Ok(points)
 }
 
 /// Limit private provenance stores to the two exact input keys only when
@@ -286,6 +495,7 @@ fn bind_source(
     require_update: bool,
     scores: &[(String, Expr)],
     points: Option<&[(u64, IndexKey)]>,
+    required: Option<&HashSet<String>>,
 ) -> Result<String, QueryError> {
     let alias = visible_name(reference);
     if let Some(derived) = derived {
@@ -332,6 +542,7 @@ fn bind_source(
                 require_update,
                 &[],
                 None,
+                None,
             )
         };
         let token = match context {
@@ -364,14 +575,42 @@ fn bind_source(
         None
     };
     let enforce = read.is_some() || write.is_some();
+    let point = points.and_then(|inputs| {
+        let index = table
+            .indexes
+            .iter()
+            .find(|i| i.primary && txn.snapshot_scn >= i.readable_from_scn)?;
+        inputs
+            .iter()
+            .any(|(id, _)| *id == table.id)
+            .then_some((index, inputs))
+    });
     let mut query = source_query(reference, None);
-    let indices = table
+    let mut indices = table
         .columns
         .iter()
         .enumerate()
         .filter(|(_, c)| !matches!(c.state, crate::storage::ColumnState::Dropped))
         .map(|(i, _)| i)
         .collect::<Vec<_>>();
+    let mut projected = false;
+    if let Some(names) = required.filter(|_| {
+        point.is_some()
+            && !enforce
+            && scores.is_empty()
+            && reference.column_aliases.is_empty()
+            && !crate::storage::rowid::demanded()
+    }) {
+        let kept = indices
+            .iter()
+            .copied()
+            .filter(|&i| names.contains(&table.columns[i].name.to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        if !kept.is_empty() && kept.len() < indices.len() {
+            indices = kept;
+            projected = true;
+        }
+    }
     query.projection = indices
         .iter()
         .map(|&i| SelectItem::Expr {
@@ -445,10 +684,14 @@ fn bind_source(
             {
                 return Ok(());
             }
-            let mut values = indices
-                .iter()
-                .map(|&i| values[i].clone())
-                .collect::<Vec<_>>();
+            let mut values = if projected {
+                values.to_vec()
+            } else {
+                indices
+                    .iter()
+                    .map(|&i| values[i].clone())
+                    .collect::<Vec<_>>()
+            };
             if include_rowid {
                 values.push(Value::UInt(crate::storage::rowid::for_row(&table, origin)?));
             }
@@ -468,27 +711,28 @@ fn bind_source(
             origins.push(origin);
             builder.push(values)
         };
-    let point = points
-        .and_then(|inputs| inputs.iter().find(|(id, _)| *id == table.id))
-        .and_then(|(_, key)| {
-            table
-                .indexes
-                .iter()
-                .find(|i| i.primary && txn.snapshot_scn >= i.readable_from_scn)
-                .map(|index| (index, key))
-        });
-    if let Some((index, key)) = point {
-        for row_id in db.lookup_index_visible(&table, index, key.clone(), txn)? {
-            if let Some(row) = db.read_row_at(&table, table.id, row_id, txn)? {
-                // A prepared probe may still contain parameter slots.
-                // Recheck the original predicates on the joined values.
-                append(
-                    crate::storage::DmlRowRef {
-                        storage_id: table.id,
-                        row_id,
-                    },
-                    &row.values,
-                )?;
+    if let Some((index, inputs)) = point {
+        for (_, key) in inputs.iter().filter(|(id, _)| *id == table.id) {
+            crate::engine::cancel::check_cancelled()?;
+            for row_id in db.lookup_index_visible(&table, index, key.clone(), txn)? {
+                let origin = crate::storage::DmlRowRef {
+                    storage_id: table.id,
+                    row_id,
+                };
+                if projected {
+                    if let Some(values) =
+                        db.read_row_columns_at(table.id, &table, row_id, txn, &indices)?
+                    {
+                        crate::engine::perf_events::record_work(
+                            crate::engine::perf_events::WorkField::HandlerReadRnd,
+                            1,
+                        );
+                        crate::engine::perf_events::record_rows_examined(1);
+                        append(origin, &values)?;
+                    }
+                } else if let Some(row) = db.read_row_at(&table, table.id, row_id, txn)? {
+                    append(origin, &row.values)?;
+                }
             }
         }
     } else if reference.sample.is_some() {
@@ -627,10 +871,34 @@ pub(super) fn execute(
         .chain(stmt.joins.iter().map(|join| &join.table))
         .map(|reference| clause.for_reference(reference))
         .collect();
-    let literal = constant_source(stmt);
+    let literal = !stmt.joins.is_empty() && stmt.derived.as_ref().is_some_and(constant_source);
     if literal && (!clause.targets.is_empty() && clauses[0].is_some() || aggregate) {
         return Err(unsupported());
     }
+    // Materialize once per execution. Reuse the typed, spillable relation
+    // across lock retries, while rebuilding every physical source.
+    let union = match &stmt.derived {
+        Some(input @ SubQuery::SetOp(_)) if literal => {
+            let mut result = if let Some(result) = integer_union(db, input)? {
+                result
+            } else {
+                let response =
+                    super::dispatch::execute_subquery_response(db, txn, input, registry)?;
+                super::select::materialize_response_with_spill(
+                    response,
+                    db.data_dir().to_path_buf(),
+                )?
+            };
+            super::select::publish_derived_columns(
+                &stmt.from[0],
+                input,
+                &stmt.query_hints,
+                &mut result.columns,
+            )?;
+            Some(Arc::new(result))
+        }
+        _ => None,
+    };
     let skip_locked = clauses
         .iter()
         .flatten()
@@ -663,43 +931,16 @@ pub(super) fn execute(
     // MATCH binds per-source scores at the locking snapshot. The plain
     // point plan runs before that binding and cannot prove those inputs.
     let points = if !has_match && !aggregate && !has_subquery && !txn.dirty_read {
-        if literal && stmt.from[0].column_aliases.is_empty() {
-            let inner = stmt.derived.as_ref().and_then(SubQuery::as_select).unwrap();
-            let tables = stmt
-                .joins
-                .iter()
-                .map(|j| {
-                    if j.derived.is_some() || super::cte::lookup_cte(&j.table.name).is_some() {
-                        return None;
-                    }
-                    Some((visible_name(&j.table), db.table(&j.table.name).ok()?))
-                })
-                .collect::<Option<Vec<_>>>();
-            tables.map(|tables| {
-                let refs = tables
-                    .iter()
-                    .map(|(a, t)| (a.as_str(), t.as_ref()))
-                    .collect::<Vec<_>>();
-                let keys = super::multi_table::integer_join_keys(
-                    &refs,
-                    &stmt.joins,
-                    stmt.selection.as_ref(),
-                    Some((&visible_name(&stmt.from[0]), &inner.projection)),
-                );
-                tables
-                    .iter()
-                    .zip(keys)
-                    .filter_map(|((_, t), k)| {
-                        if tables.iter().filter(|(_, other)| other.id == t.id).count() > 1 {
-                            return None;
-                        }
-                        Some((t.id, k?))
-                    })
-                    .collect::<Vec<_>>()
-            })
+        if literal && (union.is_some() || stmt.from[0].column_aliases.is_empty()) {
+            Some(literal_points(db, stmt, union.as_deref(), &mut literals)?)
         } else {
             point_inputs(db, stmt)?.map(Vec::from)
         }
+    } else {
+        None
+    };
+    let required = if union.is_some() && points.as_ref().is_some_and(|p| !p.is_empty()) {
+        point_columns(stmt)
     } else {
         None
     };
@@ -777,7 +1018,15 @@ pub(super) fn execute(
         };
         let mut sources = Vec::new();
         let mut stores = HashMap::new();
-        if !literal {
+        if let Some(result) = &union {
+            let name = super::cte::next_inline_derived_name();
+            stores.insert(name.clone(), result.clone());
+            query.from[0].alias = Some(visible_name(&query.from[0]));
+            query.from[0].name = name.clone();
+            query.from[0].column_aliases.clear();
+            query.table = Some(name);
+            query.derived = None;
+        } else if !literal {
             let alias = visible_name(&query.from[0]);
             let token = bind_source(
                 db,
@@ -796,6 +1045,7 @@ pub(super) fn execute(
                     .is_some_and(|clause| clause.mode == crate::parser::LockClauseMode::ForUpdate),
                 scores.first().map_or(&[], Vec::as_slice),
                 points.as_deref(),
+                required.as_ref(),
             )?;
             query.table = Some(query.from[0].name.clone());
             query.projection.push(SelectItem::Expr {
@@ -822,6 +1072,7 @@ pub(super) fn execute(
                     .is_some_and(|clause| clause.mode == crate::parser::LockClauseMode::ForUpdate),
                 scores.get(index + 1).map_or(&[], Vec::as_slice),
                 points.as_deref(),
+                required.as_ref(),
             )?;
             query.projection.push(SelectItem::Expr {
                 expr: Expr::CompoundIdentifier(vec![alias, token.clone()]),
@@ -944,8 +1195,35 @@ pub(super) fn execute(
                     db.txn_holds_row_lock(txn.txn_id, origin.storage_id, origin.row_id)
                 })
                 .collect::<HashSet<_>>();
-            let acquired =
-                super::dml::apply_lock_clause(db, current, &source.table, &rows, clause)?;
+            let acquired = if union.is_some() && clause.wait == crate::parser::LockWaitMode::Default
+            {
+                // The storage batch can take free rows past a conflict and
+                // defer the blocked prefix. Concurrent overlapping lists can
+                // then deadlock even with identical sorted input. Wait in
+                // physical order, independent of UNION and output ordering.
+                for row in &rows {
+                    let one = std::slice::from_ref(row);
+                    match clause.mode {
+                        // The next pass re-reads both key and row at the
+                        // locking snapshot, including after waits or reuse.
+                        crate::parser::LockClauseMode::ForUpdate
+                            if !source.table.is_partitioned()
+                                && row.storage_id == source.table.id =>
+                        {
+                            db.lock_row_id_for_update_blocking(current, &source.table, row.row_id)?;
+                        }
+                        crate::parser::LockClauseMode::ForUpdate => {
+                            db.lock_rows_for_update(current, &source.table, one)?;
+                        }
+                        crate::parser::LockClauseMode::ForShare => {
+                            db.lock_rows_for_share(current, &source.table, one)?;
+                        }
+                    }
+                }
+                rows.clone()
+            } else {
+                super::dml::apply_lock_clause(db, current, &source.table, &rows, clause)?
+            };
             for row in &acquired {
                 if !previously_held.contains(row) {
                     newly_held.insert(*row);

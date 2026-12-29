@@ -1718,3 +1718,99 @@ fn joined_numeric_projection_preserves_nulls_unmatched_keys_and_warnings() {
         }
     }
 }
+
+#[test]
+fn json_table_lateral_restricts_keyed_inputs_and_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE owners(id VARCHAR(24) PRIMARY KEY, org INT, hidden INT) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TABLE events(id BIGINT UNSIGNED PRIMARY KEY, owner_id VARCHAR(24), org INT, KEY k(owner_id)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TABLE payloads(event_id BIGINT PRIMARY KEY, doc LONGTEXT)",
+        "INSERT INTO owners SELECT CONCAT('o',n), 1, 0 FROM generate_series(1,256) g(n)",
+        "INSERT INTO events SELECT n, CONCAT('O',n),1 FROM generate_series(1,256) g(n)",
+        r#"INSERT INTO payloads SELECT n, '{"a":"ok","b":"more"}' FROM generate_series(1,256) g(n)"#,
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let query = r#"SELECT e.id,k.prop FROM events e
+        JOIN payloads p ON p.event_id=e.id
+        JOIN JSON_TABLE(p.doc,'$' COLUMNS(obj JSON PATH '$')) d
+        JOIN JSON_TABLE(JSON_KEYS(d.obj),'$[*]' COLUMNS(prop VARCHAR(40) PATH '$')) k
+        WHERE e.id=203 AND EXISTS(SELECT 1 FROM owners u
+            WHERE u.id=e.owner_id AND u.org=e.org AND IFNULL(u.hidden,0)=0)
+        AND BINARY k.prop=BINARY 'a'"#;
+    let rows = super::support::query_rows(&engine, query);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_display_string(), "203");
+    assert_eq!(rows[0][1].to_display_string(), "a");
+    let metrics = one_row(
+        &engine,
+        "SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest \
+         WHERE DIGEST_TEXT LIKE 'SELECT %prop%payloads%JSON_TABLE%'",
+    );
+    let examined = metrics[0].to_display_string().parse::<u64>().unwrap();
+    assert!((1..32).contains(&examined), "rows examined: {examined}");
+    let empty = r#"SELECT e.id AS empty_check,d.prop FROM events e
+        LEFT JOIN payloads p ON p.event_id=e.id
+        LEFT JOIN JSON_TABLE(p.doc,'$' COLUMNS(prop VARCHAR(8) PATH '$.a')) d ON TRUE
+        WHERE e.id>1000 AND e.id<2000 AND EXISTS(SELECT 1 FROM owners u
+            WHERE u.id=e.owner_id AND u.org=e.org) ORDER BY e.id LIMIT 100"#;
+    assert!(super::support::query_rows(&engine, empty).is_empty());
+    let metrics = one_row(
+        &engine,
+        "SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest \
+         WHERE DIGEST_TEXT LIKE 'SELECT %empty_check%payloads%JSON_TABLE%'",
+    );
+    let examined = metrics[0].to_display_string().parse::<u64>().unwrap();
+    assert!(examined < 32, "empty prefix examined {examined} rows");
+    engine
+        .execute("UPDATE owners SET hidden=1 WHERE id='o203'")
+        .unwrap();
+    assert!(super::support::query_rows(&engine, query).is_empty());
+    assert_eq!(
+        super::support::query_rows(&engine, &query.replace("AND EXISTS", "AND NOT EXISTS")),
+        rows
+    );
+}
+
+#[test]
+fn json_table_key_filter_preserves_outer_rows_and_comparison_domains() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events(id INT PRIMARY KEY, ref_id INT, code VARCHAR(8), doc LONGTEXT)",
+        "CREATE TABLE labels(id INT PRIMARY KEY, code VARCHAR(8) UNIQUE)",
+        r#"INSERT INTO events VALUES (1,2,'02','[1,2]'),(2,2,'2','[3]'),(3,NULL,'4','[4]'),(4,9,'1','[5]')"#,
+        "INSERT INTO labels VALUES(1,'a'),(2,'b'),(3,'c')",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let prefix = "SELECT e.id,l.id,j.n FROM events e LEFT JOIN labels l ON ";
+    let suffix =
+        " JOIN JSON_TABLE(e.doc,'$[*]' COLUMNS(n INT PATH '$')) j WHERE e.id>=1 ORDER BY e.id,j.n";
+    let query = |on: &str| super::support::query_rows(&db, &format!("{prefix}{on}{suffix}"));
+    let only_null = format!("{prefix}e.ref_id=l.id{suffix}").replace("e.id>=1", "e.id=3");
+    assert_eq!(
+        super::support::query_rows(&db, &only_null),
+        vec![vec![Value::Int(3), Value::Null, Value::Int(4)]]
+    );
+    let rows = query("e.ref_id=l.id AND l.code='b'");
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+        vec![
+            Value::Int(2),
+            Value::Int(2),
+            Value::Int(2),
+            Value::Null,
+            Value::Null
+        ]
+    );
+    assert_eq!(query("l.id=e.ref_id"), rows);
+    assert!(query("l.id=e.ref_id AND l.code='x'")
+        .iter()
+        .all(|r| r[1] == Value::Null));
+    assert_eq!(query("e.code=l.id")[0][1], Value::Int(2));
+    assert_eq!(query("l.id=e.ref_id OR l.id=1").len(), 8);
+}
