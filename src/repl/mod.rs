@@ -623,7 +623,11 @@ pub(crate) fn wait_for_sequence_durable(replicas: &[String], lsn: u64) -> Result
                 "required sequence replica is missing; reservation may already be durable locally",
             )
         })?;
-    let deadline = std::time::Instant::now() + manager.config.semi_sync_timeout;
+    let timeout = std::time::Duration::from_millis(
+        crate::engine::sysvar::builtin::systems::Key::Timeout
+            .get(manager.config.semi_sync_timeout.as_millis() as u64),
+    );
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         crate::engine::cancel::check_cancelled()?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -653,7 +657,12 @@ pub fn after_local_commit_durable(commit_lsn: u64) {
     if manager.role() != Role::Master {
         return;
     }
-    if manager.config.mode != config::ReplMode::SemiSync {
+    let policy = crate::engine::sysvar::builtin::systems::current();
+    if policy.get(
+        crate::engine::sysvar::builtin::systems::Key::Mode,
+        u64::from(manager.config.mode == config::ReplMode::SemiSync),
+    ) == 0
+    {
         return;
     }
     // Snapshot the slots under a brief registry lock, then RELEASE it
@@ -664,8 +673,14 @@ pub fn after_local_commit_durable(commit_lsn: u64) {
     let waiter = { manager.slots.lock().semi_sync_waiter() };
     let outcome = waiter.wait_for_ack(
         commit_lsn,
-        manager.config.semi_sync_wait_count,
-        manager.config.semi_sync_timeout,
+        policy.get(
+            crate::engine::sysvar::builtin::systems::Key::WaitCount,
+            u64::from(manager.config.semi_sync_wait_count),
+        ) as u32,
+        std::time::Duration::from_millis(policy.get(
+            crate::engine::sysvar::builtin::systems::Key::Timeout,
+            manager.config.semi_sync_timeout.as_millis() as u64,
+        )),
     );
     match outcome {
         master::slot::SemiSyncOutcome::Acknowledged => {
@@ -794,6 +809,16 @@ impl WbReplManager {
         &self.data_dir
     }
 
+    pub fn effective_mode(&self) -> config::ReplMode {
+        if crate::engine::sysvar::builtin::systems::Key::Mode
+            .flag(self.config.mode == config::ReplMode::SemiSync)
+        {
+            config::ReplMode::SemiSync
+        } else {
+            config::ReplMode::Async
+        }
+    }
+
     pub fn config(&self) -> &ReplConfig {
         &self.config
     }
@@ -893,7 +918,7 @@ impl WbReplManager {
                     .count() as u64,
             ),
             min_slot_lsn,
-            Value::String(self.config.mode.as_str().to_string()),
+            Value::String(self.effective_mode().as_str().to_string()),
             Value::UInt(self.config.bind_port as u64),
             Value::String(listener_running.to_string()),
             Value::UInt(connected_senders),
@@ -1711,7 +1736,7 @@ impl WbReplManager {
             )
             .map_err(replica::applier::overlap_read_error)?;
             while let Some(chunk) = reader
-                .next_chunk(tail, self.config.chunk_bytes)
+                .next_chunk(tail, self.config.effective().chunk_bytes)
                 .map_err(replica::applier::overlap_read_error)?
             {
                 let mut context = crate::storage::OnlineWalApplyContext::default();

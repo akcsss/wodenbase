@@ -2810,14 +2810,14 @@ fn index_sort_parallel_degree() -> usize {
 }
 
 fn read_index_sort_parallel_degree() -> usize {
-    if env::var("WB_PARALLEL_DISABLE")
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
         .ok()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
         .unwrap_or(false)
     {
         return 1;
     }
-    env::var("WB_PARALLEL_DEGREE")
+    crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n >= 1)

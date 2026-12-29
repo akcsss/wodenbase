@@ -27,7 +27,7 @@ use crate::mysql::protocol::{
     auth_more_data_fast_success, auth_switch_request_packet, column_definition_packet_full,
     column_definition_packet_full_into_with_fallback, column_definition_packet_full_with_fallback,
     command_err_packet_for_spec, eof_as_ok_packet_with_status_warnings, eof_packet_with_status,
-    eof_packet_with_status_warnings, initial_handshake_packet_into,
+    eof_packet_with_status_warnings, initial_handshake_with_plugin,
     ok_packet_with_full_payload_capabilities_into, parameter_definition_packet,
     parse_change_user_request, parse_handshake_response, parse_query_attributes, parse_ssl_request,
     parse_stmt_execute_params, parse_stmt_execute_with_long_data, server_capabilities,
@@ -317,6 +317,7 @@ pub struct Session<E: QueryEngine> {
     /// for this connection and sent in the initial handshake / AuthSwitch /
     /// full-auth XOR. Password verifiers challenge against this value so a
     /// scramble captured on the wire cannot be replayed on a new connection.
+    advertised_plugin: String,
     handshake_nonce: [u8; crate::mysql::protocol::AUTH_PLUGIN_DATA_LEN],
     /// Reusable payload buffer for OK packets. The packet layer already
     /// recycles frame buffers; this keeps the smaller OK payload itself
@@ -1787,6 +1788,7 @@ where
             registered_replica_guard: None,
             semi_sync_replica_requested: false,
             dump_server_id: None,
+            advertised_plugin: crate::engine::auth::default_auth_plugin(),
             handshake_nonce: crate::mysql::protocol::generate_auth_nonce(),
             ok_packet_scratch: Vec::with_capacity(128),
             text_batch: None,
@@ -2035,11 +2037,12 @@ where
     async fn handshake(&mut self) -> io::Result<()> {
         let nonce = self.handshake_nonce;
         let mut payload = Vec::with_capacity(96);
-        initial_handshake_packet_into(
+        initial_handshake_with_plugin(
             self.connection_id,
             self.tls_acceptor.is_some(),
             &nonce,
             &mut payload,
+            &self.advertised_plugin,
         );
         self.codec
             .write_packet(&mut self.stream, 0, &payload)
@@ -2183,7 +2186,7 @@ where
                 let mut auth_response = handshake.auth_response.clone();
                 let mut auth_plugin_name = handshake.auth_plugin_name.clone();
                 let mut last_client_sequence_id = response.sequence_id;
-                let advertised_plugin = crate::engine::auth::default_auth_plugin();
+                let advertised_plugin = self.advertised_plugin.clone();
                 let client_plugin = auth_plugin_name.as_deref().unwrap_or(&advertised_plugin);
                 // Clients that cannot use the advertised plugin may name their
                 // fallback plugin but defer credentials until AuthSwitchRequest.
@@ -3643,7 +3646,7 @@ where
         let mut auth_response = request.auth_response.clone();
         let mut auth_plugin_name = request.auth_plugin_name.clone();
         let mut last_client_sequence_id = self.command_response_sequence.wrapping_sub(1);
-        let advertised_plugin = crate::engine::auth::default_auth_plugin();
+        let advertised_plugin = self.advertised_plugin.clone();
         let client_plugin = auth_plugin_name.as_deref().unwrap_or(&advertised_plugin);
         let (account_plugin, has_password) = {
             let _catalog = match self.catalog_read_permit().await {

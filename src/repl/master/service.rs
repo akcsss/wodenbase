@@ -184,11 +184,14 @@ pub fn start_bound(
                                     "wodenbase-repl master: set_nodelay failed for {peer}: {e}"
                                 ));
                             }
-                            let env = env.clone();
+                            let mut env = env.clone();
+
                             let slots = Arc::clone(&slots);
                             let tracker = Arc::clone(&tracker_clone);
                             senders.spawn(async move {
                                 let _connection_permit = connection_permit;
+                                let (config, _link)=crate::engine::sysvar::builtin::systems::negotiate(&env.config);
+                                env.config=config;
                                 let stream = match crate::repl::tls::accept(
                                     stream,
                                     &env.config,

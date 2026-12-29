@@ -426,7 +426,7 @@ fn vector_brute_min_pages_per_worker() -> u64 {
 /// single-threaded by default, so fanning the scan across cores is the
 /// decisive lever for the no-index path.
 fn vector_brute_scan_threads() -> usize {
-    if crate::util::env::var("WB_PARALLEL_DISABLE")
+    if crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DISABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
     {

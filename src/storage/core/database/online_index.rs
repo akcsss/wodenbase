@@ -1119,7 +1119,7 @@ impl Database {
         owner: u64,
     ) -> Result<(), QueryError> {
         self.acquire_alter_execution_mdl(
-            owner, table_name, MdlLockType::SharedUpgradable, self.config.lock_wait,
+            owner, table_name, MdlLockType::SharedUpgradable, crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait),
         )?;
         let source = self.table(table_name)?;
         let options = IndexBuildOptions::from_environment();
@@ -1183,7 +1183,7 @@ impl Database {
                 owner,
                 table_name,
                 MdlLockType::SharedNoWrite,
-                self.config.lock_wait,
+                crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait),
             )?;
         }
         // Index addition preserves heap slots/encoding, including a primary

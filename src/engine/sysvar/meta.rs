@@ -187,6 +187,20 @@ pub enum DataType {
 
 impl DataType {
     pub fn coerce(&self, name: &str, raw: SysVarValue) -> Result<SysVarValue, QueryError> {
+        if matches!(
+            name,
+            "wb_buffer_pool_pages" | "wb_executor_memory_target_mb" | "wb_query_mem_limit_mb"
+        ) && raw.as_str().is_some_and(|s| s.eq_ignore_ascii_case("AUTO"))
+        {
+            return Ok(SysVarValue::String("AUTO".into()));
+        }
+        if (matches!(self, DataType::String { .. })
+            || (name == "wb_parallel_degree"
+                && raw.as_str().is_some_and(|s| s.eq_ignore_ascii_case("AUTO"))))
+            && super::builtin::systems::is_auto(name)
+        {
+            return super::builtin::systems::coerce_auto(name, raw);
+        }
         if matches!(self, DataType::StrictUIntClamped { .. })
             && !matches!(
                 raw,

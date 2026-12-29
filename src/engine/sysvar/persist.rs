@@ -285,6 +285,12 @@ impl PersistedVariables {
             }
             super::builtin::limits::check_persisted_timeouts(name, &candidate)?;
         }
+        if updates
+            .iter()
+            .any(|(n, _)| super::builtin::systems::native_key(n))
+        {
+            super::builtin::systems::validate_saved(&candidate)?;
+        }
         if costs_changed {
             super::builtin::execution::validate_persisted(&candidate)?;
         }
@@ -319,6 +325,11 @@ impl PersistedVariables {
         let canonical = canonical_name(name);
         let removed = candidate.remove(&canonical).is_some();
         if removed {
+            if super::builtin::systems::native_key(&canonical) {
+                super::builtin::systems::validate_saved(&candidate).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned())
+                })?;
+            }
             if super::builtin::execution::is_cost(&canonical) {
                 super::builtin::execution::validate_persisted(&candidate).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned())

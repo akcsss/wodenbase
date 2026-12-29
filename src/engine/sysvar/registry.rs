@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use super::backend::SysVar;
 use super::builtin::VISIBLE_ALIASES;
-use super::builtin::{admission, execution, tuning};
+use super::builtin::{admission, execution, systems, tuning};
 use super::ctx::{ReadCtx, WriteCtx};
 use super::errors::{access_denied, unknown_system_variable};
 use super::meta::{Access, Scope, SetScope};
@@ -229,6 +229,8 @@ impl Registry {
         ctx.admission = Some(&admission);
         let tuning = *tuning::read();
         ctx.tuning = Some(&tuning);
+        let systems = systems::snapshot();
+        ctx.systems = Some(&systems);
         let names = match name {
             None => self.shown.as_slice(),
             Some(name) => {
@@ -464,6 +466,12 @@ impl Registry {
             .get(name)
             .ok_or_else(|| unknown_system_variable(name))?;
         let effective_scope = Self::writable_scope(&var, set_scope, session, db)?;
+        if let Some(db) = db.filter(|_| {
+            effective_scope == Scope::Global
+                && (systems::is_setting(var.def.name) || var.def.name == "wb_repl_max_connections")
+        }) {
+            return self.write_policy_group(&[(var.def.name, set_scope, &value)], session, db);
+        }
         if set_scope.is_persist() {
             db.ok_or_else(super::errors::persist_requires_database)?
                 .persisted_variables()
@@ -575,21 +583,21 @@ impl Registry {
                 runtime.push((var.def.name, value));
             }
         }
-        let (limits, execution): (Vec<_>, Vec<_>) = runtime
-            .iter()
-            .map(|(k, v)| (*k, v))
-            .partition(|(name, _)| admission::is_setting(name) || tuning::is_setting(name));
+        let (limits, execution): (Vec<_>, Vec<_>) =
+            runtime.iter().map(|(k, v)| (*k, v)).partition(|(name, _)| {
+                admission::is_setting(name) || tuning::is_setting(name) || systems::is_setting(name)
+            });
         if !execution.is_empty() {
             execution::candidate(&execution)?;
         }
+        let recovery = if runtime.iter().any(|(n, _)| *n == "wb_repl_mode") {
+            crate::admin::context::before_change(Some(db), "wb_repl_mode")?
+        } else {
+            None
+        };
         let apply = || {
             if !runtime.is_empty() {
-                if !execution.is_empty() {
-                    execution::apply(&execution)?;
-                }
-                if !limits.is_empty() {
-                    publish_settings(&limits, db);
-                }
+                execution::apply_after(&execution, || publish_settings(&limits, db))?;
                 for &(name, _) in &runtime {
                     self.record_global_write(name, session);
                 }
@@ -597,18 +605,25 @@ impl Registry {
             }
             Ok(())
         };
-        if persisted.is_empty() {
-            return apply();
-        }
         let saved: Vec<_> = persisted.iter().map(|(k, v)| (*k, v)).collect();
-        db.persisted_variables().upsert_group_and_apply(
-            &saved,
-            &session.authenticated_as.user,
-            &session.authenticated_as.host,
-            crate::storage::naming::current_unix_ms(),
-            db,
-            apply,
-        )
+        let result = if saved.is_empty() {
+            apply()
+        } else {
+            db.persisted_variables().upsert_group_and_apply(
+                &saved,
+                &session.authenticated_as.user,
+                &session.authenticated_as.host,
+                crate::storage::naming::current_unix_ms(),
+                db,
+                apply,
+            )
+        };
+        // Even a rejected candidate must restore the recovery context that
+        // before_change marked pending. Always describe the actual mode.
+        if let Some(change) = recovery {
+            change.finish_native(systems::current().configured(systems::Key::Mode) != 0)?;
+        }
+        result
     }
 
     /// Validate an SQL value before the sysvar representation loses its
@@ -745,17 +760,25 @@ impl Registry {
     }
 }
 
-fn publish_settings(changes: &[(&str, &SysVarValue)], db: &Database) {
-    let (service, tuning): (Vec<_>, Vec<_>) = changes
-        .iter()
-        .copied()
-        .partition(|(name, _)| admission::is_setting(name));
-    if !service.is_empty() {
-        admission::apply(&service);
+fn publish_settings(changes: &[(&str, &SysVarValue)], db: &Database) -> Result<(), QueryError> {
+    let mut service = Vec::new();
+    let mut tuning = Vec::new();
+    for &(name, value) in changes {
+        if admission::is_setting(name) {
+            service.push((name, value));
+        }
+        if tuning::is_setting(name) {
+            tuning.push((name, value));
+        }
     }
-    if !tuning.is_empty() {
-        tuning::apply(&tuning, Some(db));
-    }
+    systems::publish(changes, Some(db), || {
+        if !service.is_empty() {
+            admission::apply(&service);
+        }
+        if !tuning.is_empty() {
+            tuning::apply(&tuning, Some(db));
+        }
+    })
 }
 
 /// Re-apply the contents of `mysqld-auto.cnf` to the live registry as
@@ -813,7 +836,10 @@ pub fn apply_persisted_on_startup(db: &Database) {
             continue;
         }
         let raw = SysVarValue::String(entry.value.clone());
-        let result = if admission::is_setting(&entry.name) || tuning::is_setting(&entry.name) {
+        let result = if admission::is_setting(&entry.name)
+            || tuning::is_setting(&entry.name)
+            || systems::is_setting(&entry.name)
+        {
             registry()
                 .validate(&entry.name, SetScope::Global, &sys, Some(db), raw)
                 .map(|value| restored_admission.push((entry.name.as_str(), value)))
@@ -841,7 +867,26 @@ pub fn apply_persisted_on_startup(db: &Database) {
     }
     if !restored_admission.is_empty() {
         let updates: Vec<_> = restored_admission.iter().map(|(k, v)| (*k, v)).collect();
-        publish_settings(&updates, db);
+        if let Err(error) = publish_settings(&updates, db) {
+            // An infeasible native pair must not suppress unrelated settings.
+            crate::util::logging::log_message(format!(
+                "persisted system policy rejected: error {}",
+                error.code()
+            ));
+            let (native, remaining): (Vec<_>, Vec<_>) = updates
+                .into_iter()
+                .partition(|(name, _)| systems::native_key(name));
+            if !native.is_empty() && publish_settings(&native, db).is_err() {
+                for (name, _) in native {
+                    registry().provenance.write().remove(name);
+                }
+            }
+            for setting in remaining {
+                if publish_settings(&[setting], db).is_err() {
+                    registry().provenance.write().remove(setting.0);
+                }
+            }
+        }
         super::bump_pfs_global_variable_epoch();
     }
 }

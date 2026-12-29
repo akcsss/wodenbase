@@ -35,7 +35,9 @@ impl ExecutorTuningSnapshot {
             // every statement serializes concurrent executors on libc's
             // environment lock even when no knob is set.
             static SNAPSHOT: OnceLock<ExecutorTuningSnapshot> = OnceLock::new();
-            SNAPSHOT.get_or_init(load).clone()
+            let mut snapshot = SNAPSHOT.get_or_init(load).clone();
+            snapshot.scheduler_parallelism = crate::planner::configured_parallel_degree() as usize;
+            snapshot
         }
         #[cfg(test)]
         {

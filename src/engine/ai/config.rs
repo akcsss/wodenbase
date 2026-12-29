@@ -140,6 +140,7 @@ pub(crate) struct Egress {
     #[serde(default)]
     pub allow_plaintext_origins: Vec<String>,
 }
+static SOURCE: parking_lot::Mutex<Option<Option<String>>> = parking_lot::Mutex::new(None);
 impl LocalConfig {
     pub fn load() -> Result<Self, QueryError> {
         let path = local_config_path()?.unwrap_or_default();
@@ -169,7 +170,18 @@ impl LocalConfig {
             .unwrap_or_else(|| self.clone()))
     }
     pub fn reload() -> Result<Self, QueryError> {
-        let mut candidate = Self::read()?;
+        let active = SOURCE.lock();
+        Self::install(active.clone().unwrap_or(local_config_path()?))
+    }
+    pub(crate) fn switch(path: Option<String>) -> Result<(), QueryError> {
+        let mut active = SOURCE.lock();
+        Self::install(path.clone())?;
+        *active = Some(path);
+        Ok(())
+    }
+    fn install(path: Option<String>) -> Result<Self, QueryError> {
+        let mut candidate = Self::read(path)?;
+        candidate.source_path = local_config_path()?.unwrap_or_default();
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         candidate.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
@@ -194,8 +206,8 @@ impl LocalConfig {
         );
         Ok(candidate)
     }
-    fn read() -> Result<Self, QueryError> {
-        let Some(path) = local_config_path()? else {
+    fn read(path: Option<String>) -> Result<Self, QueryError> {
+        let Some(path) = path else {
             return Ok(Self::default());
         };
         let data = read_bounded(Path::new(&path), 1024 * 1024)

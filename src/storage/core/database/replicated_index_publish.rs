@@ -77,6 +77,7 @@ impl Database {
             owner: REPLICATED_CATALOG_MDL_OWNER,
         };
         let started = Instant::now();
+        let timeout=crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait);
         loop {
             match self.acquire_mdl(
                 REPLICATED_CATALOG_MDL_OWNER,
@@ -88,7 +89,7 @@ impl Database {
                 Ok(()) => return Ok(guard),
                 Err(err)
                     if is_lock_wait_pending_error(&err)
-                        && started.elapsed() < self.config.lock_wait =>
+                        && started.elapsed() < timeout =>
                 {
                     std::thread::sleep(Duration::from_millis(1));
                 }

@@ -1,7 +1,7 @@
 //! Bounded external model execution and encrypted catalog credentials.
 pub(crate) mod admission;
 pub(crate) mod catalog_faults;
-mod config;
+pub(crate) mod config;
 pub(crate) mod crypto;
 pub(crate) mod embedding;
 pub(crate) mod metadata;

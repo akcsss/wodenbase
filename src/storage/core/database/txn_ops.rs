@@ -1704,7 +1704,7 @@ impl Database {
     pub fn lock_wait_timeout(&self) -> Duration {
         // A per-statement session override (`innodb_lock_wait_timeout`) wins
         // over the database-level default when the executor installed one.
-        crate::storage::txn::lock_wait_timeout_override().unwrap_or(self.config.lock_wait)
+        crate::storage::txn::lock_wait_timeout_override().unwrap_or(crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait))
     }
 
     pub fn wait_for_lock_signal(&self, started: Instant) -> Result<(), QueryError> {
@@ -2622,7 +2622,7 @@ impl Database {
     }
 
     pub fn buffer_pool_io_thread_count(&self) -> u64 {
-        self.config.buffer_pool_io_threads as u64
+        self.buffer_pool.thread_count() as u64
     }
 
     pub fn buffer_pool_pages(&self) -> u64 {
@@ -2862,7 +2862,54 @@ impl Database {
         self.runtime_config_read().undo_retention_guarantee
     }
 
+    pub(crate) fn validate_disk_floor(&self, n: u64) -> Result<u64, QueryError> {
+        let pressure = self.disk_pressure.as_ref().ok_or_else(|| {
+            error(
+                crate::error::catalog::ER_WRONG_VALUE_FOR_VAR,
+                "disk pressure protection is disabled",
+            )
+        })?;
+        pressure.validate_floor(n, self.disk_pending_page_bytes())
+    }
+    pub(crate) fn adjust_resources(
+        &self,
+        io: Option<u64>,
+        pct: Option<u64>,
+        disk: Option<u64>,
+    ) -> Result<(), QueryError> {
+        let floor = disk.map(|n| self.validate_disk_floor(n)).transpose()?;
+        let resize = || pct.map_or(Ok(()), |n| self.set_buffer_percentage(n, false));
+        match io {
+            Some(n) => self.buffer_pool.resize_workers(n as usize, resize)?,
+            None => resize()?,
+        }
+        if let Some(n) = floor {
+            self.disk_pressure.as_ref().expect("validated").set_floor(n);
+        }
+        Ok(())
+    }
+    pub(crate) fn pages_explicit(&self) -> bool {
+        self.buffer_pool.pages_explicit.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_buffer_percentage(&self, pct: u64, reset: bool) -> Result<(), QueryError> {
+        if !reset && self.pages_explicit() {
+            return Ok(());
+        }
+        let target = crate::engine::executor::mem_budget::memory_target_bytes()
+            .min(crate::engine::executor::mem_budget::stable_operational_limit_bytes())
+            as u64;
+        let bytes = if pct == 0 {
+            default_buffer_pool_bytes(target)
+        } else {
+            target.saturating_mul(pct) / 100
+        };
+        self.resize_buffer_pages((bytes / PAGE_SIZE as u64).max(1024), reset.then_some(false))
+    }
     pub fn set_buffer_pool_pages(&self, pages: u64) -> Result<(), QueryError> {
+        self.resize_buffer_pages(pages, Some(true))
+    }
+
+    fn resize_buffer_pages(&self, pages: u64, explicit: Option<bool>) -> Result<(), QueryError> {
         static RESIZE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         if pages == 0 {
             return Err(error(
@@ -2879,6 +2926,9 @@ impl Database {
                     "buffer pool resize lock poisoned",
                 )
             })?;
+        if explicit.is_none() && self.pages_explicit() {
+            return Ok(());
+        }
         let old_pages = self.buffer_pool_pages();
         crate::engine::executor::mem_budget::validate_controlled_memory_split(pages)?;
         crate::engine::executor::mem_budget::set_controlled_buffer_limit_pages(pages);
@@ -2888,7 +2938,8 @@ impl Database {
         // pages are still reclaimed without waiting; this cap only bounds
         // the idle wait when no clean victim can be found, while staying
         // long enough to outlast a transient pin from a concurrent query.
-        let resize_wait = self.config.lock_wait.min(Duration::from_secs(2));
+        let resize_wait = crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait)
+            .min(Duration::from_secs(2));
         if let Err(err) = set_configured_buffer_pool_capacity(self, pages, resize_wait) {
             crate::engine::executor::mem_budget::set_controlled_buffer_limit_pages(old_pages);
             return Err(err);
@@ -2905,6 +2956,11 @@ impl Database {
         match self.runtime_config_write() {
             Ok(mut config) => {
                 config.buffer_pool_pages = pages;
+                if let Some(explicit) = explicit {
+                    self.buffer_pool
+                        .pages_explicit
+                        .store(explicit, Ordering::Release);
+                }
                 Ok(())
             }
             Err(err) => {
@@ -2916,7 +2972,7 @@ impl Database {
     }
 
     pub(crate) fn reclaim_for_memory_target(&self, target_bytes: usize) -> Result<(), QueryError> {
-        let timeout = self.config.lock_wait.min(Duration::from_secs(2));
+        let timeout = crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait).min(Duration::from_secs(2));
         self.reclaim_zone_maps_for_memory_target(target_bytes);
         self.buffer_pool
             .reclaim_for_memory_target(target_bytes, timeout)
@@ -5753,7 +5809,7 @@ impl Database {
             active_lock_waits: txn_stats.3,
             oldest_lock_wait_ms: txn_stats.4,
             deadlocks: txn_stats.5,
-            lock_wait_ms: self.config.lock_wait.as_millis().min(u128::from(u64::MAX)) as u64,
+            lock_wait_ms: crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait).as_millis().min(u128::from(u64::MAX)) as u64,
             lock_wait_time_ms: txn_stats.6,
             lock_wait_time_avg_ms: if txn_stats.2 == 0 {
                 0

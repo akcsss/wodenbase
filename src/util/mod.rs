@@ -12,6 +12,7 @@ pub mod env;
 pub mod exec_permit;
 pub mod fast_hash;
 pub mod io_error;
+pub(crate) mod job_queue;
 pub(crate) mod lock_diagnostics;
 pub mod logging;
 pub mod pad_space;

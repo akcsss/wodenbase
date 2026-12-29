@@ -118,8 +118,8 @@ pub(crate) struct Coordinator {
     confirmed_head_verified: AtomicBool,
     shutdown_lock: Mutex<()>,
     jobs: Mutex<BTreeMap<String, JobEntry>>,
-    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    queue: Mutex<Option<mpsc::SyncSender<QueuedWork>>>,
+    submissions: Mutex<()>,
+    queue: Mutex<Option<crate::util::job_queue::Queue<QueuedWork>>>,
     background: Mutex<Option<std::thread::JoinHandle<()>>>,
     stop: AtomicBool,
 }
@@ -292,7 +292,7 @@ impl Coordinator {
                 confirmed_head_verified: AtomicBool::new(false),
                 shutdown_lock: Mutex::new(()),
                 jobs: Mutex::new(BTreeMap::new()),
-                workers: Mutex::new(Vec::new()),
+                submissions: Mutex::new(()),
                 queue: Mutex::new(None),
                 background: Mutex::new(None),
                 stop: AtomicBool::new(false),
@@ -1101,8 +1101,7 @@ impl Coordinator {
                     .unwrap();
                 let source_id = load_or_create_source_id(db.data_dir())?;
                 let scratch = if repo.remote.is_some() {
-                    let spool = crate::startup_config::var_os("WB_BACKUP_REMOTE_SPOOL_DIR")
-                        .map(PathBuf::from)
+                    let spool = super::spool_directory()
                         .filter(|p| p.is_absolute())
                         .ok_or_else(|| {
                             backup_err(
@@ -2377,7 +2376,7 @@ impl Coordinator {
         requested: Option<(u64, u64)>,
         work: impl FnOnce(&Arc<Self>, &str, &AtomicBool) -> Result<(), QueryError> + Send + 'static,
     ) -> Result<Job, QueryError> {
-        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let _submission = self.submissions.lock().unwrap_or_else(|e| e.into_inner());
         if self.closing.load(Ordering::Acquire) {
             return Err(backup_err("database is shutting down"));
         }
@@ -2463,33 +2462,25 @@ impl Coordinator {
         let id = job.id.clone();
         #[cfg(test)]
         super::faults::hit("job_before_spawn", &self.root)?;
-        if workers.is_empty() {
-            let create = (|| -> Result<mpsc::SyncSender<QueuedWork>, QueryError> {
-                let (sender, receiver) =
-                    mpsc::sync_channel::<QueuedWork>(super::resources::limits()?.queue_capacity);
-                let receiver = Arc::new(Mutex::new(receiver));
-                for _ in 0..super::resources::limits()?.workers {
-                    let receiver = receiver.clone();
-                    let worker = crate::util::thread_spawn::Builder::new()
-                        .name("wodenbase-backup-worker".into())
-                        .spawn(move || loop {
-                            let work = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                            match work {
-                                Ok(work) => work(),
-                                Err(_) => break,
-                            }
-                        })
-                        .map_err(|e| io_err("spawn backup worker", e))?;
-                    workers.push(worker);
-                }
-                Ok(sender)
+        if self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            let create = (|| -> Result<_, QueryError> {
+                let configured = super::resources::startup()?;
+                crate::util::job_queue::Queue::new(
+                    crate::engine::sysvar::builtin::systems::Key::BackupWorkers,
+                    configured.workers,
+                    configured.queue_capacity,
+                    |job: QueuedWork| job(),
+                )
+                .map_err(|e| io_err("spawn backup worker", e))
             })();
             match create {
                 Ok(sender) => *self.queue.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender),
                 Err(error) => {
-                    for worker in workers.drain(..) {
-                        let _ = worker.join();
-                    }
                     let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = jobs.get_mut(&job.id) {
                         entry.job.state = "FAILED".into();
@@ -2696,9 +2687,14 @@ impl Coordinator {
                 error = Some(backup_err("archive scheduler panicked"));
             }
         }
-        let mut registered = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let workers = std::mem::take(&mut *registered);
+        let registered = self.submissions.lock().unwrap_or_else(|e| e.into_inner());
+        let workers = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|q| q.close())
+            .unwrap_or_default();
         drop(registered);
         for worker in workers {
             if worker.join().is_err() && error.is_none() {

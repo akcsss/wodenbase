@@ -206,7 +206,7 @@ fn parallel_read_gate() -> &'static Arc<ParallelReadGate> {
         let cpus = crate::util::thread_spawn::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4);
-        let degree = crate::util::env::var("WB_PARALLEL_DEGREE")
+        let degree = crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
@@ -291,7 +291,16 @@ impl ParallelReadGate {
         let mut process_wait = None;
         loop {
             check_cancelled()?;
-            if active.by_query.contains_key(&query_id) || active.by_query.len() < self.limit {
+            let limit = if let Some(n) = crate::engine::sysvar::builtin::systems::Key::Degree.raw()
+            {
+                crate::util::thread_spawn::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .div_ceil(if n == 0 { 2 } else { n as usize })
+            } else {
+                self.limit
+            };
+            if active.by_query.contains_key(&query_id) || active.by_query.len() < limit {
                 break;
             }
             process_wait.get_or_insert_with(|| {
@@ -344,11 +353,12 @@ fn mixed_workload_limit() -> usize {
     let cpus = crate::util::thread_spawn::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4);
-    let parallel_degree = crate::util::env::var("WB_PARALLEL_DEGREE")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(2);
+    let parallel_degree =
+        crate::engine::sysvar::builtin::systems::parallel_var("WB_PARALLEL_DEGREE")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(2);
     mixed_workload_limit_for(cpus, parallel_degree)
 }
 
@@ -437,7 +447,7 @@ pub async fn acquire() -> Option<AdmissionPermit> {
         }
         Err(tokio::sync::TryAcquireError::Closed) => return None,
     };
-    if !crate::util::workload::startup_config().enabled && parallel_read_pressure_active() {
+    if !crate::util::workload::enabled() && parallel_read_pressure_active() {
         let mixed_sem = mixed_workload_semaphore();
         let (permit, queued_at) = match mixed_sem.try_acquire() {
             Ok(permit) => (permit, None),

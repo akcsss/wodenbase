@@ -583,7 +583,8 @@ fn execute_set_statement_validated(
                     coerced,
                 } if sysvar::builtin::execution::is_setting(name)
                     || sysvar::builtin::admission::is_setting(name)
-                    || sysvar::builtin::tuning::is_setting(name) =>
+                    || sysvar::builtin::tuning::is_setting(name)
+                    || sysvar::builtin::systems::grouped(name, *set_scope) =>
                 {
                     Some((name.as_str(), *set_scope, coerced))
                 }
@@ -596,10 +597,16 @@ fn execute_set_statement_validated(
                 track_sysvar_session_change(session, db, name);
             }
             prepared.retain(|step| match step {
-                PreparedSet::SystemDefault { name, .. } | PreparedSet::SystemValue { name, .. } => {
+                PreparedSet::SystemDefault {
+                    name, set_scope, ..
+                }
+                | PreparedSet::SystemValue {
+                    name, set_scope, ..
+                } => {
                     !sysvar::builtin::execution::is_setting(name)
                         && !sysvar::builtin::admission::is_setting(name)
                         && !sysvar::builtin::tuning::is_setting(name)
+                        && !sysvar::builtin::systems::grouped(name, *set_scope)
                 }
                 _ => true,
             });

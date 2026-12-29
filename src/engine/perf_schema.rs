@@ -593,7 +593,11 @@ pub(crate) fn rows(
                 vec![vec![
                     s("mysql_main"),
                     s("Enabled"),
-                    s(if *on { "Yes" } else { "No" }),
+                    s(if crate::reload::mysql_enabled(*on) {
+                        "Yes"
+                    } else {
+                        "No"
+                    }),
                 ]]
             })
             .unwrap_or_default()),

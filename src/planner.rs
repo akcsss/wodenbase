@@ -10048,6 +10048,10 @@ fn load_parallel_planner_config() -> ParallelPlannerConfig {
 fn parallel_planner_config() -> ParallelPlannerConfig {
     let mut config = startup_parallel_config();
     let policy = crate::engine::sysvar::builtin::tuning::planning();
+    config.disabled = policy.disable.unwrap_or(config.disabled);
+    if let Some(degree) = policy.degree {
+        config.degree = if degree == 0 { 4 } else { degree as u32 };
+    }
     config.threshold_rows = policy.rows.unwrap_or(config.threshold_rows);
     config.min_pages = policy.pages.unwrap_or(config.min_pages);
     config

@@ -6041,12 +6041,12 @@ fn io_thread_cap_clamped_to_shard_count() {
         /* io_threads */ 100,
         0,
     );
-    assert!(pool.io_threads >= 1);
-    assert!(pool.io_threads <= MAX_BUFFER_POOL_IO_THREADS);
+    assert!(pool.thread_count() >= 1);
+    assert!(pool.thread_count() <= MAX_BUFFER_POOL_IO_THREADS);
     assert!(
-        pool.io_threads <= pool.shards.len(),
+        pool.thread_count() <= pool.shards.len(),
         "io_threads ({}) must not exceed shard count ({})",
-        pool.io_threads,
+        pool.thread_count(),
         pool.shards.len()
     );
 }
@@ -6175,7 +6175,7 @@ fn capacity_headroom_flush_uses_one_wal_barrier_across_shards() {
             file: Arc::clone(&file),
             page_id,
         })
-        .filter(|key| pool.shard_index(key) < pool.io_threads)
+        .filter(|key| pool.shard_index(key) < pool.thread_count())
         .take(4)
         .collect();
     assert_eq!(keys.len(), 4);

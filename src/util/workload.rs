@@ -106,7 +106,13 @@ impl Config {
 }
 
 pub fn config() -> Config {
-    crate::engine::sysvar::builtin::execution::current().workload
+    let mut cfg = crate::engine::sysvar::builtin::execution::current().workload;
+    cfg.enabled = enabled();
+    cfg
+}
+
+pub(crate) fn enabled() -> bool {
+    crate::engine::sysvar::builtin::systems::Key::Priority.flag(startup_config().enabled)
 }
 
 pub(crate) fn startup_config() -> Config {
@@ -184,6 +190,18 @@ impl Scheduler {
         // Only restrict new LOW admissions. Never revoke running work or
         // remove the last slot, including the single-worker configuration.
         let mut class_limit = self.limits[index];
+        if priority == Priority::Low {
+            if let Some(n) = crate::engine::sysvar::builtin::systems::Key::Degree.raw() {
+                class_limit = self.limits[Priority::Normal as usize].div_ceil(if n == 0 {
+                    2
+                } else {
+                    n as usize
+                });
+            }
+            if crate::engine::sysvar::builtin::systems::Key::Disable.raw() == Some(1) {
+                class_limit = self.limits[Priority::Normal as usize];
+            }
+        }
         if priority == Priority::Low && crate::engine::memory_reclaimer::pressure_backoff() {
             class_limit = class_limit.div_ceil(2);
         }
@@ -568,7 +586,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !startup_config().enabled {
+        if self.bypass || self.external_io || !enabled() {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {
@@ -604,7 +622,7 @@ impl Ticket {
         &self,
         check: impl Fn() -> Result<(), QueryError>,
     ) -> Result<Option<Permit>, QueryError> {
-        if self.bypass || self.external_io || !startup_config().enabled {
+        if self.bypass || self.external_io || !enabled() {
             return Ok(None);
         }
         if let Some(permit) = self.inherited() {
