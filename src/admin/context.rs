@@ -195,6 +195,7 @@ pub(crate) fn before_change<'a>(
     name: &str,
 ) -> Result<Option<Change<'a>>, QueryError> {
     let relevant = name == "wb_repl_mode"
+        || crate::engine::sysvar::builtin::systems::recovery::context(name)
         || POLICY_NAMES.contains(&name)
         || name.starts_with("rpl_semi_sync_")
         || matches!(

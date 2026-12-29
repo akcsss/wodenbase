@@ -103,7 +103,11 @@ pub(crate) fn default_buffer_pool_bytes(target_bytes: u64) -> u64 {
 }
 
 pub fn resolve_buffer_pool_pages() -> u64 {
-    if let Ok(v) = crate::util::env::var("WB_BUFFER_POOL_PAGES") {
+    if let Some(n) = crate::engine::sysvar::builtin::systems::recovery::early_pages() {
+        if n != 0 {
+            return n;
+        }
+    } else if let Ok(v) = crate::util::env::var("WB_BUFFER_POOL_PAGES") {
         if let Ok(n) = v.parse::<u64>() {
             if n > 0 {
                 return n;
@@ -209,7 +213,9 @@ impl StorageConfig {
                 "WB_GROUP_COMMIT_US",
                 DEFAULT_GROUP_COMMIT_US,
             )),
-            wal_segment_bytes: env_u64("WB_WAL_SEGMENT_BYTES", DEFAULT_WAL_SEGMENT_BYTES),
+            wal_segment_bytes: crate::engine::sysvar::builtin::systems::recovery::early(crate::engine::sysvar::builtin::systems::Key::WalSize)
+                .unwrap_or_else(|| env_u64("WB_WAL_SEGMENT_BYTES", DEFAULT_WAL_SEGMENT_BYTES))
+                .max(128),
             buffer_pool_pages: resolve_buffer_pool_pages(),
             buffer_pool_io_threads: env_u64(
                 "WB_BUFFER_POOL_IO_THREADS",

@@ -371,6 +371,9 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         None
     };
     if writable_directory {
+        if !snapshot {
+            wodenbase::engine::sysvar::stage_resources(&data_dir).map_err(startup_error)?;
+        }
         wodenbase::admin::context::begin_startup(&data_dir).map_err(startup_error)?;
     }
     let _startup_retention_guard = if !snapshot {
@@ -410,6 +413,8 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     }
     .map_err(startup_error)?;
     let engine = Arc::new(engine);
+    wodenbase::startup_config::initialize_managed_keys(engine.db_handle())
+        .map_err(startup_error)?;
     if !engine.db_handle().is_snapshot_read_only() {
         wodenbase::backup::init_background_archiver(Arc::clone(engine.db_handle()))
             .map_err(startup_error)?;

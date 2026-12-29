@@ -28,6 +28,8 @@ mod bundle;
 mod cli;
 mod coordinator;
 mod diagnostics;
+mod managed_keys;
+pub(crate) use managed_keys::{initialize_keys, switch_keys};
 mod gc;
 mod management;
 pub mod native;
@@ -1397,6 +1399,11 @@ fn resolve_key(
         return Err(backup_err(
             "backup encryption key id may contain only ASCII letters, digits, '-' and '_' and may not be 'plain'",
         ));
+    }
+    if explicit_file.is_none() {
+        if let Some(key) = managed_keys::resolve(key_id)? {
+            return Ok(Some(key));
+        }
     }
     let path = explicit_file
         .map(Path::to_path_buf)

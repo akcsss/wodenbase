@@ -36,6 +36,7 @@ pub mod value;
 mod tests;
 
 pub use backend::SysVar;
+pub use builtin::systems::recovery::stage_resources;
 pub use ctx::{ReadCtx, WriteCtx};
 pub use errors::{
     access_denied, global_only_variable, out_of_range, read_only_variable, session_only_variable,

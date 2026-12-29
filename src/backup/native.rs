@@ -468,6 +468,11 @@ pub(super) fn finish(
             None => {}
         }
     }
+    if let Some(bytes) = budgets.memory_limit {
+        command.env("WB_MEMORY_LIMIT", (bytes >> 20).to_string());
+    } else {
+        command.env_remove("WB_MEMORY_LIMIT");
+    }
     if let Some(ms) = freeze_budget_ms {
         command.env("WB_BACKUP_FREEZE_BUDGET_MS", ms.to_string());
     }

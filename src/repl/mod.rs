@@ -719,33 +719,145 @@ pub fn wal_retention_floor(
     if role.role != Role::Master && !role.promotion_pending {
         return None;
     }
-    let policy = master::RetentionPolicy {
-        max_retained_bytes: manager.config.max_retained_bytes,
-        slot_timeout_ms: manager
-            .config
-            .slot_timeout
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64,
-    };
-    let slots = manager.slots.lock();
-    let decision = policy.decide(checkpoint_lsn, &slots.snapshot(), sealed_segments, now_ms);
-    for uuid in &decision.abandon_slot_uuids {
-        if slots.mark_abandoned(uuid).is_some() {
-            let _ = slots.persist(uuid);
-            crate::util::logging::log_message(format_args!(
-                "wodenbase-repl master: slot {uuid} timed out; marked abandoned (stops pinning WAL retention)"
-            ));
-        }
+    if crate::engine::sysvar::builtin::systems::recovery::retention_unreadable() {
+        return Some(0);
     }
-    for uuid in &decision.invalidate_slot_uuids {
-        if slots.mark_invalidated(uuid).is_some() {
-            let _ = slots.persist(uuid);
-            crate::util::logging::log_message(format_args!(
-                "wodenbase-repl master: slot {uuid} exceeded max retained WAL bytes; invalidated (replica must re-seed)"
-            ));
+    let mut configured = LIVE_RETENTION.lock();
+    let slots = manager.slots.lock();
+    let snapshot = slots.snapshot();
+    let initial = initial_retention(&manager);
+    let (policy, pending) = configured.unwrap_or((initial, false));
+    let decision = policy.decide(checkpoint_lsn, &snapshot, sealed_segments, now_ms);
+    if role.promotion_pending {
+        return Some(0);
+    }
+    if pending {
+        let old = initial.decide(checkpoint_lsn, &snapshot, sealed_segments, now_ms);
+        if additional_losses(&old, &decision) > 0
+            || initial.conflicts_with_seed(&policy, &snapshot, now_ms)
+        {
+            // A staged reduction would immediately retire existing slots.
+            // Keep all history until a safe plan can be evaluated.
+            return Some(0);
+        }
+        *configured = Some((policy, false));
+    }
+    for (ids, status) in [
+        (&decision.abandon_slot_uuids, SlotStatus::Abandoned),
+        (&decision.invalidate_slot_uuids, SlotStatus::Invalidated),
+    ] {
+        for uuid in ids {
+            let Some(expected) = snapshot.iter().find(|s| &s.replica_uuid == uuid) else {
+                return Some(0);
+            };
+            match slots.persist_transition(expected, status) {
+                Ok(true) => crate::util::logging::log_message(format_args!(
+                    "replication slot {uuid} now {status:?}"
+                )),
+                Ok(false) => return Some(0),
+                Err(err) => {
+                    crate::util::logging::log_message(format_args!(
+                        "slot transition not durable, retaining WAL (error {})",
+                        err.code()
+                    ));
+                    return Some(0);
+                }
+            }
         }
     }
     (decision.min_required_lsn < checkpoint_lsn).then_some(decision.min_required_lsn)
+}
+
+static LIVE_RETENTION: parking_lot::Mutex<Option<(master::RetentionPolicy, bool)>> =
+    parking_lot::Mutex::new(None);
+fn initial_retention(manager: &WbReplManager) -> master::RetentionPolicy {
+    master::RetentionPolicy {
+        max_retained_bytes: manager.config.max_retained_bytes,
+        slot_timeout_ms: manager.config.slot_timeout.as_millis() as u64,
+    }
+}
+fn additional_losses(old: &master::RetentionDecision, new: &master::RetentionDecision) -> usize {
+    new.abandon_slot_uuids
+        .iter()
+        .filter(|id| !old.abandon_slot_uuids.contains(id))
+        .count()
+        + new
+            .invalidate_slot_uuids
+            .iter()
+            .filter(|id| !old.invalidate_slot_uuids.contains(id))
+            .count()
+}
+pub(crate) fn retention_pending() -> bool {
+    LIVE_RETENTION.lock().is_some_and(|(_, pending)| pending)
+}
+pub(crate) fn preview_retention(
+    db: &crate::storage::Database,
+    max_retained_bytes: u64,
+    slot_timeout_ms: u64,
+) -> Result<serde_json::Value, QueryError> {
+    evaluate_retention(db, max_retained_bytes, slot_timeout_ms, false)
+}
+pub(crate) fn set_retention(
+    db: &crate::storage::Database,
+    max_retained_bytes: u64,
+    slot_timeout_ms: u64,
+) -> Result<(), QueryError> {
+    evaluate_retention(db, max_retained_bytes, slot_timeout_ms, true).map(|_| ())
+}
+fn evaluate_retention(
+    db: &crate::storage::Database,
+    max_retained_bytes: u64,
+    slot_timeout_ms: u64,
+    apply: bool,
+) -> Result<serde_json::Value, QueryError> {
+    let proposed = master::RetentionPolicy {
+        max_retained_bytes,
+        slot_timeout_ms,
+    };
+    let Some(manager) = global_manager() else {
+        if apply {
+            *LIVE_RETENTION.lock() = Some((proposed, true));
+        }
+        return Ok(serde_json::json!({"active":false}));
+    };
+    let _transition = manager.transition_guard()?;
+    let role = manager.role_snapshot();
+    if role.promotion_pending {
+        return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+            .error("cannot change retention during promotion"));
+    }
+    let (end, segments) = db.retention_snapshot();
+    let mut configured = LIVE_RETENTION.lock();
+    let slots = manager.slots.lock();
+    let snapshot = slots.snapshot();
+    let now = now_ms();
+    let (before, pending) = configured.unwrap_or((initial_retention(&manager), false));
+    let old = if pending {
+        initial_retention(&manager)
+    } else {
+        before
+    };
+    let current = old.decide(end, &snapshot, &segments, now);
+    let next = proposed.decide(end, &snapshot, &segments, now);
+    let losses = additional_losses(&current, &next);
+    let seed_conflict = old.conflicts_with_seed(&proposed, &snapshot, now);
+    if !apply {
+        return Ok(serde_json::json!({
+            "active":true,"current_min_lsn":current.min_required_lsn,"candidate_min_lsn":next.min_required_lsn,
+            "seed_conflict":seed_conflict,"additional_losses":losses,"abandon":next.abandon_slot_uuids,"invalidate":next.invalidate_slot_uuids,
+            "seed_leases":snapshot.iter().filter(|s|s.seeding).count(),
+            "candidate_retained_bytes":segments.iter().filter(|s|s.first_lsn>=next.min_required_lsn && s.first_lsn<end).map(|s|s.size_bytes).sum::<u64>()
+        }));
+    }
+    if seed_conflict {
+        return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+            .error("a base backup or its reconnect lease is active"));
+    }
+    if losses > 0 {
+        return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR.error(format!("retention would retire {losses} additional slot(s), let replicas catch up before reducing limits")));
+    }
+    *configured = Some((proposed, false));
+    Ok(serde_json::Value::Null)
 }
 
 /// True for statements that the replica role must reject.

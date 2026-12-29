@@ -232,7 +232,10 @@ impl PersistedVariables {
     where
         F: FnOnce() -> Result<(), crate::types::QueryError>,
     {
-        self.upsert_group_and_apply(&[(name, value)], user, host, timestamp_ms, db, apply)
+        self.upsert_group_and_apply(&[(name, value)], user, host, timestamp_ms, db, |save| {
+            save()?;
+            apply()
+        })
     }
 
     pub(crate) fn upsert_group_and_apply<F>(
@@ -245,7 +248,9 @@ impl PersistedVariables {
         apply: F,
     ) -> Result<(), crate::types::QueryError>
     where
-        F: FnOnce() -> Result<(), crate::types::QueryError>,
+        F: FnOnce(
+            &mut dyn FnMut() -> Result<(), crate::types::QueryError>,
+        ) -> Result<(), crate::types::QueryError>,
     {
         let name = updates[0].0;
         let io_error = |e| super::errors::persist_write_failed(name, e);
@@ -291,12 +296,33 @@ impl PersistedVariables {
         {
             super::builtin::systems::validate_saved(&candidate)?;
         }
+        if updates
+            .iter()
+            .any(|(k, _)| super::builtin::systems::recovery::related(k))
+        {
+            super::builtin::systems::recovery::validate_saved(&candidate)?;
+        }
         if costs_changed {
             super::builtin::execution::validate_persisted(&candidate)?;
         }
-        self.flush_locked_with_database(&candidate, Some(db))
-            .map_err(io_error)?;
-        if let Err(error) = apply() {
+        // Resource preparation can involve eviction and physical allocation.
+        // Only publish the durable candidate once that work succeeds.
+        let mut published = false;
+        let result = apply(&mut || {
+            self.flush_locked_with_database(&candidate, Some(db))
+                .map_err(io_error)?;
+            published = true;
+            Ok(())
+        });
+        if !published {
+            return result.and_then(|_| {
+                Err(super::errors::persist_write_failed(
+                    name,
+                    "missing persistence boundary",
+                ))
+            });
+        }
+        if let Err(error) = result {
             if let Err(restore) = self.flush_locked_with_database(&guard, Some(db)) {
                 *guard = candidate;
                 return Err(super::errors::persist_write_failed(name,
@@ -325,6 +351,11 @@ impl PersistedVariables {
         let canonical = canonical_name(name);
         let removed = candidate.remove(&canonical).is_some();
         if removed {
+            if super::builtin::systems::recovery::related(&canonical) {
+                super::builtin::systems::recovery::validate_saved(&candidate).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned())
+                })?;
+            }
             if super::builtin::systems::native_key(&canonical) {
                 super::builtin::systems::validate_saved(&candidate).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned())
