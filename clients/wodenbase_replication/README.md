@@ -38,6 +38,13 @@ creates `app` on Wodenbase and verifies it before returning success.
   --target-host 127.0.0.1 --target-port 8738 --target-user writer -p
 ```
 
+JSON columns use [text mode](#json-scalar-types) by default. For JSON values
+created with SQL types such as DATE or DECIMAL, pass `--json-mode typed`
+to preserve their types and precision.
+
+`copy` and `load` default to [`--foreign-key-checks off`](#foreign-key-checks).
+Use `--foreign-key-checks on` to reject rows with missing parents during import.
+
 The source uses `-h`, `-P`, `-u` and `--ssl-ca`. The target uses
 `--target-host`, `--target-port`, `--target-user` and `--target-ssl-ca`.
 The default ports are 3306 and 8738. Use both CA options to verify each
@@ -69,8 +76,32 @@ Use one section per endpoint. File paths and output formats in the TOML
 file are unused. Omit `--dir`, `--chunk-rows` and `--format` on the command
 line. `--threads` sets a shared worker budget for the group. For copy,
 each active worker may use a connection on each server, in addition to
-the coordinator. Large tables with an integer primary key prefix can
-use multiple readers feeding one target statement through a bounded queue.
+the coordinator.
+
+During direct copy, tables with at least 250,000 estimated rows share
+two writer slots across the group. At most two databases run concurrently.
+Within each dependency level, smaller tables have their own queue. When
+both queues have work and at least two workers are available, one or more
+workers can start smaller tables immediately. Large-table workers can
+take smaller tables once the large queue empties. The same two-slot limit
+applies to deferred index builds during copy.
+
+An eligible large table with an integer primary key prefix can use up to
+two source readers feeding one target writer through a bounded queue. These
+readers count toward the thread budget. Row estimates affect scheduling
+only. The client still reads and verifies all rows.
+
+Source sessions for `copy`, `dump`, `diff` and `repair` raise a positive
+`net_write_timeout` below 3,600 seconds to 3,600 seconds. A longer timeout
+or a disabled timeout stays unchanged. This gives the source more time
+to send rows when the target is slow. Target and global settings stay
+unchanged.
+
+Workers report failures to stderr immediately. For a failed batch of
+INSERTs, the client reports the error before requesting rollback. The
+coordinator still waits for in-flight work and cleanup before returning
+the final error. Do not start another copy into the same destination
+while the first process is running.
 
 The client keeps definitions in memory and streams rows through a
 `LOAD DATA LOCAL INFILE` callback. It uses batched INSERT for types that
@@ -86,8 +117,41 @@ Database servers still use their own storage, logs and temporary space.
   follow the target's identifier case rules.
 - Copy checks actual row counts and content digests against a full target
   scan, then verifies definitions and selected grants. A failed copy
-  can leave committed tables and other objects. Inspect the target before
+  can leave committed batches, incomplete tables and other objects. Inspect the target before
   retrying. There is no resume file or standalone `verify` input.
+
+#### Commit boundaries during copy
+
+By default, each table commits every **1,000,000 rows or 268,435,456 bytes
+(256 MiB)**, whichever comes first. Set one limit to zero to disable it.
+Set both to zero for one transaction per nonempty table.
+
+```sh
+# Row limit only
+"$WR" copy --config copy.toml --commit-rows 100000 --commit-bytes 0 -p
+# Whole-table transactions
+"$WR" copy --config copy.toml --commit-rows 0 --commit-bytes 0 -p
+```
+
+Both paths count the source text-protocol row bytes, including field lengths
+and any extra projected fields, before SQL quoting or LOAD escaping. This
+does not measure WAL or disk usage. A row that would exceed the remaining
+byte budget starts the next batch. A single oversized row commits alone.
+The final partial batch commits at the end of the stream.
+
+Each LOAD batch uses a separate autocommit `LOAD DATA LOCAL INFILE`
+statement. The target writer applies the limits across all source ranges.
+The INSERT path groups multiple SQL statements into a transaction and
+flushes pending rows before COMMIT. Both paths check affected rows per
+batch and retain the whole-table digest for verification.
+
+Look for `batch committed` on stderr for the batch number, rows, bytes
+and cumulative confirmed rows. The `committed db.table` line still marks
+the end of the table. Earlier batches remain visible if a later batch
+fails. A lost acknowledgement or a warning after an autocommit LOAD
+can leave additional rows on the target. Inspect the target before retrying.
+Parallel ranges can arrive out of order, so the cumulative row count
+cannot be used as a restart offset.
 
 #### Full verification during copy
 
@@ -179,8 +243,9 @@ compared as a multiset. Repeated differences have a `count` and a null
 SQL NULL is JSON null. Numeric and temporal values are strings to preserve
 precision. Binary values use `hex`, non-UTF-8 text includes its native hex
 and decoded text, ENUM/SET use ordinals or masks, geometry uses SRID/WKB,
-and JSON uses the transfer codec's canonical text and scalar type tags.
-Live comparison and repair discover candidate JSON paths on both endpoints.
+and JSON columns use the server's text in the default mode. With
+`--json-mode typed`, they use canonical text and scalar type tags.
+In typed mode, live comparison and repair discover candidate JSON paths on both endpoints.
 This can add a target read of the JSON columns. Target-only dates, decimals
 and unsigned values retain their type tags even when MySQL has no rows.
 Regenerate older difference reports before repairing tables with JSON.
@@ -542,8 +607,9 @@ the connection budget among independent schemas, retaining at least three
 file worker slots per concurrent schema. Retained tables with cross-schema
 references are loaded in parent order. With fresh tables, or
 when replacing tables, the loader can defer cyclic keys until all referenced
-data and indexes exist. The server validates the rows with foreign key
-checks enabled. Stored programs and views are then restored across schemas.
+data and indexes exist. The same foreign key setting applies when the
+coordinator adds these constraints. Stored programs and views are then
+restored across schemas.
 Neither directory publication nor a grouped restore is atomic across schemas.
 After a failure inspect each directory and the state of all selected schemas.
 
@@ -568,6 +634,10 @@ Run `--help` to list the options.
 | `--ssl-ca` | unset | Enable CA and hostname validation. Without it the client requires TLS but accepts a self-signed peer without verifying its identity. Set this on untrusted networks. |
 | `--no-tls` | off | Explicit plaintext transport for isolated local tests. |
 | `--threads` | CPU count capped at 16 | Limit worker connections to 1–256, plus a coordinator connection. |
+| `--commit-rows` | 1000000 | Per-table row limit per transaction for `copy`. Zero disables this limit. |
+| `--commit-bytes` | 268435456 | Per-table byte limit per transaction for `copy`. Zero disables this limit. |
+| `--json-mode` | `text` | Use `typed` to preserve JSON scalar types. Load and verify follow the manifest. |
+| `--foreign-key-checks` | `off` | Use `on` to enforce foreign keys in copy and load target sessions. |
 | `--chunk-rows` | 250000 | Upper bound on rows per data file. |
 | `--format` | `csv` | Dump data as `csv`, `parquet` or `sql`. DDL is always SQL. |
 | `--users` | `related` | Select identities and grants for dump or copy. |
@@ -606,7 +676,7 @@ the hex WKB from ST_AsWKB. Restoration uses ST_GeomFromWKB with that SRID.
 Wodenbase vector fields contain hex native bytes from VECTOR_TO_BINARY,
 including FLOAT16, BFLOAT16, INT8 and packed BINARY values. The table
 declaration carries the dimension and storage type. For CSV tables containing
-spatial, vector or JSON values the client uses INSERT with constructors.
+spatial, vector or typed JSON values the client uses INSERT with constructors.
 Parquet stores nullable BYTE_ARRAY columns with Snappy
 compression, using the same lossless text or hex representation and the SQL
 types in the manifest. Readers should use the manifest to reconstruct SQL types.
@@ -674,6 +744,35 @@ Review ordering and uniqueness before cutover.
 
 ### JSON scalar types
 
+`copy`, `dump`, `diff` and `repair` default to `--json-mode text`. The
+client transfers the UTF-8 JSON document returned by the server directly.
+It skips path discovery and type queries during transfer and comparison.
+Eligible tables can use LOCAL INFILE. Full readback still compares the JSON
+text, so a change in the displayed value or formatting can fail verification.
+SQL NULL and JSON null remain distinct.
+
+Text mode can turn a JSON DATE into a string or a JSON DECIMAL into a
+DOUBLE, which can lose precision. Identical text can conceal a type change.
+Use `--json-mode typed` when these distinctions matter. This option has
+no effect on ordinary SQL DECIMAL columns.
+
+Use the same mode for subsequent comparisons and repairs.
+
+```sh
+"$WR" copy --config copy.toml -p --json-mode typed
+"$WR" diff --config copy.toml -p --json-mode typed
+```
+
+The command-line option overrides `json-mode` in TOML.
+The dump records `json_mode` in the v3 manifest. `load` and `verify`
+follow it automatically and reject a conflicting explicit mode. Older v3
+manifests without this field use typed mode and need no conversion.
+Older clients require JSON path metadata and reject text-mode dumps
+containing JSON columns. For rollback, keep the original dump or export
+again from the source with `--json-mode typed`.
+
+#### Typed JSON
+
 JSON text can hide type differences. A JSON DATE and a string can both
 display as `"2020-02-29"`. The exporter reads the JSON columns once to
 collect candidate numeric, temporal and binary paths. Each row read then
@@ -682,7 +781,7 @@ generated JSON columns, duplicate rows and tables without primary keys.
 The digest includes the scalar types, decimal scale and binary type tags.
 JSON null remains distinct from SQL NULL.
 
-The v3 table record contains `json_paths` and `json_checksum` for JSON
+The typed v3 table record contains `json_paths` and `json_checksum` for JSON
 columns. Re-export JSON tables from the source if the dump predates this
 metadata. CSV and Parquet store ordinary JSON as UTF-8 text. A typed cell
 starts with `!`, a JSON list of path and type pairs, one LF and the JSON
@@ -990,15 +1089,36 @@ undo previously committed DDL or data.
 
 ## Restore semantics
 
+### Foreign key checks
+
+`copy` and `load` set `foreign_key_checks` on each target session, including
+parallel workers and the connection that adds deferred constraints.
+
+- `--foreign-key-checks off` (default) copies rows even when the referenced
+  parent row is missing. The client still restores foreign key definitions
+  and verifies table definitions and row contents. A successful comparison
+  can include orphan rows present on both sides.
+- `--foreign-key-checks on` enforces foreign keys during writes and validates
+  rows when adding deferred constraints. A missing parent can stop the
+  operation with error 1452 after other tables have committed.
+
+The option also accepts `foreign-key-checks = "on"` in TOML at the top level
+or in `[load]` (alias `[target]`). Command-line settings take precedence.
+The dedicated connections close at the end of the operation. Source and
+global settings stay unchanged. Enabling checks in another session does
+not retroactively validate imported rows. `repair` keeps checks enabled.
+
+### Table and dependency checks
+
 The client checks artifacts and existing objects before destructive operations.
 The target database must have the source default collation if it already exists.
 It creates missing databases and normally restores tables in parent-first
 order. For a new Wodenbase database with concurrent CSV LOCAL loads, the
 client can extract supported foreign key definitions, load the independent
-tables, then add the constraints with checks enabled. If extraction fails,
+tables, then add the constraints with the selected session setting. If extraction fails,
 it retains parent-first ordering. A failed ALTER can leave tables populated
 without all constraints. Cycles and self references in canonical SHOW CREATE
-output use the same deferred validation on both engines for new tables and
+output use the same deferred creation on both engines for new tables and
 the drop policy. A cycle that cannot be separated safely fails before writes.
 Skipped tables count as already available to their children.
 
@@ -1008,7 +1128,7 @@ never copies tables from another database implicitly. The loader checks for
 the external parent, compatible key types and a matching leading index before
 replacing the child. On MySQL it also compares the effective collations of
 text key columns, including inherited defaults. A parent retained by
-`skip` is checked against the live catalog. The target engine validates
+`skip` is checked against the live catalog. With checks enabled, the target engine validates
 actual data and remaining engine-specific rules. Keep the external
 parents unchanged through verification. Incoming references from unrelated
 tables block destructive replacement. To bootstrap a cycle, pass every
@@ -1255,6 +1375,7 @@ definitions in the server-wide MySQL catalog. The benchmark also requires mydump
 ```sh
 python3 tests/direct_copy.py --mysql 3306 --wb 8738
 python3 tests/transfer_guards.py --mysql 3306 --wb 8738
+python3 tests/commit_batches.py --mysql 3306 --wb 8738
 python3 tests/server_digest.py --mysql 3306 --wb 8738
 python3 tests/live_diff.py --mysql 3306 --wb 8738
 python3 tests/compare_sql.py --mysql 3306 --wb 8738
@@ -1270,6 +1391,8 @@ python3 tests/temporal.py --mysql 3306 --wb 8738
 python3 tests/spatial.py --mysql 3306 --wb 8738
 python3 tests/charsets.py --mysql 3306 --wb 8738
 python3 tests/text_identity.py --mysql 3306 --wb 8738
+python3 tests/json_mode.py --mysql 3306 --wb 8738
+python3 tests/foreign_key_checks.py --mysql 3306 --wb 8738
 python3 tests/json_types.py --mysql 3306 --wb 8738
 python3 tests/json_wide.py --mysql 3306 --wb 8738
 python3 tests/dependencies.py --mysql 3306 --wb 8738

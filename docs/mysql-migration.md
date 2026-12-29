@@ -21,7 +21,12 @@ Choose a transfer method based on how long the source can pause writes.
   streams one or more databases directly to a fresh Wodenbase destination
   and verifies them without client-side transfer files. Compatible targets
   scan plain tables using [parallel row digests](statement/admin/checksum-table.md#logical-digest-for-direct-migration).
-  Other tables use full client-side readback. After loading, the client
+  Other tables use full client-side readback.
+  [Direct copy commits in batches](../clients/wodenbase_replication/README.md#commit-boundaries-during-copy)
+  of up to one million rows or 256 MiB by default. A failed table may
+  retain committed batches. Use `--commit-rows 0 --commit-bytes 0` to
+  request whole-table transactions.
+  After loading, the client
   rereads MySQL and reports any differing rows and fields. Run
   [`wodenbase_replication diff`](../clients/wodenbase_replication/README.md#compare-live-databases)
   to repeat the live data check without restoring anything. For row differences,
@@ -35,8 +40,14 @@ Choose a transfer method based on how long the source can pause writes.
   Keep both endpoints
   quiescent and repeat the full diff before cutover. To retain a reusable
   export, use `dump` and `load` with CSV, Parquet or SQL files. Spatial columns
-  retain the SRID and WKB. For JSON columns, review the
-  [typed JSON transfer and per-row path discovery](../clients/wodenbase_replication/README.md#json-scalar-types).
+  retain the SRID and WKB. JSON columns transfer as text by default.
+  For JSON dates, exact decimals and binary types, use `--json-mode typed`
+  for copying, dumping and subsequent comparisons or repairs. See
+  [JSON transfer modes](../clients/wodenbase_replication/README.md#json-scalar-types).
+  By default, `copy` and `load` disable foreign key checks on target
+  sessions. Use [`--foreign-key-checks on`](../clients/wodenbase_replication/README.md#foreign-key-checks)
+  to reject orphan rows during import. Matching row digests alone cannot
+  establish referential integrity.
   For non-UTF-8 text, check [character bytes and Unicode text](../clients/wodenbase_replication/README.md#character-bytes-and-unicode-text)
   and provide temporary table privileges before loading.
   For cross-database foreign keys, restore external

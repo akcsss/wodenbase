@@ -5,6 +5,12 @@
 # File commands can override shared dir and threads in their own section.
 dir = "./dump"
 # threads = 8
+# Direct copy commits when either limit is reached. Zero disables one limit.
+# Set both to zero for whole-table transactions.
+# commit-rows = 1000000
+# commit-bytes = 268435456
+# Default text skips JSON path discovery. Use typed for JSON DATE, DECIMAL and binary tags.
+# json-mode = "typed"
 
 [dump]
 host = "127.0.0.1"
@@ -23,6 +29,8 @@ database = "app"
 host = "127.0.0.1"
 port = 8738
 user = "migrator"
+# copy and load default to off. Use on to reject rows with missing parents.
+# foreign-key-checks = "on"
 # on-existing = "error"
 # Allow creation of missing server-wide SRS definitions on MySQL.
 # create-missing-srs = true

@@ -201,7 +201,9 @@ impl Database {
         &self,
         recovery: &mut RecoverySummary,
         clean_checkpoint_startup: bool,
+        progress: &StartupProgress,
     ) -> Result<(), QueryError> {
+        progress.stage("dictionary_validation");
         let started = Instant::now();
         let pending_path = self.data_dir.join("system/recovery-indexes.pending");
         let pending_repair = pending_path.try_exists().map_err(io_err)?;
@@ -242,7 +244,8 @@ impl Database {
         match path {
             StartupValidationPath::Off => {
                 if force_index_rebuild {
-                    let indexes = self.validate_or_rebuild_indexes(IndexValidation::Quick)?;
+                    let indexes =
+                        self.validate_or_rebuild_indexes(IndexValidation::Quick, false, progress)?;
                     recovery.repaired_indexes += indexes.repaired_indexes;
                     recovery.quick_checked_index_files += indexes.quick_checked_index_files;
                     recovery.checked_index_files += indexes.checked_index_files;
@@ -260,7 +263,7 @@ impl Database {
                 // synchronous rebuild.
                 if force_index_rebuild {
                     let index_validation =
-                        self.validate_or_rebuild_indexes(IndexValidation::Full)?;
+                        self.validate_or_rebuild_indexes(IndexValidation::Full, false, progress)?;
                     recovery.repaired_indexes += index_validation.repaired_indexes;
                     recovery.quick_checked_index_files +=
                         index_validation.quick_checked_index_files;
@@ -272,7 +275,7 @@ impl Database {
                         .unwrap_or(false)
                 {
                     let index_validation =
-                        self.validate_or_rebuild_indexes(IndexValidation::Quick)?;
+                        self.validate_or_rebuild_indexes(IndexValidation::Quick, false, progress)?;
                     recovery.repaired_indexes += index_validation.repaired_indexes;
                     recovery.quick_checked_index_files +=
                         index_validation.quick_checked_index_files;
@@ -287,7 +290,7 @@ impl Database {
             }
             StartupValidationPath::Full => {
                 let heap_started = Instant::now();
-                let heap = self.validate_heap_files()?;
+                let heap = self.validate_heap_files(progress)?;
                 crate::util::logging::log_startup_debug(format_args!(
                     "startup validation: heap_us={} pages={}",
                     heap_started.elapsed().as_micros(),
@@ -297,8 +300,8 @@ impl Database {
                 recovery.checked_heap_pages += heap.checked_pages;
                 if self.config.startup_validate_indexes || force_index_rebuild {
                     let index_started = Instant::now();
-                    let index_validation = self
-                        .validate_or_rebuild_indexes_with_heap_state(IndexValidation::Full, true)?;
+                    let index_validation =
+                        self.validate_or_rebuild_indexes(IndexValidation::Full, true, progress)?;
                     crate::util::logging::log_startup_debug(format_args!(
                         "startup validation: index_us={} files={}",
                         index_started.elapsed().as_micros(),
@@ -371,15 +374,10 @@ impl Database {
     fn validate_or_rebuild_indexes(
         &self,
         validation: IndexValidation,
-    ) -> Result<IndexValidationSummary, QueryError> {
-        self.validate_or_rebuild_indexes_with_heap_state(validation, false)
-    }
-
-    fn validate_or_rebuild_indexes_with_heap_state(
-        &self,
-        validation: IndexValidation,
         heaps_validated: bool,
+        progress: &StartupProgress,
     ) -> Result<IndexValidationSummary, QueryError> {
+        progress.stage("index_inventory");
         let mut summary = IndexValidationSummary::default();
         // File validation needs only object headers and persisted index IDs.
         // Loading complete descriptors here performs column/FK/statistics
@@ -404,10 +402,18 @@ impl Database {
         let mut index_counts = vec![0usize; tables.len()];
         let mut important_paths = Vec::new();
         let mut spatial_repairs = Vec::new();
-        for row in self.catalog_rows_for_selector(
+        let index_rows = self.catalog_rows_for_selector(
             crate::storage::data_dictionary::DD_INDEXES,
             CatalogRowSelector::All,
-        )? {
+        )?;
+        progress.phase(
+            "index_inventory",
+            "definitions",
+            Some(index_rows.len()),
+            "table_id",
+        );
+        for row in index_rows {
+            progress.advance(1);
             let Some((table_id, index_id)) =
                 crate::storage::data_dictionary::index_storage_identity(&row)
             else {
@@ -417,6 +423,7 @@ impl Database {
                 continue;
             };
             let table = &tables[position];
+            progress.detail(table_id);
             if let Some(global) = crate::storage::data_dictionary::index_global_metadata(&row)? {
                 let path = crate::storage::naming::index_object_path_by_id(
                     &self.data_dir,
@@ -497,7 +504,14 @@ impl Database {
                 index_counts[position] += 1;
             }
         }
+        progress.phase(
+            "spatial_index_rebuild",
+            "indexes",
+            Some(spatial_repairs.len()),
+            "storage_id",
+        );
         for (position, storage_id, index_id) in spatial_repairs {
+            progress.detail(storage_id);
             self.ensure_writable().map_err(|err| err.map_message(|message| format!("{message}; spatial startup repair required for storage {storage_id}, index {index_id}")))?;
             let table = self
                 .load_table_descriptor_from_dd(tables[position].id)?
@@ -525,7 +539,9 @@ impl Database {
             self.rebuild_index_offline_bulk(&physical, index)?;
             summary.repaired_indexes += 1;
             summary.checked_index_files += 1;
+            progress.advance(1);
         }
+        progress.stage("index_precheck");
         for (_, _, path) in &tasks {
             if path
                 .with_extension("idx.corrupt")
@@ -593,17 +609,41 @@ impl Database {
             .unwrap_or(2)
             .min(8)
             .max(1);
+        // A newly created heap may have no B-tree files until its first
+        // insert. Only collapse diagnostics for a verified empty allocation.
+        // The same validation, rebuild and publication path still runs.
+        let empty_indexes = AtomicUsize::new(0);
+        let empty_heaps = parking_lot::Mutex::new(HashMap::<u64, bool>::new());
+        progress.phase("index_validation", "files", Some(tasks.len()), "");
+        let check = |storage_id: u64, path: &Path| -> Result<bool, QueryError> {
+            let required = validation.check_rebuild(path, || {
+                let cached = empty_heaps.lock().get(&storage_id).copied();
+                let empty = cached.unwrap_or_else(|| {
+                    let heap = self.table_path(storage_id);
+                    let empty = crate::storage::image_io::remote_file(&heap).is_none()
+                        && heap_is_empty_allocation_file(&heap).unwrap_or(false);
+                    empty_heaps.lock().insert(storage_id, empty);
+                    empty
+                });
+                if empty {
+                    empty_indexes.fetch_add(1, Ordering::Relaxed);
+                }
+                empty
+            })?;
+            progress.advance(1);
+            Ok(required)
+        };
         let mut needs_rebuild = vec![BTreeSet::<u64>::new(); tables.len()];
         if tasks.len() <= 1 || workers == 1 {
             for (table_idx, storage_id, path) in tasks {
-                if validation.requires_rebuild(&path)? {
+                if check(storage_id, &path)? {
                     needs_rebuild[table_idx].insert(storage_id);
                 }
             }
         } else {
             let next = AtomicUsize::new(0);
             let tasks_ref = &tasks;
-            let validation_copy = validation;
+            let check = &check;
             let results = thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
@@ -616,7 +656,7 @@ impl Database {
                                 break;
                             }
                             let (table_idx, storage_id, path) = &tasks_ref[i];
-                            if validation_copy.requires_rebuild(path)? {
+                            if check(*storage_id, path)? {
                                 local.push((*table_idx, *storage_id));
                             }
                         }
@@ -629,9 +669,12 @@ impl Database {
                 needs_rebuild[table_idx].insert(storage_id);
             }
         }
+        let rebuild_tables = needs_rebuild.iter().filter(|ids| !ids.is_empty()).count();
+        progress.phase("index_rebuild", "tables", Some(rebuild_tables), "table_id");
         for (idx, table) in tables.iter().enumerate() {
             let physical_index_count = index_counts[idx];
             if !needs_rebuild[idx].is_empty() {
+                progress.detail(table.id);
                 self.ensure_writable().map_err(|err| {
                     err.map_message(|message| {
                         format!(
@@ -648,7 +691,7 @@ impl Database {
                     // heap validation pass.
                     let max_lsn = self.log.lock().next_lsn().saturating_sub(1);
                     for &storage_id in &storage_ids {
-                        HeapFile::validate(self.table_path(storage_id), storage_id, max_lsn)?;
+                        HeapFile::validate(self.table_path(storage_id), storage_id, max_lsn, None)?;
                     }
                 }
                 let table = self
@@ -677,6 +720,7 @@ impl Database {
                 let repaired = storage_ids.len().saturating_mul(table.indexes.len());
                 summary.repaired_indexes += repaired;
                 summary.checked_index_files += repaired;
+                progress.advance(1);
                 match validation {
                     IndexValidation::Full => {
                         summary.checked_index_files += physical_index_count.saturating_sub(repaired)
@@ -694,6 +738,17 @@ impl Database {
                     }
                 }
             }
+        }
+        let initialized = empty_indexes.into_inner();
+        if initialized > 0 && startup_progress_logging_enabled() {
+            let heaps = empty_heaps
+                .into_inner()
+                .values()
+                .filter(|&&empty| empty)
+                .count();
+            log_message(format_args!(
+                "wodenbase startup: initialized {initialized} missing indexes on {heaps} empty heaps"
+            ));
         }
         Ok(summary)
     }
@@ -723,10 +778,14 @@ impl Database {
         summary
     }
 
-    fn validate_heap_files(&self) -> Result<HeapValidationSummary, QueryError> {
+    fn validate_heap_files(
+        &self,
+        progress: &StartupProgress,
+    ) -> Result<HeapValidationSummary, QueryError> {
         if self.config.durability == DurabilityMode::Memory {
             return Ok(HeapValidationSummary::default());
         }
+        progress.stage("heap_inventory");
         let max_lsn = self.log.lock().next_lsn().saturating_sub(1);
         let mut tasks = Vec::new();
         for table in self.user_table_snapshots()? {
@@ -740,6 +799,12 @@ impl Database {
             .min(tasks.len())
             .max(1);
         let next = AtomicUsize::new(0);
+        progress.phase(
+            "heap_validation",
+            "files",
+            Some(tasks.len()),
+            "pages_checked",
+        );
         let counts = thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..workers {
@@ -752,7 +817,9 @@ impl Database {
                         let Some((path, storage_id)) = tasks.get(index) else {
                             break;
                         };
-                        pages += HeapFile::validate(path.clone(), *storage_id, max_lsn)?;
+                        pages +=
+                            HeapFile::validate(path.clone(), *storage_id, max_lsn, Some(progress))?;
+                        progress.advance(1);
                     }
                     Ok::<_, QueryError>(pages)
                 }));
@@ -991,11 +1058,33 @@ enum IndexValidation {
 
 impl IndexValidation {
     fn requires_rebuild(self, path: &std::path::Path) -> Result<bool, QueryError> {
+        self.check_rebuild(path, || false)
+    }
+
+    fn check_rebuild(
+        self,
+        path: &Path,
+        empty_heap: impl FnOnce() -> bool,
+    ) -> Result<bool, QueryError> {
         match self.validate(path.to_owned()) {
             Ok(()) => Ok(false),
             Err(err) if is_rebuildable_index_redo_error(&err) => {
+                // Missing files are expected only for an untouched local
+                // heap. Keep all diagnostics for damage and repair fences.
+                if fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && !path
+                        .with_extension("idx.failed")
+                        .try_exists()
+                        .map_err(io_err)?
+                    && empty_heap()
+                {
+                    return Ok(true);
+                }
                 crate::util::logging::log_message(format_args!(
-                    "index startup rebuild required at {}: {}", path.display(), err.message()
+                    "index startup rebuild required at {}: {}",
+                    path.display(),
+                    err.message()
                 ));
                 Ok(true)
             }

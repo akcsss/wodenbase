@@ -71,7 +71,11 @@ def check(mysql, wb):
         assert fields["v"]["source"] is None and fields["v"]["target"] == ""
         assert fields["b"]["source"] == {"hex": "00FF"}
         assert fields["gen"]["target"] == "3"
-        assert fields["j"]["target"] == "[1,3]"
+        assert fields["j"]["target"] == dst(f"SELECT j FROM {db}.mixed WHERE id=1")
+        assert json.loads(fields["j"]["target"]) == [1, 3]
+        typed = json.loads(run("diff", "--json-mode", "typed", "-t", "mixed", status=2).stdout)
+        changes = typed["differences"][0]["changes"]
+        assert next(c["target"] for c in changes if c["column"] == "j") == "[1,3]"
         assert {e["key"]["id"] for e in events if e["table"] == "bulk"} == {"-100000","300000","2","100"}
         assert all(e["count"] == 2 and e["key"] is None for e in events if e["table"] == "bag")
         limited = json.loads(run("diff", "-t", "bulk", "--max-diffs", "1", status=2).stdout)

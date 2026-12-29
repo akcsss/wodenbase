@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     auth::Auth,
-    config::Format,
+    config::{Format, JsonMode},
     schema::{Object, Table},
 };
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,11 @@ use std::{
 };
 
 pub const MANIFEST_VERSION: u32 = 3;
+
+// Before json_mode was recorded, v3 always required typed path metadata.
+fn legacy_json_mode() -> JsonMode {
+    JsonMode::Typed
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Manifest {
@@ -24,6 +29,8 @@ pub struct Manifest {
     pub version: u32,
     pub database: String,
     pub format: Format,
+    #[serde(default = "legacy_json_mode")]
+    pub json_mode: JsonMode,
     pub create_db: Artifact,
     pub tables: Vec<Table>,
     #[serde(default, skip_serializing_if = "spatial::Catalog::is_empty")]
@@ -80,6 +87,12 @@ impl Manifest {
             "unsupported manifest version {} (expected {MANIFEST_VERSION}); export again from the original database",
             m.version
         );
+        if let Some(mode) = cfg.json_mode {
+            ensure!(
+                mode == m.json_mode,
+                "--json-mode conflicts with the dump manifest"
+            );
+        }
         creation::check_manifest(&m.objects)?;
         views::validate(&m)?;
         ensure!(
@@ -119,7 +132,7 @@ impl Manifest {
             ensure!(count == table.rows, "missing data for {}", table.name);
             table.ddl.verify(&cfg.dir)?;
             table.check_layout(&table.ddl.statement(&cfg.dir)?)?;
-            json::validate(table)?;
+            json::validate(table, m.json_mode)?;
         }
         ensure!(
             schema::text_checksum(&m.tables, &m.parts)? == m.text_checksum,
@@ -151,6 +164,7 @@ impl Manifest {
                         let sql_table = (m.format == Format::Sql).then(|| &m.tables[p.table]);
                         if let Err(e) = p.file.verify_with_buffer(&cfg.dir, &mut buffer, sql_table)
                         {
+                            worker_error(&e);
                             *failed.lock().unwrap() = Some(e);
                             break;
                         }

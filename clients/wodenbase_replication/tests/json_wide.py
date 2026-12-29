@@ -85,7 +85,7 @@ def run(mysql, wb, root):
             dumps = {}
             for fmt in ("csv", "parquet", "sql"):
                 path = root / f"{src}-{fmt}"
-                cmd(src, "dump", path, "-D", db, "--format", fmt, "--users", "none")
+                cmd(src, "dump", path, "--json-mode", "typed", "-D", db, "--format", fmt, "--users", "none")
                 manifest = json.loads((path / "manifest.json").read_text())
                 plans = {t["name"]: t["json_paths"] for t in manifest["tables"]}
                 assert plans["wide"] == {

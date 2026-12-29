@@ -42,7 +42,7 @@ def check(mysql, wb):
                 (3,'a,"字\\n\\r\\0\\\\x',9.125),(4,'\\\\N',0),(5,REPEAT('x',300000),1);
             CREATE TABLE raw_text (v TEXT);
             INSERT INTO raw_text VALUES ('a'),('a'),(NULL),(''),('NULL'),('a,b');
-            CREATE TABLE empty_t (id INT COMMENT 'first\\nsecond') ROW_FORMAT=DYNAMIC;
+            CREATE TABLE empty_t (id INT COMMENT 'first\\nsecond') AVG_ROW_LENGTH=1475 ROW_FORMAT=DYNAMIC;
             CREATE TABLE typed (id INT PRIMARY KEY, j JSON, b VARBINARY(20), e ENUM('a','b'));
             INSERT INTO typed VALUES (1,'{{"v":true}}',X'FF00','a'),(2,NULL,NULL,'b');
             CREATE VIEW v AS SELECT id FROM MixedCase;
@@ -79,6 +79,7 @@ no-local-infile=true
             else:
                 log = run(*cli)
             assert "Copy: 16 rows" in log, log
+            assert "DDL warning 1287: table option AVG_ROW_LENGTH=1475 is retained as metadata only" in log, log
             assert sql(wb, dst, query, digest=True) == expected
             assert sql(wb, dst, f"SELECT COUNT(*) FROM {a}.v") == "6"
             assert sql(wb, dst, f"SELECT item FROM {a}.catalog_v") == "empty_t"
@@ -96,7 +97,7 @@ no-local-infile=true
               SELECT i*5-800000,CONCAT('v,',i) FROM n;
             ANALYZE TABLE {a}.ranges_t""")
         log = run("-P", str(mysql), "--target-port", str(wb), "-D", a, "--threads", "4")
-        assert "ranges, up to" in log and "Copy: 300014 rows" in log, log
+        assert "ranges, up to 2 readers" in log and "Copy: 300014 rows" in log, log
         query = f"SELECT id,v FROM {a}.ranges_t ORDER BY id"
         assert sql(mysql, src, query, digest=True) == sql(wb, dst, query, digest=True)
         print("parallel ranges OK")
@@ -104,8 +105,11 @@ no-local-infile=true
         # A calendar column requires a temporary SQL mode. On an interrupted
         # LOCAL upload the worker must close without sending a reset query.
         sql(wb, dst, f"DROP DATABASE {a}")
-        sql(mysql, src, f"ALTER TABLE {a}.ranges_t ADD d DATE DEFAULT '2020-01-01'")
-        stmt = f"SELECT `id`,`v`,`d` FROM `{a}`.`ranges_t`"
+        # Keep the SELECT larger than the socket buffers so the kill can
+        # reach a live reader even on fast loopback connections.
+        sql(mysql, src, f"ALTER TABLE {a}.ranges_t ADD d DATE DEFAULT '2020-01-01', "
+                        f"ADD pad VARCHAR(256) DEFAULT '{'x' * 256}'")
+        stmt = f"SELECT `id`,`v`,`d`,`pad` FROM `{a}`.`ranges_t`"
         with subprocess.Popen([WR, "copy", "-P", str(mysql), "--target-port", str(wb),
                                "-D", a, "--threads", "1"], env=env,
                               stderr=subprocess.PIPE, text=True) as proc:
@@ -120,6 +124,9 @@ no-local-infile=true
                     time.sleep(0.01)
                 log = proc.communicate(timeout=10)[1]
                 assert proc.returncode and "interrupted" in log.lower(), log
+                early, summary = log.split("Error: ", 1)
+                assert "worker " in early and "interrupted" in early.lower(), log
+                assert "interrupted" in summary.lower(), log
             finally:
                 if proc.poll() is None:
                     proc.kill()

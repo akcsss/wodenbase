@@ -92,7 +92,7 @@ fn jobs(
 }
 
 // Direct readers share the dump planner's disjoint integer ranges but
-// send complete rows to one LOAD statement instead of publishing parts.
+// send complete rows to the target writer instead of publishing parts.
 pub(crate) fn filters(c: &mut Conn, cfg: &Config, t: &Table) -> Result<Vec<String>> {
     c.query_drop(format!("USE {}", ident(&cfg.database)))?;
     Ok(jobs(c, cfg, 0, t, 1, t.rows)?
@@ -159,12 +159,16 @@ fn stream(
         }
         decoder.consume(packet, t, writer.as_mut())
     }) {
-        digest = digest.wrapping_add(r??);
+        digest = digest.wrapping_add(r?.inspect_err(|_| result.abort())?);
         rows += 1;
         if rows == cfg.chunk_rows as u64 {
             out.push(Part {
                 table: job.table,
-                file: writer.take().unwrap().finish()?,
+                file: writer
+                    .take()
+                    .unwrap()
+                    .finish()
+                    .inspect_err(|_| result.abort())?,
                 rows,
                 digest,
                 quoted: std::mem::take(&mut decoder.quoted),
@@ -323,6 +327,7 @@ pub(crate) fn metadata(c: &mut Conn, cfg: &Config) -> Result<(Manifest, Vec<u64>
             version: storage::MANIFEST_VERSION,
             database: cfg.database.clone(),
             format: cfg.format,
+            json_mode: cfg.json_mode.unwrap_or_default(),
             create_db,
             text_checksum: None,
             spatial: Default::default(),

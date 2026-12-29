@@ -903,7 +903,12 @@ impl HeapFile {
         with_lob_materializer(self.lob_reader.clone(), f)
     }
 
-    fn validate(path: PathBuf, _table_id: u64, max_lsn: u64) -> Result<usize, QueryError> {
+    fn validate(
+        path: PathBuf,
+        _table_id: u64,
+        max_lsn: u64,
+        progress: Option<&StartupProgress>,
+    ) -> Result<usize, QueryError> {
         if !path.exists() {
             return Err(error(
                 crate::error::catalog::ER_GET_ERRNO,
@@ -992,6 +997,9 @@ impl HeapFile {
                     }
                 }
                 checked += 1;
+            }
+            if let Some(progress) = progress {
+                progress.add_pages(pages);
             }
         }
         Ok(checked)

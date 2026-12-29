@@ -157,7 +157,9 @@ pub(super) fn build(
             json_paths: Default::default(),
             json_checksum: None,
         };
-        table.json_paths = json::discover_live(a, b, &table, &name)?;
+        if source.json_mode.unwrap_or_default() == config::JsonMode::Typed {
+            table.json_paths = json::discover_live(a, b, &table, &name)?;
+        }
         let key = common
             .iter()
             .map(|n| {

@@ -24,6 +24,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use super::recovery_context::{DatabaseOpenMode, RecoveryContext};
+use super::startup_progress::StartupProgress;
 #[cfg(test)]
 use crate::parser::DataType;
 use crate::parser::{ColumnDef, Expr, Literal, QuantifiedComparisonRight, UnaryOp};

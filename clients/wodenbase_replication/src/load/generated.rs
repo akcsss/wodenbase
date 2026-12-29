@@ -58,7 +58,9 @@ pub(super) fn preflight(c: &mut Conn, p: &Restore<'_>, protect_group: bool) -> R
                     || t.has_timestamp()
                     || (t.rows > 0
                         && (!t.generated.is_empty()
-                            || !t.json_paths.is_empty()
+                            // Text mode omits path metadata but can still
+                            // change a JSON value when the target parses it.
+                            || t.read_columns().any(schema::Column::json)
                             || t.has_encoded_text()))
             })
             .peekable();
@@ -79,6 +81,8 @@ pub(super) fn preflight(c: &mut Conn, p: &Restore<'_>, protect_group: bool) -> R
             "generated column"
         } else if !t.json_paths.is_empty() {
             "typed JSON"
+        } else if t.read_columns().any(schema::Column::json) {
+            "text JSON"
         } else {
             "temporal"
         };

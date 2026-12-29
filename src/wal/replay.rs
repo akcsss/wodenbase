@@ -1227,6 +1227,14 @@ impl LogManager {
         data_dir: &Path,
         mode: WalReadMode,
     ) -> Result<ReplayScan, QueryError> {
+        Self::scan_replay_with_progress(data_dir, mode, None)
+    }
+
+    pub(crate) fn scan_replay_with_progress(
+        data_dir: &Path,
+        mode: WalReadMode,
+        progress: Option<&crate::storage::startup_progress::StartupProgress>,
+    ) -> Result<ReplayScan, QueryError> {
         // Inspect the full retained sequence before opening a writer that
         // may trim an incomplete active tail.
         let mode = if mode == WalReadMode::Recovery {
@@ -1237,6 +1245,9 @@ impl LogManager {
         let discovered = discover_segments(&crate::storage::naming::system_wal_dir(data_dir))?;
         if discovered.len() > 0x0100_0000 {
             return Err(corrupt_directory());
+        }
+        if let Some(progress) = progress {
+            progress.phase("wal_scan", "segments", Some(discovered.len()), "");
         }
         let workers = crate::util::thread_spawn::available_parallelism()
             .map_or(1, |n| n.get())
@@ -1252,6 +1263,9 @@ impl LogManager {
                     for index in (worker..discovered.len().saturating_sub(1)).step_by(workers) {
                         let (id, path) = &discovered[index];
                         results.push(scan_replay_segment(path, *id, index, false, mode)?);
+                        if let Some(progress) = progress {
+                            progress.advance(1);
+                        }
                     }
                     Ok::<_, QueryError>(results)
                 }));
@@ -1276,6 +1290,9 @@ impl LogManager {
                 !crate::storage::image_io::immutable_path(data_dir),
                 mode,
             )?);
+            if let Some(progress) = progress {
+                progress.advance(1);
+            }
         }
         jobs.sort_unstable_by_key(|job| job.index);
         let mut store = ReplayRecords {
