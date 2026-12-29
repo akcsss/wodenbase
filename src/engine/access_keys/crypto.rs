@@ -35,6 +35,7 @@ impl Drop for KeyFile {
         }
     }
 }
+#[derive(Clone)]
 pub struct Keys {
     pub active: String,
     pub keys: BTreeMap<String, Zeroizing<Vec<u8>>>,
@@ -74,7 +75,7 @@ fn read(path: &Path) -> Result<Keys, QueryError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
     {
@@ -124,7 +125,26 @@ fn read(path: &Path) -> Result<Keys, QueryError> {
         keys,
     })
 }
+pub(super) fn candidate(path: Option<&Path>) -> Result<Keys, QueryError> {
+    let value = Zeroizing::new(
+        crate::util::env::var("WB_REST_ENCRYPT_KEY")
+            .map_err(|_| error("external API master key required"))?,
+    );
+    let key = decode(&value)?;
+    let active = id(&key);
+    let mut keys = path
+        .map(read)
+        .transpose()?
+        .map(|k| k.keys)
+        .unwrap_or_default();
+    keys.insert(active.clone(), key);
+    Ok(Keys { active, keys })
+}
+pub(super) static ACTIVE: arc_swap::ArcSwapOption<Keys> = arc_swap::ArcSwapOption::const_empty();
 pub fn load(dir: &Path, create: bool) -> Result<Keys, QueryError> {
+    if let Some(snapshot) = ACTIVE.load_full() {
+        return Ok((*snapshot).clone());
+    }
     match crate::util::env::var("WB_REST_ENCRYPT_KEY") {
         Ok(value) => {
             let value = Zeroizing::new(value);

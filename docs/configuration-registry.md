@@ -42,7 +42,7 @@ See [interface stability](configuration.md#interface-stability).
 | `base` | `WB_BACKUP_BASE` | `Nonempty string` | — | Yes |
 | `binlog_base_name` | `WB_BINLOG_BASE_NAME` | `Nonempty string` | — | Yes |
 | `binlog_checksum` | `WB_BINLOG_CHECKSUM` | `One of: CRC32, NONE, OFF` | — | Yes |
-| `binlog_retention_bytes` | `WB_BINLOG_RETENTION_BYTES` | `Byte size` | — | Yes |
+| `binlog_retention_bytes` | `WB_BINLOG_RETENTION_BYTES` | `Byte size` | wb_binlog_retention_bytes | Yes |
 | `binlog_retention_hours` | `WB_BINLOG_RETENTION_HOURS` | `Unsigned 64-bit integer` | — | Yes |
 | `binlog_rotate_bytes` | `WB_BINLOG_ROTATE_BYTES` | `Byte size` | — | Yes |
 | `buffer_pool_decoded_cache` | `WB_BUFFER_POOL_DECODED_CACHE` | `Rejected: decoded cache has been removed` | — | No |
@@ -57,7 +57,7 @@ See [interface stability](configuration.md#interface-stability).
 | `checkpoint_wal_bytes` | `WB_CHECKPOINT_WAL_BYTES` | `Byte size` | wb_checkpoint_wal_bytes | No |
 | `data_dir` | `WB_DATA_DIR` | `Nonempty string` | datadir | Yes |
 | `default_auth_plugin` | `WB_DEFAULT_AUTH_PLUGIN` | `One of: caching_sha2_password, mysql_native_password, sha256_password` | wb_default_auth_plugin | No |
-| `disk_recovery_reserve_bytes` | `WB_DISK_RECOVERY_RESERVE_BYTES` | `Byte size` | — | No |
+| `disk_recovery_reserve_bytes` | `WB_DISK_RECOVERY_RESERVE_BYTES` | `Byte size` | wb_disk_recovery_reserve_bytes | No |
 | `disk_write_min_free_bytes` | `WB_DISK_WRITE_MIN_FREE_BYTES` | `Byte size` | wb_disk_write_min_free_bytes | No |
 | `durability` | `WB_DURABILITY` | `One of: strict, relaxed, memory` | — | No |
 | `event_workers` | `WB_EVENT_WORKERS` | `Integer 1..32` | wb_event_workers | No |
@@ -105,7 +105,7 @@ See [interface stability](configuration.md#interface-stability).
 | `mcp_max_inflight` | `WB_MCP_MAX_INFLIGHT` | `Integer 1..1073741824` | wb_mcp_max_inflight | Yes |
 | `mcp_max_result_bytes` | `WB_MCP_MAX_RESULT_BYTES` | `Integer 8192..1073741824` | wb_mcp_max_result_bytes | Yes |
 | `mcp_max_result_rows` | `WB_MCP_MAX_RESULT_ROWS` | `Integer 1..1073741824` | wb_mcp_max_result_rows | Yes |
-| `memory_limit` | `WB_MEMORY_LIMIT` | `MiB (bare number)` | — | No |
+| `memory_limit` | `WB_MEMORY_LIMIT` | `MiB (bare number)` | wb_memory_limit, wb_memory_limit_mb, memory_limit_mb | No |
 | `memory_target` | `WB_MEMORY_TARGET` | `MiB (bare number)` | wb_memory_target_mb | No |
 | `min_examined_row_limit` | `WB_MIN_EXAMINED_ROW_LIMIT` | `Unsigned 64-bit integer` | — | Yes |
 | `mysql80_expression_compat` | `WB_MYSQL80_EXPRESSION_COMPAT` | `ON/OFF` | — | No |
@@ -147,7 +147,7 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_max_base_backups` | `WB_REPL_MAX_BASE_BACKUPS` | `Unsigned 64-bit integer` | wb_repl_max_base_backups | No |
 | `repl_max_connections` | `WB_REPL_MAX_CONNECTIONS` | `Unsigned 64-bit integer` | wb_repl_max_connections | No |
 | `repl_max_inflight_bytes` | `WB_REPL_MAX_INFLIGHT_BYTES` | `Byte size` | wb_repl_max_inflight_bytes | No |
-| `repl_max_retained_bytes` | `WB_REPL_MAX_RETAINED_BYTES` | `Byte size` | — | No |
+| `repl_max_retained_bytes` | `WB_REPL_MAX_RETAINED_BYTES` | `Byte size` | wb_repl_max_retained_bytes | No |
 | `repl_mode` | `WB_REPL_MODE` | `One of: async, asynchronous, semi_sync, semisync, semi-sync` | wb_repl_mode | No |
 | `repl_password` | `WB_REPL_PASSWORD` | `String` | — | No |
 | `repl_port` | `WB_REPL_PORT` | `Integer 0..65535` | — | No |
@@ -161,7 +161,7 @@ See [interface stability](configuration.md#interface-stability).
 | `repl_semi_sync_timeout_ms` | `WB_REPL_SEMI_SYNC_TIMEOUT_MS` | `Unsigned 64-bit integer` | wb_repl_semi_sync_timeout_ms | No |
 | `repl_semi_sync_wait_count` | `WB_REPL_SEMI_SYNC_WAIT_COUNT` | `Unsigned 64-bit integer` | wb_repl_semi_sync_wait_count | No |
 | `repl_server_id` | `WB_REPL_SERVER_ID` | `Integer 0..4294967295` | — | No |
-| `repl_slot_timeout_ms` | `WB_REPL_SLOT_TIMEOUT_MS` | `Unsigned 64-bit integer` | — | No |
+| `repl_slot_timeout_ms` | `WB_REPL_SLOT_TIMEOUT_MS` | `Unsigned 64-bit integer` | wb_repl_slot_timeout_ms | No |
 | `repl_source_host` | `WB_REPL_SOURCE_HOST` | `Nonempty string` | — | No |
 | `repl_source_log_file` | `WB_REPL_SOURCE_LOG_FILE` | `String` | — | No |
 | `repl_source_log_pos` | `WB_REPL_SOURCE_LOG_POS` | `Unsigned 64-bit integer` | — | No |

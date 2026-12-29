@@ -591,6 +591,14 @@ fn execute_set_statement_validated(
                 _ => None,
             })
             .collect();
+        if group.len() != prepared.len()
+            && group
+                .iter()
+                .any(|(name, _, _)| sysvar::builtin::systems::recovery::special(name))
+        {
+            return Err(crate::error::catalog::ER_WRONG_VALUE_FOR_VAR
+                .error("apply recovery policies in a separate SET"));
+        }
         if !group.is_empty() {
             sysvar::registry().write_policy_group(&group, session, db)?;
             for &(name, _, _) in &group {
@@ -1094,3 +1102,48 @@ fn eval_set_assignment_value(
 // here as helpers for the legacy SET dispatcher. With the sysvar
 // registry now owning value coercion (via `DataType::coerce`), these
 // shims are gone — leave the imports / functions removed.
+
+/// Read-only preview. Never evaluate user expressions or allow an assignment
+/// to fall through to the normal SET dispatcher.
+pub(super) fn preview_retention(
+    db: &Arc<Database>,
+    session: &SessionContext,
+    assignments: &[SetAssignment],
+) -> Result<QueryResponse, QueryError> {
+    use sysvar::builtin::systems;
+    let unsupported = || {
+        crate::mysql::errors::unsupported("EXPLAIN SET GLOBAL requires literal retention settings")
+    };
+    let mut values = Vec::new();
+    for a in assignments {
+        let name = a.name.to_ascii_lowercase();
+        if !matches!(
+            sysvar::SetScope::from_parser(a.scope),
+            sysvar::SetScope::Global
+        ) || !systems::recovery::retention_key(&name)
+        {
+            return Err(unsupported());
+        }
+        let Expr::Literal(literal) = &a.value else {
+            return Err(unsupported());
+        };
+        let raw = crate::engine::expr::literal_value(literal);
+        let v = sysvar::registry().validate_sql_value(
+            &name,
+            sysvar::SetScope::Global,
+            session,
+            Some(db),
+            &raw,
+        )?;
+        values.push((name, v));
+    }
+    let preview = systems::recovery::preview(db, &values)?;
+    Ok(QueryResponse::ResultSet(ResultSet::new(
+        vec![Column {
+            name: "Retention_preview".into(),
+            column_type: ColumnType::VarString,
+            source: Default::default(),
+        }],
+        vec![vec![Value::String(preview.to_string())]],
+    )))
+}

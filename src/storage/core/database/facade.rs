@@ -425,7 +425,9 @@ impl Database {
             && !snapshot_read_only
             && config.durability != DurabilityMode::Memory
         {
-            crate::storage::disk_pressure::DiskPressure::open(&data_dir, config.wal_segment_bytes)?
+            let segment = config.wal_segment_bytes;
+            Some(crate::storage::disk_pressure::DiskPressure::open(&data_dir, segment)?
+                .unwrap_or_else(|| crate::storage::disk_pressure::DiskPressure::disabled(&data_dir, segment)))
         } else {
             None
         };

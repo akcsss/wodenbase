@@ -9157,6 +9157,14 @@ pub(super) fn execute_qualified_statement(
             format,
             analyze,
         } => {
+            if let Statement::Set(assignments) = target.as_ref() {
+                if analyze || format.is_some() {
+                    return Err(crate::mysql::errors::unsupported(
+                        "expected EXPLAIN SET GLOBAL",
+                    ));
+                }
+                return session::preview_retention(db, session, assignments);
+            }
             if let Statement::AlterTable(stmt) = target.as_ref() {
                 if analyze || matches!(format, Some(crate::parser::ExplainFormat::Tree)) {
                     return Err(crate::mysql::errors::unsupported(

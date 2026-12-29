@@ -206,7 +206,7 @@ impl BinlogSourceManager {
         let limit = self
             .rotate_bytes
             .load(Ordering::Relaxed)
-            .min(self.config.retention_bytes.unwrap_or(u64::MAX))
+            .min(self.byte_limit().unwrap_or(u64::MAX))
             .max(4);
         if state.active_pos >= limit
             || state.active_pos.saturating_add(total) > limit

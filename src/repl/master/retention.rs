@@ -44,6 +44,22 @@ pub struct RetentionDecision {
 }
 
 impl RetentionPolicy {
+    /// Preserve the existing hard byte cap at steady state. A policy
+    /// change cannot tighten it underneath an active base copy or shorten
+    /// the reconnect window promised by the old policy.
+    pub(crate) fn conflicts_with_seed(&self, next: &Self, slots: &[SlotState], now: u64) -> bool {
+        slots.iter().any(|slot| {
+            if !slot.seeding || slot.status != SlotStatus::Active {
+                return false;
+            }
+            let age = now.saturating_sub(slot.last_seen_ms);
+            let lease = self.slot_timeout_ms.max(60_000);
+            let live = slot.connected || age < lease;
+            live && (next.max_retained_bytes < self.max_retained_bytes
+                || next.slot_timeout_ms.max(60_000) < lease)
+        })
+    }
+
     /// Decide the retention LSN.
     ///
     /// `checkpoint_lsn` is the master's latest CheckpointEnd LSN (the
@@ -217,6 +233,32 @@ mod tests {
             policy.decide(100, &[slot], &[], 100_000).abandon_slot_uuids,
             ["seed"]
         );
+    }
+
+    #[test]
+    fn phase6_tightening_respects_live_and_reconnecting_seeds() {
+        let current = RetentionPolicy {
+            max_retained_bytes: 8192,
+            slot_timeout_ms: 120_000,
+        };
+        let tighter = RetentionPolicy {
+            max_retained_bytes: 0,
+            ..current
+        };
+        let shorter = RetentionPolicy {
+            slot_timeout_ms: 1,
+            ..current
+        };
+        let mut seed = make_slot("copy", 10, 10, SlotStatus::Active);
+        seed.seeding = true;
+        let records = |slot: &SlotState| [slot.clone()];
+        assert!(current.conflicts_with_seed(&tighter, &records(&seed), 200_000));
+        assert!(!current.conflicts_with_seed(&current, &records(&seed), 200_000));
+        seed.connected = false;
+        assert!(current.conflicts_with_seed(&shorter, &records(&seed), 90_000));
+        assert!(!current.conflicts_with_seed(&shorter, &records(&seed), 120_010));
+        seed.seeding = false;
+        assert!(!current.conflicts_with_seed(&tighter, &records(&seed), 10));
     }
 
     #[test]

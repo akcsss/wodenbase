@@ -454,6 +454,119 @@ running settings, then use `SET PERSIST_ONLY` for previously saved keys and
 `RESET PERSIST` only for newly created keys. Check `variables_info` for
 the source and confirm the effective limits after each step.
 
+### Recovery and retention settings
+
+The following GLOBAL policies accept `SET GLOBAL`, `SET PERSIST`,
+`SET PERSIST_ONLY` and `RESET PERSIST`. The short startup names and
+canonical SQL names share one persisted key. `DEFAULT` selects the built-in
+default. `'AUTO'` removes an explicit ceiling for the two settings that
+support it. Use integer bytes or milliseconds in SQL, except for the
+memory limit in whole MiB.
+
+| SQL name | Built-in value | Online change |
+| --- | ---: | --- |
+| `wb_repl_max_retained_bytes` | 17179869184 | Nonnegative extra WAL bytes retained for native replica slots at checkpoint. Zero allows no extra history |
+| `wb_repl_slot_timeout_ms` | 300000 | Positive milliseconds until an inactive slot can stop retaining WAL. Legacy startup zero resolves to 1 ms |
+| `wb_binlog_retention_bytes` | AUTO | Nonnegative byte threshold for rotation and retirement, or `'AUTO'` for no byte threshold |
+| `wb_memory_limit_mb` | AUTO | Positive whole MiB or `'AUTO'`, also accepted as `memory_limit` or `wb_memory_limit` |
+| `wb_wal_segment_bytes` | 268435456 | At least 128 bytes, subject to file limits and available space. Affects subsequent rotation decisions |
+| `wb_disk_recovery_reserve_bytes` | 1073741824 on Linux and macOS | Nonnegative bytes. Zero disables disk protection and releases both reserves. Other platforms default to zero and cannot enable it |
+
+Assign only one group per statement. Native retention accepts both settings
+together. Disk layout accepts both settings and `wb_disk_write_min_free_bytes`
+together. Set the memory limit and binlog threshold separately. In addition
+to global variable privileges, native retention requires
+`REPLICATION_SLAVE_ADMIN`, binlog retention requires `BINLOG_ADMIN` and
+changing WAL size or the recovery reserve requires `RELOAD`.
+
+#### Check for history loss
+
+Use a literal value in a read-only preview. The returned JSON describes
+the current snapshot. A concurrent ACK, writer, reader or checkpoint may
+change it before the real SET, which validates the proposal again.
+
+```sql
+EXPLAIN SET GLOBAL wb_repl_slot_timeout_ms=600000,
+            GLOBAL wb_repl_max_retained_bytes=34359738368;
+EXPLAIN SET GLOBAL wb_binlog_retention_bytes=8589934592;
+SET PERSIST wb_repl_slot_timeout_ms=600000, wb_repl_max_retained_bytes=34359738368;
+SET GLOBAL wb_binlog_retention_bytes='AUTO';
+```
+
+Check `additional_losses` and the slot lists for native replication.
+A live base copy or an unexpired reconnect lease blocks changes
+that reduce the byte cap or shorten the promised reconnect window
+(`seed_conflict`). The existing hard byte cap continues to apply even
+during seeding. A lease protects against inactivity expiry only. A slot transition is checked against concurrent progress and
+persisted before it can release history. Normal backup capture, transaction
+and recovery floors still apply. The byte threshold covers extra history
+pinned by slots, not the size of the entire WAL directory.
+
+For binlog, `additional_files` counts additional closed files selected by
+the byte threshold, conservatively including temporarily pinned files.
+The preview shows the first pin, the first and last candidate file and
+their GTID sets. Review downstream positions independently, especially
+for disconnected clients. Automatic retirement stops at the first pin
+or active file. Time-based expiry is independent. **Zero is an active
+byte limit** and can cause rotation on every write. A large transaction
+and the active file can temporarily exceed the threshold.
+
+Live changes that would immediately retire additional slots or files are
+rejected. Let replicas catch up or review the normal authorized history
+purge procedure first. Future writes and elapsed time can still retire
+history. Changing a threshold back cannot restore deleted logs. A replica
+that has lost required WAL must be seeded again.
+
+`SET PERSIST_ONLY` stages a value without allocating space or deleting
+history. Recovered policies are rechecked against the opened resources.
+If an immediate reduction is unsafe, automatic purge can be held. Inspect
+`repl_retention_pending` and `binlog_retention_paused` in
+`information_schema.WB_ENGINE_STATUS`. The native check runs at a primary
+checkpoint. For binlog, review the prefix and set a safe threshold or
+`'AUTO'` to resume. An inactive binlog writer does not start because a
+byte threshold was set.
+
+#### Resize memory and storage
+
+```sql
+SET GLOBAL wb_memory_limit_mb=2048;
+SET PERSIST wb_wal_segment_bytes=134217728,
+            wb_disk_recovery_reserve_bytes=536870912,
+            wb_disk_write_min_free_bytes='AUTO';
+SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS
+ WHERE METRIC_NAME IN ('memory_limit_configured_bytes','sql_memory_hard_limit_bytes',
+  'process_memory_hard_limit_bytes','buffer_pool_pages','wal_segment_bytes',
+  'disk_recovery_reserve_bytes','disk_write_floor_bytes');
+SHOW GLOBAL STATUS LIKE 'Wb_disk_%';
+```
+
+The memory ceiling covers governed ownership. It does not set an RSS
+limit. The physical pressure gate remains active. A derived buffer pool
+is resized with the cap. An explicit pool that cannot fit, outstanding
+reservations, pinned pages or a failed eviction can prevent a reduction.
+Check actual limits and reduce workload or explicitly resize the pool
+before retrying. Existing allocations remain valid. Critical work retains
+the [documented compensation allowance](configuration-resources.md#sql-memory-limit).
+
+WAL files already containing data are never truncated by a configuration
+change. The next append can rotate an oversized segment. Background
+preparation from a retired layout is discarded. Zero-filled segments
+can still rotate at 16 MiB. Size the disk for the peak while old and new
+allocations coexist. With protection enabled, the cleanup allocation
+and automatic free-space floor each equal twice the segment size plus
+32 MiB. An explicit floor must cover one segment plus 32 MiB. The floor
+applies to space left after allocation. The recovery file and WAL must
+share a supported volume.
+
+Disk layout changes require a writable persistent instance. A busy
+cleanup lease, a paused volume, an overflow, insufficient free blocks
+or failed physical allocation can reject the change. Disabling the
+reserve is a protection change and cannot be used to bypass an active
+low-space pause. Check `Wb_disk_recovery_reserve_armed`,
+`Wb_disk_cleanup_reserved_bytes` and `Wb_disk_write_limited`. Restore
+the previous configuration as a group if needed. Preserve the old
+persisted entries separately from the runtime settings.
+
 ### Managed file and TLS reload
 
 On Unix, a process operator can replace the original `--config` file and
@@ -472,7 +585,17 @@ materials until the new handshakes and requests have been verified.
 | `spool` | `backup_remote_spool_dir` | Require a writable absolute directory outside the data directory. Active captures keep their workspace |
 | `object_store` | `object_store_config` | Build the bucket map before replacement. Existing store handles retain their client |
 | `repl_tls` | `repl_tls_ca`, `repl_tls_cert`, `repl_tls_key`, `repl_tls_mode`, `repl_tls_server_name` | Replace both halves of the native TLS configuration for future connections. Non-loopback endpoints require mTLS |
+| `backup_keys` | `backup_key_file` | Verify the configured repository and keys used by the running process before changing the source for future opens |
+| `rest_previous_keys` | `rest_previous_keys_file` | Require an external REST master key and validate every stored API key envelope before replacing the previous keys |
 | `listener_tls` | `ssl_ca`, `ssl_cert`, `ssl_key`, `ssl_mode`, `rest_ssl_cert`, `rest_ssl_key`, `rest_tls_mode` | Replace the MySQL and REST/MCP acceptors together. A REST-specific pair overrides inheritance |
+
+For managed keys, install server-owned files with mode 0600. Keep old
+material for backups and offline recovery. A change of key file path
+or contents requires a reload. The server keeps the last validated
+generation in memory. A new backup encryption identity requires a new
+repository and full base. Reloading previous REST keys does not change
+the active master key or rewrap stored data keys. See [backup key
+management](backup-and-recovery.md) and [REST authentication](rest-api.md).
 
 A malformed option file prevents the reload. After parsing, each group
 is independent. A rejected group keeps its last active version and other
@@ -493,7 +616,7 @@ SELECT METRIC_NAME, METRIC_VALUE FROM information_schema.WB_ENGINE_STATUS
 `config_reload_attempts` counts completed passes. `config_reload_failures`
 counts passes with errors. `config_reload_<group>_version` counts successful
 publications for that group. These counters reset on process restart.
-The 16 options use the startup file for persistence. SQL compatibility
+The 18 options use the startup file for persistence. SQL compatibility
 variables such as `ssl_cert` do not rotate server credentials. The existing
 `ALTER SYSTEM RELOAD AI CONFIG` and `ALTER SYSTEM RELOAD HTTP CONFIG`
 commands reread the currently active path. Other startup-only changes
@@ -604,8 +727,9 @@ persisted there; it does not read this configuration file.
 Disk pressure protection is enabled by default for persistent read-write
 instances on Linux and macOS. `disk_recovery_reserve_bytes`
 (`WB_DISK_RECOVERY_RESERVE_BYTES`) defaults to 1 GiB (`1073741824` bytes).
-Set a positive byte count to override the reserve size, or set it to `0` to
-disable protection and release any existing reserve at startup. The data and
+Use [online disk layout settings](#resize-memory-and-storage) or the
+startup option to override the reserve size. Zero disables protection
+and releases existing reserves. The data and
 WAL directories must share a filesystem that supports physical file allocation.
 While protection is enabled, also budget **two WAL segments plus 32 MiB**
 (544 MiB with the default 256 MiB segments) for online cleanup. This additional

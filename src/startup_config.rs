@@ -521,12 +521,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         "WB_BINLOG_RETENTION_HOURS",
         OptionKind::U64
     ),
-    spec!(
-        cli,
-        "binlog_retention_bytes",
-        "WB_BINLOG_RETENTION_BYTES",
-        OptionKind::Bytes
-    ),
+    OptionSpec {
+        name: "binlog_retention_bytes",
+        env: "WB_BINLOG_RETENTION_BYTES",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_binlog_retention_bytes"],
+        cli: true,
+        sensitive: false,
+    },
     OptionSpec {
         name: "log_replica_updates",
         env: "WB_LOG_REPLICA_UPDATES",
@@ -620,11 +622,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "disk_recovery_reserve_bytes",
-        "WB_DISK_RECOVERY_RESERVE_BYTES",
-        OptionKind::Bytes
-    ),
+    OptionSpec {
+        name: "disk_recovery_reserve_bytes",
+        env: "WB_DISK_RECOVERY_RESERVE_BYTES",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_disk_recovery_reserve_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "disk_write_min_free_bytes",
         env: "WB_DISK_WRITE_MIN_FREE_BYTES",
@@ -673,7 +678,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!("memory_limit", "WB_MEMORY_LIMIT", OptionKind::Mebibytes),
+    OptionSpec {
+        name: "memory_limit",
+        env: "WB_MEMORY_LIMIT",
+        kind: OptionKind::Mebibytes,
+        aliases: &["wb_memory_limit", "wb_memory_limit_mb", "memory_limit_mb"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "memory_target",
         env: "WB_MEMORY_TARGET",
@@ -1318,11 +1330,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "repl_slot_timeout_ms",
-        "WB_REPL_SLOT_TIMEOUT_MS",
-        OptionKind::U64
-    ),
+    OptionSpec {
+        name: "repl_slot_timeout_ms",
+        env: "WB_REPL_SLOT_TIMEOUT_MS",
+        kind: OptionKind::U64,
+        aliases: &["wb_repl_slot_timeout_ms"],
+        cli: false,
+        sensitive: false,
+    },
     OptionSpec {
         name: "repl_max_inflight_bytes",
         env: "WB_REPL_MAX_INFLIGHT_BYTES",
@@ -1331,11 +1346,14 @@ static OPTION_SPECS: &[OptionSpec] = &[
         cli: false,
         sensitive: false,
     },
-    spec!(
-        "repl_max_retained_bytes",
-        "WB_REPL_MAX_RETAINED_BYTES",
-        OptionKind::Bytes
-    ),
+    OptionSpec {
+        name: "repl_max_retained_bytes",
+        env: "WB_REPL_MAX_RETAINED_BYTES",
+        kind: OptionKind::Bytes,
+        aliases: &["wb_repl_max_retained_bytes"],
+        cli: false,
+        sensitive: false,
+    },
     spec!(
         "repl_tls_mode",
         "WB_REPL_TLS_MODE",
@@ -2939,4 +2957,12 @@ mod release1202_tests {
         assert_eq!(values["WB_REST_ENABLED"], "ON");
         assert_eq!(values["WB_REST_TLS_MODE"], "disabled");
     }
+}
+
+/// Pin a validated generation for the running server. Standalone backup
+/// tools keep their explicit per-command key-file semantics.
+pub fn initialize_managed_keys(
+    db: &std::sync::Arc<crate::storage::Database>,
+) -> Result<(), crate::types::QueryError> {
+    crate::reload::initialize_keys(db)
 }
