@@ -30,9 +30,6 @@ jobs:
     # Leave room for cold sanitizer builds in PR and manual fuzz campaigns.
     timeout-minutes: ${{ github.event_name == 'schedule' && 90 || 45 }}
     env:
-      # nightly-2026-12-29 fails to compile asn1-rs 0.6.2 (E0308 in oid.rs).
-      # Use the last passing compiler for both installation and execution.
-      ASAN_TOOLCHAIN: nightly-2026-12-28
       # Strip debug info and incremental state from the sanitizer build: the
       # path-depended wodenbase crate is recompiled from scratch on every pull
       # request anyway, and both settings dominate ASan compile/link time.
@@ -44,9 +41,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: mkdir -p /tmp/mydb
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends lld
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.ASAN_TOOLCHAIN }}
+      - uses: ./.github/actions/install-sanitizer-rust
+        id: sanitizer
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz@0.13.2
@@ -72,7 +68,7 @@ jobs:
         # long ASan campaign stays on the daily schedule.
         run: >-
           python3 scripts/run_fuzz.py --output /tmp/mydb/fuzz
-          --toolchain "${ASAN_TOOLCHAIN}"
+          --toolchain "${{ steps.sanitizer.outputs.toolchain }}"
           --seconds ${{ github.event_name == 'schedule' && 300 || 10 }}
           --jobs 3
           ${{ github.event_name != 'schedule' && '--skip-slow-triage --skip-target sql_execution_differential' || '' }}

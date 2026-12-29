@@ -1,0 +1,22 @@
+name: Install sanitizer Rust
+description: Install the tested nightly and expose its name for explicit rustup overrides
+inputs:
+  components:
+    description: Additional rustup components required by this job
+    required: false
+    default: ''
+outputs:
+  toolchain:
+    description: Toolchain selected for both installation and execution
+    value: ${{ steps.pin.outputs.toolchain }}
+runs:
+  using: composite
+  steps:
+    # nightly-2026-12-29 rejects asn1-rs 0.6.2 in oid.rs with E0308.
+    - id: pin
+      shell: bash
+      run: echo 'toolchain=nightly-2026-12-28' >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.pin.outputs.toolchain }}
+        components: ${{ inputs.components }}

@@ -55,9 +55,10 @@ else:
         path.write_text(f'#!{sys.executable}\n' + body)
         path.chmod(0o755)
 
-    def run_script(self, filters, mode='pass'):
+    def run_script(self, filters, mode='pass', toolchain='nightly'):
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
                    TSAN_FAKE_CALLS=str(self.calls), TSAN_FAKE_MODE=mode,
+                   WB_TSAN_TOOLCHAIN=toolchain,
                    RUSTFLAGS='--cfg fixture', TSAN_OPTIONS='halt_on_error=1')
         result = subprocess.run(['bash', str(ROOT / 'scripts/run_tsan_btree.sh'), *filters],
                                 env=env, text=True, capture_output=True, timeout=20)
@@ -101,6 +102,19 @@ else:
             self.assertEqual(call['flags'], '--cfg fixture -Zsanitizer=thread')
             self.assertEqual(call['options'], 'halt_on_error=1')
             self.assertTrue(Path(call['tmp']).is_relative_to('/tmp/mydb'))
+
+    def test_pinned_toolchain_is_used_for_host_discovery_listing_and_execution(self):
+        self.executable('rustc', """import os, sys
+if sys.argv[1:] != ['+' + os.environ['WB_TSAN_TOOLCHAIN'], '-vV']:
+    sys.exit(1)
+print('host: x86_64-unknown-linux-gnu')
+""")
+        pin = 'nightly-2026-11-22'
+        result, calls = self.run_script(['first'], toolchain=pin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call['listing'] for call in calls], [True, False])
+        for call in calls:
+            self.assertEqual(call['args'][:2], ['+' + pin, 'test'])
 
     def test_sanitizer_build_excludes_uninstrumented_allocator(self):
         result, calls = self.run_script(['first'])
