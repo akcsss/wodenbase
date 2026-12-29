@@ -690,10 +690,10 @@ async fn sql<E: QueryEngine>(
     let parsed: codec::SqlRequest =
         serde_json::from_slice(&bytes).map_err(|_| Failure::bad("Invalid SQL request fields"))?;
     let (database, items, atomic, timeout) = parsed.items()?;
-    let timeout = timeout.unwrap_or(state.config.default_timeout_ms);
-    if timeout == 0 || timeout > state.config.max_timeout_ms {
-        return Err(Failure::bad("timeout_ms exceeds configured range"));
-    }
+    let timeout = state
+        .config
+        .sql_timeout(timeout)
+        .ok_or_else(|| Failure::bad("timeout_ms exceeds configured range"))?;
     let temporary = session.is_none();
     let session = if let Some(session) = session {
         if database.is_some() {

@@ -21,6 +21,10 @@ impl Database {
             "wb_undo_txn_max_bytes" => self.set_undo_txn_max_bytes(value),
             "wb_undo_retention_guarantee" => self.set_undo_retention_guarantee(value != 0),
             "wb_undo_disk_cap_softfail_warn" => self.set_undo_disk_cap_softfail_warn(value != 0),
+            "wb_checkpoint_interval_ms" => {
+                self.runtime_config_write()?.checkpoint_interval_ms = value;
+                Ok(())
+            }
             "wb_checkpoint_wal_bytes" => self.set_checkpoint_wal_bytes(value),
             "wb_group_commit_us" => self.set_group_commit_us(value),
             "wb_group_commit_adaptive" => self.set_group_commit_adaptive(value != 0),

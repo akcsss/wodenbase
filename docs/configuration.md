@@ -254,6 +254,58 @@ or key options. The server's `auto`/`disabled` values differ from the client's
 <a id="zone-map-maintenance-and-diagnostics-supplement"></a>
 See [Supported Options](configuration-resources.md#supported-options) for the detailed reference.
 
+## Dynamic storage and service limits
+
+The following GLOBAL variables can change while the server runs. SQL
+and the startup file accept each name with or without `wb_`. SHOW and
+persisted entries use the canonical `wb_` names. Changes to the startup
+file take effect at the next restart.
+SQL byte limits take integer bytes. Timeouts and intervals take milliseconds.
+
+| SQL variable | Default | Valid values | When a change takes effect |
+| --- | ---: | --- | --- |
+| `wb_checkpoint_interval_ms` | 60000 | 0 or positive | Next checkpoint poll and dirty-page age calculation |
+| `wb_undo_mem_soft_limit` | 0 | 0 or positive | Next Undo pressure check |
+| `wb_session_result_limit_bytes` | 0 | 0 or positive | Next materialized response reservation, including on existing connections |
+| `wb_session_temp_table_limit` | 1024 | 0 or positive | New sessions |
+| `wb_session_temp_storage_limit_bytes` | 1073741824 | 0 or positive | New sessions |
+| `wb_session_temp_undo_limit_bytes` | 67108864 | 0 or positive | New sessions |
+| `wb_http_max_calls_per_statement` | 1024 | 1–1000000 | First HTTP call of a statement |
+| `wb_http_max_header_bytes` | 65536 | 1–1048576 | New outbound HTTP calls |
+| `wb_http_max_request_bytes` | 4194304 | 1–67108864 | New outbound HTTP calls |
+| `wb_http_max_response_bytes` | 4194304 | 1–67108864 | New outbound HTTP calls |
+| `wb_rest_default_timeout_ms` | 30000 | 1–1073741824 | New REST and MCP SQL requests |
+| `wb_rest_max_timeout_ms` | 300000 | 1–1073741824 | New REST and MCP SQL requests |
+| `wb_rest_max_json_response_bytes` | 16777216 | 1024–1073741824 | New REST SQL results, including the single-row limit for NDJSON |
+| `wb_mcp_max_result_rows` | 1000 | 1–1073741824 | New MCP tool calls |
+| `wb_mcp_max_result_bytes` | 1048576 | 8192–1073741824 | New MCP tool calls, including the envelope |
+| `wb_repl_base_backup_drain_ms` | 3000 | 0–3600000 | Start of the next native base backup drain |
+
+Zero disables the corresponding session limit, Undo soft limit or checkpoint
+time trigger. For base backup, zero allows no wait for conflicting writers.
+The REST default timeout must never exceed the maximum. Raise the maximum
+first when increasing both values, and lower the default first when reducing
+both. The server also validates the resulting pair for the next restart.
+If removing one persisted timeout would leave an invalid pair, remove the
+other override first or set a compatible value before retrying.
+
+An account with `SYSTEM_VARIABLES_ADMIN` or equivalent privileges can use
+`SET GLOBAL` for a runtime change, `SET PERSIST` to also retain it after
+restart or `SET PERSIST_ONLY` to stage it for the next start. These variables
+do not accept `SET SESSION`. `DEFAULT` restores the built-in value, subject
+to the same constraints. `RESET PERSIST` removes a stored override without
+changing the running value.
+
+```sql
+SET GLOBAL wb_checkpoint_interval_ms = 30000;
+SET PERSIST wb_session_temp_table_limit = 512;
+SELECT @@GLOBAL.wb_checkpoint_interval_ms, @@GLOBAL.wb_session_temp_table_limit;
+```
+
+See [storage and memory](configuration-resources.md), [outbound HTTP](http.md),
+[REST](rest-api.md), [MCP](mcp.md) and [native replication](native-replication.md)
+for the corresponding resource accounting rules.
+
 ## Sequence Persistence
 
 See [Sequence Persistence](configuration-resources.md#sequence-persistence) for the detailed reference.
@@ -710,8 +762,10 @@ See the [compatibility reference](mysql80-compatibility.md) for connection initi
 ### Per-Session Explicit Temporary Table Quota
 
 `CREATE TEMPORARY TABLE` uses a dedicated per-session resource budget. The
-following startup options can also be placed in the `[wodenbase]` option file, where
-`0` disables the corresponding session cap; they are not writable SQL sysvars.
+following options set the initial defaults. Change them online using the
+[corresponding GLOBAL variables](#dynamic-storage-and-service-limits).
+Existing sessions retain their quotas and charges. Zero disables the
+corresponding cap for new sessions.
 Each connection is billed independently, renaming a temporary table does not
 create new quota, and CTAS, LOAD DATA, and prepared writes use the same storage
 allocation checks. Exceeding a limit returns 1114 and rolls back the failing

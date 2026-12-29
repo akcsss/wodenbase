@@ -384,6 +384,9 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
     } else {
         None
     };
+    if writable_directory {
+        wodenbase::binlog::stage_server_config(config.binlog.clone()).map_err(startup_error)?;
+    }
     let binlog_recovery =
         (!snapshot && config.binlog.enabled).then(wodenbase::binlog::startup::begin_server_open);
     #[cfg(windows)]
@@ -410,7 +413,9 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         wodenbase::backup::init_background_archiver(Arc::clone(engine.db_handle()))
             .map_err(startup_error)?;
         let binlog_started = Instant::now();
-        wodenbase::binlog::init_global(data_dir.clone(), config.binlog.clone())
+        // Use the effective configuration after sysvar replay, including
+        // overrides of the original Binlog startup options.
+        wodenbase::binlog::init_global(data_dir.clone(), wodenbase::binlog::config_snapshot())
             .map_err(startup_error)?;
         drop(binlog_recovery);
         log_startup_debug(format_args!(

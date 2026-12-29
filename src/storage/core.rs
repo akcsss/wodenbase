@@ -279,7 +279,7 @@ const MAX_FORWARDING_DEPTH: usize = 8;
 // re-ran while the same dirty-page redo floor pinned the WAL, causing multi-
 // second stalls without reclaiming history. Keep time-based checkpoints at a
 // production-scale minute and let a 4 GiB growth bound force earlier work.
-const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 60_000;
+pub(crate) const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MIN_AUTO_CHECKPOINT_INTERVAL_MS: u64 = 5_000;
 const MAX_AUTO_CHECKPOINT_INTERVAL_MS: u64 = 15_000;
@@ -3308,6 +3308,7 @@ fn record_query_buffer_miss() {
 #[derive(Debug, Clone, Copy)]
 struct RuntimeStorageConfig {
     recyclebin: crate::recyclebin::Config,
+    checkpoint_interval_ms: u64,
     checkpoint_wal_bytes: u64,
     buffer_pool_pages: u64,
     undo_retention: Duration,

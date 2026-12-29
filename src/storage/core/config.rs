@@ -246,6 +246,10 @@ impl RuntimeStorageConfig {
                 target_free_pct: env_u64("WB_RECYCLEBIN_TARGET_FREE_PCT", 15),
                 gc_interval_ms: env_u64("WB_RECYCLEBIN_GC_INTERVAL_MS", 10000),
             },
+            checkpoint_interval_ms: config
+                .checkpoint_interval
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64,
             checkpoint_wal_bytes: config.checkpoint_wal_bytes,
             buffer_pool_pages: config.buffer_pool_pages,
             undo_retention: config.undo_retention,

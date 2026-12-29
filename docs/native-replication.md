@@ -145,7 +145,10 @@ Optimizer statistics are authoritative dictionary state received from the source
 
 Capture pauses admission of new writers and lets existing write transactions finish for up to `WB_REPL_BASE_BACKUP_DRAIN_MS` (default 3000 ms). A timeout releases admission and reports active source writers; it does not leave the source frozen. The subsequent file-copy window still pauses physical mutations. During these windows, applications must retry explicit write-admission errors (1290). Resolve XA PREPARED branches with XA COMMIT or XA ROLLBACK before seeding; the native seed protocol currently rejects them explicitly.
 
-`WB_REPL_BASE_BACKUP_DRAIN_MS` accepts 0 through 3,600,000 ms. Capture runs on a blocking worker and sends progress heartbeats every five seconds; the replica's 60-second read timeout measures silence between frames, rather than total capture time. Disconnecting a replica cancels draining and private file copying at their next cancellation check and releases capture admission.
+`WB_REPL_BASE_BACKUP_DRAIN_MS` accepts 0 through 3,600,000 ms.
+Use `SET GLOBAL wb_repl_base_backup_drain_ms` to change the wait for the next
+capture. An active drain keeps its deadline. Zero fails immediately if
+writers still conflict. Capture runs on a blocking worker and sends progress heartbeats every five seconds; the replica's 60-second read timeout measures silence between frames, rather than total capture time. Disconnecting a replica cancels draining and private file copying at their next cancellation check and releases capture admission.
 
 Native protocol version 5 streams large file manifests as bounded continuation frames followed by a final start frame. Each frame retains the 64 MiB protocol ceiling; manifests normally use 4 MiB chunks and are subject to unified memory admission. There is no single-frame limit on the complete file list. All manifest frames must identify the same backup LSN.
 

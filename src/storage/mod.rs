@@ -74,6 +74,7 @@ pub(crate) use core::DeferredCommit;
 pub(crate) use core::DeleteRecheck;
 pub(crate) use core::DmlIgnoreCoercionGuard;
 pub(crate) use core::ExactIndexVisibility;
+pub(crate) use core::DEFAULT_CHECKPOINT_INTERVAL_MS;
 #[cfg(test)]
 pub(crate) use core::VECTOR_BUILD_BEFORE_PUBLISH_HOOK;
 #[cfg(test)]

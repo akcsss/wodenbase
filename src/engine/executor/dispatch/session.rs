@@ -549,6 +549,25 @@ fn execute_set_statement_validated(
         }
     }
 
+    if prepared.len() > 1 {
+        sysvar::builtin::limits::preflight_timeouts(
+            db,
+            prepared.iter().filter_map(|step| match step {
+                PreparedSet::SystemDefault {
+                    name,
+                    set_scope,
+                    coerced,
+                }
+                | PreparedSet::SystemValue {
+                    name,
+                    set_scope,
+                    coerced,
+                } => Some((name.as_str(), *set_scope, coerced)),
+                PreparedSet::UnknownVarWarning { .. } => None,
+            }),
+        )?;
+    }
+
     // Phase 2 — apply system variables. Validation already filtered
     // every common error; the only failure modes left are PERSIST I/O
     // (which MySQL also reports late) and back-end-specific guards.

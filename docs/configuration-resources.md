@@ -210,8 +210,10 @@ statement cache. Execution can consume those values without another deep copy;
 small statements and prepared inputs retain their existing cache routes.
 
 Automatic checkpoints are triggered by `WB_CHECKPOINT_INTERVAL_MS` or
-`WB_CHECKPOINT_WAL_BYTES`. Setting the interval to zero disables only the
-periodic time trigger; WAL-size and explicit checkpoints remain enabled.
+`WB_CHECKPOINT_WAL_BYTES`. Adjust these independently at runtime using
+`wb_checkpoint_interval_ms` and `wb_checkpoint_wal_bytes`. Setting the interval
+to zero disables only the periodic time trigger. WAL-size and explicit
+checkpoints remain enabled.
 Automatic checkpoints use fuzzy semantics: they persist a fixed-size
 explicit `redo_lsn` recovery floor, reclaim only sealed WAL segments, and never
 rewrite a very small active segment. `ALTER SYSTEM CHECKPOINT` and a normal
@@ -525,7 +527,14 @@ use `ProtocolTransient`. Pending binlog images use `BinlogTransient`.
 Inspect `controlled_memory_*_transient_bytes` and corresponding rejection
 metrics in `information_schema.WB_ENGINE_STATUS`.
 
-At startup, `session_result_limit_bytes` / `WB_SESSION_RESULT_LIMIT` sets an
+`wb_undo_mem_soft_limit` sets the byte threshold at which Undo growth
+triggers a purge check. The startup option is `undo_mem_soft_limit`. Zero
+disables this threshold. The separate `wb_undo_mem_cache_limit` controls
+resident Undo payload cache capacity.
+
+`wb_session_result_limit_bytes` changes the limit for future
+response reservations without releasing bytes already retained. At startup,
+`session_result_limit_bytes` / `WB_SESSION_RESULT_LIMIT` sets an
 optional byte ceiling on concurrently retained materialized read responses
 for one registered connection. The default of `0` disables this extra check.
 An over-limit response returns 1037/HY001. This budget excludes streaming
@@ -1468,6 +1477,23 @@ wait times out, the source temporarily degrades to asynchronous to keep later
 commits from waiting repeatedly; semi-sync resumes once enough replica ACKs cover
 the timed-out position, and `Rpl_semi_sync_source_status` reflects the degraded
 state.
+
+Startup applies persisted `sync_binlog`, `max_binlog_size`,
+`log_replica_updates`, `rpl_semi_sync_source_enabled`,
+`rpl_semi_sync_source_timeout`, `rpl_semi_sync_source_wait_for_replica_count`
+and `rpl_semi_sync_source_wait_no_replica` before publishing the Binlog
+writer. Their persisted values override the startup defaults even when
+binary logging is off. Enabling the writer itself still requires `log_bin`
+at startup.
+
+The legacy `rpl_semi_sync_master_*` and `rpl_semi_sync_slave_enabled`
+names share their persisted settings with the corresponding `source` and
+`replica` names. Both spellings remain visible in `SHOW GLOBAL VARIABLES`.
+Use either spelling for `SET PERSIST`, `SET PERSIST_ONLY` or `RESET PERSIST`.
+For older files containing both spellings, the newer timestamp wins.
+Equal timestamps favor the current spelling. The persisted view reports
+one entry under the current name. A replica wait count of zero is
+normalized to one before persistence, matching the effective quorum.
 
 `sync_binlog=0` relies on OS flushing, `1` syncs every binlog commit group,
 and `N>1` syncs every N groups. Rotation closes the outstanding sync interval

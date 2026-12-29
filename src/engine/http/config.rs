@@ -37,24 +37,23 @@ pub(crate) struct Limits {
 }
 impl Limits {
     pub fn load() -> Result<Self, QueryError> {
+        use crate::engine::sysvar::builtin::limits;
+        let current = |limit: &limits::Limit| {
+            limit
+                .checked()
+                .map(|n| n as usize)
+                .map_err(|_| error("ER_HTTP_INVALID_ARGUMENT", "invalid HTTP resource setting"))
+        };
         Ok(Self {
             inflight: limit("WB_HTTP_MAX_INFLIGHT", 32, 256)?,
             queue: limit("WB_HTTP_MAX_QUEUE", 128, 4096)?,
             memory: limit("WB_HTTP_MEMORY_LIMIT_MB", 128, 65536)?
                 .checked_mul(1024 * 1024)
                 .ok_or_else(|| error("ER_HTTP_INVALID_ARGUMENT", "memory limit overflow"))?,
-            request: limit(
-                "WB_HTTP_MAX_REQUEST_BYTES",
-                4 * 1024 * 1024,
-                64 * 1024 * 1024,
-            )?,
-            response: limit(
-                "WB_HTTP_MAX_RESPONSE_BYTES",
-                4 * 1024 * 1024,
-                64 * 1024 * 1024,
-            )?,
-            headers: limit("WB_HTTP_MAX_HEADER_BYTES", 64 * 1024, 1024 * 1024)?,
-            calls: limit("WB_HTTP_MAX_CALLS_PER_STATEMENT", 1024, 1_000_000)?,
+            request: current(&limits::HTTP_REQUEST)?,
+            response: current(&limits::HTTP_RESPONSE)?,
+            headers: current(&limits::HTTP_HEADERS)?,
+            calls: current(&limits::HTTP_CALLS)?,
         })
     }
 }

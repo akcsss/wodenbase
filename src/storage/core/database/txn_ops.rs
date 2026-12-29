@@ -2665,6 +2665,14 @@ impl Database {
         Ok(())
     }
 
+    pub fn checkpoint_interval_ms(&self) -> u64 {
+        self.runtime_config_read().checkpoint_interval_ms
+    }
+
+    pub fn undo_mem_soft_limit_bytes(&self) -> u64 {
+        self.runtime_config_read().undo_mem_soft_limit_bytes
+    }
+
     pub fn checkpoint_wal_bytes(&self) -> u64 {
         self.runtime_config_read().checkpoint_wal_bytes
     }
@@ -3111,6 +3119,10 @@ impl Database {
     /// P0/B2 - Set the in-memory undo `records` soft cap in bytes (0 =
     /// disabled). Over-cap fires an immediate `purge_obsolete_undo()`.
     pub fn set_undo_mem_soft_limit_bytes(&self, bytes: u64) -> Result<(), QueryError> {
+        // Serialize the manager change and its status mirror without nesting
+        // the Undo and runtime config locks in opposite orders.
+        static UPDATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _update = UPDATE.lock();
         self.undo_lock()?.set_mem_soft_limit_bytes(bytes);
         self.runtime_config_write()?.undo_mem_soft_limit_bytes = bytes;
         Ok(())
@@ -5236,10 +5248,9 @@ impl Database {
     /// 1.25 intervals of WAL, while hot pages are written at most a few
     /// times per interval.
     fn redo_age_lag(&self) -> Duration {
-        let interval = if self.config.checkpoint_interval.is_zero() {
-            Duration::from_millis(DEFAULT_CHECKPOINT_INTERVAL_MS)
-        } else {
-            self.config.checkpoint_interval
+        let interval = match self.checkpoint_interval_ms() {
+            0 => Duration::from_millis(DEFAULT_CHECKPOINT_INTERVAL_MS),
+            ms => Duration::from_millis(ms),
         };
         (interval / 4).max(Duration::from_secs(1))
     }
@@ -5264,18 +5275,15 @@ impl Database {
         // retained history (in-flight txn undo chains, replication
         // slots) keeps the WAL above the threshold even though another
         // checkpoint cannot shrink it.
-        let wal_threshold = self.runtime_config_read().checkpoint_wal_bytes;
+        let runtime = self.runtime_config_read();
+        let wal_threshold = runtime.checkpoint_wal_bytes;
         let wal_bytes = self.log_state_atomics.wal_bytes();
         let baseline = self
             .wal_bytes_after_last_checkpoint_atomic
             .load(Ordering::Acquire);
         let size_triggered = wal_bytes.saturating_sub(baseline) >= wal_threshold;
         let last_unix_ms = self.last_checkpoint_unix_ms_atomic.load(Ordering::Acquire);
-        let interval = self
-            .config
-            .checkpoint_interval
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+        let interval = runtime.checkpoint_interval_ms;
         // The unix-ms atomic is armed to the startup time when the
         // Database opens, so the interval trigger works from the first
         // process minute onward (it used to stay dead until a first
@@ -5815,11 +5823,7 @@ impl Database {
             prepared_plan_compiles,
             prepared_dml_reuses,
             prepared_dml_compiles,
-            checkpoint_interval_ms: self
-                .config
-                .checkpoint_interval
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64,
+            checkpoint_interval_ms: runtime_config.checkpoint_interval_ms,
             checkpoint_wal_bytes: runtime_config.checkpoint_wal_bytes,
             startup_validate_indexes: self.config.startup_validate_indexes,
             last_checkpoint_unix_ms: checkpoint.last_checkpoint_unix_ms,
@@ -8176,6 +8180,17 @@ mod audit1031_checkpoint_interval_tests {
         db.last_checkpoint_lsn_atomic.store(0, Ordering::Release);
         db.last_checkpoint_unix_ms_atomic
             .store(1, Ordering::Release);
+        assert_eq!(db.should_checkpoint(), None);
+        db.set_storage_variable("wb_checkpoint_interval_ms", 8000)
+            .unwrap();
+        assert_eq!(db.redo_age_lag(), Duration::from_secs(2));
+        assert_eq!(db.should_checkpoint(), Some(CHECKPOINT_TRIGGER_TIME));
+        db.set_storage_variable("wb_checkpoint_interval_ms", 0)
+            .unwrap();
+        assert_eq!(
+            db.redo_age_lag(),
+            Duration::from_millis(DEFAULT_CHECKPOINT_INTERVAL_MS / 4)
+        );
         assert_eq!(db.should_checkpoint(), None);
         db.set_checkpoint_wal_bytes(1).unwrap();
         db.wal_bytes_after_last_checkpoint_atomic

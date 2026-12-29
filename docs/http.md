@@ -204,8 +204,12 @@ http_max_calls_per_statement = 1024
 ```
 
 Each setting has the equivalent uppercase environment variable, for example
-`WB_HTTP_MAX_INFLIGHT`. Capacity settings are startup settings. Per-call
-options can only tighten the applicable ceilings. The default account
+`WB_HTTP_MAX_INFLIGHT`. Inflight, queue and memory limits are fixed at startup.
+`SET GLOBAL wb_http_max_calls_per_statement` changes the send budget captured
+on the first HTTP call of a statement. Nested calls share that budget.
+`wb_http_max_header_bytes`, `wb_http_max_request_bytes` and
+`wb_http_max_response_bytes` apply to new calls. Per-call options can only
+tighten the applicable ceilings. See [dynamic limits](configuration.md#dynamic-storage-and-service-limits). The default account
 concurrency limit is four. Redirects count against the statement send limit.
 HTTP and AI have separate policy, permission, admission, and enable controls.
 

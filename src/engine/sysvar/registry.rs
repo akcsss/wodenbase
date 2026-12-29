@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use super::backend::SysVar;
+use super::builtin::binlog::config_name;
 use super::ctx::{ReadCtx, WriteCtx};
 use super::errors::{access_denied, unknown_system_variable};
 use super::meta::{Access, Scope, SetScope};
@@ -102,13 +103,13 @@ impl Registry {
         self.provenance.snapshot()
     }
     pub(crate) fn provenance(&self, name: &str) -> Option<VariableProvenance> {
-        self.provenance.read().get(name).cloned()
+        self.provenance.read().get(config_name(name)).cloned()
     }
 
     fn startup_provenance(&self, name: &str, source: &'static str, path: Option<String>) {
         if let Some(var) = self.get(name) {
             self.provenance.write().insert(
-                var.def.name,
+                config_name(var.def.name),
                 VariableProvenance {
                     source,
                     path,
@@ -456,7 +457,7 @@ impl Registry {
                     }
                     Scope::Global => {
                         self.provenance.write().insert(
-                            var.def.name,
+                            config_name(var.def.name),
                             VariableProvenance {
                                 source: "DYNAMIC",
                                 path: None,
@@ -640,9 +641,15 @@ impl Registry {
 /// session bypasses it anyway).
 pub fn apply_persisted_on_startup(db: &Database) {
     let store: &std::sync::Arc<PersistedVariables> = db.persisted_variables();
-    let entries = store.snapshot();
+    let mut entries = store.snapshot();
     if entries.is_empty() {
         return;
+    }
+    if let Some(index) = entries
+        .iter()
+        .position(super::builtin::limits::replay_max_first)
+    {
+        entries[..=index].rotate_right(1);
     }
     let mut sys = SessionContext::system_default();
     for entry in entries {

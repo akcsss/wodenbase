@@ -25,6 +25,15 @@ pub struct RestConfig {
     pub transaction_idle: Duration,
 }
 impl RestConfig {
+    pub(crate) fn sql_timeout(&self, requested: Option<u64>) -> Option<u64> {
+        let (default, max) = crate::engine::sysvar::builtin::limits::timeouts(
+            self.default_timeout_ms,
+            self.max_timeout_ms,
+        );
+        let timeout = requested.unwrap_or(default);
+        (1..=max).contains(&timeout).then_some(timeout)
+    }
+
     pub fn from_startup() -> std::io::Result<Self> {
         let get = |name: &str, default: &str| {
             crate::startup_config::var(&format!("WB_REST_{name}"))
