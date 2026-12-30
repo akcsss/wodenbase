@@ -176,8 +176,9 @@ struct State {
     // Second moment of live sizes. Derived on load, never serialized.
     list_square_sum: u128,
     list_pages: Vec<AtomicU64>,
-    /// Per entry: its code location, [`NO_CODE`] or [`DELETED_WORD`]. Phase
-    /// one of a paged coded scan reads only these words, not the entries.
+    /// Per entry: a code location, a clustered native SQ8 VID when there
+    /// is no code plane, [`NO_CODE`] or [`DELETED_WORD`]. Run lengths exist
+    /// only in memory and are revoked on deletion or list reassignment.
     scan_words: Vec<u64>,
     /// Scan-code codec over exact or reconstructed numeric rows, fixed at training.
     codec: Option<Arc<ScanCodec>>,
@@ -1902,7 +1903,18 @@ impl NativeIvf {
                 destination.swap(i, target);
             }
         }
-        if self.file.is_some() && state.codec.is_some() {
+        let native_sq8 =
+            state.codec.is_none() && self.quantizer().is_some_and(|q| q.name() == "sq8");
+        if self.file.is_some() && (state.codec.is_some() || native_sq8) {
+            if native_sq8 {
+                for (entry, word) in state.entries.iter().zip(&mut state.scan_words) {
+                    *word = if entry.deleted {
+                        DELETED_WORD
+                    } else {
+                        entry.vid
+                    };
+                }
+            }
             clear_runs(&mut state.scan_words);
             for list in &state.lists {
                 let mut pos = 0;
@@ -2607,10 +2619,8 @@ impl NativeIvf {
         Ok(())
     }
 
-    /// SQ8 list scan: each record is located once, hinted whole a few rows
-    /// before it is scored (and by its first line a code page ahead, so the
-    /// hardware streamer has ramped up when the scan reaches that page), then
-    /// scored in batches sharing the existing code-kernel query weights.
+    /// Scan clustered SQ8 slots a page at a time. Scattered and resident
+    /// records keep the lookahead ring and individual payload validation.
     #[allow(clippy::too_many_arguments)]
     fn scan_sq8<'p>(
         &self,
@@ -2620,20 +2630,80 @@ impl NativeIvf {
         prepared: &super::quantization::QuantQuery,
         best: &mut TopK,
         payload: impl Fn(&'p Entry) -> Result<&'p [u8], QueryError>,
-        prefetch_far: impl Fn(&'p Entry),
+        mapped: Option<&'p crate::storage::MappedVectorNavigation>,
     ) -> Result<(), QueryError> {
         const LOOKAHEAD: usize = 8;
         const PAGE_AHEAD: usize = 24;
         const RING: usize = 16;
         let quantizer = self.quantizer().ok_or_else(super::persistence::corrupt)?;
+        let score_group = |best: &mut TopK, (last, live, rows): (usize, usize, [&[u8]; 4])| {
+            let distances =
+                quantizer.scan_payloads4(rows, self.file.as_ref(), query, Some(prepared))?;
+            for (offset, distance) in distances.into_iter().take(live).enumerate() {
+                best.push(last - offset, distance);
+            }
+            Ok::<_, QueryError>(())
+        };
         let mut ring: [(usize, &[u8]); RING] = [(0, &[]); RING];
         for probe in probes {
             let list = &state.lists[probe.id];
+            let mut pending = None;
             let (mut cursor, mut queued, mut taken) = (0usize, 0usize, 0usize);
             loop {
+                // Drain any irregular prefix before entering a contiguous
+                // run. Clustering assigns consecutive IDs in posting order.
+                if let Some(view) = mapped.filter(|_| queued == taken && cursor < list.len()) {
+                    let id = list[cursor];
+                    let word = state.scan_words[id];
+                    let run = run_len(word);
+                    if run != 0 {
+                        if let Some(&ahead) = list.get(cursor + run) {
+                            let next = state.scan_words[ahead];
+                            if next < DELETED_WORD {
+                                view.prefetch_native_ivf_page(next & !RUN_MASK);
+                            }
+                        }
+                        let record = view.native_ivf_run(word & !RUN_MASK, run)?;
+                        // Native records grow down from the end of the page.
+                        // Visit slots backwards to stream bytes forwards. The
+                        // heap orders by (total distance, ID), including ties.
+                        let mut end = run;
+                        while end != 0 {
+                            let live = end.min(4);
+                            let rows = [
+                                record(end - 1)?,
+                                record(end.saturating_sub(2))?,
+                                record(end.saturating_sub(3))?,
+                                record(end.saturating_sub(4))?,
+                            ];
+                            // Overlap the next group's tag, norm and code loads
+                            // with scoring the previous group, even across pages.
+                            for row in &rows[..live] {
+                                prefetch_whole(row);
+                            }
+                            if let Some(group) = pending.replace((id + end - 1, live, rows)) {
+                                score_group(best, group)?;
+                            }
+                            end -= live;
+                        }
+                        cursor += run;
+                        if cursor % 1024 < run {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        continue;
+                    }
+                }
+                if let Some(group) = pending.take() {
+                    score_group(best, group)?;
+                }
                 while queued - taken < LOOKAHEAD && cursor < list.len() {
-                    if let Some(&far) = list.get(cursor + PAGE_AHEAD) {
-                        prefetch_far(&state.entries[far]);
+                    if let Some(view) = mapped {
+                        if run_len(state.scan_words[list[cursor]]) != 0 {
+                            break;
+                        }
+                        if let Some(&far) = list.get(cursor + PAGE_AHEAD) {
+                            view.prefetch_navigation_node(state.entries[far].vid);
+                        }
                     }
                     if cursor % 1024 == 0 && cursor != 0 {
                         crate::engine::cancel::check_cancelled()?;
@@ -2650,6 +2720,9 @@ impl NativeIvf {
                     queued += 1;
                 }
                 if taken == queued {
+                    if cursor < list.len() {
+                        continue;
+                    }
                     break;
                 }
                 let live = (queued - taken).min(4);
@@ -3419,7 +3492,7 @@ impl NativeIvf {
                         .map(|v| v.payload.as_slice())
                         .ok_or_else(super::persistence::corrupt)
                 },
-                |_| {},
+                None,
             )),
             (Some(file), None) if mapped && sq8 => file.with_query_navigation_mapping(|view| {
                 self.scan_sq8(
@@ -3429,7 +3502,7 @@ impl NativeIvf {
                     prepared.as_ref().unwrap(),
                     &mut best,
                     |e| view.native_payload(e.vid),
-                    |e| view.prefetch_navigation_node(e.vid),
+                    state.codec.is_none().then_some(view),
                 )
             }),
             (None, None) => Some(self.scan_lists(
