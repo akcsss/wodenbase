@@ -2,8 +2,13 @@
 # No external syntax image is needed before the build can start.
 ARG RUST_IMAGE=rust:1.95.0-slim-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
+ARG RELEASE_VERSION
+# BUILD_MODE selects source or release. A version alone implies release.
+ARG BUILD_MODE=${RELEASE_VERSION:+release}
+# A pinned build skips the mutable latest-release URL entirely.
+ARG RELEASE_BASE=${RELEASE_VERSION:+release-tools}
 
-FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS builder
+FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS wodenbase-build-source
 
 ARG BUILDARCH
 ARG TARGETARCH
@@ -65,6 +70,48 @@ RUN --mount=type=cache,id=wodenbase-cargo-registry,target=/usr/local/cargo/regis
     && install -D "target/$(cat /rust-target)/release/wodenbase-cli" /out/wodenbase-cli \
     && cargo metadata --manifest-path clients/wodenbase-cli/Cargo.toml --locked --filter-platform "$(cat /rust-target)" --format-version 1 > /out/cli-metadata.json \
     && python3 scripts/release_licenses.py --source /usr/src/wodenbase --output /out --metadata /out/metadata.json --extra-metadata /out/cli-metadata.json --extra-lockfile clients/wodenbase-cli/Cargo.lock
+
+FROM ${RUNTIME_IMAGE} AS release-tools
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /out
+
+FROM release-tools AS release-latest
+# Remote ADD lets BuildKit revalidate the manifest even on a warm cache.
+ADD https://github.com/yzsind/wodenbase/releases/latest/download/SHA256SUMS /out/SHA256SUMS
+
+FROM ${RELEASE_BASE:-release-latest} AS wodenbase-build-release
+ARG RELEASE_VERSION
+ARG TARGETARCH
+ARG TARGETOS
+RUN set -eu; \
+    case "$TARGETOS/$TARGETARCH" in \
+        linux/amd64) arch=x86_64 ;; \
+        linux/arm64) arch=arm64 ;; \
+        *) echo "Unsupported release platform: $TARGETOS/$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ -n "${RELEASE_VERSION:-}" ]; then \
+        version="${RELEASE_VERSION#v}"; \
+    else \
+        version=$(awk -F '[-[:space:]]+' -v target="$arch.tar.gz" \
+            'NF == 5 && $2 == "wodenbase" && $4 == "linux" && $5 == target { version = $3; count++ } END { if (count == 1) print version }' SHA256SUMS); \
+        test -n "$version" || { echo "Expected one Linux $arch archive in the latest release SHA256SUMS" >&2; exit 1; }; \
+    fi; \
+    echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Expected release version like 1.2.1" >&2; exit 1; }; \
+    echo "Packaging wodenbase v$version for linux/$TARGETARCH"; \
+    url="https://github.com/yzsind/wodenbase/releases/download/v$version"; \
+    archive="wodenbase-$version-linux-$arch.tar.gz"; \
+    if [ -n "${RELEASE_VERSION:-}" ]; then curl -fsSL --retry 3 "$url/SHA256SUMS" -o SHA256SUMS; fi; \
+    curl -fsSL --retry 3 "$url/$archive" -o "$archive"; \
+    awk -v file="$archive" '$2 == file { print }' SHA256SUMS | sha256sum --check --strict -; \
+    tar -xzf "$archive" --strip-components=1 --no-same-owner; \
+    rm "$archive" SHA256SUMS
+
+# BuildKit skips the unused stage, including its base image and build tools.
+FROM wodenbase-build-${BUILD_MODE:-source} AS builder
 
 FROM ${RUNTIME_IMAGE} AS runtime
 
