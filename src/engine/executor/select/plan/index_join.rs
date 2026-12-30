@@ -250,21 +250,6 @@ pub(in crate::engine::executor::select) fn compile_index_lookup_plan(
     let mut range: Option<RangeSpec> = None;
     let mut forced_empty = false;
 
-    // Look up the collation of a base column on the inner table, used when
-    // the index key part is `IndexKeyPart::Column` and the column is a
-    // collated string type. Functional / expression key parts have no
-    // associated column collation — their persisted entries always go
-    // through `KeyPart::from_column_value` (no collation), so we leave
-    // those slots `None`.
-    let column_collation = |name: &str| -> Option<String> {
-        right_table
-            .schema
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
-            .and_then(|c| c.collation.clone())
-    };
-
     for (pos, column) in right_index.columns.iter().enumerate() {
         // Per-part matcher: a column part compares by name, a
         // functional part compares by AST fingerprint so
@@ -294,39 +279,13 @@ pub(in crate::engine::executor::select) fn compile_index_lookup_plan(
                 None => false,
             }
         };
-        let part_data_type = || -> Result<crate::storage::DataTypeKind, QueryError> {
-            match part {
-                Some(crate::storage::IndexKeyPart::Column(name)) => {
-                    column_data_type(&right_table.schema, name)
-                }
-                Some(crate::storage::IndexKeyPart::Expression(expr_part)) => {
-                    Ok(expr_part.data_type.clone())
-                }
-                None => column_data_type(&right_table.schema, column),
-            }
-        };
-        let part_collation = || -> Option<String> {
-            match part {
-                Some(crate::storage::IndexKeyPart::Column(name)) => column_collation(name),
-                Some(crate::storage::IndexKeyPart::Expression(_)) => None,
-                None => column_collation(column),
-            }
-        };
-
         let part_target = || -> Result<crate::storage::ParamTarget, QueryError> {
             if let Some(crate::storage::IndexKeyPart::Expression(expr)) = part {
                 return Ok(crate::storage::schema::index_expression_param_target(expr));
             }
-            let unsigned = match part {
-                Some(crate::storage::IndexKeyPart::Column(name)) => {
-                    right_table.schema.columns[right_table.schema.column_index(name)?].unsigned
-                }
-                _ => false,
-            };
-            Ok(crate::storage::ParamTarget::for_column_with_collation(
-                &part_data_type()?,
-                unsigned,
-                part_collation().as_deref(),
+            let pos = right_table.schema.column_index(column)?;
+            Ok(crate::planner::index_bounds::join_column_target(
+                &right_table.schema.columns[pos],
             ))
         };
 
@@ -548,17 +507,6 @@ pub(in crate::engine::executor::select) fn index_nested_loop_batch_eligibility(
         Ok(_) => "eligible",
         Err(_) => "off",
     }
-}
-
-/// Look up the `DataTypeKind` of a column by name. Mirrors the
-/// `column_index` path used by `key_part_for_index_column`, but is
-/// done once per compile rather than per outer row.
-pub(super) fn column_data_type(
-    schema: &TableSchema,
-    column: &str,
-) -> Result<DataTypeKind, QueryError> {
-    let idx = schema.column_index(column)?;
-    Ok(schema.columns[idx].data_type.clone())
 }
 
 pub(super) fn key_part_for_lookup_target(

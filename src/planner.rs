@@ -43,6 +43,7 @@ pub(crate) use estimate::{
 #[cfg(test)]
 mod expr_visit_tests;
 pub(crate) mod index_bounds;
+pub(crate) mod join_access;
 use crate::engine::executor::select::plan::PhysicalExprTypes;
 use crate::parser::boolean::flip_cmp as mirror_cmp_op;
 use crate::parser::boolean::flip_cmp;
@@ -20890,7 +20891,7 @@ fn write_in_lookup_preserves_comparison(
 /// that one integer. At 2^53 even its successor can compare equal.
 /// This is a per-execution lookup hint, never a rewrite of the predicate
 /// or a value stored in a reusable plan.
-fn multi_write_constraint(
+fn join_constraint(
     expr: &Expr,
     target: crate::storage::ParamTarget,
 ) -> Option<PlanConstraintValue> {
@@ -20920,94 +20921,6 @@ fn multi_write_constraint(
         PlanConstraintValue::Statement(_) => None,
     };
     Some(normalized.unwrap_or(constraint))
-}
-
-/// A mandatory, qualified equality on every part of a unique key can
-/// restrict a multi-writer's input before materialization. Do not propagate
-/// across join equalities: the two column domains need not be identical.
-pub(crate) fn multi_write_probe<'a>(
-    table: &'a TableSchema,
-    alias: &str,
-    (selection, joins): (&Expr, &[crate::parser::Join]),
-) -> Option<(&'a IndexSchema, IndexKey)> {
-    if table.is_partitioned() || table.system || table.id == 0 {
-        return None;
-    }
-    let mut terms = Vec::new();
-    collect_expr_conjuncts(selection, &mut terms);
-    // For inner joins every ON clause must also hold. Use only a
-    // column's direct equality with a scalar, never a transitive equality.
-    for condition in joins.iter().filter_map(|join| join.condition.as_ref()) {
-        collect_expr_conjuncts(condition, &mut terms);
-    }
-    table
-        .iter_queryable_indexes()
-        .filter(|index| {
-            index.unique
-                && !index.expanded_unique()
-                && index.supports_scalar_access()
-                && index.predicate.is_none()
-                && !index.columns.is_empty()
-                && !index.column_prefix_lengths.iter().any(Option::is_some)
-                && !index.key_expressions.iter().any(Option::is_some)
-        })
-        .find_map(|index| {
-            let mut parts = Vec::with_capacity(index.columns.len());
-            for (pos, column) in index.columns.iter().enumerate() {
-                // ENUM/SET, CHAR padding and BIT need distinct comparison
-                // proofs even when their lookup target is string/integer.
-                use crate::storage::DataTypeKind;
-                if !matches!(
-                    table.columns[table.find_column_index(column)?].data_type,
-                    DataTypeKind::TinyInt
-                        | DataTypeKind::SmallInt
-                        | DataTypeKind::MediumInt
-                        | DataTypeKind::Int
-                        | DataTypeKind::BigInt
-                        | DataTypeKind::VarChar { .. }
-                ) {
-                    return None;
-                }
-                let target = target_for_index_column(table, index, pos);
-                let part = terms.iter().find_map(|term| {
-                    let Expr::Binary {
-                        left,
-                        op: BinaryOp::Eq,
-                        right,
-                    } = term
-                    else {
-                        return None;
-                    };
-                    let (path, value) = match (&**left, &**right) {
-                        (Expr::CompoundIdentifier(path), value)
-                        | (value, Expr::CompoundIdentifier(path)) => (path, value),
-                        _ => return None,
-                    };
-                    let [qualifier, name] = path.as_slice() else {
-                        return None;
-                    };
-                    if !qualifier.eq_ignore_ascii_case(alias)
-                        || !name.eq_ignore_ascii_case(column)
-                        || !matches!(
-                            value,
-                            Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_)
-                        )
-                    {
-                        return None;
-                    }
-                    let value = multi_write_constraint(value, target)?;
-                    if !write_in_lookup_preserves_comparison(target, std::slice::from_ref(&value)) {
-                        return None;
-                    }
-                    let part = constraint_key_part_for_index(&value, target, index, pos)?
-                        .resolve_param()
-                        .ok()?;
-                    (!matches!(part, KeyPart::Null)).then_some(part)
-                })?;
-                parts.push(part);
-            }
-            Some((index, IndexKey::from(parts)))
-        })
 }
 
 /// Enumerate a finite IN domain for a write without changing its predicate.

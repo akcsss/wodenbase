@@ -22,6 +22,10 @@ async fn prepared_read_view_and_locking_subqueries_follow_the_active_transaction
     for sql in [
         "CREATE USER 'tx_client'@'%' IDENTIFIED WITH mysql_native_password BY 'local'",
         "GRANT SELECT,INSERT,UPDATE,DELETE ON test.* TO 'tx_client'@'%'",
+        "CREATE TABLE tags(tenant INT,code VARCHAR(20),n INT,PRIMARY KEY(tenant,code)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "CREATE TABLE tag_links(n INT PRIMARY KEY,tenant INT,code VARCHAR(20),UNIQUE KEY lookup_code(code,tenant)) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        "INSERT INTO tags VALUES(1,'red',1),(2,'red',2),(1,'blue',3)",
+        "INSERT INTO tag_links VALUES(11,1,'Red'),(13,1,'Blue')",
         "CREATE TABLE ta(id INT PRIMARY KEY,v INT)",
         "CREATE TABLE tb(id INT PRIMARY KEY,v INT)",
         "INSERT INTO ta VALUES(1,10),(2,20),(3,30)",
@@ -49,13 +53,36 @@ async fn prepared_read_view_and_locking_subqueries_follow_the_active_transaction
             .read_timeout(Some(Duration::from_secs(10)))).unwrap();
         let mut a=connect();
         let mut b=connect();
+        let mixed=a.prep("SELECT x.n,y.n FROM tags x LEFT JOIN tag_links y ON x.tenant=y.tenant AND x.code=y.code WHERE x.tenant=? AND x.code=? FOR UPDATE SKIP LOCKED").unwrap();
+        for (key,expected) in [
+            ((1,"RED"),Some((1,Some(11)))),
+            ((2,"red"),Some((2,None))),
+            ((1,"unknown"),None),
+            ((1,"blue"),Some((3,Some(13)))),
+        ] {
+            assert_eq!(a.exec_first::<(i32,Option<i32>),_,_>(&mixed,key).unwrap(),expected);
+        }
         let batch=a.prep("SELECT x.id FROM (SELECT ? AS id UNION ALL SELECT ?) r JOIN ta x ON x.id=r.id ORDER BY x.id FOR UPDATE SKIP LOCKED").unwrap();
         b.query_drop("BEGIN").unwrap();
         b.query_drop("SELECT id FROM ta WHERE id=2 FOR UPDATE").unwrap();
+        let outer=a.prep("SELECT x.id,y.id FROM ta x LEFT JOIN tb y ON x.id=y.id AND y.v>? WHERE x.id=? FOR UPDATE OF x SKIP LOCKED").unwrap();
+        for (params,expected) in [
+            ((0,1),Some((1,Some(1)))),
+            ((50,3),Some((3,None))),
+            ((0,2),None),
+            ((0,3),Some((3,Some(3)))),
+        ] {
+            assert_eq!(a.exec_first::<(i32,Option<i32>),_,_>(&outer,params).unwrap(),expected);
+        }
+        let joined=a.prep("SELECT x.id FROM ta x FORCE INDEX(PRIMARY) STRAIGHT_JOIN tb y ON y.id=x.id WHERE x.id IN (?,?) ORDER BY x.id FOR UPDATE SKIP LOCKED").unwrap();
+        for (keys,expected) in [((1,2),vec![1]),((3,3),vec![3]),((2,2),vec![])] {
+            assert_eq!(a.exec::<i32,_,_>(&joined,keys).unwrap(),expected);
+        }
         for (keys,expected) in [((1,2),vec![1]),((3,3),vec![3,3]),((2,2),vec![])] {
             assert_eq!(a.exec::<i32,_,_>(&batch,keys).unwrap(),expected);
         }
         b.query_drop("ROLLBACK").unwrap();
+        assert_eq!(a.exec::<i32,_,_>(&joined,(3,2)).unwrap(),vec![2,3]);
         assert_eq!(a.exec::<i32,_,_>(&batch,(3,2)).unwrap(),vec![2,3]);
         let view=a.prep("WITH z AS (SELECT id,v FROM ta) SELECT x.v,y.v,t.v FROM z x JOIN z y ON x.id=y.id JOIN ta t ON t.id=x.id WHERE x.id=?").unwrap();
         a.query_drop("BEGIN").unwrap();

@@ -216,13 +216,26 @@ pub(in crate::engine::executor) fn execute_explain(
         let txn = ensure_statement_txn(db, session)?;
         acquire_serializable_select_table_locks(db, session, txn, &target)?;
     }
+    let inputs = match &target {
+        Statement::Select(select)
+            if select.for_update
+                && !select.joins.is_empty()
+                && select.derived.is_none()
+                && select.joins.iter().all(|j| j.derived.is_none())
+                && !protected =>
+        {
+            let resolved = super::super::locking_join::resolve_sources(db, select)?;
+            join_inputs(db, &resolved, true)?
+        }
+        _ => Vec::new(),
+    };
     let workload_target = (format == ExplainFormat::Json).then(|| target.clone());
     let mut response = execute_explain_inner(db, session, target, format, analyze, registry)?;
     if details_allowed || !(protected || crate::engine::rls::policy_access_observed()) {
         if let Some(target) = workload_target {
             annotate_workload(db, session, &target, &mut response)?;
         }
-        locking.annotate(format, &mut response)?;
+        locking.annotate(format, &mut response, &inputs)?;
         return Ok(response);
     }
     // Rewritten SQL is part of the detailed plan and follows its security
@@ -334,19 +347,49 @@ impl ExplainLocks {
         self,
         format: ExplainFormat,
         response: &mut QueryResponse,
+        inputs: &[JoinInput],
     ) -> Result<(), QueryError> {
-        if self.0.is_empty() || format == ExplainFormat::Traditional {
+        if self.0.is_empty() {
             return Ok(());
         }
         let QueryResponse::ResultSet(result) = response else {
             return Ok(());
         };
+        if format == ExplainFormat::Traditional {
+            for row in &mut result.rows {
+                if row.len() < 12 {
+                    continue;
+                }
+                let name = row[2].to_display_string();
+                if let Some(input) = inputs.iter().find(|s| s.table.eq_ignore_ascii_case(&name)) {
+                    let changed = row[4].to_display_string() != input.access_type
+                        || row[6] != input.key.clone().map(Value::String).unwrap_or(Value::Null);
+                    if changed {
+                        row[7] = Value::Null;
+                        row[8] = Value::Null;
+                        row[9] = Value::Null;
+                    }
+                    row[4] = Value::String(input.access_type.into());
+                    row[6] = input.key.clone().map(Value::String).unwrap_or(Value::Null);
+                    row[11] = Value::String("Locking join input; predicate recheck".into());
+                }
+            }
+            return Ok(());
+        }
         let Some(Value::String(text)) = result.rows.first_mut().and_then(|row| row.first_mut())
         else {
             return Ok(());
         };
         match format {
             ExplainFormat::Tree => {
+                for input in inputs {
+                    text.push_str(&format!(
+                        "\nLocking join input {} access={} key={} (predicate recheck)",
+                        input.table,
+                        input.access_type,
+                        input.key.as_deref().unwrap_or("none")
+                    ));
+                }
                 for lock in self.0 {
                     text.push_str(&format!(
                         "\nLock request {:?} row={} intent={} wait={} scope={}",
@@ -358,6 +401,9 @@ impl ExplainLocks {
                 let mut json: serde_json::Value = serde_json::from_str(text)
                     .map_err(|e| crate::error::catalog::ER_UNKNOWN_ERROR.error(e.to_string()))?;
                 if let Some(block) = json.get_mut("query_block").and_then(|b| b.as_object_mut()) {
+                    if !inputs.is_empty() {
+                        block.insert("locking_inputs".into(), serde_json::json!(inputs));
+                    }
                     block.insert("locking_reads".into(), serde_json::json!(self.0));
                     *text = json.to_string();
                 }
@@ -7375,66 +7421,115 @@ enum DmlExplainInput {
     Values(usize),
     Plan(Box<planner::PhysicalPlan>),
     Candidates(DmlCandidates),
-    /// Source-local unique keys in nested-loop enumeration order.
-    MultiTable(Select, Vec<Option<String>>),
+    /// Source access in nested-loop enumeration order.
+    MultiTable(Select, Vec<JoinInput>),
 }
 
-fn left_join_write_keys(db: &Database, select: &Select) -> Option<Vec<Option<String>>> {
-    let [join] = select.joins.as_slice() else {
-        return None;
-    };
-    if join.join_type != crate::parser::JoinType::Left {
-        return None;
-    }
-    let first = select.from.first()?;
-    let left = db.table(&first.name).ok()?;
-    let right = db.table(&join.table.name).ok()?;
-    let a = first.alias.as_deref().unwrap_or(&left.name);
-    let b = join.table.alias.as_deref().unwrap_or(&right.name);
-    let selection = select.selection.as_ref()?;
-    let (_, target) = super::super::multi_table::left_probe_columns(
-        (a, &left),
-        (b, &right),
-        &select.joins,
-        Some(selection),
-    )?;
-    let (key, _) = crate::planner::multi_write_probe(&left, a, (selection, &[]))?;
-    // Test eligibility with an in-range integer. Execution substitutes the
-    // actual left value and checks the index snapshot before each lookup.
-    let equality = Expr::Binary {
-        left: Box::new(target.clone()),
-        op: crate::parser::BinaryOp::Eq,
-        right: Box::new(Expr::BoundValue(Value::Int(0))),
-    };
-    let lookup = crate::planner::multi_write_probe(&right, b, (&equality, &[]));
-    Some(vec![
-        Some(key.name.clone()),
-        lookup.map(|(idx, _)| idx.name.clone()),
-    ])
+#[derive(serde::Serialize)]
+struct JoinInput {
+    table: String,
+    access_type: &'static str,
+    key: Option<String>,
 }
 
-fn multi_dml_input(db: &Database, select: &Select) -> DmlExplainInput {
-    if let Some(keys) = left_join_write_keys(db, select) {
-        return DmlExplainInput::MultiTable(select.clone(), keys);
-    }
-    let filter = super::super::multi_table::probe_filter(&select.joins, select.selection.as_ref());
-    let keys = select
+fn join_inputs(
+    db: &Database,
+    select: &Select,
+    locking: bool,
+) -> Result<Vec<JoinInput>, QueryError> {
+    let plan = if locking
+        && (super::super::locking_join::grouped_input(select)
+            || super::super::dispatch::select_has_window_functions(select)
+            || crate::planner::select_has_aggregate(db, select)
+            || super::super::locking_join::has_subquery(select)
+            || super::super::locking_join::has_match(select))
+    {
+        None
+    } else {
+        super::super::join_inputs::select_plan(db, select, None)?
+    };
+    Ok(select
         .from
         .iter()
         .take(1)
         .chain(select.joins.iter().map(|j| &j.table))
-        .map(|source| {
-            let filter = filter?;
-            let table = db.table(&source.name).ok()?;
-            if crate::engine::rls::might_require_binding(db, &table) {
-                return None;
+        .enumerate()
+        .map(|(i, r)| {
+            let lookup = plan
+                .as_ref()
+                .and_then(|p| p.inputs.get(i))
+                .and_then(Option::as_ref);
+            JoinInput {
+                table: r
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| crate::storage::split_table_name("test", &r.name).1),
+                key: lookup.map(|l| l.index.clone()),
+                access_type: lookup.map_or("ALL", |l| l.access_type()),
             }
-            let alias = source.alias.as_deref().unwrap_or(&table.name);
-            crate::planner::multi_write_probe(&table, alias, filter)
-                .map(|(index, _)| index.name.clone())
         })
-        .collect();
-    DmlExplainInput::MultiTable(select.clone(), keys)
+        .collect())
+}
+
+// Resolve read-only view participants before validating the equivalent
+// SELECT. They have a materialized schema and no physical candidate index.
+fn prepare_dml_sources(
+    db: &Arc<Database>,
+    session: &SessionContext,
+    mut select: Select,
+    hints: &[crate::parser::QueryHint],
+) -> Result<Select, QueryError> {
+    rewrite_temp_tables_for_explain(session, &mut select);
+    if !select.joins.is_empty() {
+        select.query_hints.extend_from_slice(hints);
+        if select.joins.iter().any(|j| {
+            db.view_definition(&session.current_database, &j.table.name)
+                .is_some()
+        }) {
+            let mut statement = Statement::Select(select);
+            super::super::dispatch::expand_views(db, session, &mut statement, 0)?;
+            let Statement::Select(expanded) = statement else {
+                unreachable!()
+            };
+            select = expanded;
+        }
+    }
+    prepare_select_for_planning(db, &mut select)?;
+    Ok(select)
+}
+
+fn plan_dml_sources(
+    db: &Arc<Database>,
+    select: &Select,
+) -> Result<planner::PlannedSelect, QueryError> {
+    if select.derived.is_none() && select.joins.iter().all(|j| j.derived.is_none()) {
+        return planner::plan_select(db, select);
+    }
+    // Use the same scoped metadata as EXPLAIN SELECT. The view alias
+    // must never be resolved as a physical table or read during EXPLAIN.
+    let mut hint_warnings = Vec::new();
+    let physical = super::cte::with_cte_registry_extended(HashMap::new(), || {
+        plan_select_with_inline_derived_for_explain(
+            db,
+            &mut select.clone(),
+            &mut HashMap::new(),
+            &mut hint_warnings,
+            &mut Vec::new(),
+            &mut false,
+            true,
+        )
+    })?;
+    Ok(planner::PlannedSelect {
+        physical,
+        hint_warnings,
+    })
+}
+
+fn multi_dml_input(db: &Database, select: &Select) -> Result<DmlExplainInput, QueryError> {
+    Ok(DmlExplainInput::MultiTable(
+        select.clone(),
+        join_inputs(db, select, false)?,
+    ))
 }
 
 struct DmlCandidates {
@@ -7926,9 +8021,12 @@ impl DmlExplainPlan {
                     }
                 }
                 super::super::multi_table::flip_lone_right_join(&mut stmt);
-                let mut select = update_to_explain_select(&stmt);
-                rewrite_temp_tables_for_explain(session, &mut select);
-                prepare_select_for_planning(db, &mut select)?;
+                let select = prepare_dml_sources(
+                    db,
+                    session,
+                    update_to_explain_select(&stmt),
+                    &stmt.query_hints,
+                )?;
                 let mut validation = select.clone();
                 validation.projection = stmt
                     .assignments
@@ -7947,8 +8045,8 @@ impl DmlExplainPlan {
                 if validation.projection.is_empty() {
                     validation.projection.push(SelectItem::Wildcard);
                 }
-                planner::plan_select(db, &validation)?;
-                let planned = planner::plan_select(db, &select)?;
+                plan_dml_sources(db, &validation)?;
+                let planned = plan_dml_sources(db, &select)?;
                 let mut targets = std::collections::HashSet::new();
                 if primary_is_target {
                     targets.insert(stmt.table.to_ascii_lowercase());
@@ -7978,7 +8076,7 @@ impl DmlExplainPlan {
                         dml_partition_names(db, &stmt.table, &stmt.partitions)?
                     },
                     input: if super::super::multi_table::is_multi_table_update(&stmt) {
-                        multi_dml_input(db, &select)
+                        multi_dml_input(db, &select)?
                     } else {
                         partition_dml_explain_input(
                             db,
@@ -8027,10 +8125,13 @@ impl DmlExplainPlan {
                     ));
                 }
                 super::super::multi_table::flip_lone_right_join_delete(&mut stmt);
-                let mut select = delete_to_explain_select(&stmt);
-                rewrite_temp_tables_for_explain(session, &mut select);
-                prepare_select_for_planning(db, &mut select)?;
-                let planned = planner::plan_select(db, &select)?;
+                let select = prepare_dml_sources(
+                    db,
+                    session,
+                    delete_to_explain_select(&stmt),
+                    &stmt.query_hints,
+                )?;
+                let planned = plan_dml_sources(db, &select)?;
                 let mut targets = std::collections::HashSet::new();
                 if stmt.targets.is_empty() {
                     targets.insert(stmt.table.to_ascii_lowercase());
@@ -8057,7 +8158,7 @@ impl DmlExplainPlan {
                         dml_partition_names(db, &stmt.table, &stmt.partitions)?
                     },
                     input: if super::super::multi_table::is_multi_table_delete(&stmt) {
-                        multi_dml_input(db, &select)
+                        multi_dml_input(db, &select)?
                     } else {
                         partition_dml_explain_input(
                             db,
@@ -8227,12 +8328,14 @@ impl DmlExplainPlan {
                         .checked_sub(1)
                         .and_then(|i| select.joins.get(i))
                         .and_then(|join| join.condition.as_ref());
-                    let mut extra = if let Some(key) = &keys[index] {
-                        row[4] = Value::String("const".into());
+                    let mut extra = if let Some(key) = &keys[index].key {
+                        row[4] = Value::String(keys[index].access_type.into());
                         row[5] = Value::String(key.clone());
                         row[6] = Value::String(key.clone());
-                        row[9] = Value::UInt(1);
-                        "Unique lookup; nested loop multi-table DML; predicate recheck".to_string()
+                        if matches!(keys[index].access_type, "const" | "eq_ref") {
+                            row[9] = Value::UInt(1);
+                        }
+                        "Index lookup; nested loop multi-table DML; predicate recheck".to_string()
                     } else {
                         "Materialized full scan; nested loop multi-table DML".to_string()
                     };
@@ -8380,8 +8483,9 @@ impl DmlExplainPlan {
                     .zip(keys)
                 {
                     let access = key
+                        .key
                         .as_ref()
-                        .map(|k| format!("Unique lookup using {k}"))
+                        .map(|k| format!("{} lookup using {k}", key.access_type))
                         .unwrap_or_else(|| "Full scan".into());
                     out.push_str(&format!(
                         "        -> {access} {} (partitions={})\n",
@@ -8476,7 +8580,7 @@ impl DmlExplainPlan {
                     "algorithm": "nested_loop", "materialize_sources": true,
                     "target_identity": ["storage_id", "row_id"],
                     "sources": select.from.iter().take(1).chain(select.joins.iter().map(|join| &join.table)).zip(keys).map(|(source,key)| serde_json::json!({
-                        "table": source.name, "alias": source.alias, "access_type": if key.is_some() {"const"} else {"ALL"}, "key": key, "partitions": source.partitions,
+                        "table": source.name, "alias": source.alias, "access_type": key.access_type, "key": key.key, "partitions": source.partitions,
                     })).collect::<Vec<_>>(),
                     "joins": select.joins.iter().map(|join| serde_json::json!({"join_type": format!("{:?}", join.join_type), "condition": join.condition.as_ref().map(explain_expr)})).collect::<Vec<_>>(),
                     "attached_condition": select.selection.as_ref().map(explain_expr),
