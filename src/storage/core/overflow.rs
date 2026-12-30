@@ -93,7 +93,7 @@ const OVFL_META_NEXT_GENERATION: usize = OVFL_HEADER_SIZE + 16; // u64 (next all
 /// generation. Page ids are per-table and 16 KiB each, so u32 pages still address
 /// roughly 64 TiB per table; `total_len` remains bounded by MySQL's
 /// LONGTEXT/LONGBLOB 4 GiB column cap.
-const LOB_DESCRIPTOR_LEN: usize = 20; // first u32 + last u32 + total_len u32 + generation u64
+pub(crate) const LOB_DESCRIPTOR_LEN: usize = 20; // first u32 + last u32 + total_len u32 + generation u64
 
 /// VarString/VarBytes values longer than this many bytes are stored
 /// off-page in the overflow file instead of inline in the heap row.

@@ -46,6 +46,17 @@ use crate::util::decimal::wide_to_f64 as value_to_wide_f64;
 // a flat 18B in v1 to between 2B and 18B depending on the row's
 // MVCC state.
 
+// Version 9 has the same MVCC header, layout, directory and value
+// encodings as v13. Only external descriptors need additional validation.
+// Writers and byte-patch fast paths still require MVCC_ROW_VERSION.
+#[inline(always)]
+fn readable_mvcc_row(payload: &[u8]) -> bool {
+    matches!(
+        payload.first().copied(),
+        Some(MVCC_ROW_VERSION | LEGACY_ROW_VERSION)
+    )
+}
+
 const FLAG_HAS_LAST_TXN_ID: u8 = 1 << 2;
 const FLAG_HAS_UNDO_PTR: u8 = 1 << 3;
 /// Codec-internal: set when the value section is followed-by/preceded
@@ -533,7 +544,7 @@ pub(crate) fn transcode_visible_row_payload(
     rewrite_mask: &[bool],
     txn_id: u64,
 ) -> Result<Vec<u8>, QueryError> {
-    if source_payload.first().copied() != Some(MVCC_ROW_VERSION) {
+    if !readable_mvcc_row(source_payload) {
         return encode_visible_row_payload(values, target_codec, txn_id);
     }
     let (source_header, mut source_body_offset, has_external) = read_mvcc_header(source_payload)?;
@@ -728,14 +739,16 @@ fn encode_mvcc_row(
 /// header's flags byte, leaving the value section (including any
 /// external bitmap / `LobRef` descriptors) untouched, so a migrated row
 /// keeps pointing at the same overflow chains.
-fn make_heap_row_piece_payload(payload: &[u8], _codec: &RowCodec) -> Result<Vec<u8>, QueryError> {
-    if payload.len() < 2 || payload.first().copied() != Some(MVCC_ROW_VERSION) {
+fn make_heap_row_piece_payload(payload: &[u8], codec: &RowCodec) -> Result<Vec<u8>, QueryError> {
+    if payload.len() < 2 || !readable_mvcc_row(payload) {
         return Err(error(
             crate::error::catalog::ER_GET_ERRNO,
             "corrupt row header",
         ));
     }
+    validate_legacy_external(payload, codec)?;
     let mut out = payload.to_vec();
+    out[0] = MVCC_ROW_VERSION;
     out[1] |= MVCC_FLAG_ROW_PIECE;
     Ok(out)
 }
@@ -825,6 +838,9 @@ fn write_mvcc_header(out: &mut Vec<u8>, header: RowHeader, has_external: bool) {
 /// `HeapFile::scan_mvcc_payloads_range_until_with_policy`.
 #[inline(always)]
 pub(crate) fn peek_mvcc_header(input: &[u8]) -> Option<(RowHeader, usize, bool)> {
+    if !readable_mvcc_row(input) {
+        return None;
+    }
     // Fresh and updated rows reserve both fixed-width slots. Keep this
     // visibility probe out of the general Result/slice-reader path: its
     // large tuple copies otherwise spill on every row of a payload scan.
@@ -852,6 +868,23 @@ pub(crate) fn peek_mvcc_header(input: &[u8]) -> Option<(RowHeader, usize, bool)>
     read_mvcc_header(input).ok()
 }
 
+// Once a forwarding stub has been ruled out, a bad version or header
+// must fail the scan rather than silently dropping the row.
+#[inline]
+fn scan_mvcc_header(
+    input: &[u8],
+    codec: &RowCodec,
+) -> Result<(RowHeader, usize, bool), QueryError> {
+    let header = peek_mvcc_header(input).ok_or_else(|| {
+        error(
+            crate::error::catalog::ER_GET_ERRNO,
+            "invalid MVCC header during scan",
+        )
+    })?;
+    validate_legacy_external(input, codec)?;
+    Ok(header)
+}
+
 /// Public alias for the codec's internal `read_varint`, exposed so the
 /// raw-payload scan path can decode the layout-id varint without
 /// re-routing through a full payload decoder.
@@ -871,7 +904,7 @@ pub(crate) const MVCC_FLAG_ROW_PIECE_PUB: u8 = MVCC_FLAG_ROW_PIECE;
 
 #[inline(always)]
 fn read_mvcc_header(input: &[u8]) -> Result<(RowHeader, usize, bool), QueryError> {
-    if input.len() < 2 {
+    if input.len() < 2 || !readable_mvcc_row(input) {
         return Err(error(
             crate::error::catalog::ER_GET_ERRNO,
             "corrupt row header",
@@ -945,7 +978,7 @@ fn decode_heap_payload_header(input: &[u8]) -> Result<HeapPayloadHeader, QueryEr
     if input.first().copied() == Some(HEAP_FORWARDING_STUB_VERSION) {
         return Ok(HeapPayloadHeader::Forward);
     }
-    if input.first().copied() == Some(MVCC_ROW_VERSION) {
+    if readable_mvcc_row(input) {
         // Fresh rows reserve both u64 slots, and updated rows keep them, so
         // the overwhelmingly common visibility-probe header is the fixed
         // 18-byte form. Decode it directly instead of walking two
@@ -1118,13 +1151,7 @@ fn decode_heap_payload_columns_with_plan(
     if let Some(row_id) = decode_heap_forwarding_stub(input)? {
         return Ok(HeapPayload::Forward(row_id));
     }
-    if input.first().copied() != Some(MVCC_ROW_VERSION) {
-        return Err(error(
-            crate::error::catalog::ER_GET_ERRNO,
-            "corrupt row header",
-        ));
-    }
-    let (header, mut body_offset, has_external) = read_mvcc_header(input)?;
+    let (header, mut body_offset, has_external) = scan_mvcc_header(input, codec)?;
     let layout_id = read_varint(input, &mut body_offset)? as u32;
     let mut values = Vec::with_capacity(plan.out_len);
     let stored_count = decode_row_schema_columns_into_with_plan_ext_for_layout(
@@ -1178,14 +1205,14 @@ pub(crate) fn decode_heap_payload_columns_into_with_plan(
         out.clear();
         return Ok(HeapPayloadOutcome::Forward(row_id));
     }
-    if input.first().copied() != Some(MVCC_ROW_VERSION) {
+    if !readable_mvcc_row(input) {
         out.clear();
         return Err(error(
             crate::error::catalog::ER_GET_ERRNO,
             "corrupt row header",
         ));
     }
-    let (header, mut body_offset, has_external) = read_mvcc_header(input)?;
+    let (header, mut body_offset, has_external) = scan_mvcc_header(input, codec)?;
     let layout_id = read_varint(input, &mut body_offset)? as u32;
     if header.flags & MVCC_FLAG_ROW_PIECE != 0 {
         out.clear();
@@ -1203,13 +1230,7 @@ pub(crate) fn decode_heap_payload_columns_into_with_plan(
 }
 
 fn decode_mvcc_row(input: &[u8], codec: &RowCodec) -> Result<(RowHeader, Vec<Value>), QueryError> {
-    if input.first().copied() != Some(MVCC_ROW_VERSION) {
-        return Err(error(
-            crate::error::catalog::ER_GET_ERRNO,
-            "corrupt row header",
-        ));
-    }
-    let (header, mut body_offset, has_external) = read_mvcc_header(input)?;
+    let (header, mut body_offset, has_external) = scan_mvcc_header(input, codec)?;
     let layout_id = read_varint(input, &mut body_offset)? as u32;
     Ok((
         header,
@@ -1222,13 +1243,7 @@ fn decode_mvcc_row_columns(
     columns: &[usize],
     codec: &RowCodec,
 ) -> Result<(RowHeader, Vec<Value>, usize), QueryError> {
-    if input.first().copied() != Some(MVCC_ROW_VERSION) {
-        return Err(error(
-            crate::error::catalog::ER_GET_ERRNO,
-            "corrupt row header",
-        ));
-    }
-    let (header, mut body_offset, has_external) = read_mvcc_header(input)?;
+    let (header, mut body_offset, has_external) = scan_mvcc_header(input, codec)?;
     let layout_id = read_varint(input, &mut body_offset)? as u32;
     let mut values = Vec::with_capacity(columns.len());
     let plan = RowDecodePlan::compile(columns);
@@ -3090,15 +3105,43 @@ pub(crate) fn fixed_column_byte_range_in_payload(
     )
 }
 
+// Raw scans hand the body to decoders that no longer have the version
+// byte. Prove all v9 external entries are exactly 20 bytes first, even if
+// the projection skips an external column. No LOB payloads are fetched.
+#[inline]
+fn validate_legacy_external(payload: &[u8], codec: &RowCodec) -> Result<(), QueryError> {
+    if payload.first() == Some(&LEGACY_ROW_VERSION)
+        && payload
+            .get(1)
+            .is_some_and(|flags| flags & FLAG_HAS_EXTERNAL != 0)
+    {
+        visit_external_entries(payload, codec, |_, _| Ok(()))?;
+    }
+    Ok(())
+}
+
 /// Read only off-page descriptors. Inline rows stop at the header, and
 /// external rows visit the variable directory without decoding other values.
 pub(crate) fn decode_mvcc_external_refs(
     payload: &[u8],
     codec: &RowCodec,
 ) -> Result<Vec<(usize, LobRef)>, QueryError> {
+    let mut refs = Vec::new();
+    visit_external_entries(payload, codec, |column, bytes| {
+        refs.push((column, LobRef::read_from(bytes)?));
+        Ok(())
+    })?;
+    Ok(refs)
+}
+
+fn visit_external_entries(
+    payload: &[u8],
+    codec: &RowCodec,
+    mut visit: impl FnMut(usize, &[u8]) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
     let (_, mut offset, has_external) = read_mvcc_header(payload)?;
     if !has_external {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let layout_id = read_varint(payload, &mut offset)? as u32;
     let row_layout = codec.layout_for_id(layout_id)?;
@@ -3119,7 +3162,6 @@ pub(crate) fn decode_mvcc_external_refs(
         layout.var_count,
         true
     );
-    let mut refs = Vec::new();
     for (ordinal, column) in columns.iter().enumerate() {
         let Some(var_ord) = layout.var_ords[ordinal] else {
             continue;
@@ -3131,17 +3173,18 @@ pub(crate) fn decode_mvcc_external_refs(
         }
         let (start, len) =
             read_dir_entry(payload, section.dir_start, section.payload_start, var_ord)?;
-        refs.push((
+        if payload[0] == LEGACY_ROW_VERSION && len as usize != LOB_DESCRIPTOR_LEN {
+            return Err(error(
+                crate::error::catalog::ER_GET_ERRNO,
+                "invalid v9 external descriptor length",
+            ));
+        }
+        visit(
             column.column_index,
-            LobRef::read_from(checked_payload_slice(
-                payload,
-                section.payload_start,
-                start,
-                len,
-            )?)?,
-        ));
+            checked_payload_slice(payload, section.payload_start, start, len)?,
+        )?;
     }
-    Ok(refs)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -7643,6 +7686,69 @@ mod row_codec_tests {
     }
 
     #[test]
+    fn storage_upgrade_v9_keeps_fixed_lob_width_in_all_projections() {
+        let codec = ext_codec();
+        let values = [Value::Int(1), Value::Null, Value::Null];
+        let mut lob = LobRef {
+            first_page_id: 255,
+            last_page_id: 260,
+            total_len: 65536,
+            generation: 11,
+            delta: Default::default(),
+        };
+        let encode = |lob| {
+            let mut payload = encode_mvcc_row(
+                RowHeader::visible(21),
+                &values,
+                &codec,
+                &[None, None, Some(lob)],
+            )
+            .unwrap();
+            payload[0] = LEGACY_ROW_VERSION;
+            payload
+        };
+        let row = encode(lob.clone());
+        assert_eq!(
+            decode_mvcc_external_refs(&row, &codec).unwrap(),
+            vec![(2, lob.clone())]
+        );
+        assert_eq!(
+            decode_mvcc_row_columns(&row, &[0], &codec).unwrap().1,
+            vec![Value::Int(1)]
+        );
+        assert!(HeapPatchSource::capture(
+            RowId {
+                page_id: 1,
+                slot_id: 0
+            },
+            &row,
+            &codec,
+            &[0]
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            make_heap_row_piece_payload(&row, &codec).unwrap()[0],
+            MVCC_ROW_VERSION
+        );
+        // A valid v13 overlay is not legal on a v9 row.
+        lob.delta = JsonDelta::decode(&[0, 0, 0, 0, 1, 1, 42], 65536).unwrap();
+        let malformed = encode(lob);
+        assert!(decode_mvcc_external_refs(&malformed, &codec).is_err());
+        assert!(decode_mvcc_row_columns(&malformed, &[0], &codec).is_err());
+        assert!(decode_mvcc_row(&malformed, &codec).is_err());
+        for version in [0, 8, 10, 11, 12, 14] {
+            let mut bad = row.clone();
+            bad[0] = version;
+            assert!(peek_mvcc_header(&bad).is_none());
+            assert!(scan_mvcc_header(&bad, &codec).is_err());
+            assert!(read_mvcc_header(&bad).is_err());
+            assert!(decode_mvcc_row_columns(&bad, &[0], &codec).is_err());
+            assert!(decode_mvcc_external_refs(&bad, &codec).is_err());
+        }
+    }
+
+    #[test]
     fn external_bitmap_round_trip_full() {
         let codec = ext_codec();
         let lob = LobRef {
@@ -8538,6 +8644,15 @@ mod row_codec_tests {
         let old = encode_mvcc_row(header, &values, &old_codec, &[]).unwrap();
         crate::storage::format_golden::golden!("heap-mvcc-row", &old);
         let (_, decoded) = decode_mvcc_row(&old, &old_codec).unwrap();
+        let v9 = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/storage-format-v1/heap-mvcc-row-v9.bin"
+        ));
+        assert_eq!(v9[0], LEGACY_ROW_VERSION);
+        assert_eq!(&old[1..], &v9[1..]);
+        let (old_header, legacy) = decode_mvcc_row(v9, &old_codec).unwrap();
+        assert_eq!(old_header, header);
+        assert_eq!(legacy, decoded);
         let expected = values
             .iter()
             .map(Value::to_display_string)

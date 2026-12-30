@@ -16,7 +16,7 @@ use crate::wal::WalPayload;
 #[cfg(test)]
 use crate::wal::WalRecord;
 
-use super::core::{encode_row_into, error, json_err, LobRef, RowHeader, RowId};
+use super::core::{encode_row_into, error, json_err, LobRef, RowHeader, RowId, LOB_DESCRIPTOR_LEN};
 
 type FastHashMap<K, V> = HashMap<K, V, ahash::RandomState>;
 
@@ -59,7 +59,9 @@ thread_local! {
 // segments can't be replayed by a v9 binary.
 // Bumped 12 → 13 with overflow v3: each LOB descriptor adds an allocation
 // generation u64 so stale undo cannot free a newer chain after page-id reuse.
-use crate::storage::format_versions::{UNDO_BINARY_VERSION, UNDO_TABLESPACE_VERSION};
+use crate::storage::format_versions::{
+    LEGACY_UNDO_VERSION, UNDO_BINARY_VERSION, UNDO_TABLESPACE_VERSION,
+};
 pub(crate) const DEFAULT_UNDO_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const DEFAULT_UNDO_PURGE_INTERVAL_MS: u64 = 1_000;
 pub(crate) const DEFAULT_UNDO_PURGE_BATCH_RECORDS: u64 = 4_096;
@@ -584,7 +586,8 @@ pub(crate) fn encode_undo_record(record: &UndoRecord) -> Result<Vec<u8>, QueryEr
 
 pub(crate) fn decode_undo_record(input: &[u8]) -> Result<UndoRecord, QueryError> {
     let mut pos = 0usize;
-    let (id, txn_id, created_unix_ms, prev_undo_ptr) = decode_undo_prefix(input, &mut pos)?;
+    let (version, id, txn_id, created_unix_ms, prev_undo_ptr) =
+        decode_undo_prefix(input, &mut pos)?;
     let kind = match undo_read_u8(input, &mut pos)? {
         0 => UndoKind::Insert,
         1 => {
@@ -640,10 +643,12 @@ pub(crate) fn decode_undo_record(input: &[u8]) -> Result<UndoRecord, QueryError>
             Some(values)
         }
     };
-    let before_external = decode_undo_lob_refs(input, &mut pos, true, "corrupt undo record")?;
+    let before_external =
+        decode_undo_lob_refs(input, &mut pos, version, true, "corrupt undo record")?;
     let borrowed_external = decode_undo_lob_refs(
         input,
         &mut pos,
+        version,
         false,
         "corrupt undo borrowed LOB descriptors",
     )?;
@@ -692,7 +697,8 @@ pub(crate) fn decode_undo_record_metadata(input: &[u8]) -> Result<UndoRecord, Qu
     }
 
     let mut pos = 0usize;
-    let (id, txn_id, created_unix_ms, prev_undo_ptr) = decode_undo_prefix(input, &mut pos)?;
+    let (version, id, txn_id, created_unix_ms, prev_undo_ptr) =
+        decode_undo_prefix(input, &mut pos)?;
     let mut extra_kind_bytes = 0u64;
     let kind = match undo_read_u8(input, &mut pos)? {
         0 => UndoKind::Insert,
@@ -739,10 +745,12 @@ pub(crate) fn decode_undo_record_metadata(input: &[u8]) -> Result<UndoRecord, Qu
         value_bytes = logical;
         skip(input, &mut pos, row_len)?;
     }
-    let before_external = decode_undo_lob_refs(input, &mut pos, true, "corrupt undo record")?;
+    let before_external =
+        decode_undo_lob_refs(input, &mut pos, version, true, "corrupt undo record")?;
     let borrowed_external = decode_undo_lob_refs(
         input,
         &mut pos,
+        version,
         false,
         "corrupt undo borrowed LOB descriptors",
     )?;
@@ -8407,6 +8415,62 @@ mod update_delta_codec_tests {
     }
 
     #[test]
+    fn storage_upgrade_v15_mixed_lob_lists_and_metadata() {
+        let mut r = record_with_kind(UndoKind::Update, Some(vec![Value::Null, Value::Null]));
+        // Encode the legacy tail independently of the v19 writer. The low
+        // bytes of the page ids look like the two current length prefixes.
+        let mut legacy = encode_undo_record(&r).unwrap();
+        legacy[0] = LEGACY_UNDO_VERSION;
+        legacy.truncate(legacy.len() - 12);
+        for (col, page) in [(0u32, 20u32), (1, 255)] {
+            legacy.extend_from_slice(&1u32.to_le_bytes());
+            legacy.extend_from_slice(&col.to_le_bytes());
+            legacy.extend_from_slice(&page.to_le_bytes());
+            legacy.extend_from_slice(&(page + 2).to_le_bytes());
+            legacy.extend_from_slice(&34000u32.to_le_bytes());
+            legacy.extend_from_slice(&42u64.to_le_bytes());
+        }
+        legacy.extend_from_slice(&r.chain_depth.to_le_bytes());
+        for (col, page) in [(0, 20), (1, 255)] {
+            let lob = LobRef {
+                first_page_id: page,
+                last_page_id: page + 2,
+                total_len: 34000,
+                generation: 42,
+                delta: Default::default(),
+            };
+            if col == 0 {
+                r.before_external.push((col, lob));
+            } else {
+                r.borrowed_external.push((col, lob));
+            }
+        }
+        let current = encode_undo_record(&r).unwrap();
+        assert_eq!(current[0], UNDO_BINARY_VERSION);
+        assert_eq!(current.len(), legacy.len() + 2);
+        for input in [&legacy, &current] {
+            let decoded = decode_undo_record(input).unwrap();
+            let meta = decode_undo_record_metadata(input).unwrap();
+            assert_eq!(meta.encoded_len as usize, input.len());
+            assert_eq!(decoded.before_values, r.before_values);
+            for version in [&decoded, &meta] {
+                assert_eq!(version.before_external, r.before_external);
+                assert_eq!(version.borrowed_external, r.borrowed_external);
+            }
+            assert_eq!(encode_undo_record(&decoded).unwrap(), current);
+        }
+        for end in 0..legacy.len() {
+            assert!(decode_undo_record(&legacy[..end]).is_err());
+            assert!(decode_undo_record_metadata(&legacy[..end]).is_err());
+        }
+        for v in [14, 16, 17, 18, 20, 255] {
+            legacy[0] = v;
+            assert!(decode_undo_record(&legacy).is_err());
+            assert!(decode_undo_record_metadata(&legacy).is_err());
+        }
+    }
+
+    #[test]
     fn borrowed_lob_descriptors_round_trip_without_payload() {
         let mut record = record_with_kind(
             UndoKind::Update,
@@ -8737,6 +8801,76 @@ mod buffer_tests {
     }
 
     #[test]
+    fn storage_upgrade_mixed_undo_segment_pages_in_and_compacts_to_v19() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut undo = open(dir.path());
+        undo.set_segment_bytes(512).unwrap();
+        let frame = include_bytes!("../../tests/fixtures/storage-format-v1/undo-frame-v15.bin");
+        let mut legacy = frame[UNDO_FRAME_HEADER_LEN..].to_vec();
+        let mut r = decode_undo_record(&legacy).unwrap();
+        let lob = LobRef {
+            first_page_id: 255,
+            last_page_id: 256,
+            total_len: 20000,
+            generation: 4,
+            delta: Default::default(),
+        };
+        r.before_external.push((1, lob.clone()));
+        legacy.truncate(legacy.len() - 12);
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        legacy.extend_from_slice(&1u32.to_le_bytes());
+        lob.write_to(&mut legacy).unwrap();
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&r.chain_depth.to_le_bytes());
+        let original_len = legacy.len();
+        undo.next_shard.store(0, Ordering::Relaxed);
+        let a = undo.append_record_preencoded(r, legacy, true).unwrap().0;
+        let mut b = record(8);
+        b.prev_undo_ptr = Some(a);
+        undo.next_shard.store(0, Ordering::Relaxed);
+        let b = undo.append_record(b, true).unwrap().0;
+        assert_eq!(undo_ptr_segment(a), undo_ptr_segment(b));
+        for i in 10..18 {
+            undo.next_shard.store(0, Ordering::Relaxed);
+            undo.append_record(record(i), true).unwrap();
+        }
+        undo.flush().unwrap();
+        let segment = undo_ptr_segment(a);
+        let path = undo.segment_path(segment).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            bytes[undo_ptr_offset(a) as usize + UNDO_FRAME_HEADER_LEN],
+            15
+        );
+        assert_eq!(
+            bytes[undo_ptr_offset(b) as usize + UNDO_FRAME_HEADER_LEN],
+            19
+        );
+        drop(undo);
+
+        let mut undo = open(dir.path());
+        undo.set_mem_cache_limit_bytes(1);
+        assert_eq!(
+            undo.load_owned(a).unwrap().before_external,
+            vec![(1, lob.clone())]
+        );
+        assert_eq!(undo.load_owned(b).unwrap().prev_undo_ptr, Some(a));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        undo.compact_segments(&[segment]).unwrap();
+        let relocated = undo.canonical_ptr(a);
+        assert_ne!(relocated, a);
+        let bytes = fs::read(undo.segment_path(undo_ptr_segment(relocated)).unwrap()).unwrap();
+        let pos = undo_ptr_offset(relocated) as usize;
+        assert_eq!(bytes[pos + UNDO_FRAME_HEADER_LEN], UNDO_BINARY_VERSION);
+        assert_eq!(
+            u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize,
+            original_len + 1
+        );
+        assert_eq!(undo.load_owned(a).unwrap().before_external, vec![(1, lob)]);
+        assert_eq!(undo.load_owned(b).unwrap().prev_undo_ptr, Some(a));
+    }
+
+    #[test]
     fn release_format_golden_undo_frame() {
         crate::storage::format_golden::golden!(
             "undo-segment",
@@ -8748,6 +8882,17 @@ mod buffer_tests {
         let mut frame = undo_frame_header(&bytes).to_vec();
         frame.extend_from_slice(&bytes);
         crate::storage::format_golden::golden!("undo-frame", &frame);
+        let old = include_bytes!("../../tests/fixtures/storage-format-v1/undo-frame-v15.bin");
+        let payload = &old[UNDO_FRAME_HEADER_LEN..];
+        validate_undo_frame_header(&old[..UNDO_FRAME_HEADER_LEN], 16, UNDO_SEGMENT_HEADER_LEN)
+            .unwrap();
+        assert_eq!(
+            &undo_frame_header(payload)[..],
+            &old[..UNDO_FRAME_HEADER_LEN]
+        );
+        assert_eq!(payload[0], LEGACY_UNDO_VERSION);
+        let decoded = decode_undo_record(payload).unwrap();
+        assert_eq!(encode_undo_record(&decoded).unwrap(), bytes);
     }
 
     #[test]
@@ -10458,9 +10603,9 @@ mod audit_tests;
 fn decode_undo_prefix(
     input: &[u8],
     pos: &mut usize,
-) -> Result<(u64, u64, u64, Option<u64>), QueryError> {
+) -> Result<(u8, u64, u64, u64, Option<u64>), QueryError> {
     let version = undo_read_u8(input, pos)?;
-    if version != UNDO_BINARY_VERSION {
+    if !matches!(version, LEGACY_UNDO_VERSION | UNDO_BINARY_VERSION) {
         return Err(error(
             crate::error::catalog::ER_GET_ERRNO,
             format!(
@@ -10475,7 +10620,7 @@ fn decode_undo_prefix(
         0 => None,
         _ => Some(undo_read_u64(input, pos)?),
     };
-    Ok((id, txn_id, created_unix_ms, prev_undo_ptr))
+    Ok((version, id, txn_id, created_unix_ms, prev_undo_ptr))
 }
 
 fn decode_undo_before_header(
@@ -10503,25 +10648,34 @@ fn decode_undo_before_header(
 fn decode_undo_lob_refs(
     input: &[u8],
     pos: &mut usize,
+    version: u8,
     owned: bool,
     message: &str,
 ) -> Result<Vec<(usize, LobRef)>, QueryError> {
     let count = undo_read_u32(input, pos)? as usize;
-    if count > input.len().saturating_sub(*pos) / 25 {
+    // Both owned and borrowed lists in v15 store [column u32][LobRef 20].
+    // The first byte of a page id must never be parsed as a length.
+    let legacy = version == LEGACY_UNDO_VERSION;
+    let entry_min = 4 + LOB_DESCRIPTOR_LEN + usize::from(!legacy);
+    if count > input.len().saturating_sub(*pos) / entry_min {
         return Err(error(crate::error::catalog::ER_GET_ERRNO, message));
     }
     let mut descriptors = Vec::with_capacity(count);
     for _ in 0..count {
         let col = undo_read_u32(input, pos)? as usize;
-        let len = match undo_read_u8(input, pos)? {
-            u8::MAX => {
-                let n = undo_read_u16(input, pos)? as usize;
-                if n < u8::MAX as usize {
-                    return Err(error(crate::error::catalog::ER_GET_ERRNO, message));
+        let len = if legacy {
+            LOB_DESCRIPTOR_LEN
+        } else {
+            match undo_read_u8(input, pos)? {
+                u8::MAX => {
+                    let n = undo_read_u16(input, pos)? as usize;
+                    if n < u8::MAX as usize {
+                        return Err(error(crate::error::catalog::ER_GET_ERRNO, message));
+                    }
+                    n
                 }
-                n
+                n => n as usize,
             }
-            n => n as usize,
         };
         let descriptor = input
             .get(*pos..*pos + len)

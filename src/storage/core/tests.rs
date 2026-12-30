@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "json_lob_tests.rs"]
 mod json_lob;
+#[path = "storage_upgrade_tests.rs"]
+mod storage_upgrade;
 
 include!("storage_handle_memo_tests.rs");
 include!("audit_five_storage_tests.rs");

@@ -33,9 +33,11 @@ streams and 16-bit edit lengths. It must be rejected before recovery.
 independent ownership in undo. It must be rejected before recovery.
 `mvcc-v10-undo-v16-control.bin` preserves the earlier fingerprint for
 the original 32-byte JSON overlays. It must be rejected before recovery.
-`mvcc-v9-undo-v15-control.bin` preserves the older fingerprint without
-bounded JSON deltas. It must be rejected before recovery even though the
-catalog version matches.
+`mvcc-v9-undo-v15-control.bin` is the one supported legacy signature for
+in-place upgrades. The v9 heap row and v15 undo frame samples come from
+commit `96e001a2`. Current binary writers still emit v13 rows and v19 undo.
+Tests also cover the permanent mixed-directory feature masks and reject
+unknown feature combinations.
 
 The earlier catalog fixture,
 `catalog-v79-control.bin`, predates functional key evaluation settings.
