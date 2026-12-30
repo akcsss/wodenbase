@@ -21,8 +21,28 @@ fn format_digest() -> &'static [u8; 32] {
     DIGEST.get_or_init(|| Sha256::digest(versions::directory_compatibility()).into())
 }
 
+fn legacy_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| Sha256::digest(versions::legacy_directory_compatibility()).into())
+}
+
+// The directory fingerprint alone cannot fence a pre-upgrade v13 engine:
+// it understands new rows but cannot read a remaining v9 row or undo v15.
+// Keep the mixed-format reader and writer requirement even after recovery.
+const MIXED_ROWS: u64 = 1;
+const RECOVERY_PENDING: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectoryFormat {
+    Current,
+    Legacy,
+    Upgrading,
+    Mixed,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Control {
+    pub(crate) format: DirectoryFormat,
     pub uuid: [u8; 16],
     pub initialized: bool,
 }
@@ -53,9 +73,24 @@ impl Control {
         bytes[12..16].copy_from_slice(&(SIZE as u32).to_le_bytes());
         bytes[16..20].copy_from_slice(&(super::PAGE_SIZE as u32).to_le_bytes());
         bytes[20..24].copy_from_slice(&u32::from(self.initialized).to_le_bytes());
-        // Reader/writer required-feature masks at 24..40 are initially zero.
+        if matches!(
+            self.format,
+            DirectoryFormat::Upgrading | DirectoryFormat::Mixed
+        ) {
+            let writer = if self.format == DirectoryFormat::Upgrading {
+                MIXED_ROWS | RECOVERY_PENDING
+            } else {
+                MIXED_ROWS
+            };
+            bytes[24..32].copy_from_slice(&MIXED_ROWS.to_le_bytes());
+            bytes[32..40].copy_from_slice(&writer.to_le_bytes());
+        }
         bytes[40..56].copy_from_slice(&self.uuid);
-        bytes[56..88].copy_from_slice(format_digest());
+        bytes[56..88].copy_from_slice(if self.format == DirectoryFormat::Legacy {
+            legacy_digest()
+        } else {
+            format_digest()
+        });
         bytes[88..92].copy_from_slice(&versions::CATALOG_VERSION.to_le_bytes());
         bytes[92..94].copy_from_slice(&versions::VIEW_QUERY_VERSION.to_le_bytes());
         let checksum = crc32fast::hash(&bytes[..124]);
@@ -97,9 +132,6 @@ impl Control {
         if field(12) != SIZE as u32 || field(16) != super::PAGE_SIZE as u32 {
             return Err(corrupt("unsupported control layout or page size"));
         }
-        if bytes[24..40] != [0; 16] {
-            return Err(corrupt("unsupported required reader/writer features"));
-        }
         let catalog = field(88);
         let view = u16::from_le_bytes(bytes[92..94].try_into().unwrap());
         if catalog != versions::CATALOG_VERSION || view != versions::VIEW_QUERY_VERSION {
@@ -113,12 +145,27 @@ impl Control {
         if uuid == [0; 16] || field(20) > 1 || bytes[94..124] != [0; 30] {
             return Err(corrupt("invalid identity, flags or reserved bytes"));
         }
-        if &bytes[56..88] != format_digest() {
+        let initialized = field(20) == 1;
+        let reader = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let writer = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let format = if &bytes[56..88] == format_digest() {
+            match (reader, writer) {
+                (0, 0) => DirectoryFormat::Current,
+                (MIXED_ROWS, MIXED_ROWS) if initialized => DirectoryFormat::Mixed,
+                (MIXED_ROWS, w) if initialized && w == (MIXED_ROWS | RECOVERY_PENDING) => {
+                    DirectoryFormat::Upgrading
+                }
+                _ => return Err(corrupt("unsupported required reader/writer features")),
+            }
+        } else if initialized && reader == 0 && writer == 0 && &bytes[56..88] == legacy_digest() {
+            DirectoryFormat::Legacy
+        } else {
             return Err(corrupt("incompatible data-directory format fingerprint"));
-        }
+        };
         Ok(Self {
+            format,
             uuid,
-            initialized: field(20) == 1,
+            initialized,
         })
     }
 
@@ -171,13 +218,46 @@ impl Control {
         Ok(None)
     }
 
+    /// Only the locked database open path may cross the format boundary.
+    /// Validation and offline readers must never implicitly upgrade a root.
+    pub(crate) fn begin_upgrade(
+        mut self,
+        root: &Path,
+        _lock: &super::dir_lock::DataDirLock,
+    ) -> Result<Self, QueryError> {
+        // Re-publish even on retry: the previous rename may have succeeded
+        // while the sync of the containing directory returned an error.
+        if matches!(
+            self.format,
+            DirectoryFormat::Legacy | DirectoryFormat::Upgrading
+        ) {
+            self.format = DirectoryFormat::Upgrading;
+            self.persist(root)?;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn finish_upgrade(mut self, root: &Path) -> Result<(), QueryError> {
+        if self.format == DirectoryFormat::Upgrading {
+            self.format = DirectoryFormat::Mixed;
+            self.persist(root)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn admit(root: &Path) -> Result<Self, QueryError> {
         if let Some(value) = Self::validate_existing(root)? {
+            if value.format == DirectoryFormat::Legacy {
+                return Err(corrupt(
+                    "open the legacy directory through database recovery before writing",
+                ));
+            }
             return Ok(value);
         }
         let mut uuid = [0; 16];
         rand::rngs::OsRng.fill_bytes(&mut uuid);
         let value = Self {
+            format: DirectoryFormat::Current,
             uuid,
             initialized: false,
         };
@@ -237,6 +317,7 @@ mod tests {
     #[test]
     fn release_format_golden_control_file() {
         let bytes = Control {
+            format: DirectoryFormat::Current,
             uuid: [0xa5; 16],
             initialized: true,
         }
@@ -282,10 +363,42 @@ mod tests {
     }
 
     #[test]
-    fn json_lob_v9_row_v15_undo_directory_is_rejected_before_recovery_writes() {
+    fn v9_v15_preflight_is_read_only_and_upgrade_is_restartable() {
         let old =
             include_bytes!("../../tests/fixtures/storage-format-v1/mvcc-v9-undo-v15-control.bin");
-        assert_rejected_before_recovery(old, "incompatible data-directory format fingerprint");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("system")).unwrap();
+        fs::write(root.join(PATH), old).unwrap();
+        let legacy = Control::validate_existing(root).unwrap().unwrap();
+        assert_eq!(legacy.format, DirectoryFormat::Legacy);
+        assert_eq!(legacy.encode(), *old);
+        assert!(Control::admit(root).is_err());
+        assert_eq!(fs::read(root.join(PATH)).unwrap(), *old);
+        let lock = super::super::dir_lock::DataDirLock::acquire(root).unwrap();
+        legacy.begin_upgrade(root, &lock).unwrap();
+        let staged = Control::load(root).unwrap().unwrap();
+        assert_eq!(staged.format, DirectoryFormat::Upgrading);
+        assert_eq!(staged.uuid, legacy.uuid);
+        staged
+            .begin_upgrade(root, &lock)
+            .unwrap()
+            .finish_upgrade(root)
+            .unwrap();
+        let mixed = Control::load(root).unwrap().unwrap();
+        assert_eq!(mixed.format, DirectoryFormat::Mixed);
+        assert_eq!(mixed.uuid, legacy.uuid);
+        assert_eq!(
+            mixed.begin_upgrade(root, &lock).unwrap().encode(),
+            mixed.encode()
+        );
+        for (at, value) in [(24, 0), (24, 2), (32, 0), (32, 5), (20, 0)] {
+            let mut bad = mixed.encode();
+            bad[at] = value;
+            let crc = crc32fast::hash(&bad[..124]);
+            bad[124..].copy_from_slice(&crc.to_le_bytes());
+            assert!(Control::decode(&bad).is_err());
+        }
     }
 
     #[test]

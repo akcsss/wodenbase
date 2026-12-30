@@ -36,7 +36,7 @@ use crate::wal::{
     WalPayload, WalRecord, WalRowId,
 };
 
-use super::format_versions::{HEAP_PAGE_VERSION, MVCC_ROW_VERSION};
+use super::format_versions::{HEAP_PAGE_VERSION, LEGACY_ROW_VERSION, MVCC_ROW_VERSION};
 use super::mdl::{MdlDuration, MdlLockType, MdlManager, MdlObjectKey, MdlRequest, MetadataLockRow};
 use super::naming::{
     current_unix_ms, event_key, is_system_database, normalize_name, normalize_name_cow,

@@ -491,9 +491,6 @@ impl Block {
             let view = HeapPageView::from_validated(page);
             for slot in 0..view.slot_count {
                 let payload = view.payload(slot).ok()??;
-                if payload.first() != Some(&MVCC_ROW_VERSION) {
-                    return None;
-                }
                 let (header, pos, external) = peek_mvcc_header(payload)?;
                 if external
                     || header.flags != 0

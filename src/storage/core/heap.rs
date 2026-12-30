@@ -282,6 +282,8 @@ impl HeapPatchSource {
         codec: &RowCodec,
         changed_columns: &[usize],
     ) -> Result<Option<Self>, QueryError> {
+        // Keep byte-only patches current-version-only. The first write
+        // to v9 must use the normal logged full-row encoder to promote it.
         if changed_columns.is_empty()
             || changed_columns.len() > 4
             || payload.first().copied() != Some(MVCC_ROW_VERSION)
@@ -1368,7 +1370,7 @@ impl HeapFile {
                     let Some(before) = page.payload(old.slot_id as usize)? else {
                         return Ok(None);
                     };
-                    if before.first() != Some(&MVCC_ROW_VERSION) {
+                    if !readable_mvcc_row(before) {
                         return Ok(None);
                     }
                     let (header, _, _) = read_mvcc_header(before)?;
@@ -2399,6 +2401,7 @@ impl HeapFile {
                     match decode_heap_payload(payload, &self.codec)? {
                         HeapPayload::Row(header, values) => {
                             if let Some(layout) = layout {
+                                // v9 must not advertise a patchable header.
                                 if payload.first() == Some(&MVCC_ROW_VERSION) {
                                     let (_, len, external) = read_mvcc_header(payload)?;
                                     *layout = Some(DmlRowLayout { reserved: len == 18, external });
@@ -3332,11 +3335,8 @@ impl HeapFile {
                         {
                             return Ok(start + i);
                         }
-                        let Some((header, body_offset, has_external)) =
-                            crate::storage::core::peek_mvcc_header(payload)
-                        else {
-                            continue;
-                        };
+                        let (header, body_offset, has_external) =
+                            scan_mvcc_header(payload, &self.codec)?;
                         if header.flags & crate::storage::core::MVCC_FLAG_ROW_PIECE_PUB != 0 {
                             return Ok(start + i);
                         }
@@ -5169,6 +5169,7 @@ impl HeapFile {
                 continue;
             }
             let (mut header, mut body_offset, has_external) = read_mvcc_header(&payload)?;
+            validate_legacy_external(&payload, &self.codec)?;
             if header.flags & MVCC_FLAG_ROW_PIECE != 0 {
                 if depth == 0 {
                     return Ok(false);
@@ -5252,11 +5253,8 @@ impl HeapFile {
                         forwarding.push(row_id);
                         continue;
                     }
-                    let Some((header, body_offset, has_external)) =
-                        crate::storage::core::peek_mvcc_header(payload)
-                    else {
-                        continue;
-                    };
+                    let (header, body_offset, has_external) =
+                        scan_mvcc_header(payload, &self.codec)?;
                     let mut layout_pos = body_offset;
                     let layout_id =
                         crate::storage::core::read_varint_at(payload, &mut layout_pos)? as u32;
@@ -5472,11 +5470,7 @@ impl HeapFile {
                     }
                     continue;
                 }
-                let Some((header, body_offset, has_external)) =
-                    crate::storage::core::peek_mvcc_header(payload)
-                else {
-                    continue;
-                };
+                let (header, body_offset, has_external) = scan_mvcc_header(payload, &self.codec)?;
                 if header.flags & crate::storage::core::MVCC_FLAG_ROW_PIECE_PUB != 0 {
                     continue;
                 }
@@ -7185,10 +7179,7 @@ impl<'a> HeapPageView<'a> {
         let Some(payload) = self.payload(idx)? else {
             return Ok(false);
         };
-        if payload.len() < 2
-            || payload[0] != MVCC_ROW_VERSION
-            || payload[1] & MVCC_FLAG_DELETED == 0
-        {
+        if payload.len() < 2 || !readable_mvcc_row(payload) || payload[1] & MVCC_FLAG_DELETED == 0 {
             return Ok(false);
         }
         let retained = peek_mvcc_header(payload)
@@ -8567,7 +8558,7 @@ impl Page {
         // First byte is the row format version. Forwarding stubs use
         // `HEAP_FORWARDING_STUB_VERSION` and must not be reclaimed —
         // they point at a migrated piece on another page.
-        if payload[0] != MVCC_ROW_VERSION {
+        if !readable_mvcc_row(payload) {
             return false;
         }
         let raw_flags = payload[1];

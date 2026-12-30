@@ -61,6 +61,10 @@ pub const CATALOG_VERSION: u32 = 80;
 pub const WAL_VERSION: u32 = 45;
 /// v14: reduced-redo pages require an FPI before later physiological writes.
 pub const HEAP_PAGE_VERSION: u16 = 15;
+// Only this exact historical pair is eligible for in-place upgrade.
+// These versions share the current heap, catalog, WAL and page layouts.
+pub(crate) const LEGACY_ROW_VERSION: u8 = 9;
+pub(crate) const LEGACY_UNDO_VERSION: u8 = 15;
 /// v10: variable-length external descriptors with inline JSON deltas.
 /// v11: multiple variable-width edits in external JSON descriptors.
 /// v12: external JSON edit streams have independent allocation identities.
@@ -218,16 +222,36 @@ const FORMATS: &[(Scope, &str, u32)] = entries! {
     LocalFile "keyring" AI_KEYRING_VERSION;
 };
 
-fn compatibility(consumer: Scope, label: &str) -> String {
+fn compatibility_with_rows(consumer: Scope, label: &str, row: u8, undo: u8) -> String {
     use std::fmt::Write;
 
     let mut value = format!("{label};page={};endian=little", super::PAGE_SIZE);
     for &(scope, key, version) in FORMATS {
         if scope == Scope::Core || scope == consumer {
+            let version = match key {
+                "row" => u32::from(row),
+                "undo" => u32::from(undo),
+                _ => version,
+            };
             write!(value, ";{key}={version}").unwrap();
         }
     }
     value
+}
+
+fn compatibility(consumer: Scope, label: &str) -> String {
+    compatibility_with_rows(consumer, label, MVCC_ROW_VERSION, UNDO_BINARY_VERSION)
+}
+
+// Derive the complete old signature. A mismatch in any other component
+// (including key semantics) must still fail admission before recovery.
+pub(crate) fn legacy_directory_compatibility() -> String {
+    compatibility_with_rows(
+        Scope::Core,
+        "directory=2",
+        LEGACY_ROW_VERSION,
+        LEGACY_UNDO_VERSION,
+    )
 }
 
 pub(crate) fn directory_compatibility() -> String {

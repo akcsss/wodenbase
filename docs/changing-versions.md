@@ -5,14 +5,52 @@ changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
 the destination build.
 
-The development build with extended JSON edit lengths requires MVCC row
-v13 and undo binary v19. An external JSON edit stream may contain up to
-1 MiB and use 32-bit splice lengths. The v12/v18 build accepts at most
-60 KiB and cannot read this extended encoding. To move from that build or
-earlier formats, export logically on the old server and import into a fresh
-directory. Create a new physical
-backup baseline and seed native replicas from the new build. Disabling
-`wb_lob_reuse_unchanged` does not change these format requirements.
+## Upgrading a v9 row and v15 undo directory in place
+
+A normal writable startup can upgrade an initialized Wodenbase directory
+with MVCC rows v9 and undo binary v15 when **all other core formats match**.
+Keep a restorable backup from the original build and stop the old server
+before opening its directory with this build. Use WAL-backed durability.
+Memory mode skips WAL recovery and cannot perform the upgrade. Read-only
+images, backup preparation and offline administration cannot initiate it.
+
+The server takes the directory lock, validates the storage identity and
+metadata, and durably replaces `system/storage.control` before replay.
+The storage UUID stays unchanged. A pending recovery marker prevents an
+older engine from opening a partially upgraded directory. If interrupted,
+restart with this build to resume recovery. After successful startup the
+directory keeps its mixed-format requirement, even after a checkpoint.
+This also excludes earlier v13/v19 builds which cannot read legacy data.
+
+The server can read v9 and v13 rows on one page and v15 and v19 undo
+frames in one segment. New rows and full rewrites use v13. On first
+modification of a legacy row the server skips byte-only update paths and
+re-encodes that row. Old undo frames are read in place until purge or
+compaction. There is no initial full-table rewrite. Rolling a transaction
+back restores logical data and need not change the physical row version
+back to v9.
+
+This upgrade is one way. To return to the old binary restore the original
+backup into a separate directory, or transfer the current data logically.
+Never remove the feature bits or overwrite the control file manually.
+The v10/v16, v11/v17 and v12/v18 development formats remain incompatible.
+The physical backup and native replication compatibility checks are
+unchanged. Use a fresh physical backup baseline and seed native replicas
+with the same build. Cross-version backup restore and rolling replication
+upgrades are outside this procedure.
+
+To reproduce the clean, crash and prepared-transaction upgrade tests,
+build the old and new libraries in separate target directories with
+`cargo build --release --locked -p wodenbase --lib` using the pinned Rust
+toolchain. Use source revision `96e001a2` for the v9/v15 producer. Run the
+following command from the new checkout, passing the directory containing
+the old `libwodenbase.rlib`. The driver uses temporary databases.
+
+```sh
+python3 scripts/test_storage_upgrade.py --legacy-release /path/to/previous/target/release
+```
+
+## Earlier release notes
 
 The [1.2.0 upgrade checklist](release-notes-1.2.0.md#moving-from-115-to-120)
 covers versioned Jieba indexes, optional GIS libraries, SQL and character-set

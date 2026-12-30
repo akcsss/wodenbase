@@ -171,6 +171,13 @@ fn reject_incomplete_alter_copy_jobs(data_dir: &Path) -> Result<(), QueryError> 
     ))
 }
 
+#[cfg(test)]
+fn storage_upgrade_crash_point(point: &str) {
+    if std::env::var("WB_TEST_STORAGE_UPGRADE_EXIT").as_deref() == Ok(point) {
+        std::process::exit(86);
+    }
+}
+
 impl Database {
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self, QueryError> {
         Self::open_with_config(data_dir, StorageConfig::from_env())
@@ -402,6 +409,23 @@ impl Database {
             ));
         }
         Self::validate_recovery_metadata(&data_dir, snapshot_read_only)?;
+        use crate::storage::control::DirectoryFormat;
+        let upgrade = control.filter(|c| {
+            matches!(
+                c.format,
+                DirectoryFormat::Legacy | DirectoryFormat::Upgrading
+            )
+        });
+        if upgrade.is_some()
+            && (snapshot_read_only
+                || context.mode != DatabaseOpenMode::ReadWrite
+                || config.durability == DurabilityMode::Memory)
+        {
+            return Err(error(
+                crate::error::catalog::ER_GET_ERRNO,
+                "legacy storage upgrade requires a normal writable database open with WAL recovery",
+            ));
+        }
         let capture = crate::storage::capture::CaptureState::open(&data_dir, snapshot_read_only)?;
         if !snapshot_read_only {
             if control.is_none() {
@@ -491,6 +515,20 @@ impl Database {
             }
             config.undo_retention = Duration::from_millis(retention);
         }
+        // Finish all non-mutating format checks first. REDO, loser rollback
+        // and catalog startup can all emit current-format rows and undo.
+        let upgrade = if let Some(control) = upgrade {
+            log_message(format_args!(
+                "wodenbase: {:?} directory, starting v9/v15 storage upgrade",
+                control.format
+            ));
+            let control = control.begin_upgrade(&data_dir, &dir_lock)?;
+            #[cfg(test)]
+            storage_upgrade_crash_point("fenced");
+            Some(control)
+        } else {
+            None
+        };
         let t = Instant::now();
         let recovery_result = if snapshot_read_only {
             let scan = LogManager::scan_replay_with_progress(
@@ -538,6 +576,10 @@ impl Database {
                 &progress,
             )?
         };
+        #[cfg(test)]
+        if upgrade.is_some() {
+            storage_upgrade_crash_point("replayed");
+        }
         let wal_recovery_us = t.elapsed().as_micros() as u64;
         reject_incomplete_alter_copy_jobs(&data_dir)?;
         let mut recovery = recovery_result.summary;
@@ -1445,6 +1487,12 @@ impl Database {
         #[cfg(test)]
         if let Some(fixture_sync) = fixture_sync {
             fixture_sync.finish().map_err(io_err)?;
+        }
+        if let Some(control) = upgrade {
+            control.finish_upgrade(&db.data_dir)?;
+            log_message(format_args!(
+                "wodenbase: storage upgrade complete, existing v9 rows will convert on write"
+            ));
         }
         if let Some(pressure) = &db.disk_pressure {
             pressure.start();
