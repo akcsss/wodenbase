@@ -1278,6 +1278,9 @@ pub struct Database {
     /// latches, atomic counters) — so multiple INSERT/SEARCH threads can drive
     /// the same index without any outer RwLock. The map's own `RwLock` only
     /// protects insertions/removals of graph entries.
+    // Acquire the table stripe before the registry. Paged IVF can then
+    // freeze its DML tail while readers continue using the old generation.
+    vector_publish_gates: [parking_lot::RwLock<()>; 64],
     vector_indexes: parking_lot::RwLock<
         HashMap<(u64, u64, u64, String), Arc<crate::engine::vector::VectorGraph>>,
     >,

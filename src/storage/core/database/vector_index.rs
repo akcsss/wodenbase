@@ -1005,6 +1005,13 @@ impl Database {
                     VectorGraph::NativeHnsw(vector::native_hnsw::NativeHnsw::load_paged(file)?)
                 }
                 VectorAlgo::Ivf => {
+                    // Share first-touch validation with subsequent probes. Recovery
+                    // and baseline sealing must keep their existing pool-only reads.
+                    if !self.vector_recovery_active.load(Ordering::Acquire)
+                        && self.open_mode != DatabaseOpenMode::SealBaseline
+                    {
+                        file.prepare_navigation_mapping()?;
+                    }
                     VectorGraph::NativeIvf(vector::native_ivf::NativeIvf::load_paged(file)?)
                 }
             }
@@ -1545,9 +1552,20 @@ impl Database {
         // Quantizer training just counted the same non-NULL vectors under
         // this build snapshot. Reuse that exact count instead of rescanning
         // the heap; pending (untrained) indexes still take the regular pass.
+        // On small unquantized builds the count pass already sees the full
+        // training set. Cache at most 1 MiB; otherwise keep ordinal sampling.
+        let row_bytes = datatype.payload_len(dimension).saturating_add(96);
+        let mut counted = None;
         let count = if let Some(model) = &quantizer {
             model.trained_rows()
         } else {
+            let cap = (1 << 20) / row_bytes;
+            counted =
+                crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new_optional(
+                    crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
+                    cap * row_bytes,
+                )
+                .map(|charge| (charge, Vec::with_capacity(cap)));
             let mut count = 0usize;
             self.scan_hnsw_build_rows(
                 table,
@@ -1556,9 +1574,14 @@ impl Database {
                 &[col],
                 0,
                 u64::MAX,
-                &mut |_, values| {
-                    if matches!(values.first(), Some(Value::Vector(_))) {
+                &mut |row, values| {
+                    if let Some(Value::Vector(value)) = values.first() {
                         count += 1;
+                        if count > cap {
+                            counted = None;
+                        } else if let Some((_, rows)) = &mut counted {
+                            rows.push((row, value.clone()));
+                        }
                     }
                     Ok(false)
                 },
@@ -1576,34 +1599,41 @@ impl Database {
             .max(1)
             .min(count);
             let sample_count = nlist.saturating_mul(params.train_sample_mult).min(count);
-            let sample_charge =
-                crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
-                    crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
-                    sample_count.saturating_mul(datatype.payload_len(dimension) + 96),
-                )?;
-            let mut ordinals = vector::ivf::training_sample(count, sample_count);
-            ordinals.sort_unstable();
-            let mut ordinals = ordinals.into_iter().peekable();
-            let mut ordinal = 0usize;
-            let mut rows = Vec::with_capacity(sample_count);
-            self.scan_hnsw_build_rows(
-                table,
-                storage_id,
-                txn,
-                &[col],
-                0,
-                u64::MAX,
-                &mut |row, values| {
-                    if let Some(Value::Vector(value)) = values.first() {
-                        if ordinals.peek() == Some(&ordinal) {
-                            rows.push((row, value.clone()));
-                            ordinals.next();
+            let (sample_charge, rows) = if let Some(all) =
+                counted.take().filter(|_| sample_count == count)
+            {
+                all
+            } else {
+                let sample_charge =
+                    crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+                        crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
+                        sample_count.saturating_mul(datatype.payload_len(dimension) + 96),
+                    )?;
+                let mut ordinals = vector::ivf::training_sample(count, sample_count);
+                ordinals.sort_unstable();
+                let mut ordinals = ordinals.into_iter().peekable();
+                let mut ordinal = 0usize;
+                let mut rows = Vec::with_capacity(sample_count);
+                self.scan_hnsw_build_rows(
+                    table,
+                    storage_id,
+                    txn,
+                    &[col],
+                    0,
+                    u64::MAX,
+                    &mut |row, values| {
+                        if let Some(Value::Vector(value)) = values.first() {
+                            if ordinals.peek() == Some(&ordinal) {
+                                rows.push((row, value.clone()));
+                                ordinals.next();
+                            }
+                            ordinal += 1;
                         }
-                        ordinal += 1;
-                    }
-                    Ok(ordinals.peek().is_none())
-                },
-            )?;
+                        Ok(ordinals.peek().is_none())
+                    },
+                )?;
+                (sample_charge, rows)
+            };
             phase("sample");
             graph.initialize_from_sample(rows, nlist)?;
             drop(sample_charge);
@@ -1611,7 +1641,6 @@ impl Database {
         }
         // Assign lists in parallel over bounded batches; appends stay in scan
         // order, so lists and vids match a row-at-a-time build.
-        let row_bytes = datatype.payload_len(dimension).saturating_add(96);
         let batch_rows = vector::native_ivf::BULK_INSERT_BATCH.min(count).min(
             (crate::engine::executor::mem_budget::memory_target_bytes() / 32 / row_bytes).max(1),
         );
@@ -3831,6 +3860,20 @@ impl Database {
         built
     }
 
+    /// A cleanup rewrites the same manifest as publication, including its
+    /// staging path. Serialize the whole read/retire/write sequence, not
+    /// only the rename, or a stale retirement can restore an old active ID.
+    fn vector_generation_lock(&self, key: &(u64, u64, u64, String)) -> Arc<parking_lot::Mutex<()>> {
+        let mut locks = self.vector_build_locks.lock();
+        if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, owner| owner.strong_count() > 0);
+        let lock = Arc::new(parking_lot::Mutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
     /// Build one partition graph and publish it unless another thread already
     /// did. HNSW builds register before their heap scan so DML committed
     /// before publication is replayed rather than skipped as a cold graph.
@@ -3848,18 +3891,7 @@ impl Database {
                 "vector index owner was retired; rebind the table before building",
             ));
         }
-        let build_lock = {
-            let mut locks = self.vector_build_locks.lock();
-            locks.retain(|_, owner| owner.strong_count() > 0);
-            match locks.get(&key).and_then(std::sync::Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(parking_lot::Mutex::new(()));
-                    locks.insert(key.clone(), Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
+        let build_lock = self.vector_generation_lock(&key);
         let _owner = loop {
             if let Some(guard) = build_lock.try_lock_for(std::time::Duration::from_millis(25)) {
                 break guard;
@@ -3950,6 +3982,27 @@ impl Database {
                 graph.prepare_query_navigation()?;
             }
         }
+        let paged_ivf = match &graph {
+            VectorGraph::NativeIvf(ivf)
+                if build && self.durability_mode() != DurabilityMode::Memory =>
+            {
+                ivf.file()
+            }
+            _ => None,
+        };
+        // DML takes this stripe before reading the registry. Waiting without
+        // a registry guard avoids a cycle with earlier committers.
+        let _freeze = if paged_ivf.is_some() {
+            let gate = self.vector_publish_gate(table.id);
+            loop {
+                if let Some(guard) = gate.try_write_for(std::time::Duration::from_millis(25)) {
+                    break Some(guard);
+                }
+                crate::engine::cancel::check_cancelled()?;
+            }
+        } else {
+            None
+        };
         let mut map = self.vector_indexes.write();
         if self
             .vector_build_epoch
@@ -4016,13 +4069,35 @@ impl Database {
                     .saturating_sub(1),
             );
             self.persist_paged_retirement_snapshot(table, index, storage_id, &graph)?;
-            graph.flush_paged_ivf()?;
-            if let VectorGraph::Paged(paged) = &graph {
-                paged.file().flush()?;
+            if let Some(file) = paged_ivf {
+                // Downgrade atomically. No registry writer or matching DML
+                // can race the captured tail. Readers still see the old Arc.
+                // Restore exclusivity BEFORE manifest publication and swap.
+                let read = parking_lot::RwLockWriteGuard::downgrade_to_upgradable(map);
+                #[cfg(test)]
+                if let Some(hook) = IVF_IMAGE_HOOK.take() {
+                    hook(self, table.id);
+                }
+                prepared_snapshot = Some(
+                    self.prepare_paged_vector_generation(table, index, storage_id, &graph, file)?,
+                );
+                map = parking_lot::RwLockUpgradableReadGuard::upgrade(read);
+            } else {
+                graph.flush_paged_ivf()?;
+                if let VectorGraph::Paged(paged) = &graph {
+                    paged.file().flush()?;
+                }
+                prepared_snapshot = self
+                    .vector_graph_persist_one(
+                        table,
+                        &index.name,
+                        storage_id,
+                        &graph,
+                        covered,
+                        false,
+                    )
+                    .map_err(io_err)?;
             }
-            prepared_snapshot = self
-                .vector_graph_persist_one(table, &index.name, storage_id, &graph, covered, false)
-                .map_err(io_err)?;
         }
         if build {
             self.publish_native_vector_generation(
@@ -4059,6 +4134,10 @@ impl Database {
                 memory.set_background_quant(active);
             }
         }
+    }
+
+    fn vector_publish_gate(&self, table_id: u64) -> &parking_lot::RwLock<()> {
+        &self.vector_publish_gates[table_id as usize % self.vector_publish_gates.len()]
     }
 
     /// Record committed maintenance for a key whose graph is not published.
@@ -4523,6 +4602,7 @@ impl Database {
         row_id: RowId,
         storage_id: u64,
     ) -> Result<(), QueryError> {
+        let _publication = self.vector_publish_gate(table.id).read();
         let map = self.vector_indexes.read();
         for index in table.indexes.iter().filter(|index| index.is_vector()) {
             let key = (
@@ -4571,6 +4651,7 @@ impl Database {
         retire: &VectorRetire<'_>,
     ) -> Result<(), QueryError> {
         let (update_in_place, ratio) = crate::engine::vector::update_inplace_cfg();
+        let _publication = self.vector_publish_gate(table.id).read();
         let map = self.vector_indexes.read();
         for index in table.indexes.iter().filter(|index| index.is_vector()) {
             let key = (
@@ -4708,6 +4789,7 @@ impl Database {
         storage_id: u64,
         retire: &VectorRetire<'_>,
     ) -> Result<(), QueryError> {
+        let _publication = self.vector_publish_gate(table.id).read();
         let map = self.vector_indexes.read();
         for index in table.indexes.iter().filter(|index| index.is_vector()) {
             let key = (
@@ -5437,15 +5519,15 @@ impl Database {
             normalize_name(&index.name),
         );
         let graphs = self.vector_indexes.try_read()?;
-        let mut count = 0usize;
+        let mut count = 0.0;
         for &sid in &sids {
             key.1 = sid;
             let VectorGraph::NativeIvf(ivf) = graphs.get(&key)?.as_ref() else {
                 return None;
             };
-            count = count.saturating_add(ivf.try_nlist()?);
+            count += ivf.try_effective_lists()?;
         }
-        Some(count as f64 / sids.len().max(1) as f64)
+        Some(count / sids.len().max(1) as f64)
     }
 
     pub(crate) fn vector_index_runtime_stats(
@@ -5453,10 +5535,14 @@ impl Database {
     ) -> HashMap<(u64, String), vector::VectorIndexRuntimeStats> {
         let map = self.vector_indexes.read();
         let mut out: HashMap<(u64, String), vector::VectorIndexRuntimeStats> = HashMap::new();
-        for ((table_id, _storage_id, _generation, name), graph) in map.iter() {
-            out.entry((*table_id, name.clone()))
-                .or_default()
-                .accumulate(graph);
+        for ((table_id, storage_id, _generation, name), graph) in map.iter() {
+            let stats = out.entry((*table_id, name.clone())).or_default();
+            stats.accumulate(graph);
+            if let VectorGraph::NativeIvf(ivf) = graph.as_ref() {
+                stats
+                    .ivf_pending
+                    .insert(*storage_id, ivf.quantization_pending());
+            }
         }
         out
     }
@@ -5792,10 +5878,27 @@ impl Database {
             else {
                 continue;
             };
-            self.cleanup_native_vector_generations(&table, index, storage_id)
-                .map_err(|err| {
-                    self.record_vector_maintenance_job_error(&table, index, storage_id, err)
-                })?;
+            {
+                // Defer a busy leaf to a later sweep. Never hold this owner
+                // while entering the rebuild below, which acquires it again.
+                let key = (table_id, storage_id, generation, index_name.clone());
+                let lock = self.vector_generation_lock(&key);
+                let Some(_owner) = lock.try_lock() else {
+                    continue;
+                };
+                if !self
+                    .vector_indexes
+                    .read()
+                    .get(&key)
+                    .is_some_and(|active| Arc::ptr_eq(active, &graph))
+                {
+                    continue;
+                }
+                self.cleanup_native_vector_generations(&table, index, storage_id)
+                    .map_err(|err| {
+                        self.record_vector_maintenance_job_error(&table, index, storage_id, err)
+                    })?;
+            }
             if let VectorGraph::Memory(memory) = graph.as_ref() {
                 memory.refresh_requested_quant();
             }
@@ -6618,4 +6721,9 @@ fn vector_round3_commit_order_respects_resolved_barriers_and_partitions() {
     let plan = VectorCommitPlan::new(&sorted).unwrap();
     assert_eq!(order(&plan), [(1, 1), (2, 2), (3, 3)]);
     assert_eq!(plan.pairs.capacity(), 0);
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static IVF_IMAGE_HOOK: std::cell::Cell<Option<fn(&Database, u64)>> = const { std::cell::Cell::new(None) };
 }

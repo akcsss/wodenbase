@@ -147,7 +147,7 @@ pub(super) fn kmeans<V: AsRef<[f32]> + Sync>(
     dim: usize,
     iters: usize,
     cosine: bool,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, crate::types::QueryError> {
     let threads = assignment_threads(samples.len(), k, dim);
     kmeans_with_threads(samples, k, dim, iters, cosine, threads)
 }
@@ -159,7 +159,7 @@ fn kmeans_with_threads<V: AsRef<[f32]> + Sync>(
     iters: usize,
     cosine: bool,
     threads: usize,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, crate::types::QueryError> {
     let n = samples.len();
     let k = k.clamp(1, n.max(1));
     let mut centroids = vec![0f32; k * dim];
@@ -169,7 +169,7 @@ fn kmeans_with_threads<V: AsRef<[f32]> + Sync>(
         centroids[c * dim..c * dim + dim].copy_from_slice(samples[si].as_ref());
     }
     if n == 0 {
-        return centroids;
+        return Ok(centroids);
     }
     let metric = if cosine { Metric::Cosine } else { Metric::L2 };
     // Use an invalid sentinel so the first assignment pass always counts as a
@@ -186,6 +186,7 @@ fn kmeans_with_threads<V: AsRef<[f32]> + Sync>(
         .map(|s| (s.as_ref().len() == dim).then(|| RowRef::from_f32(s.as_ref())))
         .collect();
     for _ in 0..iters.max(1) {
+        crate::engine::cancel::check_cancelled()?;
         rounds += 1;
         let started = std::time::Instant::now();
         // Assign.
@@ -193,22 +194,25 @@ fn kmeans_with_threads<V: AsRef<[f32]> + Sync>(
             PreparedCentroids::new(centroids.clone(), dim, metric).zip(Some(rows))
         });
         if let Some((prepared, rows)) = prepared {
-            prepared.assign_parallel(rows, &mut next, threads);
+            prepared.assign_parallel(rows, &mut next, threads)?;
             for (i, slot) in next.iter_mut().enumerate() {
+                if i % 256 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 if *slot == EXACT {
                     *slot =
                         nearest_centroid(&centroids, k, dim, samples[i].as_ref(), metric) as u32;
                 }
             }
         } else {
-            kmeans_assign_exact(samples, &centroids, k, dim, metric, &mut next, threads);
+            kmeans_assign_exact(samples, &centroids, k, dim, metric, &mut next, threads)?;
         }
         let changed = next != assign;
         std::mem::swap(&mut assign, &mut next);
         let assigned = std::time::Instant::now();
         assign_time += assigned - started;
         // Update: mean of assigned samples.
-        kmeans_update(samples, &assign, &mut centroids, k, dim, cosine, threads);
+        kmeans_update(samples, &assign, &mut centroids, k, dim, cosine, threads)?;
         update_time += assigned.elapsed();
         if !changed {
             break;
@@ -221,7 +225,7 @@ fn kmeans_with_threads<V: AsRef<[f32]> + Sync>(
             update_time.as_millis()
         );
     }
-    centroids
+    Ok(centroids)
 }
 
 /// Exact assign step (the oracle for exceptional domains): each sample to its
@@ -234,19 +238,25 @@ fn kmeans_assign_exact<V: AsRef<[f32]> + Sync>(
     metric: Metric,
     assign: &mut [u32],
     threads: usize,
-) {
+) -> Result<(), crate::types::QueryError> {
+    let cancellation = crate::engine::cancel::CancellationSnapshot::capture();
     let chunk = samples.len().div_ceil(threads.max(1)).max(1);
     crate::util::thread_spawn::scope(|scope| {
         for (index, slice) in assign.chunks_mut(chunk).enumerate() {
             let start = index * chunk;
+            let cancellation = &cancellation;
             scope.spawn(move || {
                 for (j, a) in slice.iter_mut().enumerate() {
+                    if j % 32 == 0 && cancellation.check().is_err() {
+                        return;
+                    }
                     *a = nearest_centroid(centroids, k, dim, samples[start + j].as_ref(), metric)
                         as u32;
                 }
             });
         }
     });
+    cancellation.check()
 }
 
 /// Update step: every centroid becomes the f64 mean of its members, summed in
@@ -260,7 +270,8 @@ fn kmeans_update<V: AsRef<[f32]> + Sync>(
     dim: usize,
     cosine: bool,
     threads: usize,
-) {
+) -> Result<(), crate::types::QueryError> {
+    let cancellation = crate::engine::cancel::CancellationSnapshot::capture();
     let n = samples.len();
     // Counting sort of sample indices by cluster keeps sample order per cluster.
     let mut offsets = vec![0usize; k + 1];
@@ -289,7 +300,10 @@ fn kmeans_update<V: AsRef<[f32]> + Sync>(
                 continue;
             }
             sums.fill(0.0);
-            for &i in cluster {
+            for (position, &i) in cluster.iter().enumerate() {
+                if position % 1024 == 0 && cancellation.check().is_err() {
+                    return;
+                }
                 accumulate_centroid_sample(&mut sums, samples[i as usize].as_ref());
             }
             let inv = 1.0 / cluster.len() as f64;
@@ -308,7 +322,8 @@ fn kmeans_update<V: AsRef<[f32]> + Sync>(
     };
     let per_thread = k.div_ceil(threads.max(1)).max(1);
     if threads <= 1 || k < 2 {
-        return update(0, centroids);
+        update(0, centroids);
+        return cancellation.check();
     }
     crate::util::thread_spawn::scope(|scope| {
         for (index, out) in centroids.chunks_mut(per_thread * dim).enumerate() {
@@ -316,6 +331,7 @@ fn kmeans_update<V: AsRef<[f32]> + Sync>(
             scope.spawn(move || update(index * per_thread, out));
         }
     });
+    cancellation.check()
 }
 
 fn accumulate_centroid_sample(sums: &mut [f64], sample: &[f32]) {
@@ -453,9 +469,9 @@ mod tests {
                     v
                 })
                 .collect();
-            let serial = kmeans_with_threads(&data, 24, dim, 6, cosine, 1);
+            let serial = kmeans_with_threads(&data, 24, dim, 6, cosine, 1).unwrap();
             for threads in [2, 5, 16] {
-                let parallel = kmeans_with_threads(&data, 24, dim, 6, cosine, threads);
+                let parallel = kmeans_with_threads(&data, 24, dim, 6, cosine, threads).unwrap();
                 assert_eq!(
                     serial.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                     parallel.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -472,7 +488,7 @@ mod tests {
                     })
                     .sum()
             };
-            let first = kmeans_with_threads(&data, 24, dim, 1, cosine, 4);
+            let first = kmeans_with_threads(&data, 24, dim, 1, cosine, 4).unwrap();
             assert!(
                 inertia(&serial) <= inertia(&first) * (1.0 + 1e-6),
                 "dim={dim}"
@@ -482,7 +498,7 @@ mod tests {
         let huge: Vec<Vec<f32>> = (0..64)
             .map(|i| vec![(i % 4) as f32 * 1e20 + 1e19; 8])
             .collect();
-        let centers = kmeans_with_threads(&huge, 4, 8, 5, false, 3);
+        let centers = kmeans_with_threads(&huge, 4, 8, 5, false, 3).unwrap();
         assert!(centers.iter().all(|x| x.is_finite()));
     }
 

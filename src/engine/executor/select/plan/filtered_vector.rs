@@ -634,11 +634,16 @@ fn search_filtered_ann(
     if let Some(rows) = &selection {
         partitions.retain(|&sid| rows.partition_len(sid) != 0);
     }
-    // A single-pass HNSW query cannot revisit skipped partitions. Reserve
+    // A single-pass query cannot revisit skipped partitions. Reserve
     // a fair share for each eligible partition, or finish exactly if even
     // one candidate per partition would exceed the statement budget.
-    let fair_pass = !is_ivf && mode == IterativeScan::Off && partitions.len() > 1;
-    if fair_pass && max_scan < partitions.len() {
+    let fair_pass = mode == IterativeScan::Off && partitions.len() > 1;
+    // For exhaustive IVF every partition can contribute all k winners.
+    // If the per-partition prefix cannot fit, use the exact path. Otherwise
+    // even a ready first partition could hide a pending model further on.
+    let minimum = if is_ivf { k } else { 1 };
+    if fair_pass && max_scan < partitions.len().saturating_mul(minimum) {
+        stats.completion_fallbacks += 1;
         return Ok(false);
     }
     let mut partitions_left = partitions.len();
@@ -671,6 +676,11 @@ fn search_filtered_ann(
                 all_complete = false;
                 break;
             }
+            let batch_limit = budget.next_batch(remaining, mode == IterativeScan::Off);
+            if is_ivf && mode == IterativeScan::Off {
+                // No subsequent batch can consume a wider retained prefix.
+                cursor.max_navigation = batch_limit;
+            }
             let previous_probe = cursor.probe_position;
             let Some(batch) = db.vector_index_cursor_next(
                 &table.schema,
@@ -679,13 +689,14 @@ fn search_filtered_ann(
                 // nprobe limits lists. The independent row budget applies to
                 // delivery from the cursor, even in single-pass mode.
                 if is_ivf { effort } else { effort.min(max_scan) },
-                budget.next_batch(remaining, mode == IterativeScan::Off),
+                batch_limit,
                 budget.nearing_completion(),
             )?
             else {
                 // Invalidation or a backend's request for heap completion is
                 // a safety fallback even when iterative widening is disabled.
                 stats.cursor_fallbacks += 1;
+                stats.ivf_tombstones += cursor.work.ivf_tombstones;
                 stats.navigation_visits += cursor.work.visited;
                 stats.navigation_distances += cursor.work.distances;
                 stats.navigation_predicate_skips += cursor.work.predicate_skips;
@@ -833,6 +844,7 @@ fn search_filtered_ann(
                 }
             }
         }
+        stats.ivf_tombstones += cursor.work.ivf_tombstones;
         stats.navigation_visits += cursor.work.visited;
         stats.navigation_distances += cursor.work.distances;
         stats.navigation_predicate_skips += cursor.work.predicate_skips;

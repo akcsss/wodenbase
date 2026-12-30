@@ -7422,6 +7422,16 @@ pub(super) fn execute_vector_index_scan(
             work.ann_candidates += part_result.candidates.len() as u64;
             if is_ivf {
                 work.lists_probed += part_result.effective_effort as u64;
+                work.navigation_visits += part_result.ivf_visited as u64;
+                work.ivf_tombstones += part_result.ivf_tombstones as u64;
+                work.ivf_pruned += part_result.ivf_pruned as u64;
+                work.ivf_cache_hits += u64::from(part_result.ivf_cache_hit);
+                if !part_result.ivf_cache_hit {
+                    work.navigation_distances += (part_result.ivf_centers + part_result.ivf_visited
+                        - part_result.ivf_tombstones
+                        - part_result.ivf_pruned)
+                        as u64;
+                }
             } else {
                 work.max_ef = work.max_ef.max(part_result.effective_effort as u64);
                 work.requested_ef = work.requested_ef.max(base_effort.max(effort) as u64);
@@ -7454,7 +7464,8 @@ pub(super) fn execute_vector_index_scan(
                 version_bound = version_bound.min(cutoff);
             }
             exact_order &= part_result.exact_order && !part_result.retained_versions;
-            let saturated = part_result.candidates.len() >= candidate_want;
+            let saturated =
+                !part_result.ivf_prefix_complete && part_result.candidates.len() >= candidate_want;
             pool_saturated |= saturated;
             if part_result.exact_order && saturated {
                 if let Some(&(_, distance)) = part_result.candidates.last() {

@@ -419,6 +419,7 @@ pub(crate) struct PreparedCentroids {
     data: Vec<f32>,
     bias: Vec<f32>,
     scale: Vec<f32>,
+    l2: bool,
     /// AVX-512 GEMM layout (built only when that kernel is in use).
     #[cfg(target_arch = "x86_64")]
     panels: Option<Panels>,
@@ -513,6 +514,7 @@ impl PreparedCentroids {
             data,
             bias,
             scale,
+            l2: metric == Metric::L2,
             #[cfg(target_arch = "x86_64")]
             panels,
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -565,9 +567,51 @@ impl PreparedCentroids {
         }
     }
 
-    fn row_in_domain(&self, row: RowRef<'_>) -> bool {
+    fn row_norm(&self, row: RowRef<'_>) -> f32 {
         // SAFETY: RowRef construction proved `dim` readable values.
-        in_key_domain(unsafe { squared_norm(row.ptr, self.dim) })
+        unsafe { squared_norm(row.ptr, self.dim) }
+    }
+
+    // For nearby vectors with a large shared offset the affine L2 key can
+    // lose the entire residual. Recompute differences before multiplication
+    // in that region, independently of the selected SIMD implementation.
+    fn unstable_l2(&self, norm: f32, key: f32) -> bool {
+        self.l2 && norm + key <= norm * (8.0 * f32::EPSILON * self.dim as f32).max(1e-4)
+    }
+
+    fn direct_l2(&self, row: RowRef<'_>, c: usize) -> f64 {
+        self.data[c * self.dim..(c + 1) * self.dim]
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                // SAFETY: the row was validated to contain dim readable coordinates.
+                let x = unsafe { read_unaligned(row.ptr.add(i)) };
+                let d = f64::from(x) - f64::from(y);
+                d * d
+            })
+            .sum()
+    }
+
+    fn resolve(&self, row: RowRef<'_>, norm: f32, key: f32, id: u32) -> u32 {
+        if !in_key_domain(norm) || !key.is_finite() {
+            return EXACT;
+        }
+        if !self.unstable_l2(norm, key) {
+            return id;
+        }
+        // A seed often matches the sample exactly. No center can be closer,
+        // and identical centers already tied by ID in the blocked reduction.
+        if self.direct_l2(row, id as usize) == 0.0 {
+            return id;
+        }
+        let mut best = (f64::INFINITY, 0);
+        for c in 0..self.count {
+            let distance = self.direct_l2(row, c);
+            if distance < best.0 {
+                best = (distance, c as u32);
+            }
+        }
+        best.1
     }
 
     /// Nearest centroid of one row, or `None` when the row needs exact scoring.
@@ -599,7 +643,8 @@ impl PreparedCentroids {
         inner_product: bool,
     ) -> bool {
         out.clear();
-        if !self.row_in_domain(row) {
+        let norm = self.row_norm(row);
+        if !in_key_domain(norm) {
             return false;
         }
         let isa = Isa::detected();
@@ -622,6 +667,11 @@ impl PreparedCentroids {
                 out.push(key);
             }
             c += 4;
+        }
+        if !inner_product && self.l2 && out.iter().any(|&key| self.unstable_l2(norm, key)) {
+            for (c, key) in out.iter_mut().enumerate() {
+                *key = self.direct_l2(row, c) as f32;
+            }
         }
         true
     }
@@ -648,8 +698,7 @@ impl PreparedCentroids {
         for (block, assigned) in rows.chunks(ROW_BLOCK).zip(out.chunks_mut(ROW_BLOCK)) {
             let mut best_key = [f32::INFINITY; ROW_BLOCK];
             let mut best = [EXACT; ROW_BLOCK];
-            let valid: [bool; ROW_BLOCK] =
-                std::array::from_fn(|r| r < block.len() && self.row_in_domain(block[r]));
+
             // Rows outside the key domain are still memory-safe to read; they
             // are scored like the others and discarded below.
             for start in (0..self.count).step_by(CENTER_BLOCK) {
@@ -678,11 +727,7 @@ impl PreparedCentroids {
                 }
             }
             for (r, slot) in assigned.iter_mut().enumerate() {
-                *slot = if valid[r] && best_key[r].is_finite() {
-                    best[r]
-                } else {
-                    EXACT
-                };
+                *slot = self.resolve(block[r], self.row_norm(block[r]), best_key[r], best[r]);
             }
         }
     }
@@ -710,7 +755,8 @@ impl PreparedCentroids {
             sme.dots(&packed, self.dim, &mut dots);
             for (r, slot) in assigned.iter_mut().enumerate() {
                 let mut best = (f32::INFINITY, EXACT);
-                if self.row_in_domain(block[r]) {
+                let norm = self.row_norm(block[r]);
+                if in_key_domain(norm) {
                     for c in 0..self.count {
                         let dot = dots[(c / width * width + r) * width + c % width];
                         let key = self.bias[c] + self.scale[c] * dot;
@@ -719,7 +765,7 @@ impl PreparedCentroids {
                         }
                     }
                 }
-                *slot = if best.0.is_finite() { best.1 } else { EXACT };
+                *slot = self.resolve(block[r], norm, best.0, best.1);
             }
         }
         true
@@ -789,29 +835,49 @@ impl PreparedCentroids {
                         best = (key, id);
                     }
                 }
-                *slot = if best.0.is_finite() && self.row_in_domain(block[r]) {
-                    best.1
-                } else {
-                    EXACT
-                };
+                *slot = self.resolve(block[r], self.row_norm(block[r]), best.0, best.1);
             }
         }
     }
 
     /// [`Self::assign`] fanned out over `threads` disjoint row ranges.
     /// Deterministic: each row's result is independent of the split.
-    pub(crate) fn assign_parallel(&self, rows: &[RowRef<'_>], out: &mut [u32], threads: usize) {
+    pub(crate) fn assign_parallel(
+        &self,
+        rows: &[RowRef<'_>],
+        out: &mut [u32],
+        threads: usize,
+    ) -> Result<(), crate::types::QueryError> {
         assert_eq!(rows.len(), out.len());
         let threads = threads.clamp(1, rows.len().div_ceil(ROW_BLOCK).max(1));
+        let cancellation = crate::engine::cancel::CancellationSnapshot::capture();
+        // Keep the workers alive across cancellation checks. Limit each slice
+        // by coordinate work as well as row count for wide, many-list builds.
+        let slice = ((1usize << 25) / self.count / self.dim)
+            .clamp(ROW_BLOCK, 4096)
+            .next_multiple_of(ROW_BLOCK);
+        let assign = |rows: &[RowRef<'_>], out: &mut [u32]| {
+            for (block, slots) in rows.chunks(slice).zip(out.chunks_mut(slice)) {
+                cancellation.check()?;
+                self.assign(block, slots);
+            }
+            Ok::<_, crate::types::QueryError>(())
+        };
         if threads <= 1 {
-            return self.assign(rows, out);
+            return assign(rows, out);
         }
         let chunk = rows.len().div_ceil(threads).next_multiple_of(ROW_BLOCK);
         crate::util::thread_spawn::scope(|scope| {
+            let mut workers = Vec::with_capacity(threads);
             for (rows, out) in rows.chunks(chunk).zip(out.chunks_mut(chunk)) {
-                scope.spawn(move || self.assign(rows, out));
+                let assign = &assign;
+                workers.push(scope.spawn(move || assign(rows, out)));
             }
-        });
+            for worker in workers {
+                worker.join().expect("IVF assignment worker panicked")?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -960,7 +1026,7 @@ mod tests {
         let mut serial = vec![0; refs.len()];
         let mut parallel = vec![0; refs.len()];
         prepared.assign(&refs, &mut serial);
-        prepared.assign_parallel(&refs, &mut parallel, 7);
+        prepared.assign_parallel(&refs, &mut parallel, 7).unwrap();
         assert_eq!(serial, parallel);
         for (row, &list) in refs.iter().zip(&serial).step_by(13) {
             assert_eq!(prepared.nearest(*row), Some(list as usize));

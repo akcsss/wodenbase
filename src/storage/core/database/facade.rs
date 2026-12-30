@@ -962,6 +962,7 @@ impl Database {
             vector_snapshot_dirty: parking_lot::Mutex::new(HashSet::new()),
             recovered_vector_completion: parking_lot::Mutex::new(()),
             hnsw_tombstones_rolled_back: AtomicU64::new(0),
+            vector_publish_gates: std::array::from_fn(|_| parking_lot::RwLock::new(())),
             vector_indexes: parking_lot::RwLock::new(Default::default()),
             vector_build_deltas: parking_lot::Mutex::new(Default::default()),
             vector_builds_in_flight: AtomicUsize::new(0),

@@ -1894,6 +1894,8 @@ const WB_VECTOR_INDEXES_COLUMNS: &[SystemColumn] = &[
     i64c!("INCREMENTAL_EXCEPTIONS")
         .comment("Out-of-range postings appended since calibration, including retired rows."),
     i64c!("RETRAIN_REQUESTED").comment("Any loaded partition requests retraining or recoding."),
+    text!("IVF_PARTITION_STATES")
+        .comment("IVF leaves in catalog order, C cold, R ready, P pending quantization."),
 ];
 
 /// Per-table statistics freshness. Lets a DBA see, at a glance, which
@@ -8262,6 +8264,20 @@ fn wb_vector_indexes_rows(
                 ),
                 opt_i64(stats.map(|st| st.incremental_exceptions as i64)),
                 opt_i64(stats.map(|st| i64::from(st.retrain_requested))),
+                if index.vector_algo() == crate::storage::schema::VectorAlgo::Ivf {
+                    let states: String = table
+                        .storage_ids()
+                        .into_iter()
+                        .map(|sid| match stats.and_then(|st| st.ivf_pending.get(&sid)) {
+                            None => 'C',
+                            Some(true) => 'P',
+                            Some(false) => 'R',
+                        })
+                        .collect();
+                    s(&states)
+                } else {
+                    Value::Null
+                },
             ]);
         }
         Ok(())

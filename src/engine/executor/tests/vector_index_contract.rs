@@ -581,3 +581,139 @@ fn partial_build_and_diagnostics_follow_only_member_rows() {
         assert!(normalized.contains(part), "{part} missing in {normalized}");
     }
 }
+
+#[test]
+fn ivf_single_pass_partitions_cover_late_winners_and_pending_models() {
+    for mode in ["memory", "paged"] {
+        let _env = HnswEnv::set(&[("WB_VECTOR_STORAGE", mode)]);
+        let (_dir, engine) = fixture();
+        engine.execute("CREATE TABLE vp(id INT PRIMARY KEY, flag INT, v VECTOR(2) NOT NULL) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN(100), PARTITION p1 VALUES LESS THAN(200), PARTITION p2 VALUES LESS THAN MAXVALUE)").unwrap();
+        let values = [0, 100]
+            .into_iter()
+            .flat_map(|base| (0..32).map(move |i| format!("({},1,'[{},1]')", base + i, base + i)))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute(&format!("INSERT INTO vp VALUES {values},(200,1,'[-1,1]')"))
+            .unwrap();
+        let mut s = SessionContext::default();
+        for opts in ["quantization=pq,pq_bits=4", "quantization=none"] {
+            engine
+                .execute(&format!(
+                    "CREATE INDEX iv ON vp(v) USING IVF WITH(nlist=1,{opts})"
+                ))
+                .unwrap();
+            let sql="SELECT /*+ IVF_NPROBE(1) */ id FROM vp WHERE flag=1 ORDER BY L2_DISTANCE(v,'[-1,1]') LIMIT 1";
+            for cap in [3, 2, 6] {
+                engine
+                    .execute_with_session(
+                        &mut s,
+                        &format!("SET wb_ivf_iterative_scan='off',wb_ivf_max_scan_tuples={cap}"),
+                    )
+                    .unwrap();
+                let plan = session_rows(&engine, &mut s, &format!("EXPLAIN ANALYZE {sql}"))[0][0]
+                    .to_display_string();
+                assert_eq!(
+                    session_rows(&engine, &mut s, sql),
+                    vec![vec![Value::Int(200)]],
+                    "{mode} {opts} {cap} {plan}"
+                );
+                if cap >= 3 && opts.contains("pq") {
+                    assert!(plan.contains("vector_training_fallbacks=1"), "{plan}");
+                }
+                if cap >= 3 && opts.ends_with("none") {
+                    assert!(plan.contains("vector_lists_probed=3"), "{plan}");
+                }
+            }
+            let states = query_rows(&engine, "SELECT IVF_PARTITION_STATES FROM information_schema.WB_VECTOR_INDEXES WHERE TABLE_NAME='vp'");
+            assert_eq!(
+                states[0][0].to_display_string(),
+                if opts.contains("pq") { "RRP" } else { "RRR" }
+            );
+            let offset = "SELECT /*+ IVF_NPROBE(1) */ id FROM vp WHERE flag=1 ORDER BY L2_DISTANCE(v,'[-1,1]') LIMIT 1 OFFSET 1";
+            assert_eq!(
+                session_rows(&engine, &mut s, offset),
+                vec![vec![Value::Int(0)]]
+            );
+            engine.execute("DROP INDEX iv ON vp").unwrap();
+        }
+    }
+}
+
+#[test]
+fn ivf_paged_tombstones_survive_reopen_and_clear_on_rebuild() {
+    let _env = HnswEnv::set(&[("WB_VECTOR_STORAGE", "paged")]);
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE vt(id INT PRIMARY KEY, v VECTOR(2) NOT NULL)")
+        .unwrap();
+    let values = (0..64)
+        .map(|i| format!("({i},'[{i},2]')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO vt VALUES {values}"))
+        .unwrap();
+    engine
+        .execute("CREATE INDEX iv ON vt(v) USING IVF WITH(nlist=4)")
+        .unwrap();
+    engine
+        .execute("UPDATE vt SET v='[-9,1]' WHERE id=12")
+        .unwrap();
+    engine.execute("DELETE FROM vt WHERE id=9").unwrap();
+    let sql="SELECT LIVE_NODES,STALE_NODES,TOMBSTONES_ON_DISK FROM information_schema.WB_VECTOR_INDEXES WHERE TABLE_NAME='vt'";
+    engine.checkpoint().unwrap();
+    drop(engine);
+    let engine = open_strict_test_engine(dir.path());
+    engine.database().warm_all_vector_graphs().unwrap();
+    assert_eq!(query_rows(&engine, sql)[0], [63, 2, 2].map(Value::Int));
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(&mut session, "SET wb_vector_query_cache=ON")
+        .unwrap();
+    let plan = "EXPLAIN ANALYZE SELECT /*+ IVF_NPROBE(64) */ id FROM vt ORDER BY L2_DISTANCE(v,'[42,2]') LIMIT 3";
+    let cold = session_rows(&engine, &mut session, plan)[0][0].to_display_string();
+    for key in ["vector_navigation_visits=65", "vector_ivf_tombstones=2"] {
+        assert!(cold.contains(key), "{cold}");
+    }
+    engine
+        .execute("ALTER TABLE vt ALTER INDEX iv REBUILD")
+        .unwrap();
+    assert_eq!(query_rows(&engine, sql)[0], [63, 0, 0].map(Value::Int));
+}
+
+#[test]
+fn ivf_explain_distinguishes_cached_candidates_from_scanned_postings() {
+    let (_dir, engine) = fixture();
+    engine
+        .execute("CREATE TABLE vc(id INT PRIMARY KEY, v VECTOR(2) NOT NULL)")
+        .unwrap();
+    // The optional memo needs a whole associative set within the graph's budget.
+    for start in (0..4096).step_by(256) {
+        let rows = (start..start + 256)
+            .map(|i| format!("({i},'[{i},2]')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute(&format!("INSERT INTO vc VALUES {rows}"))
+            .unwrap();
+    }
+    engine
+        .execute("CREATE INDEX iv ON vc(v) USING IVF WITH(nlist=4)")
+        .unwrap();
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(&mut session, "SET wb_vector_query_cache=ON")
+        .unwrap();
+    let plan = "EXPLAIN ANALYZE SELECT /*+ IVF_NPROBE(4) */ id FROM vc ORDER BY L2_DISTANCE(v,'[42,2]') LIMIT 3";
+    let first = session_rows(&engine, &mut session, plan)[0][0].to_display_string();
+    assert!(first.contains("vector_navigation_visits=4096"), "{first}");
+    let hit = session_rows(&engine, &mut session, plan)[0][0].to_display_string();
+    assert!(hit.contains("vector_ivf_cache_hits=1"), "{hit}");
+    assert!(!hit.contains("vector_navigation_visits="), "{hit}");
+    engine.execute("DELETE FROM vc WHERE id=42").unwrap();
+    let after = session_rows(&engine, &mut session, plan)[0][0].to_display_string();
+    assert!(after.contains("vector_ivf_tombstones=1"), "{after}");
+    assert!(!after.contains("vector_ivf_cache_hits="), "{after}");
+}

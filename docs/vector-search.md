@@ -475,17 +475,21 @@ Inspect the persisted configuration and current runtime state:
 SHOW CREATE TABLE vector_documents;
 
 SELECT INDEX_NAME, ALGORITHM, DISTANCE_METRIC, QUANTIZATION, QUANTIZATION_STATE,
-       IS_LOADED, RERANK_MULTIPLIER, CANDIDATES_RETURNED, HEAP_RERANKS, EXACT_FALLBACKS
+       IS_LOADED, IVF_PARTITION_STATES, RERANK_MULTIPLIER,
+       CANDIDATES_RETURNED, HEAP_RERANKS, EXACT_FALLBACKS
 FROM information_schema.WB_VECTOR_INDEXES
 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'vector_documents';
 ```
 
 `SHOW CREATE TABLE` emits persisted `WITH` options. `QUANTIZATION_STATE` shows
 `READY` or `PENDING_TRAINING` for loaded quantized indexes; a cold index has
-`IS_LOADED=0` and no runtime training state. Runtime counters describe loaded
-accelerators rather than durable lifetime totals. Candidate, heap re-ranking,
-and fallback counters are collected by quantized accelerators; zero values on
-an unquantized index do not imply that it has served no queries.
+`IS_LOADED=0` and no runtime training state. For IVF, check
+`IVF_PARTITION_STATES` for each leaf in catalog order. A cold leaf (`C`)
+may still need training even when all loaded leaves are ready (`R`).
+A loaded leaf with pending quantization shows `P`. IVF and quantized HNSW
+collect candidate, heap re-ranking and fallback counters. Runtime totals
+cover currently loaded accelerators and reset on replacement or restart.
+See [vector diagnostics](vector-indexes.md#diagnostics) for per-query work.
 
 ## 12. Storage, maintenance, and supported boundaries
 

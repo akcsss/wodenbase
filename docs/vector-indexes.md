@@ -278,11 +278,13 @@ effective pool. Larger ef or nprobe explores more candidates; a larger
 re-ranking pool can retain more of them for exact heap scoring. Check the
 effective values in `EXPLAIN` rather than inferring them from one option.
 
-With filtered HNSW and iterative scanning set to `off`, eligible partitions
-share the remaining candidate budget. Partitions eliminated by pruning
-or known to contain no selected rows need no share. If the budget cannot
-cover even one candidate per eligible partition, the executor completes
-the query exactly. A single ANN pass can still yield fewer than k matches.
+With iterative scanning set to `off`, filtered HNSW and IVF share the
+remaining candidate budget across eligible partitions. Partitions eliminated
+by pruning or known to contain no selected rows need no share. When multiple
+partitions remain, HNSW needs room for at least one candidate per partition
+and IVF needs room for k per partition. A smaller budget triggers exact
+completion. A pending quantizer also requires exact completion. A single ANN
+pass can still yield fewer than k matches after visibility and filter checks.
 
 For unquantized HNSW inner-product searches, iterative scanning also widens
 a mixed-distance candidate pool when the LIMIT boundary lies in its final tied plateau.
@@ -550,6 +552,19 @@ approximate results. It cannot be used to bypass an unreadable index or a
 recovery fence. Physical replicas consume the published generation from WAL.
 
 The worker can retrain an undersized IVF index as its population grows.
+An empty IVF build with automatic sizing or more than one requested list
+can request initial training at 16 live postings. A severely concentrated
+index can also request retraining once its population has at least doubled
+and grown by at least 256 rows since the last build. The concentration test
+uses the effective list count, the square of the live population divided by
+the sum of squared live list sizes. A count at most half the physical list
+count signals concentration. Rebuilding cannot separate identical vectors.
+
+IVF uses direct coordinate differences when a large common offset can erase
+nearby L2 distances in the fast centroid comparison. COSINE training counts
+distinct normalized directions when limiting the number of centers. Opening
+an existing index retains its stored centers and assignments. Use an explicit
+index rebuild to retrain those centers if recall is poor.
 It also schedules recoding when a first paged model installation leaves
 at least 64 raw entries. Until replacement, the model can be READY while
 some entries still reference lossless overflow records. Loading the data
@@ -570,6 +585,15 @@ Use `EXPLAIN ANALYZE` for runtime work. Tree output includes nonzero
 searches and partitions. The largest HNSW frontier budget is distinct from
 the number of distances evaluated. JSON reports this work in
 `actual.filtered_vector_work` for both indexed execution paths.
+
+For IVF, `vector_navigation_visits` counts inspected postings including
+`vector_ivf_tombstones`. `vector_ivf_pruned` counts live postings that
+scan bounds excluded before scoring. `vector_navigation_distances` includes
+centroid comparisons and posting scores. `vector_ivf_cache_hits` counts
+partition candidate cache hits, which contribute logical list probes without
+repeating the posting scan. When all leaves are loaded the planner adjusts
+expected posting work for list concentration. Individual probes can still
+encounter much larger or smaller lists.
 
 For HNSW, `vector_requested_ef` tracks the largest requested search width
 before applying the scan cap. `vector_max_ef` reports the admitted frontier
@@ -611,7 +635,8 @@ SHOW CREATE TABLE embeddings;
 
 SELECT INDEX_NAME, ALGORITHM, DISTANCE_METRIC, QUANTIZATION, QUANTIZATION_STATE,
        IS_LOADED, RERANK_MULTIPLIER, QUANTIZER_BYTES, COMPRESSED_BYTES,
-       PARTITIONS_LOADED, PARTITIONS_TOTAL, LISTS_LOADED, NONEMPTY_LISTS,
+       PARTITIONS_LOADED, PARTITIONS_TOTAL, IVF_PARTITION_STATES,
+       LISTS_LOADED, NONEMPTY_LISTS, TOMBSTONES_ON_DISK,
        LIST_AVG_ENTRIES, LIST_MAX_ENTRIES, LIST_P95_ENTRIES,
        INSERTS_SINCE_TRAINING, QUANTIZATION_EXCEPTIONS,
        INCREMENTAL_EXCEPTIONS, RETRAIN_REQUESTED, PAGED_FILE_SIZE_BYTES,
@@ -626,12 +651,18 @@ index; a cold index has `IS_LOADED=0` and no runtime training state. `GENERATION
 identifies the built quantizer snapshot. Model/code bytes and query counters
 describe currently loaded accelerators, aggregated across loaded partitions;
 they are not durable lifetime totals. Check `IS_LOADED` before interpreting an
-empty runtime measurement. The candidate, heap re-ranking, and fallback
-counters are collected by quantized accelerators; zero counters on an
-unquantized index do not mean it has served no queries. `HEAP_RERANKS` counts
+empty runtime measurement. IVF and quantized HNSW collect candidate,
+heap re-ranking and fallback counters. `HEAP_RERANKS` counts
 heap scoring work and `EXACT_FALLBACKS` counts recorded exact fallback events;
 neither is a recall measurement. Compare results with `NO_VECTOR_INDEX` to
 measure recall on the application's actual data and queries.
+
+`IVF_PARTITION_STATES` gives one character per leaf in catalog order.
+`C` means cold, `R` means loaded with no pending quantizer and `P` means
+loaded with quantizer training pending. For example, `RRC` leaves the last
+partition's training state unknown even when `QUANTIZATION_STATE` reports
+`READY`. HNSW returns NULL for this field. `TOMBSTONES_ON_DISK` counts
+physical tombstones in loaded paged indexes.
 
 For IVF, `REQUESTED_NLIST=0` enables automatic sizing. `NLIST` is the largest
 loaded partition's list count. `LISTS_LOADED` counts all loaded lists,

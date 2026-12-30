@@ -43,7 +43,7 @@ fn counters(graph: &VectorGraph) -> (u64, u64, u64, u64) {
 }
 
 #[test]
-fn native_query_stats_are_quantization_scoped_and_aggregate_across_backends() {
+fn native_query_stats_cover_all_ivf_and_quantized_hnsw_and_aggregate_across_backends() {
     for (requested, trained) in [(false, false), (true, false), (true, true)] {
         let graphs = native_graphs(requested, trained);
         let generation = if trained { 9 } else { 0 };
@@ -53,7 +53,12 @@ fn native_query_stats_are_quantization_scoped_and_aggregate_across_backends() {
             graph.record_query_stats(7, 3, false);
             graph.record_query_stats(11, 5, true);
             graph.record_query_stats(0, 0, true);
-            let expected = if requested { (18, 8, 2) } else { (0, 0, 0) };
+            let expected = match graph {
+                VectorGraph::NativeIvf(_) => (18, 8, 2),
+                VectorGraph::NativeHnsw(_) if requested => (18, 8, 2),
+                VectorGraph::NativeHnsw(_) => (0, 0, 0),
+                _ => unreachable!(),
+            };
             assert_eq!(
                 counters(graph),
                 (generation, expected.0, expected.1, expected.2)
@@ -61,9 +66,12 @@ fn native_query_stats_are_quantization_scoped_and_aggregate_across_backends() {
             combined.accumulate(graph);
         }
         assert_eq!(combined.generation, generation);
-        assert_eq!(combined.candidates_returned, if requested { 36 } else { 0 });
-        assert_eq!(combined.heap_reranks, if requested { 16 } else { 0 });
-        assert_eq!(combined.exact_fallbacks, if requested { 4 } else { 0 });
+        assert_eq!(
+            combined.candidates_returned,
+            if requested { 36 } else { 18 }
+        );
+        assert_eq!(combined.heap_reranks, if requested { 16 } else { 8 });
+        assert_eq!(combined.exact_fallbacks, if requested { 4 } else { 2 });
     }
 }
 

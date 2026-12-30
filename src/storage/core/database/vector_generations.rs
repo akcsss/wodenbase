@@ -455,6 +455,56 @@ impl Database {
         Ok(last)
     }
 
+    // Flush the private generation and log its initial image in the same
+    // order as online DDL. The manifest is still invisible to readers.
+    fn prepare_paged_vector_generation(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        storage_id: u64,
+        graph: &VectorGraph,
+        file: &VectorIndexFile,
+    ) -> Result<VectorGenerationManifest, QueryError> {
+        let path = file.persistent_path();
+        let physical = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(vector::persistence::corrupt)?;
+        let mut retired = Vec::new();
+        if let Some(manifest) = self.read_vector_manifest(table, index, storage_id)? {
+            retired = manifest.retired;
+            if manifest.active != physical {
+                retired.push((
+                    manifest.physical_storage_id,
+                    manifest.generation,
+                    manifest.active,
+                ));
+            }
+        }
+        if retired.len() > 64 {
+            return Err(error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                "native vector retirement backlog exceeded its bound",
+            ));
+        }
+        file.flush()?;
+        let source_lsn = self.log_vector_initial_image(path)?;
+        crate::platform::fs::sync_path(path.parent().expect("vector generation directory"))
+            .map_err(io_err)?;
+        Ok(VectorGenerationManifest {
+            storage_id,
+            generation: table.active_generation.max(1),
+            index_id: index.index_id,
+            physical_storage_id: file.meta().storage_id,
+            active: physical,
+            resident: false,
+            lineage: graph.identity_lineage(),
+            source_lsn,
+            retired,
+        })
+    }
+
     fn publish_native_vector_generation(
         &self,
         table: &TableSchema,
@@ -492,51 +542,20 @@ impl Database {
             self.cleanup_native_vector_generations(table, index, storage_id)?;
             return Ok(());
         };
-        let path = file.persistent_path();
-        let physical = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(vector::persistence::corrupt)?;
-        let mut retired = Vec::new();
-        if let Some(manifest) = self.read_vector_manifest(table, index, storage_id)? {
-            retired = manifest.retired;
-            if manifest.active != physical {
-                retired.push((
-                    manifest.physical_storage_id,
-                    manifest.generation,
-                    manifest.active,
-                ));
-            }
-        }
-        if retired.len() > 64 {
-            return Err(error(
-                crate::error::catalog::ER_OUTOFMEMORY,
-                "native vector retirement backlog exceeded its bound",
-            ));
-        }
-        file.flush()?;
-        let source_lsn = self.log_vector_initial_image(path)?;
-        crate::platform::fs::sync_path(path.parent().expect("vector generation directory"))
-            .map_err(io_err)?;
-        self.publish_vector_source_manifest(
-            table,
-            index,
-            &VectorGenerationManifest {
-                storage_id,
-                generation: table.active_generation.max(1),
-                index_id: index.index_id,
-                physical_storage_id: file.meta().storage_id,
-                active: physical,
-                resident: false,
-                lineage: graph.identity_lineage(),
-                source_lsn,
-                retired,
-            },
-        )
-        .map_err(|err| {
-            self.vector_maintenance_error(table, index, storage_id, "generation publication", err)
-        })?;
+        let manifest = match prepared {
+            Some(manifest) => manifest,
+            None => self.prepare_paged_vector_generation(table, index, storage_id, graph, file)?,
+        };
+        self.publish_vector_source_manifest(table, index, &manifest)
+            .map_err(|err| {
+                self.vector_maintenance_error(
+                    table,
+                    index,
+                    storage_id,
+                    "generation publication",
+                    err,
+                )
+            })?;
         if let Some(old) = old {
             let old_file = match old.as_ref() {
                 VectorGraph::NativeHnsw(native) => native.file(),

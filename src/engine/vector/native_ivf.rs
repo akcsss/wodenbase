@@ -173,6 +173,8 @@ struct State {
     assignment_metric: Metric,
     lists: Vec<Vec<usize>>,
     live_by_list: Vec<usize>,
+    // Second moment of live sizes. Derived on load, never serialized.
+    list_square_sum: u128,
     list_pages: Vec<AtomicU64>,
     /// Per entry: its code location, [`NO_CODE`] or [`DELETED_WORD`]. Phase
     /// one of a paged coded scan reads only these words, not the entries.
@@ -185,6 +187,12 @@ struct State {
 }
 
 impl State {
+    fn effective_lists(&self) -> f64 {
+        if self.list_square_sum == 0 {
+            return self.lists.len() as f64;
+        }
+        (self.rows.len() as f64).powi(2) / self.list_square_sum as f64
+    }
     fn advance_epoch(&mut self) {
         self.cursor_epoch = self.cursor_epoch.wrapping_add(1);
         if self.cursor_epoch == 0 {
@@ -217,6 +225,15 @@ impl State {
         self.candidate_memo.get().map(|(cache, _)| cache)
     }
 
+    fn reserve_postings(&mut self, count: usize) -> Result<(), QueryError> {
+        self.charge
+            .try_grow_recoverable(count.saturating_mul(POSTING_METADATA_BYTES))?;
+        let allocation = |_| codec::vector_err("IVF posting allocation failed");
+        self.entries.try_reserve(count).map_err(allocation)?;
+        self.scan_words.try_reserve(count).map_err(allocation)?;
+        self.rows.try_reserve(count).map_err(allocation)
+    }
+
     fn push_entry(&mut self, entry: Entry) {
         self.scan_words.push(if entry.deleted {
             DELETED_WORD
@@ -230,24 +247,19 @@ impl State {
         let entry = &mut self.entries[id];
         entry.list = list as u32;
         if !entry.deleted {
+            self.list_square_sum += 2 * self.live_by_list[list] as u128 + 1;
             self.live_by_list[list] += 1;
         }
         self.lists[list].push(id);
     }
 
     fn mark_deleted(&mut self, id: usize) {
-        self.live_by_list[self.entries[id].list as usize] -= 1;
+        let size = &mut self.live_by_list[self.entries[id].list as usize];
+        *size -= 1;
+        self.list_square_sum -= 2 * (*size as u128) + 1;
         split_run(&mut self.scan_words, id);
         self.entries[id].deleted = true;
         self.scan_words[id] = DELETED_WORD;
-    }
-
-    fn set_code(&mut self, id: usize, location: u64) {
-        split_run(&mut self.scan_words, id);
-        self.entries[id].code = location;
-        if !self.entries[id].deleted {
-            self.scan_words[id] = location;
-        }
     }
 
     /// Replace the coarse quantizer and its prepared ranking form.
@@ -391,6 +403,7 @@ impl NativeIvf {
                 assignment_metric: metric,
                 lists: vec![Vec::new()],
                 live_by_list: vec![0],
+                list_square_sum: 0,
                 list_pages: vec![AtomicU64::new(0)],
                 scan_words: Vec::new(),
                 codec: None,
@@ -759,30 +772,28 @@ impl NativeIvf {
         headers
             .try_reserve_exact(count)
             .map_err(|_| codec::vector_err("IVF header allocation failed"))?;
-        let mut overflow = false;
-        file.for_each_node(|vid, row, deleted| {
+        // Decode list IDs and exception tags while the checked page is
+        // already resident. Never grow the graph under the page latch.
+        let quantized = graph.quantizer().is_some();
+        file.visit_ivf_headers(|vid, row, deleted, list, tag| {
             if headers.len() == count {
-                overflow = true;
-            } else {
-                headers.push((vid, row, deleted));
+                return Err(super::persistence::corrupt());
             }
+            headers.push((vid, row, deleted, list, quantized && tag == 1));
+            Ok(())
         })?;
-        if overflow || headers.len() != count {
+        if headers.len() != count {
             return Err(super::persistence::corrupt());
         }
         let mut state = graph.state.write();
-        for (ordinal, (vid, row, deleted)) in headers.into_iter().enumerate() {
+        state.reserve_postings(count)?;
+        for (ordinal, (vid, row, deleted, list, exception)) in headers.into_iter().enumerate() {
             if ordinal % 1024 == 0 {
                 crate::engine::cancel::check_cancelled()?;
             }
-            let (level, list, _) = file.native_node_header(vid)?;
-            let list = usize::try_from(list).map_err(|_| super::persistence::corrupt())?;
-            if level != 0 || list >= state.lists.len() {
+            if list >= state.lists.len() {
                 return Err(super::persistence::corrupt());
             }
-            let exception = graph.quantizer().is_some()
-                && file.with_native_vector(vid, |v| Ok(v.payload.first() == Some(&1)))?;
-            state.charge.try_grow_recoverable(POSTING_METADATA_BYTES)?;
             let id = state.entries.len();
             state.push_entry(Entry::new(exception, row, None, vid, deleted));
             state.register_posting(list, id);
@@ -795,25 +806,32 @@ impl NativeIvf {
             }
         }
         if let Some(codec) = state.codec.clone() {
-            let _scratch = ControlledMemoryCharge::try_new_recoverable(
-                ControlledMemoryCategory::StorageScratch,
-                state.entries.len().saturating_mul(16),
-            )?;
-            let mut by_vid: Vec<(u64, usize)> = state
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(id, entry)| (entry.vid, id))
-                .collect();
-            by_vid.sort_unstable();
+            // Before clustering, page/slot traversal already orders entries
+            // by VID. Avoid building and sorting a second reverse directory.
             // A crash between an entry's append and its code's leaves the
             // entry uncoded (scored exactly); an orphan code is ignored.
+            let mut next = 0;
             file.for_each_ivf_code_location(
                 codec.record_len(),
                 codec.first_pass_len(),
                 |location, data_vid| {
-                    if let Ok(position) = by_vid.binary_search_by_key(&data_vid, |(vid, _)| *vid) {
-                        state.set_code(by_vid[position].1, location);
+                    // Codes and data usually advance together within a list.
+                    // Never infer a match across page gaps, holes or orphans.
+                    let position = if state.entries.get(next).is_some_and(|e| e.vid == data_vid) {
+                        Some(next)
+                    } else {
+                        state
+                            .entries
+                            .binary_search_by_key(&data_vid, |entry| entry.vid)
+                            .ok()
+                    };
+                    if let Some(position) = position {
+                        next = position + 1;
+                        // Runs are formed only after the whole directory is loaded.
+                        state.entries[position].code = location;
+                        if !state.entries[position].deleted {
+                            state.scan_words[position] = location;
+                        }
                     }
                 },
             )?;
@@ -871,6 +889,7 @@ impl NativeIvf {
         graph.persisted_lsn.store(reader.u64()?, Ordering::Release);
         let count = reader.count(26)?;
         let mut state = graph.state.write();
+        state.reserve_postings(count)?;
         for id in 0..count {
             let row = reader.row()?;
             let vid = reader.u64()?;
@@ -884,9 +903,7 @@ impl NativeIvf {
                 codec::validate_internal(&value)?;
             }
             let exception = graph.quantizer().is_some() && value.payload.first() == Some(&1);
-            state
-                .charge
-                .try_grow_recoverable(POSTING_METADATA_BYTES + value.len())?;
+            state.charge.try_grow_recoverable(value.len())?;
             state.push_entry(Entry::new(exception, row, Some(value), vid, deleted));
             if !deleted {
                 if state.rows.insert(row, id).is_some() {
@@ -962,9 +979,6 @@ impl NativeIvf {
         (generation, candidates, heap, fallbacks)
     }
     pub(crate) fn record_query_stats(&self, candidates: u64, heap: u64, fallback: bool) {
-        if !self.quantization_requested {
-            return;
-        }
         self.query_counters.record(candidates, heap, fallback);
     }
     pub(crate) fn quantization_pending(&self) -> bool {
@@ -1018,16 +1032,22 @@ impl NativeIvf {
         // single-list index. Require genuine population growth before each
         // retry so an unchanged, low-cardinality table cannot rebuild forever.
         if state.centers.is_empty() {
-            return live >= self.params.nlist;
+            // An empty build starts with one untrained list. The builder
+            // already clamps explicit nlist to the available population.
+            return true;
         }
+        let baseline = state.baseline.build_entries.max(1);
         let required_growth = if self.params.nlist == 0 { 4 } else { 2 };
-        target > state.lists.len()
-            && live
-                >= state
-                    .baseline
-                    .build_entries
-                    .max(1)
-                    .saturating_mul(required_growth)
+        if target > state.lists.len() && live >= baseline.saturating_mul(required_growth) {
+            return true;
+        }
+        // A uniformly sampled posting sees sum(size^2)/N neighbors.
+        // Refresh only after significant growth and severe concentration.
+        // The persisted baseline prevents retries on unchanged duplicates.
+        live >= baseline.saturating_mul(2)
+            && live.saturating_sub(baseline) >= 256
+            && state.lists.len() > 1
+            && state.effective_lists() * 2.0 <= state.lists.len() as f64
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -1077,8 +1097,16 @@ impl NativeIvf {
             }
         }
     }
-    pub(crate) fn try_nlist(&self) -> Option<usize> {
-        Some(self.state.try_read()?.lists.len())
+    pub(crate) fn try_effective_lists(&self) -> Option<f64> {
+        let state = self.state.try_read()?;
+        let effective = state.effective_lists();
+        let nominal = state.lists.len() as f64;
+        // Ignore sampling noise on near-uniform indexes.
+        Some(if effective >= nominal * 0.95 {
+            nominal
+        } else {
+            effective
+        })
     }
     pub(crate) fn nlist(&self) -> usize {
         self.state.read().lists.len()
@@ -1214,6 +1242,14 @@ impl NativeIvf {
         value: &VectorValue,
         metric: Metric,
     ) -> Result<usize, QueryError> {
+        Ok(Self::nearest_scored(centers, value, metric)?.1)
+    }
+
+    fn nearest_scored(
+        centers: &[VectorValue],
+        value: &VectorValue,
+        metric: Metric,
+    ) -> Result<(f64, usize), QueryError> {
         let mut best = (f64::INFINITY, 0);
         for (i, c) in centers.iter().enumerate() {
             let d = typed_ordering_distance(value, c, metric)?;
@@ -1221,7 +1257,7 @@ impl NativeIvf {
                 best = (d, i);
             }
         }
-        Ok(best.1)
+        Ok(best)
     }
 
     /// Inverted list of `value`: the blocked centroid ranking when the value
@@ -1261,41 +1297,68 @@ impl NativeIvf {
         if centers.is_empty() {
             return Ok(vec![0; values.len()]);
         }
-        let mut lists = vec![EXACT; values.len()];
+        // The caller retains the native batch. Bound the additional dense
+        // working set independently, especially for INT8 and half precision.
+        let decode = self.datatype != VectorDataType::Float32 || cfg!(target_endian = "big");
+        let width = if decode { self.dim() * 4 } else { 0 };
+        let per_row = width + std::mem::size_of::<super::centroids::RowRef>() + 4;
+        let mut chunk = values.len().min(((4 << 20) / per_row).max(1)).max(1);
+        let mut lists = Vec::with_capacity(values.len());
         if let Some(prepared) = prepared {
-            let decoded: Vec<Option<Vec<f32>>> = values
-                .iter()
-                .map(|v| (v.datatype != VectorDataType::Float32).then(|| codec::to_f32(*v)))
-                .collect();
-            let mut slots = Vec::with_capacity(values.len());
-            let mut rows = Vec::with_capacity(values.len());
-            for (i, (value, dense)) in values.iter().zip(&decoded).enumerate() {
-                let row = match dense {
-                    Some(dense) => prepared.row_f32(dense),
-                    None => prepared.row_bytes(&value.payload),
-                };
-                if let Some(row) = row {
-                    slots.push(i);
-                    rows.push(row);
+            let _scratch = loop {
+                if let Some(charge) = ControlledMemoryCharge::try_new_optional(
+                    ControlledMemoryCategory::StorageScratch,
+                    chunk * per_row,
+                ) {
+                    break Some(charge);
                 }
-            }
-            let mut assigned = vec![EXACT; rows.len()];
-            prepared.assign_parallel(&rows, &mut assigned, threads);
-            for (slot, list) in slots.into_iter().zip(assigned) {
-                lists[slot] = list;
+                if chunk == 1 {
+                    break None;
+                }
+                chunk = chunk.div_ceil(2);
+            };
+            if _scratch.is_some() {
+                let mut dense = Vec::with_capacity(chunk * (width / 4));
+                let mut assigned = vec![EXACT; chunk];
+                for batch in values.chunks(chunk) {
+                    dense.clear();
+                    let rows: Vec<_> = if decode {
+                        for value in batch {
+                            dense.extend((0..self.dim()).map(|i| value.element(i) as f32));
+                        }
+                        dense
+                            .chunks_exact(self.dim())
+                            .map(super::centroids::RowRef::from_f32)
+                            .collect()
+                    } else {
+                        batch
+                            .iter()
+                            .map(|value| {
+                                prepared
+                                    .row_bytes(&value.payload)
+                                    .expect("validated IVF batch")
+                            })
+                            .collect()
+                    };
+                    prepared.assign_parallel(&rows, &mut assigned[..batch.len()], threads)?;
+                    for (&list, value) in assigned.iter().zip(batch) {
+                        lists.push(if list == EXACT {
+                            Self::nearest(centers, value, assignment)?
+                        } else {
+                            list as usize
+                        });
+                    }
+                }
+                return Ok(lists);
             }
         }
-        values
-            .iter()
-            .zip(lists)
-            .map(|(value, list)| {
-                if list == EXACT {
-                    Self::nearest(centers, value, assignment)
-                } else {
-                    Ok(list as usize)
-                }
-            })
-            .collect()
+        for (i, value) in values.iter().enumerate() {
+            if i % 64 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            lists.push(Self::nearest(centers, value, assignment)?);
+        }
+        Ok(lists)
     }
 
     fn check_insertable(&self, value: &VectorValue) -> Result<(), QueryError> {
@@ -1339,6 +1402,12 @@ impl NativeIvf {
         let valid = checked
             .as_ref()
             .map_or_else(|(index, _)| *index, |_| batch.len());
+        // Keep the input references and final list IDs charged until the
+        // encoding and append phases have both finished.
+        let _assignment = ControlledMemoryCharge::try_new_recoverable(
+            ControlledMemoryCategory::StorageScratch,
+            valid.saturating_mul(std::mem::size_of::<(&VectorValue, usize)>()),
+        )?;
         let values: Vec<&VectorValue> = batch[..valid].iter().map(|(_, v)| v).collect();
         let (lists, epoch, codec) = {
             let state = self.state.read();
@@ -1418,6 +1487,9 @@ impl NativeIvf {
         if !same_codec {
             codes.clear();
         }
+        // Every append creates one posting, including row replacements.
+        // Reserve the batch once before publishing its first entry.
+        state.reserve_postings(valid)?;
         for (i, ((row, value), list)) in batch.into_iter().take(valid).zip(lists).enumerate() {
             // Centers retrained between the two lock scopes: reassign.
             let list = if stale {
@@ -1431,7 +1503,7 @@ impl NativeIvf {
             } else {
                 codes.get_mut(i).map(Option::take)
             };
-            self.insert_encoded_locked(&mut state, row, value, stored, code, list)?;
+            self.insert_encoded_locked::<true>(&mut state, row, value, stored, code, list)?;
         }
         checked.map_err(|(_, err)| err)
     }
@@ -1439,7 +1511,12 @@ impl NativeIvf {
     /// Validate a batch in parallel; `Err` names the first invalid row.
     fn check_batch(&self, batch: &[(RowId, VectorValue)]) -> Result<(), (usize, QueryError)> {
         let threads = assignment_threads(batch.len(), 1 << 10, self.dim()).min(16);
-        let chunk = batch.len().div_ceil(threads.max(1)).max(1);
+        if threads <= 1 {
+            return batch.iter().enumerate().try_for_each(|(i, (_, value))| {
+                self.check_insertable(value).map_err(|err| (i, err))
+            });
+        }
+        let chunk = batch.len().div_ceil(threads).max(1);
         let failures: Vec<Option<(usize, QueryError)>> =
             crate::util::thread_spawn::scope(|scope| {
                 let handles: Vec<_> = batch
@@ -1562,10 +1639,10 @@ impl NativeIvf {
         value: VectorValue,
         list: usize,
     ) -> Result<(), QueryError> {
-        self.insert_encoded_locked(state, row, value, None, None, list)
+        self.insert_encoded_locked::<false>(state, row, value, None, None, list)
     }
 
-    fn insert_encoded_locked(
+    fn insert_encoded_locked<const POSTING_RESERVED: bool>(
         &self,
         state: &mut State,
         row: RowId,
@@ -1591,9 +1668,14 @@ impl NativeIvf {
             code.unwrap_or_else(|| self.encode_stored_code(codec, &value))
                 .map(|bytes| (bytes, codec.first_pass_len()))
         });
-        state.charge.try_grow_recoverable(
-            POSTING_METADATA_BYTES + if self.file.is_none() { value.len() } else { 0 },
-        )?;
+        let metadata = if POSTING_RESERVED {
+            0
+        } else {
+            POSTING_METADATA_BYTES
+        };
+        state
+            .charge
+            .try_grow_recoverable(metadata + if self.file.is_none() { value.len() } else { 0 })?;
         let id = state.entries.len();
         let vid = if let Some(f) = &self.file {
             f.append_native_ivf_entry(row, &value.payload, list as u64, &state.list_pages[list])?
@@ -1776,7 +1858,19 @@ impl NativeIvf {
             return;
         }
         // destination[old id] = new id
-        let mut destination = vec![usize::MAX; n];
+        // Clustering is optional. Decline before relabelling any entry if
+        // either the governor or the allocator rejects the permutation.
+        let Some(_charge) = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::StorageScratch,
+            n.saturating_mul(std::mem::size_of::<usize>()),
+        ) else {
+            return;
+        };
+        let mut destination = Vec::new();
+        if destination.try_reserve_exact(n).is_err() {
+            return;
+        }
+        destination.resize(n, usize::MAX);
         let mut next = 0usize;
         for list in &state.lists {
             for &id in list {
@@ -1945,8 +2039,32 @@ impl NativeIvf {
                     decoded
                 })
                 .collect();
+            // Raw payloads with different magnitudes can denote one
+            // direction. Count normalized values without removing their
+            // frequency weights from the Lloyd update.
+            let nlist = if cosine && nlist > 1 {
+                let mut directions = HashSet::with_capacity(nlist);
+                let mut key = Vec::with_capacity(dim);
+                for (i, row) in dense.iter().enumerate() {
+                    if i % 1024 == 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
+                    key.clear();
+                    key.extend(row.iter().map(|&x| if x == 0.0 { 0 } else { x.to_bits() }));
+                    if !directions.contains(&key) {
+                        directions.insert(key.clone());
+                    }
+                    if directions.len() == nlist {
+                        break;
+                    }
+                }
+                directions.len().max(1)
+            } else {
+                nlist
+            };
             // Match the established numeric IVF coarse quantizer: DOT trains with L2.
-            let mut flat = super::ivf::kmeans(&dense, nlist, dim, self.params.kmeans_iters, cosine);
+            let mut flat =
+                super::ivf::kmeans(&dense, nlist, dim, self.params.kmeans_iters, cosine)?;
             if cosine {
                 for center in flat.chunks_exact_mut(dim) {
                     super::distance::normalize_in_place(center);
@@ -1973,9 +2091,13 @@ impl NativeIvf {
         let mut random = 0x5eed_a913_45e2_7011u64;
         let mut weights = vec![f64::INFINITY; sample.len()];
         while centers.len() < nlist {
+            crate::engine::cancel::check_cancelled()?;
             let newest = centers.last().unwrap();
             let mut total = 0.0;
-            for (v, weight) in sample.iter().zip(&mut weights) {
+            for (i, (v, weight)) in sample.iter().zip(&mut weights).enumerate() {
+                if i % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 *weight = weight.min(typed_ordering_distance(v, newest, self.metric)?.max(0.0));
                 total += *weight;
             }
@@ -2002,13 +2124,17 @@ impl NativeIvf {
             let mut clusters = vec![Vec::new(); nlist];
             let mut scores = Vec::with_capacity(sample.len());
             for (i, v) in sample.iter().enumerate() {
-                let center = Self::nearest(&centers, v, self.metric)?;
+                if i % 64 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                let (score, center) = Self::nearest_scored(&centers, v, self.metric)?;
                 clusters[center].push(i);
-                scores.push(typed_ordering_distance(v, &centers[center], self.metric)?);
+                scores.push(score);
             }
             let mut reseeded = HashSet::new();
             let mut changed = false;
             for list in 0..nlist {
+                crate::engine::cancel::check_cancelled()?;
                 let cluster = &clusters[list];
                 if cluster.is_empty() {
                     let farthest = scores
@@ -2025,13 +2151,22 @@ impl NativeIvf {
                 }
                 let next = if self.metric == Metric::Hamming {
                     let mut bytes = vec![0; self.datatype.payload_len(self.dimension)];
-                    for bit in 0..self.dimension as usize {
-                        let ones = cluster
-                            .iter()
-                            .filter(|&&i| sample[i].payload[bit / 8] & (1 << (bit % 8)) != 0)
-                            .count();
-                        if ones > cluster.len() / 2 {
-                            bytes[bit / 8] |= 1 << (bit % 8);
+                    // Fetch each member byte once for all eight bit counts.
+                    for (offset, byte) in bytes.iter_mut().enumerate() {
+                        let mut ones = [0usize; 8];
+                        for (pos, &i) in cluster.iter().enumerate() {
+                            if pos % 16384 == 0 {
+                                crate::engine::cancel::check_cancelled()?;
+                            }
+                            let value = sample[i].payload[offset];
+                            for (bit, count) in ones.iter_mut().enumerate() {
+                                *count += usize::from((value >> bit) & 1);
+                            }
+                        }
+                        for (bit, count) in ones.into_iter().enumerate() {
+                            if offset * 8 + bit < self.dim() && count > cluster.len() / 2 {
+                                *byte |= 1 << bit;
+                            }
                         }
                     }
                     VectorValue::new(self.datatype, self.dimension, bytes)
@@ -2048,6 +2183,7 @@ impl NativeIvf {
                     let mut best = centers[list].clone();
                     let mut best_cost = cost(&best)?;
                     for j in candidates {
+                        crate::engine::cancel::check_cancelled()?;
                         let candidate = &sample[cluster[j]];
                         let score = cost(candidate)?;
                         if score < best_cost {
@@ -2148,6 +2284,7 @@ impl NativeIvf {
         state.code_pages = (0..lists.len()).map(|_| AtomicU64::new(0)).collect();
         clear_runs(&mut state.scan_words);
         state.live_by_list = lists.iter().map(Vec::len).collect();
+        state.list_square_sum = lists.iter().map(|list| (list.len() as u128).pow(2)).sum();
         for (list, ids) in lists.iter().enumerate() {
             for &id in ids {
                 state.entries[id].list = list as u32;
@@ -2162,6 +2299,19 @@ impl NativeIvf {
         cursor: &mut super::cursor::VectorSearchCursor,
         effort: usize,
     ) -> Result<bool, QueryError> {
+        // Amortize page access with a mapped batch. For resident values,
+        // score in place while the posting is hot instead of gathering twice.
+        let batch_f32 = self.file.is_some()
+            && !self.quantization_requested
+            && self.datatype == VectorDataType::Float32
+            && cursor.query.datatype == VectorDataType::Float32
+            && cursor.query.dimension == self.dimension;
+        if !cursor.initialized && batch_f32 {
+            if let Some(file) = &self.file {
+                file.prepare_navigation_mapping()?;
+            }
+            cursor.decoded = codec::to_f32(&cursor.query);
+        }
         let state = self.state.read();
         if cursor.initialized && cursor.epoch != state.cursor_epoch {
             return Ok(false);
@@ -2196,37 +2346,106 @@ impl NativeIvf {
             tail[..additional].sort_unstable();
             cursor.ordered_probes = target;
         }
-        let mut scanned = 0;
+        // Collect at most one lease slice. Never keep a borrowed payload
+        // across a mapping revocation, epoch check or reader-lease change.
+        let mut ids = [0usize; 1024];
+        let (mut scanned, mut live) = (0, 0);
         while cursor.probe_position < target {
             crate::engine::cancel::check_cancelled()?;
             let list = &state.lists[cursor.probes[cursor.probe_position].id];
-            while cursor.probe_offset < list.len() {
-                if scanned == 1024 {
-                    cursor.resume_work = true;
-                    return Ok(true);
-                }
-                let id = list[cursor.probe_offset];
-                cursor.probe_offset += 1;
-                scanned += 1;
+            let count = (list.len() - cursor.probe_offset).min(ids.len() - scanned);
+            for &id in &list[cursor.probe_offset..cursor.probe_offset + count] {
                 let entry = &state.entries[id];
-                cursor.work.visited += 1;
-                if entry.deleted
-                    || cursor
-                        .selection
-                        .as_deref()
-                        .is_some_and(|s| !s.contains(cursor.sid, entry.row))
-                {
+                if entry.deleted {
+                    cursor.work.ivf_tombstones += 1;
                     continue;
                 }
-                let distance = self.score(&state, id, &cursor.query, cursor.prepared.as_ref())?;
-                cursor.work.distances += 1;
-                cursor.offer_ivf(entry.row, distance)?;
+                if cursor
+                    .selection
+                    .as_deref()
+                    .is_some_and(|s| !s.contains(cursor.sid, entry.row))
+                {
+                    cursor.work.predicate_skips += 1;
+                    continue;
+                }
+                if batch_f32 {
+                    ids[live] = id;
+                } else {
+                    let distance =
+                        self.score(&state, id, &cursor.query, cursor.prepared.as_ref())?;
+                    cursor.offer_ivf(entry.row, distance)?;
+                }
+                live += 1;
             }
-            cursor.probe_position += 1;
-            cursor.probe_offset = 0;
+            scanned += count;
+            cursor.probe_offset += count;
+            if cursor.probe_offset == list.len() {
+                cursor.probe_position += 1;
+                cursor.probe_offset = 0;
+            }
+            if scanned == ids.len() {
+                cursor.resume_work = cursor.probe_position < target;
+                break;
+            }
+        }
+        cursor.work.visited += scanned as u64;
+        cursor.work.distances += live as u64;
+        if !batch_f32 || live == 0 {
+            return Ok(true);
+        }
+        let ids = &ids[..live];
+        let mut scores = [0.; 1024];
+        let file = self.file.as_ref().expect("paged batch");
+        let scored = file.with_query_navigation_mapping(|view| {
+            self.score_cursor_f32(&state, cursor, ids, &mut scores, view)
+        });
+        // Growing the pending queue may reclaim memory. Drop the mapping first.
+        if let Some(result) = scored {
+            result?;
+            for (&id, &score) in ids.iter().zip(&scores) {
+                cursor.offer_ivf(state.entries[id].row, score)?;
+            }
+            return Ok(true);
+        }
+        for &id in ids {
+            let distance = self.score(&state, id, &cursor.query, cursor.prepared.as_ref())?;
+            cursor.offer_ivf(state.entries[id].row, distance)?;
         }
         Ok(true)
     }
+
+    fn score_cursor_f32(
+        &self,
+        state: &State,
+        cursor: &super::cursor::VectorSearchCursor,
+        ids: &[usize],
+        scores: &mut [f64],
+        view: &crate::storage::MappedVectorNavigation,
+    ) -> Result<(), QueryError> {
+        let exact = super::distance::PreparedF32Distance::new(&cursor.decoded, self.metric);
+        let mut dst = scores.iter_mut();
+        for chunk in ids.chunks(8) {
+            let group = std::array::from_fn(|i| chunk[i.min(chunk.len() - 1)]);
+            let mut rows = [&[][..]; 8];
+            for (dest, &id) in rows.iter_mut().zip(chunk) {
+                *dest = view.native_payload(state.entries[id].vid)?;
+            }
+            let first = rows[0];
+            rows[chunk.len()..].fill(first);
+            self.score_rows(
+                state,
+                &group,
+                &rows,
+                chunk.len(),
+                Some(&exact),
+                &cursor.query,
+                None,
+                &mut |_, d| *dst.next().unwrap() = d,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Every list ordered by its centroid's distance to `query` (nearest
     /// first, ties by list id). Uses the blocked keys when the query is in
     /// their domain and the exact typed distance otherwise.
@@ -2259,7 +2478,7 @@ impl NativeIvf {
                 Some(dense) => prepared.row_f32(dense),
                 None => prepared.row_bytes(&query.payload),
             };
-            let mut keys = Vec::new();
+            let mut keys = Vec::with_capacity(state.centers.len());
             if row
                 .is_some_and(|row| prepared.probe_keys(row, &mut keys, self.metric == Metric::Dot))
             {
@@ -2328,6 +2547,9 @@ impl NativeIvf {
             let (mut cursor, mut queued, mut taken, mut filled) = (0usize, 0usize, 0usize, 0usize);
             loop {
                 while queued - taken < lookahead && cursor < list.len() {
+                    if cursor % 1024 == 0 && cursor != 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
                     let id = list[cursor];
                     cursor += 1;
                     let entry = &state.entries[id];
@@ -2413,6 +2635,9 @@ impl NativeIvf {
                     if let Some(&far) = list.get(cursor + PAGE_AHEAD) {
                         prefetch_far(&state.entries[far]);
                     }
+                    if cursor % 1024 == 0 && cursor != 0 {
+                        crate::engine::cancel::check_cancelled()?;
+                    }
                     let id = list[cursor];
                     cursor += 1;
                     let entry = &state.entries[id];
@@ -2463,11 +2688,21 @@ impl NativeIvf {
                 .scan_native_scalar_codes(state, probes, query, prepared, scan, best, payload);
         }
         let rows: usize = probes.iter().map(|p| state.lists[p.id].len()).sum();
-        let _scratch = ControlledMemoryCharge::try_new_recoverable(
+        let Some(_scratch) = ControlledMemoryCharge::try_new_optional(
             ControlledMemoryCategory::StorageScratch,
-            rows.saturating_add(best.limit)
+            rows.min(SCAN_WINDOW)
+                .saturating_add(best.limit.min(rows))
                 .saturating_mul(std::mem::size_of::<Scored<usize>>()),
-        )?;
+        ) else {
+            return self.scan_lists(
+                state,
+                probes,
+                query,
+                Some(prepared),
+                &mut |id, dist| best.push(id, dist),
+                payload,
+            );
+        };
         let q = self.quantizer().ok_or_else(super::persistence::corrupt)?;
         let score = |chunk: &[Scored<usize>]| -> Result<[f64; 8], QueryError> {
             let mut bytes = [&[][..]; 8];
@@ -2499,7 +2734,10 @@ impl NativeIvf {
                     accepted.consider(id, lo, hi);
                 }
             };
-            for &id in &state.lists[probe.id] {
+            for (position, &id) in state.lists[probe.id].iter().enumerate() {
+                if position % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 let entry = &state.entries[id];
                 if entry.deleted {
                     continue;
@@ -2508,11 +2746,17 @@ impl NativeIvf {
                 bytes[live] = payload(entry)?;
                 live += 1;
                 if live == 16 {
+                    if accepted.survivors.len() + 16 > SCAN_WINDOW {
+                        accepted.drain_window(best, score)?;
+                    }
                     consider(&mut accepted, &ids, &bytes);
                     live = 0;
                 }
             }
             if live > 0 {
+                if accepted.survivors.len() + live > SCAN_WINDOW {
+                    accepted.drain_window(best, score)?;
+                }
                 consider(&mut accepted, &ids[..live], &bytes[..live]);
             }
             if probe_no + 1 == probes.len() / 4 {
@@ -2520,7 +2764,10 @@ impl NativeIvf {
             }
             crate::engine::cancel::check_cancelled()?;
         }
-        for chunk in accepted.finish().chunks(8) {
+        for (batch, chunk) in accepted.finish().chunks(8).enumerate() {
+            if batch % 128 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             if best.bar().is_some_and(|bar| chunk[0].dist > bar) {
                 break;
             }
@@ -2561,7 +2808,10 @@ impl NativeIvf {
                 Ok(())
             };
         for probe in probes {
-            for chunk in state.lists[probe.id].chunks(16) {
+            for (batch, chunk) in state.lists[probe.id].chunks(16).enumerate() {
+                if batch % 64 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 let mut ids = [0; 16];
                 let mut rows = [&[][..]; 16];
                 let mut live = 0;
@@ -2635,11 +2885,21 @@ impl NativeIvf {
         const PAGE_AHEAD: usize = 24;
         let limit = best.limit;
         let rows: usize = probes.iter().map(|p| state.lists[p.id].len()).sum();
-        let _scratch = ControlledMemoryCharge::try_new_recoverable(
+        let Some(_scratch) = ControlledMemoryCharge::try_new_optional(
             ControlledMemoryCategory::StorageScratch,
-            rows.saturating_add(limit)
+            rows.min(SCAN_WINDOW)
+                .saturating_add(limit.min(rows))
                 .saturating_mul(std::mem::size_of::<Scored<usize>>()),
-        )?;
+        ) else {
+            return self.scan_lists(
+                state,
+                probes,
+                query,
+                prepared,
+                &mut |id, dist| best.push(id, dist),
+                payload,
+            );
+        };
         let dense = (self.quantizer().is_none()
             && self.datatype == VectorDataType::Float32
             && query.datatype == VectorDataType::Float32)
@@ -2726,7 +2986,44 @@ impl NativeIvf {
         for (probe_no, probe) in probes.iter().enumerate() {
             let list = &state.lists[probe.id];
             let mut position = 0;
+            let mut next_check = 1024;
             while position < list.len() {
+                if position >= next_check {
+                    crate::engine::cancel::check_cancelled()?;
+                    next_check = position + 1024;
+                }
+                // Mapped runs fit in one 16 KiB code page. Each record has
+                // at least an eight-byte VID, so a run cannot exceed 2048.
+                let room = SCAN_WINDOW - accepted.survivors.len();
+                if room < 4
+                    || (mapped.is_some()
+                        && room < 2048
+                        && run_len(state.scan_words[list[position]]) > room)
+                {
+                    accepted.drain_window(best, |rows| score(fetch(rows)?, rows.len(), None))?;
+                }
+                if mapped.is_none() && room >= 8 && list.len() - position >= 8 {
+                    if let ScanQuery::Affine(q) = scan {
+                        let ids = &list[position..position + 8];
+                        let mut rows = [&[][..]; 8];
+                        if rows.iter_mut().zip(ids).all(|(row, &id)| {
+                            let entry = &state.entries[id];
+                            if !entry.deleted {
+                                if let Some(bytes) = entry.code_bytes() {
+                                    *row = bytes;
+                                    return true;
+                                }
+                            }
+                            false
+                        }) {
+                            q.visit_competitive(rows, accepted.threshold, |j, lo, hi| {
+                                accepted.consider(ids[j], lo, hi)
+                            });
+                            position += 8;
+                            continue;
+                        }
+                    }
+                }
                 let mut group_len = (list.len() - position).min(4);
                 if let Some((view, width, first)) = mapped {
                     if let Some(&ahead) = list.get(position + 64) {
@@ -2818,6 +3115,9 @@ impl NativeIvf {
         hint(&survivors[..survivors.len().min(WINDOW)], best.bar());
         let mut prefetched = None;
         for (batch_no, chunk) in survivors.chunks(8).enumerate() {
+            if batch_no % 128 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             if best.bar().is_some_and(|bar| chunk[0].dist > bar) {
                 break;
             }
@@ -2860,6 +3160,14 @@ impl NativeIvf {
         keep: &mut impl FnMut(usize, f64),
     ) -> Result<(), QueryError> {
         if let Some(exact) = exact {
+            if self.metric != Metric::Cosine {
+                // L2 and DOT never consult the row-norm cache.
+                let scores = exact.score_batch8(*rows, &mut [0.; 8]);
+                for j in 0..live {
+                    keep(ids[j], scores[j]);
+                }
+                return Ok(());
+            }
             let cells = ids.map(|id| &state.entries[id].norm);
             let before = cells.map(|cell| cell.load(Ordering::Relaxed));
             let mut norms = before.map(f32::from_bits);
@@ -2960,6 +3268,7 @@ impl NativeIvf {
             return Ok(VectorSearchResult {
                 candidates,
                 exact_order: true,
+                ivf_cache_hit: true,
                 exhausted: nprobe == state.lists.len(),
                 ..Default::default()
             });
@@ -3166,6 +3475,8 @@ impl NativeIvf {
                 }
             }
         }
+        let visited: usize = probes.iter().map(|p| state.lists[p.id].len()).sum();
+        let live: usize = probes.iter().map(|p| state.live_by_list[p.id]).sum();
         let candidates: Vec<_> = best
             .best
             .into_sorted_vec()
@@ -3184,6 +3495,11 @@ impl NativeIvf {
         Ok(VectorSearchResult {
             candidates,
             exact_order: self.quantizer().is_none(),
+            ivf_prefix_complete: live <= candidate_limit,
+            ivf_centers: state.centers.len(),
+            ivf_visited: visited,
+            ivf_tombstones: visited - live,
+            ivf_pruned: live.saturating_sub(best.scored),
             exhausted: nprobe == state.lists.len(),
             ..Default::default()
         })
@@ -3192,6 +3508,8 @@ impl NativeIvf {
 
 // A lower bound admits a row for exact scoring. The k-th smallest upper
 // bound can only decrease as more postings are visited.
+const SCAN_WINDOW: usize = 8192;
+
 struct ScanCandidates {
     limit: usize,
     threshold: f64,
@@ -3205,7 +3523,9 @@ impl ScanCandidates {
             limit,
             threshold: f64::INFINITY,
             uppers: BinaryHeap::with_capacity(limit.min(rows)),
-            survivors: Vec::new(),
+            // Start small on selective scans. A power of two keeps geometric
+            // growth within the admitted window on tie-heavy workloads.
+            survivors: Vec::with_capacity(rows.min(512)),
         }
     }
 
@@ -3235,6 +3555,33 @@ impl ScanCandidates {
         }
     }
 
+    // Resolve a bounded window before admitting more postings. Reset the
+    // witnesses: reusing any of these rows as a later seed would count it
+    // twice in TopK. Only the measured global cutoff crosses the boundary.
+    fn drain_window(
+        &mut self,
+        best: &mut TopK,
+        score: impl Fn(&[Scored<usize>]) -> Result<[f64; 8], QueryError>,
+    ) -> Result<(), QueryError> {
+        self.survivors.retain(|row| row.dist <= self.threshold);
+        self.survivors.sort_unstable();
+        for (i, chunk) in self.survivors.chunks(8).enumerate() {
+            if i % 128 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            if best.bar().is_some_and(|bar| chunk[0].dist > bar) {
+                break;
+            }
+            for (row, d) in chunk.iter().zip(score(chunk)?) {
+                best.push(row.id, d);
+            }
+        }
+        self.survivors.clear();
+        self.uppers.clear();
+        self.threshold = best.bar().unwrap_or(f64::INFINITY);
+        Ok(())
+    }
+
     fn refine_upper_bounds(
         &mut self,
         best: &mut TopK,
@@ -3248,7 +3595,10 @@ impl ScanCandidates {
         // once and participates only once in both heaps.
         let mut seeds = std::mem::take(&mut self.uppers).into_vec();
         seeds.sort_unstable_by_key(|row| row.id);
-        for chunk in seeds.chunks_mut(8) {
+        for (i, chunk) in seeds.chunks_mut(8).enumerate() {
+            if i % 128 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             let distances = score_group(chunk)?;
             for (row, d) in chunk.iter_mut().zip(distances) {
                 row.dist = d;
@@ -3272,6 +3622,7 @@ impl ScanCandidates {
 
 /// The `limit` nearest `(distance, id)` pairs seen so far.
 struct TopK {
+    scored: usize,
     best: BinaryHeap<Scored<usize>>,
     limit: usize,
 }
@@ -3285,17 +3636,21 @@ impl TopK {
                 "native IVF candidate allocation failed",
             )
         })?;
-        Ok(Self { best, limit })
+        Ok(Self {
+            best,
+            limit,
+            scored: 0,
+        })
     }
 
     #[inline]
     fn push(&mut self, id: usize, dist: f64) {
+        self.scored += 1;
         let score = Scored { dist, id };
-        if self.best.len() < self.limit || self.best.peek().is_some_and(|worst| score < *worst) {
+        if self.best.len() < self.limit {
             self.best.push(score);
-            if self.best.len() > self.limit {
-                self.best.pop();
-            }
+        } else if self.best.peek().is_some_and(|worst| score < *worst) {
+            *self.best.peek_mut().unwrap() = score;
         }
     }
 
@@ -3492,7 +3847,8 @@ mod tests {
                         dim,
                         graph.params.kmeans_iters,
                         cosine,
-                    );
+                    )
+                    .unwrap();
                     if cosine {
                         for center in flat.chunks_exact_mut(dim) {
                             super::super::distance::normalize_in_place(center);
@@ -3530,6 +3886,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ivf_scratch_denial_keeps_layout_and_falls_back_to_direct_scores() {
+        use crate::engine::executor::mem_budget::with_test_effective_memory_limit;
+        let graph = index(VectorDataType::Float32, 64, Metric::L2, 8);
+        let all = rows(&clustered(9000, 64, 711), VectorDataType::Float32);
+        graph
+            .initialize_from_sample(all[..256].to_vec(), 8)
+            .unwrap();
+        let query = all[49].1.clone();
+        graph.insert_batch(all).unwrap();
+        let expected = search(&graph, &query, 10, 8);
+        let epoch = graph.state.read().cursor_epoch;
+        with_test_effective_memory_limit(65536, || {
+            graph.cluster_entries_by_list();
+            let state = graph.state.read();
+            assert_eq!(state.cursor_epoch, epoch);
+            let probes = graph.rank_probes(&state, &query, 8).unwrap();
+            let scan = state
+                .codec
+                .as_ref()
+                .unwrap()
+                .prepare(&codec::to_f32(&query))
+                .unwrap();
+            let mut best = TopK::new(10).unwrap();
+            graph
+                .scan_coded(
+                    &state,
+                    &probes,
+                    &query,
+                    None,
+                    None,
+                    &scan,
+                    &mut best,
+                    None,
+                    |_| panic!("scan code used despite insufficient scratch"),
+                    |_| panic!("scan group used despite insufficient scratch"),
+                    |_, _| {},
+                    |e| Ok(e.value().unwrap().payload.as_slice()),
+                )
+                .unwrap();
+            assert_eq!(best.scored, 9000);
+            let rows: Vec<_> = best
+                .best
+                .into_sorted_vec()
+                .into_iter()
+                .map(|score| (state.entries[score.id].row, score.dist))
+                .collect();
+            assert_eq!(rows, expected);
+        });
+        graph.cluster_entries_by_list();
+        assert_ne!(graph.state.read().cursor_epoch, epoch);
+        assert_eq!(search(&graph, &query, 10, 8), expected);
     }
 
     #[test]
@@ -4135,5 +4545,169 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ivf_regressions {
+    use super::*;
+    fn make(metric: Metric, nlist: usize) -> NativeIvf {
+        NativeIvf::new(
+            VectorDataType::Float32,
+            2,
+            metric,
+            IvfParams {
+                nlist,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    }
+    fn data(start: u32, count: u32, shift: f32, y: f32) -> Vec<(RowId, VectorValue)> {
+        (start..start + count)
+            .map(|i| {
+                (
+                    RowId::new(i + 1, 0),
+                    codec::from_f32(&[shift + i as f32, y]),
+                )
+            })
+            .collect()
+    }
+    #[test]
+    fn ivf_large_translation_preserves_list_coverage_and_probe_quality() {
+        for shift in [0., 100_000., 1_000_000.] {
+            let ivf = make(Metric::L2, 16);
+            let rows = data(0, 512, shift, 1.);
+            ivf.initialize_from_sample(rows.clone(), 16).unwrap();
+            ivf.insert_batch(rows).unwrap();
+            assert!(ivf.state.read().live_by_list.iter().all(|&n| n > 0));
+            for i in (0..512).step_by(4) {
+                let query = codec::from_f32(&[shift + i as f32 + 0.25, 1.]);
+                let probe = |nprobe| {
+                    ivf.search(
+                        &query,
+                        VectorSearchRequest {
+                            candidate_limit: 10,
+                            rerank_limit: 10,
+                            effort: super::super::VectorSearchEffort::Ivf { nprobe },
+                        },
+                    )
+                    .unwrap()
+                    .candidates
+                };
+                assert_eq!(probe(4), probe(16), "{shift} {i}");
+            }
+        }
+    }
+    #[test]
+    fn ivf_training_tracks_directions_and_population() {
+        let ivf = make(Metric::Cosine, 32);
+        let rows = data(1, 256, 0., 0.);
+        ivf.initialize_from_sample(rows.clone(), 32).unwrap();
+        ivf.insert_batch(rows).unwrap();
+        ivf.persist_definition().unwrap();
+        assert_eq!(ivf.nlist(), 1);
+        assert!(!ivf.retraining_requested());
+        let empty = make(Metric::L2, 1024);
+        empty.insert_batch(data(0, 512, 0., 1.)).unwrap();
+        assert!(empty.retraining_requested());
+    }
+    #[test]
+    fn ivf_skew_requests_one_refresh_after_growth() {
+        let ivf = make(Metric::L2, 8);
+        let rows = data(0, 128, 0., 1.);
+        ivf.initialize_from_sample(rows.clone(), 8).unwrap();
+        ivf.insert_batch(rows).unwrap();
+        ivf.persist_definition().unwrap();
+        assert!(!ivf.retraining_requested());
+        ivf.insert_batch(data(128, 1024, 10000., 1.)).unwrap();
+        assert!(ivf.retraining_requested());
+    }
+
+    #[test]
+    fn ivf_cancelled_training_and_parallel_assignment_report_interruption() {
+        let scope = crate::engine::cancel::CancellationSnapshot::capture().fork_local();
+        let _guard = scope.enter();
+        scope.cancel_local();
+        let rows = [[0., 1.]; 128];
+        let refs: Vec<_> = rows
+            .iter()
+            .map(|r| super::super::centroids::RowRef::from_f32(r))
+            .collect();
+        let keys = PreparedCentroids::new(vec![0., 1., 1., 0.], 2, Metric::L2).unwrap();
+        assert_eq!(
+            keys.assign_parallel(&refs, &mut [0; 128], 4)
+                .unwrap_err()
+                .code(),
+            1317
+        );
+        assert_eq!(
+            super::super::ivf::kmeans(&rows, 2, 2, 10, false)
+                .unwrap_err()
+                .code(),
+            1317
+        );
+    }
+
+    #[test]
+    fn ivf_int8_batches_match_individual_assignments_across_decode_windows() {
+        let ivf = NativeIvf::new(
+            VectorDataType::Int8,
+            256,
+            Metric::L2,
+            IvfParams::default(),
+            None,
+        )
+        .unwrap();
+        let values: Vec<_> = (0..4200)
+            .map(|i| VectorValue::new(VectorDataType::Int8, 256, vec![(i % 127) as u8; 256]))
+            .collect();
+        ivf.initialize_from_sample(
+            values
+                .iter()
+                .take(127)
+                .enumerate()
+                .map(|(i, v)| (RowId::new(i as u32, 0), v.clone()))
+                .collect(),
+            8,
+        )
+        .unwrap();
+        let state = ivf.state.read();
+        let refs: Vec<_> = values.iter().collect();
+        let lists = ivf
+            .assign_lists(
+                &state.centers,
+                state.prepared.as_ref(),
+                state.assignment_metric,
+                &refs,
+                4,
+            )
+            .unwrap();
+        assert_eq!(lists.len(), values.len());
+        for (v, list) in values.iter().zip(lists) {
+            assert_eq!(list, ivf.assign_list(&state, v).unwrap());
+        }
+    }
+
+    #[test]
+    fn ivf_scan_windows_keep_equal_cutoffs_and_score_each_witness_once() {
+        let mut best = TopK::new(10).unwrap();
+        let mut accepted = ScanCandidates::new(10, 3 * SCAN_WINDOW);
+        for id in (0..3 * SCAN_WINDOW).rev() {
+            accepted.consider(id, 1., 1.);
+            if accepted.survivors.len() == SCAN_WINDOW {
+                accepted.drain_window(&mut best, |_| Ok([1.; 8])).unwrap();
+            }
+        }
+        assert_eq!(best.scored, 3 * SCAN_WINDOW);
+        assert_eq!(
+            best.best
+                .into_sorted_vec()
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            (0..10).collect::<Vec<_>>()
+        );
     }
 }

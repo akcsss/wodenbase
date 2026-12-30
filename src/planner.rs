@@ -13682,24 +13682,15 @@ fn try_knn_vector_scan(
             }
         };
         let estimated_rows = (k as f64).min(total_rows.max(1.0));
-        // `access_rows` seeds the plan `cost`, which downstream CBO/parallelism
-        // heuristics compare — so it stays the conservative candidate-pool
-        // estimate for *both* algorithms to keep plan selection stable.
-        let access_rows = (ef_search as f64).min(total_rows.max(1.0));
-        // Separately, the `rows_examined_per_scan` figure EXPLAIN *displays*
-        // for IVF should reflect that `ef_search` is `nprobe` (a *cell* count),
-        // so the rows actually scanned are the probed fraction of the table:
-        // `nprobe/nlist · N` (`nlist` from the index's `NLIST=` or the auto √N
-        // default). Reporting the bare nprobe (≈8) understates it badly (P4).
-        // This display-only value never feeds the cost, so it can't perturb
-        // planning.
-        let display_rows = match index.vector_algo() {
+        // IVF effort counts lists, not rows. Cost the expected posting work
+        // using the loaded distribution when available, just as EXPLAIN does.
+        let access_rows = match index.vector_algo() {
             crate::storage::schema::VectorAlgo::Ivf => {
                 let nlist = estimate_ivf_lists(db, table, index, total_rows);
                 let nprobe = (ef_search as f64).min(nlist);
                 ((nprobe / nlist) * total_rows).clamp(estimated_rows, total_rows.max(1.0))
             }
-            crate::storage::schema::VectorAlgo::Hnsw => access_rows,
+            crate::storage::schema::VectorAlgo::Hnsw => (ef_search as f64).min(total_rows.max(1.0)),
         };
         // M5.5 — partitioned tables are handled by the executor by scattering
         // the search across the routed partition storage ids and merging the
@@ -13719,7 +13710,7 @@ fn try_knn_vector_scan(
             order_by: select.order_by.clone(),
             filter,
             estimated_rows,
-            access_rows: display_rows,
+            access_rows,
             cost: crate::engine::cbo::Cost::scalar(access_rows),
             possible_keys,
             hint_note: None,

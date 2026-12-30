@@ -9,6 +9,7 @@ use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 pub(super) const EXHAUSTIVE_HNSW_CURSOR_LIMIT: usize = 4096;
 
 pub(crate) struct CursorWork {
+    pub(crate) ivf_tombstones: u64,
     pub(crate) visited: u64,
     pub(crate) distances: u64,
     pub(crate) predicate_skips: u64,
@@ -296,8 +297,10 @@ pub(crate) struct VectorSearchCursor {
     pub(crate) hnsw: HnswCursorState,
     pub(crate) probes: Vec<Scored<usize>>,
     pub(crate) ordered_probes: usize,
-    // Reuse the candidate heap's allocation while scanning a new list.
+    // The sorted suffix holds the closest pending rows, nearest last.
     ivf_rows: Vec<Reverse<Scored<RowId>>>,
+    ivf_ready: usize,
+    ivf_window: usize,
     pub(crate) probe_position: usize,
     pub(crate) probe_offset: usize,
     pub(crate) resume_work: bool,
@@ -354,6 +357,8 @@ impl VectorSearchCursor {
             probes: Vec::new(),
             ordered_probes: 0,
             ivf_rows: Vec::new(),
+            ivf_ready: 0,
+            ivf_window: 64,
             probe_position: 0,
             probe_offset: 0,
             resume_work: false,
@@ -368,6 +373,7 @@ impl VectorSearchCursor {
             selection,
             allow_predicate_navigation: false,
             work: CursorWork {
+                ivf_tombstones: 0,
                 visited: 0,
                 distances: 0,
                 predicate_skips: 0,
@@ -462,11 +468,31 @@ impl VectorSearchCursor {
             return Ok(None);
         }
         if !self.ivf_rows.is_empty() {
-            // Heapify once, in linear time, then emit only the requested
-            // prefix. Most callers stop long before they consume every row.
-            self.hnsw.pending = BinaryHeap::from(std::mem::take(&mut self.ivf_rows));
+            return Ok(Some(self.take_ivf(limit)));
         }
         Ok(Some(self.hnsw.take(limit)))
+    }
+
+    fn take_ivf(&mut self, limit: usize) -> Vec<(RowId, f64)> {
+        let take = limit.min(self.ivf_rows.len());
+        if self.ivf_ready < take {
+            // Iterative filters generally consume a small prefix. Partition
+            // in place and grow geometrically if more batches are requested.
+            // Reverse<Scored> keeps both distance and row-ID tie breaking.
+            self.ivf_ready = self.ivf_window.max(take).min(self.ivf_rows.len());
+            let start = self.ivf_rows.len() - self.ivf_ready;
+            if start != 0 {
+                self.ivf_rows.select_nth_unstable(start);
+            }
+            self.ivf_rows[start..].sort_unstable();
+            self.ivf_window = self.ivf_ready.saturating_mul(2);
+        }
+        self.ivf_ready -= take;
+        self.ivf_rows
+            .drain(self.ivf_rows.len() - take..)
+            .rev()
+            .map(|Reverse(s)| (s.id, s.dist))
+            .collect()
     }
 
     /// A search may widen later, but it cannot consume more rows than the
@@ -475,9 +501,8 @@ impl VectorSearchCursor {
     pub(super) fn offer_ivf(&mut self, row: RowId, dist: f64) -> Result<(), QueryError> {
         let cap = self.max_navigation.max(1);
         let ceiling = cap.saturating_mul(2);
-        if self.ivf_rows.is_empty() && self.hnsw.pending.capacity() != 0 {
-            self.ivf_rows = std::mem::take(&mut self.hnsw.pending).into_vec();
-        }
+        // Widening introduces candidates that can outrank the entire suffix.
+        self.ivf_ready = 0;
         let len = self.ivf_rows.len();
         if len == ceiling {
             self.ivf_rows
@@ -869,4 +894,47 @@ fn ivf_rechecks_the_reader_lease_between_slices_and_bounds_postings() {
     );
     assert_eq!(cursor.work.visited, 2500);
     assert!(cursor.pending_len() <= 3);
+}
+
+#[cfg(test)]
+#[test]
+fn ivf_widening_merges_pending_ties_and_drains_in_distance_order() {
+    use super::{codec, native_ivf::NativeIvf, IvfParams, Metric};
+    use crate::vector::VectorDataType;
+
+    let ivf = NativeIvf::new(
+        VectorDataType::Float32,
+        2,
+        Metric::L2,
+        IvfParams::default(),
+        None,
+    )
+    .unwrap();
+    let values: Vec<_> = (0..1025)
+        .rev()
+        .map(|i| {
+            let x = (i % 37) as f32 - 18.;
+            (RowId::new(i, 0), codec::from_f32(&[x, 0.]))
+        })
+        .collect();
+    ivf.initialize_from_sample(values.clone(), 8).unwrap();
+    ivf.insert_batch(values).unwrap();
+    ivf.delete(RowId::new(18, 0)).unwrap();
+    let graph = Arc::new(VectorGraph::NativeIvf(ivf));
+    let mut cursor = VectorSearchCursor::new(graph, &codec::from_f32(&[0., 0.]), 0, None).unwrap();
+    let first = cursor.next_batch(1, 5, false).unwrap().unwrap();
+    assert_eq!(first.len(), 5);
+    assert!(cursor.pending_len() > 0);
+    let mut expected: Vec<_> = (0..1025)
+        .map(|i| (RowId::new(i, 0), ((i % 37) as f64 - 18.).powi(2)))
+        .filter(|(id, _)| id.page_id != 18 && first.iter().all(|v| v.0 != *id))
+        .collect();
+    expected.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut actual = Vec::new();
+    for limit in [1, 63, 65, 3, 243, 1025] {
+        actual.extend(cursor.next_batch(8, limit, false).unwrap().unwrap());
+    }
+    assert_eq!(actual, expected);
+    assert!(cursor.exhausted());
+    assert_eq!(cursor.work.visited, 1025);
 }
