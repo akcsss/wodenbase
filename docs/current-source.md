@@ -1,7 +1,7 @@
 # Current Source Changes
 
-This checkout builds wodenbase **1.2.0**. The server and bundled CLI use
-this product version. The MySQL compatibility baseline remains **8.0.46**.
+This checkout builds the server, CLI and migration tool at **1.2.1**.
+The MySQL compatibility baseline remains **8.0.46**.
 
 The [1.2.0 release notes](release-notes-1.2.0.md) cover Jieba search,
 spatial SQL, the migration client, performance improvements and upgrade

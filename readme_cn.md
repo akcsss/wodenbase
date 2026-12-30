@@ -131,6 +131,8 @@ ORDER BY revenue_rank, region;
 Cargo 使用仓库 `rust-toolchain.toml` 固定的 Rust 1.95.0；以下 shell 命令适用于 macOS 和 Linux。
 各平台要求见[源码构建环境](docs/hardware-and-os-requirements.md#build-toolchain-building-from-source)。
 
+从当前源码构建 **1.2.1** 时，在仓库根目录从 `cargo build` 开始执行。前两条命令用于获取已发布的 1.2.0 源码。
+
 ```bash
 git clone --branch v1.2.0 https://github.com/yzsind/wodenbase.git wodenbase
 cd wodenbase

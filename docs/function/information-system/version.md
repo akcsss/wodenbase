@@ -25,8 +25,8 @@ Returns a string containing the MySQL compatibility version, the wodenbase produ
 SELECT VERSION();
 ```
 
-For example, a source build of product version 1.2.0 compiled on December 27,
-2026 reports `8.0.46-wodenbase-1.2.0-20261227`. `@@version` and the protocol
+For example, a source build of product version 1.2.1 compiled on December 29,
+2026 reports `8.0.46-wodenbase-1.2.1-20261229`. `@@version` and the protocol
 handshake use the same string.
 
 ## Notes

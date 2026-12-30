@@ -12,12 +12,10 @@ Linux x86_64, Linux ARM64 or Windows x64, or [start with Docker](dockerhub.md#qu
 | **Speed up a report** | [Write analytical SQL](analytical-queries.md) · [Inspect the plan](optimizer-and-operators.md) · [Check scan pruning](zone-maps.md) · [Compare workloads](performance-comparison.md) |
 | **Deploy and operate** | [Configure access](security-deployment.md) · [Monitor the server](monitoring-pmm.md) · [Back up and restore](backup-and-recovery.md) · [Set up a standby](native-replication.md) |
 
-These guides cover the **1.2.0** source checkout. See the
-[1.2.0 release notes](release-notes-1.2.0.md) and [current source changes](current-source.md).
-For a downloaded release, use the
-matching Git tag. Before upgrading an existing instance, review
-[version compatibility](changing-versions.md) and the
-[1.2.0 upgrade checks](release-notes-1.2.0.md#moving-from-115-to-120).
+These guides cover the **1.2.1** source checkout. Review the
+[current source changes](current-source.md) and [version compatibility](changing-versions.md)
+before upgrading an existing instance. For a downloaded release, use the
+documentation at the matching Git tag.
 
 ## Getting Started and Deployment
 
@@ -127,10 +125,10 @@ points to the November 24 report.
 
 These notes record the capabilities, interfaces and migration requirements
 of each earlier version.
-For the current source version, start with the [1.2.0 release notes](release-notes-1.2.0.md).
 
 | Release | Highlights |
 | --- | --- |
+| [wodenbase 1.2.0](release-notes-1.2.0.md) | Jieba search, spatial SQL, migration tools and [upgrade checks](release-notes-1.2.0.md#moving-from-115-to-120) |
 | [wodenbase 1.1.5](release-notes-1.1.5.md) | Repeated-query planning, indexed extrema, SQL metadata, durability and replication controls |
 | [wodenbase 1.1.4](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [wodenbase 1.1.3](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |

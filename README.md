@@ -148,6 +148,9 @@ client. Cargo uses the repository's pinned Rust 1.95.0 toolchain from
 [build requirements](docs/hardware-and-os-requirements.md#build-toolchain-building-from-source)
 for platform details.
 
+To build **1.2.1** from this checkout, start at the `cargo build` step in
+the repository root. The first two commands fetch the published 1.2.0 source.
+
 ```bash
 git clone --branch v1.2.0 https://github.com/yzsind/wodenbase.git wodenbase
 cd wodenbase
