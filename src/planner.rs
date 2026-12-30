@@ -777,6 +777,7 @@ pub enum PhysicalPlan {
     /// suppresses the redundant Sort/TopK.
     VectorBruteScan {
         table: PlanTable,
+        projected_columns: Option<Arc<Vec<usize>>>,
         /// Physical position of the `VECTOR(n)` column in the row value array
         /// (== `schema.column_index(col)`).
         column_index: usize,
@@ -6680,10 +6681,12 @@ pub(crate) fn plan_output_width(plan: &PhysicalPlan) -> f64 {
             table,
             projected_columns,
             ..
-        } => projected_row_width(table, projected_columns.as_deref().map(|v| v.as_slice())),
-        // VectorBruteScan re-materialises full winner rows (no projection
-        // pushdown), so its row width is the table's full projected width.
-        PhysicalPlan::VectorBruteScan { table, .. } => projected_row_width(table, None),
+        }
+        | PhysicalPlan::VectorBruteScan {
+            table,
+            projected_columns,
+            ..
+        } => projected_row_width(table, projected_columns.as_deref().map(Vec::as_slice)),
         PhysicalPlan::IndexLookup {
             table,
             projected_columns,
@@ -7269,11 +7272,12 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         // index drives a VectorIndexScan (ordered candidates from the graph,
         // re-ranked under MVCC), suppressing the downstream Sort. Falls through
         // to ordinary scan selection when the shape doesn't match.
-        let knn =
+        // Neither nearest-neighbor scan may truncate the population before
+        // sampling or before a residual WHERE condition is evaluated.
+        let knn = if !residual_predicates.is_empty() || tables[0].sample.is_some() {
+            None
+        } else {
             try_knn_vector_scan(db, &tables[0], select, base_predicates[0].clone()).or_else(|| {
-                if !residual_predicates.is_empty() {
-                    return None;
-                }
                 spatial_distance::nearest(
                     db,
                     &tables[0],
@@ -7281,7 +7285,8 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
                     &single_table_hints,
                     base_predicates[0].as_ref(),
                 )
-            });
+            })
+        };
         let scan = match knn {
             Some(plan) => plan,
             None => choose_scan_for_source(
@@ -13048,6 +13053,10 @@ pub(crate) fn match_dot_similarity_call(
 /// Returns `None` for anything else (the KNN path then falls back).
 pub(crate) fn value_to_vector_bytes(value: &Value) -> Option<crate::vector::VectorValue> {
     match value {
+        // A validated wire probe may be wider than a stored FLOAT32 column.
+        // Keep the original coordinates for scoring. The executor checks the
+        // target width on each binding, including cached plans.
+        Value::Vector(b) if b.wire_f32 => Some(b.clone()),
         Value::Vector(b) => crate::engine::vector::normalize_internal(b).ok(),
         Value::String(_) | Value::SmallString(_) | Value::Decimal(_) | Value::Bytes(_) => {
             crate::engine::vector::codec::coerce_value(
@@ -13063,6 +13072,7 @@ pub(crate) fn value_to_vector_bytes(value: &Value) -> Option<crate::vector::Vect
 
 fn query_vector_binding(
     table: &PlanTable,
+    binary_width: Option<u32>,
     expr: &Expr,
 ) -> Option<(crate::vector::VectorValue, Option<Expr>)> {
     // Parameter and session reads are rebound by the executor. Do not
@@ -13077,7 +13087,10 @@ fn query_vector_binding(
     }
     let baked = crate::engine::expr::eval_expr_legacy(expr, &table.schema, &[])
         .ok()
-        .and_then(|value| value_to_vector_bytes(&value))
+        .and_then(|value| match binary_width {
+            Some(width) => crate::engine::vector::codec::binary_probe(value, Some(width)).ok(),
+            None => value_to_vector_bytes(&value),
+        })
         .unwrap_or_default();
     if baked.is_empty() && !has_placeholder {
         return None;
@@ -13309,21 +13322,15 @@ fn try_knn_vector_scan(
     // confirmed it carries no column reference. If it contains a placeholder,
     // keep the expression for execution-time resolution so prepared KNN plans
     // stay reusable across different query vectors.
-    let (mut query_vector, query_vector_expr) = query_vector_binding(table, query_const)?;
-    let binary_column = table
-        .schema
-        .column_index(col)
-        .ok()
-        .and_then(|i| table.schema.columns.get(i))
-        .is_some_and(|c| {
-            matches!(
-                c.data_type,
-                crate::storage::schema::DataTypeKind::Vector {
-                    datatype: crate::vector::VectorDataType::Binary,
-                    ..
-                }
-            )
-        });
+    let binary_width = match column.data_type {
+        crate::storage::DataTypeKind::Vector {
+            datatype: crate::vector::VectorDataType::Binary,
+            dim,
+        } => dim,
+        _ => None,
+    };
+    let (query_vector, query_vector_expr) = query_vector_binding(table, binary_width, query_const)?;
+    let binary_column = binary_width.is_some();
     let metric = if binary_column
         && matches!(order_expr, Expr::Function {name,args,..} if matches!(name.to_ascii_uppercase().as_str(),"DISTANCE"|"VEC_DISTANCE") && args.len()==2)
     {
@@ -13331,19 +13338,6 @@ fn try_knn_vector_scan(
     } else {
         metric
     };
-    if binary_column && !query_vector.is_empty() {
-        if let Ok(value) = crate::engine::expr::eval_expr_legacy(query_const, &table.schema, &[]) {
-            if !matches!(value, Value::Vector(_)) {
-                query_vector = crate::engine::vector::codec::coerce_value(
-                    value,
-                    crate::vector::VectorDataType::Binary,
-                    None,
-                )
-                .ok()?;
-            }
-        }
-    }
-
     // M5.1/M5.3 — session knobs (defaults when no session).
     let hnsw_cfg = crate::engine::vector::session::current_config();
     let mut total_rows = table_row_estimate(db, table).ok()?;
@@ -13801,6 +13795,7 @@ fn try_brute_vector_scan(
     let access_rows = total_rows.max(1.0);
     Some(PhysicalPlan::VectorBruteScan {
         table: table.clone(),
+        projected_columns: None,
         column_index: col_idx,
         query_vector,
         query_vector_expr,

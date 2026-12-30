@@ -59,10 +59,11 @@ pub(crate) struct VectorSearchRequest {
 #[derive(Debug, Default)]
 pub(crate) struct VectorSearchResult {
     pub candidates: Vec<(RowId, f64)>,
-    /// Candidate distances order the stored vectors, including wide arithmetic. With no
-    /// residual filter the executor may stop after the first k MVCC-visible
-    /// rows instead of heap-reading the complete rerank pool.
+    /// Scores order the indexed versions in the SQL scoring domain. Early
+    /// exit also requires that the visible heap scores agree with this prefix.
     pub exact_order: bool,
+    /// Superseded physical entries can occupy the retained frontier.
+    pub retained_versions: bool,
     /// True only when widening the backend effort cannot visit more index
     /// structure (for IVF: nprobe has reached nlist).
     pub exhausted: bool,
@@ -70,6 +71,9 @@ pub(crate) struct VectorSearchResult {
     pub training_pending: bool,
     /// The concrete backend may clamp the requested width to its population.
     pub effective_effort: usize,
+    pub native_ef: usize,
+    pub empty_groups: usize,
+    pub expanded_members: usize,
     /// All active entries are present before executor filtering.
     pub complete_pool: bool,
 }
@@ -489,7 +493,14 @@ impl VectorGraph {
         }
     }
 
-    /// Return up to `candidate_limit` exact-ordered candidates while keeping
+    /// Expanding a typed probe to FLOAT32 preserves coordinates, but
+    /// changes cosine accumulation and multi-block L2/DOT reductions.
+    pub(crate) fn has_mixed_float32_probe(&self, query: &crate::vector::VectorValue) -> bool {
+        matches!(self, Self::Memory(_) | Self::Paged(_))
+            && query.datatype != crate::vector::VectorDataType::Float32
+    }
+
+    /// Return up to `candidate_limit` candidates while keeping
     /// the exploration and re-rank pools independent. The executor rechecks
     /// heap MVCC; storage errors propagate to the query caller.
     pub(crate) fn search(
@@ -508,6 +519,7 @@ impl VectorGraph {
             self.ensure_valid()?;
             return Ok(result);
         }
+        let exact_order = !self.has_mixed_float32_probe(query);
         let decoded = super::to_f32(query);
         let query = decoded.as_slice();
         // A short result proves exhaustion only if widening `ef` cannot reach
@@ -553,7 +565,7 @@ impl VectorGraph {
         self.ensure_valid()?;
         Ok(VectorSearchResult {
             candidates,
-            exact_order: true,
+            exact_order,
             exhausted,
             ..Default::default()
         })

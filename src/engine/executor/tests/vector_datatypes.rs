@@ -1225,6 +1225,8 @@ fn vector_index_crash_replays_committed_deltas_without_heap_builds() {
             }
             let name = table_name(case);
             for sql in [
+                // Only the final image belongs in a committed recovery batch.
+                format!("UPDATE {name} SET v='[-1,-2,-3,-4]' WHERE id=1"),
                 format!("UPDATE {name} SET v='[-100,-100,-100,-100]' WHERE id=1"),
                 format!("DELETE FROM {name} WHERE id=2"),
                 format!("INSERT INTO {name} VALUES(999,'[0,0,0,0]')"),

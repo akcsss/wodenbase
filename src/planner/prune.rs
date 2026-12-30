@@ -476,6 +476,11 @@ pub(super) fn join_prune_walk(
             projected_columns,
             ..
         }
+        | PhysicalPlan::VectorBruteScan {
+            table,
+            projected_columns,
+            ..
+        }
         | PhysicalPlan::VectorIndexScan {
             table,
             projected_columns,
@@ -504,7 +509,7 @@ pub(super) fn join_prune_walk(
             table,
             projected_columns.as_deref().map(|v| v.as_slice()),
         )),
-        PhysicalPlan::VectorBruteScan { table, .. } => Some(join_prune_table_fields(table, None)),
+
         PhysicalPlan::Exchange { input, .. } => join_prune_walk(input, needed, parent_is_join),
         PhysicalPlan::HashJoin {
             left,
@@ -1601,6 +1606,11 @@ impl ColumnPruningRefs {
                 ..
             }
             | PhysicalPlan::IndexInLookup {
+                table,
+                projected_columns,
+                ..
+            }
+            | PhysicalPlan::VectorBruteScan {
                 table,
                 projected_columns,
                 ..

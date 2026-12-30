@@ -553,9 +553,14 @@ pub(in crate::engine::executor) fn coerce_setop_value(
     Ok(match column_type {
         ColumnType::Vector => {
             let (datatype, dim) = source.vector_type.unwrap_or_default();
-            Value::Vector(crate::engine::vector::codec::coerce_value(
-                value, datatype, dim,
-            )?)
+            // A pass-through branch (e.g. SELECT ? UNION ALL SELECT NULL)
+            // does not explicitly cast the binding. Keep its comparison
+            // context until an actual conversion or a typed consumer.
+            let pass_through = matches!(&value, Value::Vector(v)
+                if v.wire_f32 && v.datatype == datatype);
+            let mut vector = crate::engine::vector::codec::coerce_value(value, datatype, dim)?;
+            vector.wire_f32 = pass_through;
+            Value::Vector(vector)
         }
         ColumnType::VarString | ColumnType::Blob => {
             if source.collation_id == Some(63) {

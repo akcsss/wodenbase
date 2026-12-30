@@ -21,7 +21,193 @@ use crate::storage::schema::VectorAlgo;
 static VECTOR_BUILD_HEAP_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
-static NATIVE_RESIDENT_HNSW_BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NATIVE_RESIDENT_HNSW_BUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+// The journal needs physical-key order, while graph updates retain first-write
+// order. Share a single charged permutation across the two phases and never
+// allocate a coalescing map after publishing the decision.
+struct VectorCommitPlan<'a> {
+    log: &'a [PendingVectorMutation],
+    pairs: Vec<(usize, usize)>,
+    affected: Vec<(u64, u64)>,
+    _scratch: Option<crate::engine::executor::mem_budget::ControlledMemoryCharge>,
+}
+
+impl<'a> VectorCommitPlan<'a> {
+    fn new(log: &'a [PendingVectorMutation]) -> Result<Self, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        let key = |e: &PendingVectorMutation| (e.table_id, e.storage_id, e.row_id);
+        let mut pairs = Vec::new();
+        let mut scratch = None;
+        let allocation_error = |_| {
+            error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                "vector commit workspace allocation failed",
+            )
+        };
+        if !log.windows(2).all(|w| key(&w[0]) < key(&w[1])) {
+            // A run of repeated writes needs only its endpoints. Recovered
+            // per-index decisions remain independent barriers.
+            let same = |a: &PendingVectorMutation, b: &PendingVectorMutation| {
+                a.resolved_indexes.is_none() && b.resolved_indexes.is_none() && key(a) == key(b)
+            };
+            let count = log.chunk_by(same).count();
+            scratch = Some(ControlledMemoryCharge::try_new_recoverable(
+                ControlledMemoryCategory::StorageScratch,
+                count.saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            )?);
+            pairs.try_reserve_exact(count).map_err(allocation_error)?;
+            let mut start = 0;
+            for run in log.chunk_by(same) {
+                pairs.push((start, start + run.len() - 1));
+                start += run.len();
+            }
+            pairs.sort_unstable_by_key(|&(first, _)| (key(&log[first]), first));
+            pairs.dedup_by(|later, earlier| {
+                if same(&log[earlier.0], &log[later.0]) {
+                    earlier.1 = later.1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        let mut plan = Self {
+            log,
+            pairs,
+            affected: Vec::new(),
+            _scratch: scratch,
+        };
+        let mut last = None;
+        let mut affected = Vec::new();
+        for (_, e) in plan.entries() {
+            let partition = (e.table_id, e.storage_id);
+            if last != Some(partition) {
+                if affected.len() == affected.capacity() {
+                    affected.try_reserve(1).map_err(allocation_error)?;
+                }
+                affected.push(partition);
+                last = Some(partition);
+            }
+        }
+        plan.affected = affected;
+        Ok(plan)
+    }
+
+    fn entries(
+        &self,
+    ) -> impl Iterator<Item = (&'a PendingVectorMutation, &'a PendingVectorMutation)> + '_ {
+        let n = if self.pairs.is_empty() {
+            self.log.len()
+        } else {
+            self.pairs.len()
+        };
+        (0..n).map(|i| {
+            let (first, last) = self.pairs.get(i).copied().unwrap_or((i, i));
+            (&self.log[first], &self.log[last])
+        })
+    }
+}
+
+// A query keeps immutable log identities, never the publication latch.
+// Arc::make_mut on the writer side makes identity changes observable.
+pub(crate) struct VectorOverlay<'a> {
+    db: &'a Database,
+    txn_id: u64,
+    table_id: u64,
+    storage_ids: &'a [u64],
+    complete_column: Option<usize>,
+    logs: smallvec::SmallVec<[Arc<Vec<PendingVectorMutation>>; 2]>,
+    rows: HashMap<u64, (Vec<RowId>, usize)>,
+    charge: vector::workspace::VectorQueryCharge,
+}
+
+impl VectorOverlay<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn refresh(&mut self, collect: bool) -> Result<(bool, bool), QueryError> {
+        let logs = self.db.vector_upsert_logs(self.txn_id);
+        if collect
+            && logs.len() == self.logs.len()
+            && logs.iter().zip(&self.logs).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Ok((false, !self.is_empty()));
+        }
+        self.rows = HashMap::new();
+        self.charge.shrink(self.charge.bytes());
+        let mut pending = false;
+        let mut sorted = Vec::new();
+        if !logs.is_empty() && self.storage_ids.len() > 8 {
+            self.charge
+                .try_grow(self.storage_ids.len().saturating_mul(8))?;
+            sorted.extend_from_slice(self.storage_ids);
+            sorted.sort_unstable();
+        }
+        for log in &logs {
+            for (i, entry) in log.iter().enumerate() {
+                if i % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                if entry.table_id != self.table_id || entry.new_values.is_none() {
+                    continue;
+                }
+                let sid = entry.storage_id;
+                if !(if sorted.is_empty() {
+                    self.storage_ids.contains(&sid)
+                } else {
+                    sorted.binary_search(&sid).is_ok()
+                }) {
+                    continue;
+                }
+                pending = true;
+                if !Database::needs_vector_overlay(entry, self.complete_column) {
+                    continue;
+                }
+                if !collect {
+                    return Ok((true, true));
+                }
+                if !self.rows.contains_key(&sid) {
+                    self.charge.try_grow(192)?;
+                }
+                let (ids, before) = self.rows.entry(sid).or_default();
+                if ids.len() == ids.capacity() {
+                    let extra = ids.len().max(4);
+                    self.charge
+                        .try_grow(extra.saturating_mul(std::mem::size_of::<RowId>()))?;
+                    ids.try_reserve_exact(extra).map_err(|_| {
+                        error(
+                            crate::error::catalog::ER_OUTOFMEMORY,
+                            "vector overlay allocation failed",
+                        )
+                    })?;
+                }
+                ids.push(entry.row_id);
+                *before += 1;
+            }
+        }
+        for (ids, _) in self.rows.values_mut() {
+            crate::engine::cancel::check_cancelled()?;
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        self.logs = logs;
+        Ok((pending, !self.is_empty()))
+    }
+
+    pub(crate) fn partition(&mut self, sid: u64) -> Result<(&[RowId], usize), QueryError> {
+        // Recheck after each graph search, including every widening pass.
+        self.refresh(true)?;
+        Ok(self
+            .rows
+            .get(&sid)
+            .map_or((&[][..], 0), |(rows, before)| (rows.as_slice(), *before)))
+    }
+}
 
 fn hnsw_build_memory_gate() -> &'static std::sync::Mutex<()> {
     static GATE: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
@@ -496,26 +682,39 @@ impl PartialOrd for BruteCand {
 /// are re-materialised once at the end.
 struct BruteTopK {
     heap: std::collections::BinaryHeap<BruteCand>,
+    charge: vector::workspace::VectorQueryCharge,
     k: usize,
 }
 
 impl BruteTopK {
-    fn new(k: usize) -> Self {
-        BruteTopK {
-            heap: std::collections::BinaryHeap::with_capacity(k.min(4096) + 1),
+    fn new(k: usize) -> Result<Self, QueryError> {
+        Ok(BruteTopK {
+            heap: std::collections::BinaryHeap::new(),
+            charge: vector::workspace::VectorQueryCharge::try_new(0)?,
             k,
-        }
+        })
     }
 
     #[inline]
-    fn push(&mut self, key: impl Into<f64>, sid: u64, rid: RowId) {
+    fn push(&mut self, key: impl Into<f64>, sid: u64, rid: RowId) -> Result<(), QueryError> {
         let key = key.into();
         let key = if key.is_nan() { f64::NEG_INFINITY } else { key };
         if self.k == 0 {
-            return;
+            return Ok(());
         }
         let cand = BruteCand { key, sid, rid };
         if self.heap.len() < self.k {
+            if self.heap.len() == self.heap.capacity() {
+                let extra = self.heap.len().max(32).min(self.k - self.heap.len());
+                self.charge
+                    .try_grow(extra.saturating_mul(std::mem::size_of::<BruteCand>()))?;
+                self.heap.try_reserve_exact(extra).map_err(|_| {
+                    error(
+                        crate::error::catalog::ER_OUTOFMEMORY,
+                        "vector Top-K allocation failed",
+                    )
+                })?;
+            }
             self.heap.push(cand);
         } else if let Some(worst) = self.heap.peek() {
             // Max-heap top is the farthest kept; a nearer candidate replaces it.
@@ -524,12 +723,17 @@ impl BruteTopK {
                 self.heap.push(cand);
             }
         }
+        Ok(())
     }
 
-    fn merge(&mut self, other: BruteTopK) {
-        for cand in other.heap {
-            self.push(cand.key, cand.sid, cand.rid);
+    fn merge(&mut self, other: BruteTopK) -> Result<(), QueryError> {
+        for (i, cand) in other.heap.into_iter().enumerate() {
+            if i % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            self.push(cand.key, cand.sid, cand.rid)?;
         }
+        Ok(())
     }
 
     /// Drain into `(distance, storage_id, row_id)` ascending. `storage_id`
@@ -640,13 +844,7 @@ impl Database {
         let table = filtered_table.as_ref().unwrap_or(table);
         let build = build || self.durability_mode() == DurabilityMode::Memory;
         let column = table.column_index(&index.columns[0])?;
-        if (matches!(table.columns[column].data_type,DataTypeKind::Vector {datatype,..} if datatype!=crate::vector::VectorDataType::Float32)
-            || index
-                .vector
-                .as_ref()
-                .is_some_and(|v| v.quantization.enabled()))
-            && index.vector_algo() == VectorAlgo::Hnsw
-        {
+        if index.uses_native_hnsw(&table.columns[column].data_type) {
             return self.vector_native_hnsw_load_or_build(table, index, storage_id, build);
         }
         if index.vector_algo() == VectorAlgo::Ivf {
@@ -905,15 +1103,23 @@ impl Database {
             dimension,
             index.vector_meta_for_table(table).metric_enum(),
         )?;
-        self.scan_hnsw_build_rows(table, storage_id, txn, &[col], 0, u64::MAX, &mut |_, values| {
-            if let Some(Value::Vector(v)) = values.first() {
-                trainer.observe(v)?;
-                if let Some(stats) = build_stats.as_deref_mut() {
-                    stats.observe(&vector::to_f32(v));
+        self.scan_hnsw_build_rows(
+            table,
+            storage_id,
+            txn,
+            &[col],
+            0,
+            u64::MAX,
+            &mut |_, values| {
+                if let Some(Value::Vector(v)) = values.first() {
+                    trainer.observe(v)?;
+                    if let Some(stats) = build_stats.as_deref_mut() {
+                        stats.observe(&vector::to_f32(v));
+                    }
                 }
-            }
-            Ok(false)
-        })?;
+                Ok(false)
+            },
+        )?;
         if std::env::var("WB_HNSW_BUILD_TIMING").is_ok() {
             eprintln!("[quantization] training scan: {:?}", started.elapsed());
         }
@@ -1069,7 +1275,12 @@ impl Database {
                     .saturating_add(stats.rows().saturating_mul(64));
                 if encodable
                     && ((requested && datatype == crate::vector::VectorDataType::Float32)
-                        || (!requested && matches!(datatype, crate::vector::VectorDataType::Float16 | crate::vector::VectorDataType::BFloat16)))
+                        || (!requested
+                            && matches!(
+                                datatype,
+                                crate::vector::VectorDataType::Float16
+                                    | crate::vector::VectorDataType::BFloat16
+                            )))
                     && stats.rows() >= 2048
                     && resident_bytes as u64 <= hnsw_bulk_memory_budget_bytes()?
                 {
@@ -1114,7 +1325,8 @@ impl Database {
                             q,
                             // Native typed records must retain the original heap payload.
                             // Resident topology vectors are decoded FLOAT32 navigation data.
-                            (datatype == crate::vector::VectorDataType::Float32).then_some(&topology),
+                            (datatype == crate::vector::VectorDataType::Float32)
+                                .then_some(&topology),
                         )?;
                         graph.import_resident_layout(&topology, vids)?;
                         #[cfg(test)]
@@ -1337,12 +1549,20 @@ impl Database {
             model.trained_rows()
         } else {
             let mut count = 0usize;
-            self.scan_hnsw_build_rows(table, storage_id, txn, &[col], 0, u64::MAX, &mut |_, values| {
-                if matches!(values.first(), Some(Value::Vector(_))) {
-                    count += 1;
-                }
-                Ok(false)
-            })?;
+            self.scan_hnsw_build_rows(
+                table,
+                storage_id,
+                txn,
+                &[col],
+                0,
+                u64::MAX,
+                &mut |_, values| {
+                    if matches!(values.first(), Some(Value::Vector(_))) {
+                        count += 1;
+                    }
+                    Ok(false)
+                },
+            )?;
             count
         };
         phase("count");
@@ -3256,7 +3476,7 @@ impl Database {
             }
         };
         if units.len() <= 1 {
-            let mut top = BruteTopK::new(k);
+            let mut top = BruteTopK::new(k)?;
             let (sid, lo, hi) = units.first().copied().unwrap_or((table.id, 0, u64::MAX));
             self.vector_brute_scan_range(
                 table,
@@ -3280,23 +3500,34 @@ impl Database {
                 for group in units.chunks(group_size) {
                     let mut charge = envelope.split(per_worker);
                     let cols_ref = &cols;
+                    let budget = crate::engine::executor::mem_budget::current_budget();
+                    let cancel = crate::engine::cancel::CancellationSnapshot::capture();
                     handles.push(scope.spawn(move || -> Result<BruteTopK, QueryError> {
-                        let mut top = BruteTopK::new(k);
-                        for &(sid, lo, hi) in group {
-                            self.vector_brute_scan_range(
-                                table,
-                                txn,
-                                cols_ref,
-                                query,
-                                metric,
-                                sid,
-                                lo,
-                                hi,
-                                &mut charge,
-                                &mut top,
-                            )?;
+                        let _cancel = cancel.enter();
+                        let mut run = move || {
+                            let mut top = BruteTopK::new(k)?;
+                            for &(sid, lo, hi) in group {
+                                self.vector_brute_scan_range(
+                                    table,
+                                    txn,
+                                    cols_ref,
+                                    query,
+                                    metric,
+                                    sid,
+                                    lo,
+                                    hi,
+                                    &mut charge,
+                                    &mut top,
+                                )?;
+                            }
+                            Ok(top)
+                        };
+                        match budget {
+                            Some(b) => {
+                                crate::engine::executor::mem_budget::with_query_budget(b, run)
+                            }
+                            None => run(),
                         }
-                        Ok(top)
                     }));
                 }
                 handles
@@ -3312,9 +3543,9 @@ impl Database {
                     .collect()
             });
 
-        let mut merged = BruteTopK::new(k);
+        let mut merged = BruteTopK::new(k)?;
         for partial in partials {
-            merged.merge(partial?);
+            merged.merge(partial?)?;
         }
         Ok(merged.into_sorted())
     }
@@ -3342,8 +3573,23 @@ impl Database {
         let col_idx = cols[0];
         let mut vis_cache = ScanVisibilityCache::new();
         let mut deferred: Vec<RowId> = Vec::new();
-        // SME is currently an exact-L2 acceleration. DOT/COSINE retain their
-        // existing fused NEON kernels; default-off keeps the old path as a
+        let mut deferred_charge = vector::workspace::VectorQueryCharge::try_new(0)?;
+        let mut defer = |rows: &mut Vec<RowId>, row| -> Result<(), QueryError> {
+            if rows.len() == rows.capacity() {
+                let extra = rows.len().max(64);
+                deferred_charge.try_grow(extra.saturating_mul(std::mem::size_of::<RowId>()))?;
+                rows.try_reserve_exact(extra).map_err(|_| {
+                    error(
+                        crate::error::catalog::ER_OUTOFMEMORY,
+                        "vector deferred allocation failed",
+                    )
+                })?;
+            }
+            rows.push(row);
+            Ok(())
+        };
+        // SME is currently an exact-L2 acceleration. DOT and cosine use
+        // the standard scoring kernels. Default-off keeps the old path as a
         // differential oracle. Packing is bounded per worker and amortises one
         // SMSTART/SMSTOP over many candidates.
         let use_sme = query.datatype == crate::vector::VectorDataType::Float32
@@ -3395,101 +3641,117 @@ impl Database {
                         metric,
                     )
                 };
-                top.push(score, storage_id, rid);
+                top.push(score, storage_id, rid)?;
             }
             rows.clear();
             ids.clear();
             Ok(())
         };
-        self.with_heap_read(storage_id, |heap| {
-            // Reuse the general coherent bulk reader: it overlays resident dirty
-            // pages and reads cold gaps in bounded contiguous batches. A brute
-            // scan has no reuse within the operator and must not cycle every
-            // wide-vector page through shared CLOCK/prefetch admission.
-            heap.scan_mvcc_payloads_direct_range_with_charge_until(
-                cols,
-                page_lo,
-                page_hi,
-                scan_charge,
-                |row| {
-                    let visible =
-                        self.row_version_visible_cached(&mut vis_cache, row.header, txn)?;
-                    if !visible {
-                        deferred.push(row.row_id);
-                        return Ok(false);
-                    }
-                    if row.header.is_deleted() {
-                        return Ok(false);
-                    }
-                    let body = &row.payload[row.body_offset..];
-                    let key = match fixed_column_byte_range_in_body(
-                        body,
-                        row.codec,
-                        row.layout_id,
-                        row.has_external,
-                        col_idx,
-                    )? {
-                        Some(range) => {
-                            let vb = &body
-                                [range.offset_in_payload..range.offset_in_payload + range.width];
-                            if use_sme {
-                                sme_rows.extend_from_slice(vb);
-                                sme_ids.push(row.row_id);
-                                if sme_ids.len() == sme_batch_rows {
-                                    flush_sme(&mut sme_rows, &mut sme_ids, &mut sme_dist, top)?;
-                                }
-                                return Ok(false);
-                            }
-                            {
-                                let DataTypeKind::Vector {
-                                    dim: Some(dimension),
-                                    datatype,
-                                } = table.columns[col_idx].data_type
-                                else {
-                                    return Err(vector::vector_err("invalid vector column layout"));
-                                };
-                                let v = crate::vector::VectorRef {
-                                    datatype,
-                                    dimension,
-                                    payload: vb,
-                                };
-                                vector::distance::typed_ordering_distance(query, &v, metric)?
-                            }
-                        }
-                        // Dimension drift on a VECTOR(n) column is impossible
-                        // for a well-formed table (write path + planner both pin
-                        // the dim); skip defensively rather than scoring garbage.
-                        // NULL or dimensionless vector → NULL distance, which
-                        // sorts first under ASC (NULLs-first), matching the
-                        // row-based oracle.
-                        None => {
-                            deferred.push(row.row_id);
+        // Bound deferred IDs independently of table size. Resolve undo only
+        // after releasing the heap guard, and reuse both buffers across slices.
+        let end = if page_hi == u64::MAX {
+            self.with_heap_read(storage_id, |heap| heap.page_count())?
+        } else {
+            page_hi
+        };
+        for page_lo in (page_lo..end).step_by(128) {
+            crate::engine::cancel::check_cancelled()?;
+            let page_hi = page_lo.saturating_add(128).min(end);
+            self.with_heap_read(storage_id, |heap| {
+                // Reuse the general coherent bulk reader: it overlays resident dirty
+                // pages and reads cold gaps in bounded contiguous batches. A brute
+                // scan has no reuse within the operator and must not cycle every
+                // wide-vector page through shared CLOCK/prefetch admission.
+                heap.scan_mvcc_payloads_direct_range_with_charge_until(
+                    cols,
+                    page_lo,
+                    page_hi,
+                    scan_charge,
+                    |row| {
+                        let visible =
+                            self.row_version_visible_cached(&mut vis_cache, row.header, txn)?;
+                        if !visible {
+                            defer(&mut deferred, row.row_id)?;
                             return Ok(false);
                         }
-                    };
-                    top.push(key, storage_id, row.row_id);
-                    Ok(false)
-                },
-            )?;
-            if use_sme {
-                flush_sme(&mut sme_rows, &mut sme_ids, &mut sme_dist, top)?;
-            }
-            Ok(())
-        })?;
+                        if row.header.is_deleted() {
+                            return Ok(false);
+                        }
+                        let body = &row.payload[row.body_offset..];
+                        let key = match fixed_column_byte_range_in_body(
+                            body,
+                            row.codec,
+                            row.layout_id,
+                            row.has_external,
+                            col_idx,
+                        )? {
+                            Some(range) => {
+                                let vb = &body[range.offset_in_payload
+                                    ..range.offset_in_payload + range.width];
+                                if use_sme {
+                                    sme_rows.extend_from_slice(vb);
+                                    sme_ids.push(row.row_id);
+                                    if sme_ids.len() == sme_batch_rows {
+                                        flush_sme(&mut sme_rows, &mut sme_ids, &mut sme_dist, top)?;
+                                    }
+                                    return Ok(false);
+                                }
+                                {
+                                    let DataTypeKind::Vector {
+                                        dim: Some(dimension),
+                                        datatype,
+                                    } = table.columns[col_idx].data_type
+                                    else {
+                                        return Err(vector::vector_err(
+                                            "invalid vector column layout",
+                                        ));
+                                    };
+                                    let v = crate::vector::VectorRef {
+                                        datatype,
+                                        dimension,
+                                        payload: vb,
+                                    };
+                                    vector::distance::typed_ordering_distance(query, &v, metric)?
+                                }
+                            }
+                            // Dimension drift on a VECTOR(n) column is impossible
+                            // for a well-formed table (write path + planner both pin
+                            // the dim); skip defensively rather than scoring garbage.
+                            // NULL or dimensionless vector → NULL distance, which
+                            // sorts first under ASC (NULLs-first), matching the
+                            // row-based oracle.
+                            None => {
+                                defer(&mut deferred, row.row_id)?;
+                                return Ok(false);
+                            }
+                        };
+                        top.push(key, storage_id, row.row_id)?;
+                        Ok(false)
+                    },
+                )?;
+                if use_sme {
+                    flush_sme(&mut sme_rows, &mut sme_ids, &mut sme_dist, top)?;
+                }
+                Ok(())
+            })?;
 
-        // Rows whose top version was invisible to this snapshot: resolve the
-        // visible version via undo and score it. Rare on a read-mostly KNN
-        // workload, so the per-row `Vec<Value>` here is not on the hot path.
-        for rid in deferred {
-            if let Some(values) = self.read_row_columns_at(storage_id, table, rid, txn, cols)? {
-                let key = match values.first() {
-                    Some(Value::Vector(b)) if b.dimension == query.dimension => {
-                        vector::distance::typed_ordering_distance(query, b, metric)?
-                    }
-                    Some(Value::Vector(_)) => continue,
-                    _ => f64::NEG_INFINITY,
-                };
-                top.push(key, storage_id, rid);
+            // Rows whose top version was invisible to this snapshot: resolve the
+            // visible version via undo and score it. Rare on a read-mostly KNN
+            // workload, so the per-row `Vec<Value>` here is not on the hot path.
+            for (i, rid) in deferred.drain(..).enumerate() {
+                if i % 256 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                if let Some(values) = self.read_row_columns_at(storage_id, table, rid, txn, cols)? {
+                    let key = match values.first() {
+                        Some(Value::Vector(b)) if b.dimension == query.dimension => {
+                            vector::distance::typed_ordering_distance(query, b, metric)?
+                        }
+                        Some(Value::Vector(_)) => continue,
+                        _ => f64::NEG_INFINITY,
+                    };
+                    top.push(key, storage_id, rid)?;
+                }
             }
         }
         Ok(())
@@ -4003,7 +4265,10 @@ impl Database {
     }
 
     pub(crate) fn vector_snapshot_requires_exact(&self, table: &TableSchema, txn: TxnView) -> bool {
-        txn.historical
+        // Other writers' uncommitted positions are visible to dirty
+        // reads, but their candidates are absent from all shared graphs.
+        txn.dirty_read
+            || txn.historical
             || txn.snapshot_scn
                 < self
                     .vector_snapshot_floor
@@ -4040,6 +4305,32 @@ impl Database {
         crate::engine::vector::cursor::VectorSearchCursor::new(graph, query, storage_id, selection)
     }
 
+    // Check under the search lease against this physical graph. A retirement
+    // on another index, partition or generation does not affect its order.
+    fn vector_graph_has_retained_versions(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        sid: u64,
+        graph: &VectorGraph,
+    ) -> bool {
+        if !graph.supports_versions() || self.vector_purges_pending.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let identity = (
+            table.id,
+            sid,
+            table.active_generation.max(1),
+            index.index_id,
+            graph.identity_lineage(),
+        );
+        self.vector_purge_queue
+            .lock()
+            .for_index(identity)
+            .next()
+            .is_some()
+    }
+
     pub(crate) fn vector_index_cursor_next(
         &self,
         table: &TableSchema,
@@ -4053,7 +4344,16 @@ impl Database {
         cursor.next_batch_guarded(effort, limit, bounded_refinement, |graph| {
             let lease = self.acquire_vector_read(table.id)?;
             let current = self.vector_graph_get_or_build_for_partition(table, index, sid)?;
-            Ok(Arc::ptr_eq(&current, graph).then_some(lease))
+            if !Arc::ptr_eq(&current, graph) {
+                return Ok(None);
+            }
+            // A filtered cursor can finish on a stable prefix without ever
+            // observing the new position of a displaced row. Only the graph
+            // retaining old versions needs exact completion.
+            if self.vector_graph_has_retained_versions(table, index, sid, graph) {
+                return Ok(None);
+            }
+            Ok(Some(lease))
         })
     }
 
@@ -4120,6 +4420,16 @@ impl Database {
                     ..Default::default()
                 }));
             }
+            // SQL can request a short prefix only if physical scores can order
+            // visible rows. Otherwise keep the whole admitted frontier, including
+            // ties and duplicate versions, until heap scoring and deduplication.
+            let mut request = request;
+            let retained = self.vector_graph_has_retained_versions(table, index, storage_id, graph);
+            if let vector::VectorSearchEffort::Hnsw { ef } = request.effort {
+                if retained || graph.has_mixed_float32_probe(query) {
+                    request.candidate_limit = request.candidate_limit.max(ef);
+                }
+            }
             if secondary_order && request.candidate_limit < graph.len() {
                 // An exhaustive IVF search can still prove a strict lower
                 // bound on its unseen suffix. HNSW cannot. Decide under the
@@ -4133,6 +4443,7 @@ impl Database {
                 }
             }
             let mut result = graph.search(query, request)?;
+            result.retained_versions = retained;
             graph.record_query_stats(result.candidates.len() as u64, 0, false);
             result.effective_effort = match request.effort {
                 vector::VectorSearchEffort::Ivf { nprobe } => match graph {
@@ -4549,6 +4860,22 @@ impl Database {
         self.txns_read()?.undo_head(txn_id)
     }
 
+    fn vector_mutation_log(&self, txn_id: u64) -> Option<Arc<Vec<PendingVectorMutation>>> {
+        self.pending_vector_deletes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&txn_id)
+            .cloned()
+    }
+
+    fn append_vector_mutation(&self, txn_id: u64, mutation: PendingVectorMutation) {
+        let mut pending = self
+            .pending_vector_deletes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(pending.entry(txn_id).or_default()).push(mutation);
+    }
+
     /// Register DELETE-side candidate-generator maintenance for commit. The
     /// heap/index mutation is MVCC transactional; physical graph updates use
     /// redo-only system records, so they must wait for the commit decision.
@@ -4564,12 +4891,9 @@ impl Database {
         if !table_has_deferred_ann_indexes(table) {
             return Ok(());
         }
-        self.pending_vector_deletes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(txn_id)
-            .or_default()
-            .push(PendingVectorMutation {
+        self.append_vector_mutation(
+            txn_id,
+            PendingVectorMutation {
                 resolved_indexes: None,
                 undo_id,
                 table_id: table.id,
@@ -4577,7 +4901,8 @@ impl Database {
                 row_id,
                 new_values: None,
                 old_values: Some(old_values.to_vec()),
-            });
+            },
+        );
         Ok(())
     }
 
@@ -4594,8 +4919,31 @@ impl Database {
     ) -> Result<(), QueryError> {
         debug_assert_eq!(rows.len(), row_ids.len());
         if let Some(undo_id) = self.deferred_ann_undo_head(txn_id, table)? {
-            for (values, &row_id) in rows.iter().zip(row_ids) {
-                self.defer_vector_update(txn_id, undo_id, table, row_id, storage_id, None, values)?;
+            // Prepare the batch outside the shared transaction directory latch.
+            let batch: Vec<_> = rows
+                .iter()
+                .zip(row_ids)
+                .map(|(values, &row_id)| PendingVectorMutation {
+                    resolved_indexes: None,
+                    undo_id,
+                    table_id: table.id,
+                    storage_id,
+                    row_id,
+                    new_values: Some(values.clone()),
+                    old_values: None,
+                })
+                .collect();
+            let mut pending = self
+                .pending_vector_deletes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match pending.entry(txn_id) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(Arc::new(batch));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    Arc::make_mut(slot.get_mut()).extend(batch)
+                }
             }
         }
         Ok(())
@@ -4618,12 +4966,9 @@ impl Database {
         if !table_has_deferred_ann_indexes(table) {
             return Ok(());
         }
-        self.pending_vector_deletes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(txn_id)
-            .or_default()
-            .push(PendingVectorMutation {
+        self.append_vector_mutation(
+            txn_id,
+            PendingVectorMutation {
                 resolved_indexes: None,
                 undo_id,
                 table_id: table.id,
@@ -4631,30 +4976,28 @@ impl Database {
                 row_id,
                 new_values: Some(new_values.to_vec()),
                 old_values: old_values.map(<[Value]>::to_vec),
-            });
+            },
+        );
         Ok(())
     }
 
     /// Persist unfinished-delta markers before CommitTxn WAL.
     /// Rolled-back deferred mutations never touched IVF pages.
-    pub(crate) fn prepare_pending_vector_commit(&self, txn_id: u64) -> Result<bool, QueryError> {
-        let affected: std::collections::HashSet<_> = self
-            .pending_vector_deletes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&txn_id)
-            .into_iter()
-            .flatten()
-            .map(|e| (e.table_id, e.storage_id))
-            .collect();
+    fn prepare_pending_vector_commit(
+        &self,
+        txn_id: u64,
+        plan: &mut VectorCommitPlan<'_>,
+    ) -> Result<bool, QueryError> {
+        let affected = &plan.affected;
         if affected.is_empty() {
             return Ok(self.vector_pending_wal.lock().contains_key(&txn_id));
         }
         // Published before the commit becomes visible, so any reader that can
         // see these rows also merges them until the graph has caught up.
-        self.log_pending_vector_recovery(txn_id)?;
+        self.log_pending_vector_recovery(txn_id, plan)?;
+        plan.pairs.sort_unstable_by_key(|pair| pair.0);
         self.vector_commits_publishing.lock().insert(txn_id);
-        for (table_id, storage_id) in affected {
+        for &(table_id, storage_id) in affected {
             if let Some(table) = self.table_by_id(table_id) {
                 self.begin_vector_transaction_delta(txn_id, &table, storage_id)?;
             }
@@ -4686,20 +5029,14 @@ impl Database {
 
     /// Apply and finalize a transaction's deferred vector index mutations
     /// after its commit decision has been published.
-    pub(crate) fn finish_committed_vector_maintenance(
+    fn finish_committed_vector_maintenance(
         &self,
         txn_id: u64,
         commit_scn: u64,
+        plan: VectorCommitPlan<'_>,
     ) -> Result<(), QueryError> {
         let retire = VectorRetire::new(self, commit_scn);
-        let pending = self
-            .pending_vector_deletes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&txn_id)
-            .cloned()
-            .unwrap_or_default();
-        if pending.is_empty() {
+        if plan.log.is_empty() {
             if self.vector_pending_wal.lock().contains_key(&txn_id) {
                 self.append_wal(0, WalPayload::VectorIndexComplete { txn_id, commit_scn })?;
                 if !self.vector_ddl_publications.lock().contains(&txn_id) {
@@ -4711,12 +5048,10 @@ impl Database {
         // The WAL decision already commits the heap rows. Client cancellation
         // must not interrupt graph writes, model training or completion WAL.
         let _cancellation = crate::engine::cancel::suspend_statement_cancellation();
-        let mut affected = std::collections::HashSet::new();
-        for entry in pending {
-            affected.insert((entry.table_id, entry.storage_id));
+        for (first, entry) in plan.entries() {
             if let Some(table) = self.table_by_id(entry.table_id) {
-                if let Some(resolved) = entry.resolved_indexes {
-                    for (index_id, vector) in resolved {
+                if let Some(resolved) = &entry.resolved_indexes {
+                    for (index_id, vector) in resolved.iter().cloned() {
                         let index = table
                             .indexes
                             .iter()
@@ -4738,12 +5073,11 @@ impl Database {
                             &retire,
                         )?;
                     }
-                } else if let Some(new_values) = entry.new_values {
-                    let old_values = entry.old_values.as_deref().unwrap_or(&[]);
+                } else if let Some(new_values) = &entry.new_values {
                     self.note_vector_updates(
                         &table,
-                        old_values,
-                        &new_values,
+                        first.old_values.as_deref().unwrap_or(&[]),
+                        new_values,
                         entry.row_id,
                         entry.storage_id,
                         &retire,
@@ -4757,6 +5091,7 @@ impl Database {
                 hook.pause();
             }
         }
+        let affected = plan.affected;
         retire.finish();
         #[cfg(test)]
         if !affected.is_empty() {
@@ -4975,40 +5310,88 @@ impl Database {
         Ok(discarded)
     }
 
-    /// RowIds whose replacement may not be present in the shared ANN structure
-    /// yet: the reader's own pending upserts (read-your-writes) and those of
-    /// transactions whose commit is being published to the graph. Other
-    /// sessions' uncommitted rows are invisible to the reader and are skipped
-    /// instead of being heap-read by every concurrent KNN query.
-    pub(crate) fn pending_vector_upsert_row_ids(
+    // Never hold the publishing latch together with the mutation directory
+    // latch. Readers include their own log and all decisions being published.
+    fn vector_upsert_logs(
         &self,
         txn_id: u64,
-        table_id: u64,
-        storage_id: u64,
-    ) -> Vec<RowId> {
-        let publishing: Vec<u64> = {
-            let publishing = self.vector_commits_publishing.lock();
-            publishing
-                .iter()
-                .copied()
-                .filter(|&txn| txn != txn_id)
-                .collect()
-        };
+    ) -> smallvec::SmallVec<[Arc<Vec<PendingVectorMutation>>; 2]> {
+        let publishing: smallvec::SmallVec<[u64; 4]> = self
+            .vector_commits_publishing
+            .lock()
+            .iter()
+            .copied()
+            .filter(|&txn| txn != txn_id)
+            .collect();
         let pending = self
             .pending_vector_deletes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::iter::once(txn_id)
             .chain(publishing)
-            .filter_map(|txn| pending.get(&txn))
-            .flatten()
-            .filter(|entry| {
-                entry.table_id == table_id
-                    && entry.storage_id == storage_id
-                    && entry.new_values.is_some()
-            })
-            .map(|entry| entry.row_id)
+            .filter_map(|txn| pending.get(&txn).cloned())
             .collect()
+    }
+
+    // The same physical row remains reachable in a complete index after
+    // scalar-only updates. Retain every insert, move, partial-index change
+    // and earlier vector update in this transaction or a publishing commit.
+    fn needs_vector_overlay(entry: &PendingVectorMutation, complete_column: Option<usize>) -> bool {
+        let Some(new) = &entry.new_values else {
+            return false;
+        };
+        if let Some(col) = complete_column {
+            if let (Some(old), Some(new)) = (
+                entry.old_values.as_ref().and_then(|row| row.get(col)),
+                new.get(col),
+            ) {
+                return old != new;
+            }
+        }
+        true
+    }
+
+    fn vector_overlay_reader<'a>(
+        &'a self,
+        txn_id: u64,
+        table_id: u64,
+        storage_ids: &'a [u64],
+        complete_column: Option<usize>,
+    ) -> Result<VectorOverlay<'a>, QueryError> {
+        Ok(VectorOverlay {
+            db: self,
+            txn_id,
+            table_id,
+            storage_ids,
+            complete_column,
+            logs: Default::default(),
+            rows: HashMap::new(),
+            charge: vector::workspace::VectorQueryCharge::try_new(0)?,
+        })
+    }
+
+    pub(crate) fn vector_upsert_status(
+        &self,
+        txn_id: u64,
+        table_id: u64,
+        storage_ids: &[u64],
+        complete_column: Option<usize>,
+    ) -> Result<(bool, bool), QueryError> {
+        self.vector_overlay_reader(txn_id, table_id, storage_ids, complete_column)?
+            .refresh(false)
+    }
+
+    pub(crate) fn vector_overlay<'a>(
+        &'a self,
+        txn_id: u64,
+        table_id: u64,
+        storage_ids: &'a [u64],
+        complete_column: Option<usize>,
+    ) -> Result<VectorOverlay<'a>, QueryError> {
+        let mut overlay =
+            self.vector_overlay_reader(txn_id, table_id, storage_ids, complete_column)?;
+        overlay.refresh(true)?;
+        Ok(overlay)
     }
 
     /// Snapshot runtime stats for every *warm* vector index, aggregated across
@@ -5415,6 +5798,9 @@ impl Database {
                 })?;
             if let VectorGraph::Memory(memory) = graph.as_ref() {
                 memory.refresh_requested_quant();
+            }
+            if let VectorGraph::NativeHnsw(native) = graph.as_ref() {
+                native.refresh_requested_navigation(&should_stop)?;
             }
             let failed_job = self.vector_job_failed(&table, index, storage_id)?;
             // A crash after the heap decision can precede the first model
@@ -6176,4 +6562,60 @@ impl Database {
                 .map(|(path, _)| path)
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn vector_round2_brute_topk_charges_capacity_and_releases_after_rejection() {
+    use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+    let budget = Arc::new(MemBudget::new(32 * std::mem::size_of::<BruteCand>()));
+    with_query_budget(budget.clone(), || {
+        let mut top = BruteTopK::new(usize::MAX).unwrap();
+        for i in 0..32 {
+            top.push(f64::from(i), 1, RowId::new(i, 0)).unwrap();
+        }
+        let err = top.push(32.0, 2, RowId::new(0, 0)).unwrap_err();
+        assert!(err.is(crate::error::catalog::ER_OUTOFMEMORY));
+        assert_eq!(top.into_sorted().len(), 32);
+    });
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn vector_round3_commit_order_respects_resolved_barriers_and_partitions() {
+    let entry = |storage_id, id, undo_id| PendingVectorMutation {
+        table_id: 1,
+        storage_id,
+        undo_id,
+        row_id: RowId::new(id, 0),
+        new_values: Some(vec![Value::UInt(undo_id)]),
+        old_values: None,
+        resolved_indexes: None,
+    };
+    let mut log = vec![
+        entry(2, 1, 0),
+        entry(1, 1, 1),
+        entry(2, 1, 2),
+        entry(2, 1, 3),
+        entry(1, 1, 4),
+        entry(2, 1, 5),
+        entry(2, 1, 6),
+        entry(1, 1, 7),
+    ];
+    log[5].resolved_indexes = Some(Vec::new());
+    let mut plan = VectorCommitPlan::new(&log).unwrap();
+    assert_eq!(plan.affected, [(1, 1), (1, 2)]);
+    let order = |plan: &VectorCommitPlan<'_>| {
+        plan.entries()
+            .map(|(a, b)| (a.undo_id, b.undo_id))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&plan), [(1, 7), (0, 3), (5, 5), (6, 6)]);
+    plan.pairs.sort_unstable_by_key(|pair| pair.0);
+    assert_eq!(order(&plan), [(0, 3), (1, 7), (5, 5), (6, 6)]);
+    let sorted = [entry(1, 1, 1), entry(1, 2, 2), entry(2, 1, 3)];
+    let plan = VectorCommitPlan::new(&sorted).unwrap();
+    assert_eq!(order(&plan), [(1, 1), (2, 2), (3, 3)]);
+    assert_eq!(plan.pairs.capacity(), 0);
 }

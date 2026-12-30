@@ -6,6 +6,7 @@ use std::collections::BinaryHeap;
 
 mod adaptive;
 mod fused;
+pub(super) use fused::value_bound;
 
 struct FilteredPredicate {
     columns: Vec<usize>,
@@ -97,12 +98,26 @@ pub(super) fn execute_filtered_vector_topk(
     let mut charge = VectorQueryCharge::try_new(0)?;
     let mut best: BinaryHeap<Scored<(u64, RowId)>> = BinaryHeap::new();
     let mut selection = None;
-    let heap_required = db.vector_snapshot_requires_exact(&table.schema, txn)
-        || db.vector_table_has_prepared_writes(&table.schema)
-        || db.scan_storage_ids(&table.schema).iter().any(|sid| {
-            !db.pending_vector_upsert_row_ids(txn.txn_id, table.schema.id, *sid)
-                .is_empty()
-        });
+    let visibility = db.vector_snapshot_requires_exact(&table.schema, txn)
+        || db.vector_table_has_prepared_writes(&table.schema);
+    // Changed scalar keys may invalidate a covering scan or zone probe.
+    // Re-evaluate the filter on the visible heap, independently of whether
+    // vector coordinates or membership require exhaustive scoring.
+    let storage_ids = db.scan_storage_ids(&table.schema);
+    let (pending, changed) = if visibility {
+        (false, false)
+    } else {
+        let complete_column = index
+            .as_ref()
+            .filter(|idx| idx.predicate.is_none())
+            .map(|_| *column_index);
+        db.vector_upsert_status(txn.txn_id, table.schema.id, &storage_ids, complete_column)?
+    };
+    let heap_required = visibility || changed;
+    if heap_required && *strategy != FilteredVectorStrategy::Exact {
+        stats.visibility_fallbacks = u64::from(visibility);
+        stats.overlay_fallbacks = u64::from(!visibility);
+    }
     #[cfg(test)]
     AFTER_SNAPSHOT_CHECK.with(|hook| {
         let callback = hook.borrow_mut().take();
@@ -114,7 +129,7 @@ pub(super) fn execute_filtered_vector_topk(
     // Historical/XA/private-vector completion uses the same heap oracle as
     // the existing ANN executor, with narrow predicate decoding retained.
     let heap_access = super::scan::ordered_vector_fallback_input(table, filter, None);
-    let mut scalar_access = if heap_required {
+    let mut scalar_access = if heap_required || pending {
         &heap_access
     } else {
         scalar_access.as_ref()
@@ -173,6 +188,7 @@ pub(super) fn execute_filtered_vector_topk(
                 force_exact = true;
                 scalar_access = &heap_access;
                 stats.fallbacks = 1;
+                stats.memory_fallbacks += 1;
             }
             Err(err) => return Err(err),
         }
@@ -208,7 +224,12 @@ pub(super) fn execute_filtered_vector_topk(
                 k,
                 effort,
             )?;
+            // Only native HNSW can walk a large duplicate group to emit
+            // one match. Bypass that work when all survivors fit in k.
+            // Independent-node indexes retain their bounded ANN policy.
             exact = rows.len() == 0
+                || (rows.len() <= k
+                    && index.uses_native_hnsw(&table.schema.columns[*column_index].data_type))
                 || (ef_hint.is_none() && cfg.brute_threshold != 0 && exact_work <= ann_work);
         }
         if !exact {
@@ -236,6 +257,11 @@ pub(super) fn execute_filtered_vector_topk(
                 if err.is(crate::error::catalog::ER_OUTOFMEMORY)
                     || crate::engine::vector::persistence::is_maintenance_pending(&err)
                 {
+                    if err.is(crate::error::catalog::ER_OUTOFMEMORY) {
+                        stats.memory_fallbacks += 1;
+                    } else {
+                        stats.cursor_fallbacks += 1;
+                    }
                     Ok(false)
                 } else {
                     Err(err)
@@ -296,6 +322,7 @@ pub(super) fn execute_filtered_vector_topk(
             // Source counters are collected separately to avoid aliasing the
             // scoring closure with the predicate evaluator's statistics.
             let mut source_stats = super::super::analyze_stats::FilteredVectorStats::default();
+            let initial_reranks = stats.reranks;
             let attempt = visit_filtered_row_ids(
                 db,
                 txn,
@@ -315,6 +342,8 @@ pub(super) fn execute_filtered_vector_topk(
                         && !std::ptr::eq(scalar_access, &heap_access) =>
                 {
                     best.clear();
+                    stats.retry_rows += stats.reranks - initial_reranks;
+                    stats.memory_fallbacks += 1;
                     stats.fallbacks = stats.fallbacks.max(1);
                     visit_filtered_row_ids(
                         db,
@@ -357,6 +386,8 @@ pub(super) fn execute_filtered_vector_topk(
             || db.vector_table_has_prepared_writes(&table.schema))
     {
         drop(selection.take());
+        stats.visibility_fallbacks += 1;
+        stats.retry_rows += stats.reranks;
         best.clear();
         stats.fallbacks = stats.fallbacks.max(1);
         let mut fallback_stats = super::super::analyze_stats::FilteredVectorStats::default();
@@ -394,33 +425,14 @@ pub(super) fn execute_filtered_vector_topk(
         .cloned()
         .unwrap_or_else(|| logical_visible_column_indices(&table.schema));
     let winners = best.into_sorted_vec();
-    let mut out = Vec::new();
-    let mut values = crate::util::fast_hash::AhHashMap::default();
-    for sid in db.scan_storage_ids(&table.schema) {
-        let ids: Vec<_> = winners
-            .iter()
-            .filter_map(|s| (s.id.0 == sid).then_some(s.id.1))
-            .collect();
-        if ids.is_empty() {
-            continue;
-        }
-        let heap = db.cached_heap_handle(sid)?;
-        for (row, v) in
-            db.read_row_columns_many_with_handle(&heap, &table.schema, &ids, txn, &output_columns)?
-        {
-            charge.try_grow(crate::engine::executor::mem_budget::estimate_row_bytes(&v) + 128)?;
-            values.insert((sid, row), v);
-        }
-    }
-    for winner in winners {
-        if let Some(values) = values.remove(&winner.id) {
-            out.push(projected_values_to_plan_row(
-                table,
-                &output_columns,
-                values,
-            )?);
-        }
-    }
+    let out = super::scan::materialize_vector_winners(
+        db,
+        txn,
+        table,
+        &output_columns,
+        winners.iter().map(|s| s.id),
+        &mut charge,
+    )?;
     if stats.fallbacks != 0 && *strategy != FilteredVectorStrategy::Exact {
         if let (Some(index), Some(sid)) = (index, db.scan_storage_ids(&table.schema).first()) {
             db.record_vector_query_work(&table.schema, index, *sid, 0, true);
@@ -618,7 +630,19 @@ fn search_filtered_ann(
     });
     let eval_ctx = &mut predicate.eval_ctx;
     let mut all_complete = true;
-    for sid in db.scan_storage_ids(&table.schema) {
+    let mut partitions = db.scan_storage_ids(&table.schema);
+    if let Some(rows) = &selection {
+        partitions.retain(|&sid| rows.partition_len(sid) != 0);
+    }
+    // A single-pass HNSW query cannot revisit skipped partitions. Reserve
+    // a fair share for each eligible partition, or finish exactly if even
+    // one candidate per partition would exceed the statement budget.
+    let fair_pass = !is_ivf && mode == IterativeScan::Off && partitions.len() > 1;
+    if fair_pass && max_scan < partitions.len() {
+        return Ok(false);
+    }
+    let mut partitions_left = partitions.len();
+    for sid in partitions {
         let mut budget = adaptive::CandidateBudget::new(
             k,
             multiplier,
@@ -639,7 +663,10 @@ fn search_filtered_ann(
         let mut effort = base_effort;
         loop {
             crate::engine::cancel::check_cancelled()?;
-            let remaining = max_scan.saturating_sub(seen.len());
+            let mut remaining = max_scan.saturating_sub(seen.len());
+            if fair_pass {
+                remaining /= partitions_left;
+            }
             if remaining == 0 {
                 all_complete = false;
                 break;
@@ -658,6 +685,7 @@ fn search_filtered_ann(
             else {
                 // Invalidation or a backend's request for heap completion is
                 // a safety fallback even when iterative widening is disabled.
+                stats.cursor_fallbacks += 1;
                 stats.navigation_visits += cursor.work.visited;
                 stats.navigation_distances += cursor.work.distances;
                 stats.navigation_predicate_skips += cursor.work.predicate_skips;
@@ -668,7 +696,13 @@ fn search_filtered_ann(
             if is_ivf {
                 stats.lists_probed += cursor.probe_position.saturating_sub(previous_probe) as u64;
             } else {
-                stats.max_ef = stats.max_ef.max(cursor.admitted_ef as u64);
+                stats.max_ef = stats
+                    .max_ef
+                    .max(cursor.admitted_ef.min(cursor.graph.node_count()) as u64);
+                stats.requested_ef = stats.requested_ef.max(effort as u64);
+                stats.native_ef = stats.native_ef.max(cursor.work.effective_ef);
+                stats.empty_groups = stats.empty_groups.max(cursor.work.empty_groups);
+                stats.pending_peak = stats.pending_peak.max(cursor.work.pending_peak);
             }
             let examined = batch.len();
             let mut ids = Vec::with_capacity(batch.len());
@@ -803,9 +837,14 @@ fn search_filtered_ann(
         stats.navigation_distances += cursor.work.distances;
         stats.navigation_predicate_skips += cursor.work.predicate_skips;
         stats.navigation_connectors += cursor.work.connectors;
-        if !all_complete {
+        stats.expanded_members += cursor.work.expanded_members;
+        partitions_left -= 1;
+        if !all_complete && !fair_pass {
             break;
         }
+    }
+    if !all_complete && mode != IterativeScan::Off {
+        stats.completion_fallbacks += 1;
     }
     Ok(all_complete || mode == IterativeScan::Off)
 }

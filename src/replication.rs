@@ -6224,11 +6224,20 @@ fn mysql_value_to_wodenbase(
             // VECTOR(n): wodenbase producers use the versioned portable envelope;
             // legacy/raw producers remain accepted for backward compatibility.
             DataTypeKind::Vector { dim, datatype } => {
-                Value::Vector(crate::engine::vector::codec::coerce_value(
-                    Value::Bytes(bytes.clone()),
-                    *datatype,
-                    *dim,
-                )?)
+                use crate::engine::vector::codec;
+                let source = if let Some(body) = bytes.strip_prefix(codec::VECTOR_BINLOG_MAGIC) {
+                    Value::Vector(codec::decode_value(body)?)
+                } else if bytes.starts_with(b"WBVEC")
+                    && bytes.get(5).is_some_and(u8::is_ascii_digit)
+                    && bytes.get(6..8) == Some(&[0, 0])
+                {
+                    return Err(codec::vector_err(
+                        "unsupported VECTOR binlog envelope version",
+                    ));
+                } else {
+                    Value::Bytes(bytes.clone())
+                };
+                Value::Vector(codec::coerce_value(source, *datatype, *dim)?)
             }
             DataTypeKind::Char { .. } => {
                 // MySQL FULL images include CHAR padding; heap storage compacts
@@ -10436,6 +10445,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(converted, Value::UInt(129));
+    }
+
+    #[test]
+    fn vector_round2_replication_rejects_invalid_envelopes_even_at_raw_width() {
+        for bytes in [b"WBVEC3\0\0", b"WBVEC4\0\0"] {
+            let target = DataTypeKind::Vector {
+                dim: Some(8),
+                datatype: crate::vector::VectorDataType::Int8,
+            };
+            assert!(mysql_value_to_wodenbase(
+                &mysql::Value::Bytes(bytes.to_vec()),
+                &target,
+                false,
+                None
+            )
+            .is_err());
+        }
     }
 
     #[test]

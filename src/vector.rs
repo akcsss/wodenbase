@@ -202,11 +202,31 @@ impl std::fmt::Display for VectorDataType {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct VectorValue {
     pub datatype: VectorDataType,
     pub dimension: u32,
     pub payload: Vec<u8>,
+    /// Transient binding provenance. Never written to heap, WAL or standalone values.
+    #[serde(skip)]
+    pub(crate) wire_f32: bool,
+}
+
+// Binding provenance affects coercion only, never stored value identity.
+impl PartialEq for VectorValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.datatype == other.datatype
+            && self.dimension == other.dimension
+            && self.payload == other.payload
+    }
+}
+impl Eq for VectorValue {}
+impl std::hash::Hash for VectorValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.datatype.hash(state);
+        self.dimension.hash(state);
+        self.payload.hash(state);
+    }
 }
 
 impl VectorValue {
@@ -215,6 +235,7 @@ impl VectorValue {
             datatype,
             dimension,
             payload,
+            wire_f32: false,
         }
     }
 

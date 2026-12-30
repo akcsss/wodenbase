@@ -87,7 +87,7 @@ impl Database {
 }
 
 impl Database {
-    fn log_pending_vector_recovery(&self, txn_id: u64) -> Result<(), QueryError> {
+    fn log_pending_vector_recovery(&self, txn_id: u64, plan: &VectorCommitPlan<'_>) -> Result<(), QueryError> {
         if self.durability_mode() == DurabilityMode::Memory {
             return Ok(());
         }
@@ -95,20 +95,6 @@ impl Database {
             && self.vector_pending_wal.lock().contains_key(&txn_id)
         {
             return Ok(());
-        }
-        let pending = self
-            .pending_vector_deletes
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(&txn_id)
-            .cloned()
-            .unwrap_or_default();
-        let mut final_rows = BTreeMap::new();
-        for mutation in pending {
-            final_rows.insert(
-                (mutation.table_id, mutation.storage_id, mutation.row_id),
-                mutation.new_values,
-            );
         }
         let mut batch = Vec::new();
         let mut size = 0usize;
@@ -125,7 +111,9 @@ impl Database {
             }
             Ok(())
         };
-        for ((table_id, storage_id, row_id), values) in final_rows {
+        for (_, entry) in plan.entries() {
+            let (table_id, storage_id, row_id) = (entry.table_id, entry.storage_id, entry.row_id);
+            let values = &entry.new_values;
             let table = self
                 .table_by_id(table_id)
                 .ok_or_else(vector::persistence::corrupt)?;
@@ -489,18 +477,15 @@ impl Database {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         for ((txn_id, table_id, storage_id, row_id), values) in rows {
-            pending
-                .entry(txn_id)
-                .or_default()
-                .push(PendingVectorMutation {
-                    undo_id: 0,
-                    table_id,
-                    storage_id,
-                    row_id,
-                    new_values: None,
-                    old_values: None,
-                    resolved_indexes: Some(values),
-                });
+            Arc::make_mut(pending.entry(txn_id).or_default()).push(PendingVectorMutation {
+                undo_id: 0,
+                table_id,
+                storage_id,
+                row_id,
+                new_values: None,
+                old_values: None,
+                resolved_indexes: Some(values),
+            });
         }
         Ok(())
     }

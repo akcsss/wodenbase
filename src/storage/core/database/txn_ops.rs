@@ -3547,7 +3547,9 @@ impl Database {
             });
         }
         let backup_feedback = self.capture.commit_sample();
-        let has_vector_pending = self.prepare_pending_vector_commit(txn_id)?;
+        let vector_log = self.vector_mutation_log(txn_id);
+        let mut vector_plan = VectorCommitPlan::new(vector_log.as_deref().map_or(&[], Vec::as_slice))?;
+        let has_vector_pending = self.prepare_pending_vector_commit(txn_id, &mut vector_plan)?;
         // Reduced redo omits row images only for pages that were newly
         // allocated by this transaction. Force those data pages (plus their
         // file lengths) before the CommitTxn can become visible/durable. WAL
@@ -3763,8 +3765,9 @@ impl Database {
         // errors until lock and frontier cleanup is complete, and include all
         // required maintenance WAL in the response durability barrier.
         let mut index_error = self
-            .finish_committed_vector_maintenance(txn_id, commit_scn)
+            .finish_committed_vector_maintenance(txn_id, commit_scn, vector_plan)
             .err();
+        drop(vector_log);
         let has_heap_shrinks = match self.finish_pending_heap_shrinks(txn_id) {
             Ok(changed) => changed,
             Err(err) => {
@@ -7653,7 +7656,7 @@ impl Database {
         let mut discarded = 0u64;
         if let Some(entries) = pending.get_mut(&txn_id) {
             let before = entries.len();
-            entries.retain(|entry| reachable.contains(&entry.undo_id));
+            Arc::make_mut(entries).retain(|entry| reachable.contains(&entry.undo_id));
             discarded = before.saturating_sub(entries.len()) as u64;
             if entries.is_empty() {
                 pending.remove(&txn_id);
@@ -7862,7 +7865,9 @@ impl Database {
         // so it must be marked done on the frontier (at promote below, or via
         // this guard's Drop if a `?` bails first) or the frontier stalls.
         let mut frontier_guard = ScnFrontierGuard::new(self, prepare_scn);
-        self.log_pending_vector_recovery(txn_id)?;
+        if let Some(log) = self.vector_mutation_log(txn_id) {
+            self.log_pending_vector_recovery(txn_id, &VectorCommitPlan::new(&log)?)?;
+        }
         let prepare_lsn = self.append_wal(
             txn_id,
             WalPayload::PrepareTxn {

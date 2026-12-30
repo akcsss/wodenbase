@@ -3420,6 +3420,7 @@ pub(super) fn execute_plan_rows_inner(
         }
         PhysicalPlan::VectorBruteScan {
             table,
+            projected_columns,
             column_index,
             query_vector,
             query_vector_expr,
@@ -3436,12 +3437,27 @@ pub(super) fn execute_plan_rows_inner(
                 resolve_knn_query_vector(table, *column_index, query_vector, query_vector_expr)?
             else {
                 return scan::execute_null_vector_fallback(
-                    db, txn, table, &None, order_by, k, None,
+                    db,
+                    txn,
+                    table,
+                    &None,
+                    order_by,
+                    k,
+                    projected_columns.as_deref().map(Vec::as_slice),
                 );
             };
             let metric = crate::engine::vector::Metric::parse(metric).unwrap_or_default();
             validate_knn_query_vector(&query_vector, metric)?;
-            execute_vector_brute_scan(db, txn, table, *column_index, &query_vector, metric, k)
+            execute_vector_brute_scan(
+                db,
+                txn,
+                table,
+                *column_index,
+                &query_vector,
+                metric,
+                k,
+                projected_columns.as_deref().map(Vec::as_slice),
+            )
         }
         PhysicalPlan::IndexFastScan {
             table,

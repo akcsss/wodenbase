@@ -78,6 +78,20 @@ pub(crate) struct FilteredVectorStats {
     pub lists_probed: u64,
     /// Largest admitted HNSW frontier across all passes and partitions.
     pub max_ef: u64,
+    pub requested_ef: u64,
+    pub native_ef: u64,
+    pub empty_groups: u64,
+    pub pending_peak: u64,
+    pub expanded_members: u64,
+    pub overlay_entries: u64,
+    pub overlay_rows: u64,
+    pub memory_fallbacks: u64,
+    pub visibility_fallbacks: u64,
+    pub retry_rows: u64,
+    pub cursor_fallbacks: u64,
+    pub overlay_fallbacks: u64,
+    pub completion_fallbacks: u64,
+
     pub training_fallbacks: u64,
     /// Secondary ordering forced exact completion before/after candidate search.
     pub secondary_preflights: u64,
@@ -100,6 +114,26 @@ pub(crate) struct FilteredVectorStats {
 impl FilteredVectorStats {
     fn merge(&mut self, other: Self) {
         self.max_ef = self.max_ef.max(other.max_ef);
+        self.requested_ef = self.requested_ef.max(other.requested_ef);
+        self.native_ef = self.native_ef.max(other.native_ef);
+        self.empty_groups = self.empty_groups.max(other.empty_groups);
+        self.pending_peak = self.pending_peak.max(other.pending_peak);
+        self.expanded_members = self.expanded_members.saturating_add(other.expanded_members);
+        self.overlay_entries = self.overlay_entries.saturating_add(other.overlay_entries);
+        self.overlay_rows = self.overlay_rows.saturating_add(other.overlay_rows);
+        self.memory_fallbacks = self.memory_fallbacks.saturating_add(other.memory_fallbacks);
+        self.visibility_fallbacks = self
+            .visibility_fallbacks
+            .saturating_add(other.visibility_fallbacks);
+        self.retry_rows = self.retry_rows.saturating_add(other.retry_rows);
+        self.cursor_fallbacks = self.cursor_fallbacks.saturating_add(other.cursor_fallbacks);
+        self.overlay_fallbacks = self
+            .overlay_fallbacks
+            .saturating_add(other.overlay_fallbacks);
+        self.completion_fallbacks = self
+            .completion_fallbacks
+            .saturating_add(other.completion_fallbacks);
+
         self.lists_probed = self.lists_probed.saturating_add(other.lists_probed);
         self.training_fallbacks = self
             .training_fallbacks
@@ -2529,6 +2563,37 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 ),
                 ("vector_lists_probed", s.filtered_vector.lists_probed),
                 ("vector_max_ef", s.filtered_vector.max_ef),
+                ("vector_requested_ef", s.filtered_vector.requested_ef),
+                ("vector_native_ef", s.filtered_vector.native_ef),
+                ("vector_empty_groups", s.filtered_vector.empty_groups),
+                ("vector_pending_peak", s.filtered_vector.pending_peak),
+                (
+                    "vector_expanded_members",
+                    s.filtered_vector.expanded_members,
+                ),
+                ("vector_overlay_entries", s.filtered_vector.overlay_entries),
+                ("vector_overlay_rows", s.filtered_vector.overlay_rows),
+                (
+                    "vector_memory_fallbacks",
+                    s.filtered_vector.memory_fallbacks,
+                ),
+                (
+                    "vector_visibility_fallbacks",
+                    s.filtered_vector.visibility_fallbacks,
+                ),
+                ("vector_retry_rows", s.filtered_vector.retry_rows),
+                (
+                    "vector_cursor_fallbacks",
+                    s.filtered_vector.cursor_fallbacks,
+                ),
+                (
+                    "vector_overlay_fallbacks",
+                    s.filtered_vector.overlay_fallbacks,
+                ),
+                (
+                    "vector_completion_fallbacks",
+                    s.filtered_vector.completion_fallbacks,
+                ),
                 (
                     "vector_training_fallbacks",
                     s.filtered_vector.training_fallbacks,

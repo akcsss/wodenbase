@@ -30958,12 +30958,20 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<Ordering, Qu
     // `DISTINCT` / `GROUP BY` / `=` on a vector column are well-defined.
     // Similarity ordering is expressed via `DISTANCE()`, not raw comparison.
     if matches!(left, Value::Vector(_)) || matches!(right, Value::Vector(_)) {
-        let datatype = match (left, right) {
-            (Value::Vector(v), _) | (_, Value::Vector(v)) => v.datatype,
+        let domain = match (left, right) {
+            (_, Value::Vector(v)) if !v.wire_f32 => v,
+            (Value::Vector(v), _) | (_, Value::Vector(v)) => v,
             _ => unreachable!(),
         };
-        let lb = crate::engine::vector::codec::coerce_comparison_value(left, datatype)?;
-        let rb = crate::engine::vector::codec::coerce_comparison_value(right, datatype)?;
+        let convert = |value| {
+            crate::engine::vector::codec::coerce_comparison_value(
+                value,
+                domain.datatype,
+                Some(domain.dimension),
+            )
+        };
+        let lb = convert(left)?;
+        let rb = convert(right)?;
         return Ok(crate::engine::vector::compare(&lb, &rb));
     }
     if matches!(left, Value::Time(_))

@@ -1231,7 +1231,9 @@ pub struct Database {
     /// tombstone before MVCC commit made ROLLBACK permanently hide a live row
     /// from the candidate generator. Entries are keyed by transaction and
     /// pruned against the undo chain on savepoint rollback.
-    pending_vector_deletes: Mutex<HashMap<u64, Vec<PendingVectorMutation>>>,
+    /// Readers and commit maintenance pin immutable logs to avoid copying
+    /// row payloads or evaluating index membership under the directory latch.
+    pending_vector_deletes: Mutex<HashMap<u64, Arc<Vec<PendingVectorMutation>>>>,
     pending_heap_shrinks: Arc<HeapShrinkRegistry>,
     /// Transactions between `prepare_pending_vector_commit` and the end of
     /// `finish_committed_vector_maintenance`: their rows may already be visible

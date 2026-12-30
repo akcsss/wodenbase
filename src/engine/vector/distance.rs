@@ -465,7 +465,37 @@ pub(crate) fn cosine_with_norms(a: &[f32], b: &[f32], na: f32, nb: f32) -> f64 {
     ordering_distance(a, b, Metric::Cosine)
 }
 
-/// Keep ordinary SIMD reductions unchanged; exceptional magnitudes use f64
+/// Each f32 product is exact in f64. TwoSum compensation carries small
+/// terms across cancellation, including across native decoding blocks.
+#[derive(Default)]
+struct DotAccumulator {
+    sum: f64,
+    correction: f64,
+}
+impl DotAccumulator {
+    #[inline(always)]
+    fn add(&mut self, x: f32, y: f32) {
+        let term = x as f64 * y as f64;
+        let next = self.sum + term;
+        // Knuth TwoSum recovers the same exact addition residual as
+        // magnitude-ordered FastTwoSum, without a data-dependent branch.
+        let rounded_term = next - self.sum;
+        self.correction += (self.sum - (next - rounded_term)) + (term - rounded_term);
+        self.sum = next;
+    }
+
+    fn block(&mut self, a: &[f32], b: &[f32]) {
+        for (&x, &y) in a.iter().zip(b) {
+            self.add(x, y);
+        }
+    }
+
+    fn distance(self) -> f64 {
+        -(self.sum + self.correction)
+    }
+}
+
+/// L2 and cosine keep their SIMD reductions; exceptional magnitudes use f64
 /// before subtraction/multiplication. Finite f32 vectors have finite f64 norms.
 #[inline]
 unsafe fn ordering_distance_ptr(a: *const f32, b: *const f32, n: usize, metric: Metric) -> f64 {
@@ -481,10 +511,24 @@ unsafe fn ordering_distance_ptr(a: *const f32, b: *const f32, n: usize, metric: 
             }
         }
         Metric::Dot => {
-            let value = -dot_ptr(a, b, n);
-            if value.is_normal() {
-                return value as f64;
+            let mut dot = DotAccumulator::default();
+            // Read unaligned payloads in blocks, preserving coordinate order.
+            let mut i = 0;
+            while n - i >= 8 {
+                let x = a.add(i).cast::<[f32; 8]>().read_unaligned();
+                let y = b.add(i).cast::<[f32; 8]>().read_unaligned();
+                let mut j = 0;
+                while j < 8 {
+                    dot.add(x[j], y[j]);
+                    j += 1;
+                }
+                i += 8;
             }
+            while i < n {
+                dot.add(a.add(i).read_unaligned(), b.add(i).read_unaligned());
+                i += 1;
+            }
+            return dot.distance();
         }
         Metric::Cosine => {
             let (d, na, nb) = cosine_parts_ptr(a, b, n);
@@ -626,6 +670,14 @@ impl<'a> PreparedF32Distance<'a> {
             && self.query.len() <= VectorDataType::Float32.max_dimension() as usize
             && row.len() == self.query.len() * 4;
         if valid_shape {
+            // Every term participates in the compensated sum. A nonfinite
+            // coordinate cannot produce a finite score, even against zero.
+            if self.metric == Metric::Dot {
+                let score = self.score_bytes(row);
+                if score.is_finite() {
+                    return Ok(score);
+                }
+            }
             if let Some(score) = self.cosine_fast_score(row) {
                 return Ok(score);
             }
@@ -2415,6 +2467,38 @@ mod tests {
     }
 
     #[test]
+    fn vector_round3_dot_matches_compensated_reference_including_tails() {
+        for n in [1, 7, 8, 9, 63, 64, 65, 127, 129, 512, 769, 1536] {
+            let mut a = pseudo(n, 109);
+            let mut b = pseudo(n, 49);
+            if n >= 3 {
+                a[0] = f32::MAX;
+                a[n - 1] = -f32::MAX;
+                b[0] = 1.;
+                b[n - 1] = 1.;
+            }
+            let (mut sum, mut correction) = (0.0_f64, 0.0_f64);
+            for (&x, &y) in a.iter().zip(&b) {
+                let term = f64::from(x) * f64::from(y);
+                let next = sum + term;
+                correction += if sum.abs() >= term.abs() {
+                    (sum - next) + term
+                } else {
+                    (term - next) + sum
+                };
+                sum = next;
+            }
+            let expected = -(sum + correction);
+            let mut bytes = vec![0u8];
+            bytes.extend_from_slice(&to_bytes(&b));
+            let got = PreparedF32Distance::new(&a, Metric::Dot)
+                .score_checked_bytes(&bytes[1..])
+                .unwrap();
+            assert_eq!(got.to_bits(), expected.to_bits(), "{n}");
+        }
+    }
+
+    #[test]
     fn checked_prepared_f32_preserves_sql_values_errors_and_reduction_bits() {
         use crate::vector::{VectorDataType, VectorRef};
         for n in [1, 3, 7, 8, 31, 32, 33, 127, 128, 768, 769, 1536] {
@@ -2996,6 +3080,7 @@ pub(crate) fn typed_ordering_distance<
         });
     }
     let (mut sum, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    let mut dot = DotAccumulator::default();
     let mut left = [0.0f32; 64];
     let mut right = [0.0f32; 64];
     for start in (0..a.dimension() as usize).step_by(64) {
@@ -3006,7 +3091,7 @@ pub(crate) fn typed_ordering_distance<
         let r = &right[..length];
         match metric {
             Metric::L2 => sum += ordering_distance(l, r, Metric::L2),
-            Metric::Dot => sum += ordering_distance(l, r, Metric::Dot),
+            Metric::Dot => dot.block(l, r),
             Metric::Cosine => {
                 for (&left, &right) in l.iter().zip(r) {
                     let (left, right) = (f64::from(left), f64::from(right));
@@ -3019,7 +3104,8 @@ pub(crate) fn typed_ordering_distance<
         }
     }
     Ok(match metric {
-        Metric::L2 | Metric::Dot => sum,
+        Metric::L2 => sum,
+        Metric::Dot => dot.distance(),
         Metric::Cosine => {
             if na == 0.0 || nb == 0.0 {
                 f64::NAN
@@ -3234,13 +3320,14 @@ impl PreparedNativeDistance {
             ));
         }
         let mut candidate = [0.0f32; 64];
+        let mut dot = DotAccumulator::default();
         let (mut sum, mut squared) = (0.0, cached_squared.unwrap_or(0.0));
         for (index, query) in self.query.chunks(64).enumerate() {
             let candidate = &mut candidate[..query.len()];
             decode_native_block(row, index * 64, candidate);
             match self.metric {
                 Metric::L2 => sum += ordering_distance(query, candidate, Metric::L2),
-                Metric::Dot => sum += ordering_distance(query, candidate, Metric::Dot),
+                Metric::Dot => dot.block(query, candidate),
                 Metric::Cosine => {
                     accumulate_native_cosine(
                         query,
@@ -3254,7 +3341,8 @@ impl PreparedNativeDistance {
             }
         }
         Ok(match self.metric {
-            Metric::L2 | Metric::Dot => sum,
+            Metric::L2 => sum,
+            Metric::Dot => dot.distance(),
             Metric::Cosine => {
                 if self.query_norm == 0.0 || squared == 0.0 {
                     f64::NAN

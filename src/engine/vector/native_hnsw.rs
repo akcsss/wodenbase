@@ -14,7 +14,7 @@ use crate::{
 use parking_lot::{Mutex, RwLock};
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
     hash::{BuildHasher, Hash, Hasher},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -306,7 +306,11 @@ impl NativeOrdinalMap {
             .checked_mul(slots)?
             .checked_add(slot)
     }
-    fn try_new(file: &VectorIndexFile, nodes: &[Node]) -> Result<Option<Self>, QueryError> {
+    fn try_new(
+        file: &VectorIndexFile,
+        nodes: &[Node],
+        stop: &impl Fn() -> bool,
+    ) -> Result<Option<Self>, QueryError> {
         let Some((slots, capacity)) = file
             .with_navigation_mapping(|view| view.navigation_slot_geometry())
             .flatten()
@@ -335,6 +339,9 @@ impl NativeOrdinalMap {
         for (id, node) in nodes.iter().enumerate() {
             if id % 256 == 0 {
                 crate::engine::cancel::check_cancelled()?;
+                if stop() {
+                    return Ok(None);
+                }
             }
             let index = Self::index(slots, node.vid).ok_or_else(super::persistence::corrupt)?;
             let entry = values
@@ -455,9 +462,10 @@ impl NativeSearchScratch {
         ef: usize,
         ties: bool,
         dot: bool,
+        admit: bool,
     ) -> Result<(), QueryError> {
         if self.best.len() < ef || self.best.peek().is_some_and(|worst| score < *worst) {
-            self.push(score, ef, true)?;
+            self.push(score, ef, admit)?;
         } else if ties
             && (score.dist != 0.0 || dot)
             && self
@@ -517,12 +525,62 @@ struct NativeQueryCache {
     gates: [Mutex<()>; NATIVE_MEMO_GATES],
     _charge: ControlledMemoryCharge,
 }
+// Keep singleton groups inline. Only duplicate coordinates need an ordered
+// posting tree. Deleted nodes remain graph connectors, never cursor entries.
+#[derive(Debug)]
+enum GroupRows {
+    Single(Option<RowId>),
+    Many(BTreeSet<RowId>),
+}
+
+impl GroupRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(row) => usize::from(row.is_some()),
+            Self::Many(rows) => rows.len(),
+        }
+    }
+
+    fn insert(&mut self, row: RowId) {
+        match self {
+            Self::Single(None) => *self = Self::Single(Some(row)),
+            Self::Single(Some(first)) => *self = Self::Many(BTreeSet::from([*first, row])),
+            Self::Many(rows) => {
+                rows.insert(row);
+            }
+        }
+    }
+
+    fn remove(&mut self, row: RowId) {
+        match self {
+            Self::Single(one) => {
+                debug_assert_eq!(*one, Some(row));
+                *one = None;
+            }
+            Self::Many(rows) => {
+                rows.remove(&row);
+                if rows.len() <= 1 {
+                    *self = Self::Single(rows.first().copied());
+                }
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = RowId> + '_ {
+        let (one, many) = match self {
+            Self::Single(row) => (*row, None),
+            Self::Many(rows) => (None, Some(rows.iter().copied())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+}
+
 /// Rows at the same native coordinate share navigation, while retaining their
 /// own payload, tombstone and heap identity. Hash collisions are fully checked.
 #[derive(Debug)]
 struct NavigationGroup {
     representative: usize,
-    members: Vec<usize>,
+    members: GroupRows,
     next_collision: Option<usize>,
 }
 #[derive(Debug)]
@@ -533,6 +591,7 @@ struct State {
     baseline: super::persistence::TrainingBaseline,
     nodes: Vec<Node>,
     groups: Vec<NavigationGroup>,
+    empty_groups: usize,
     group_heads: HashMap<u64, usize>,
     rows: HashMap<RowId, usize>,
     by_vid: HashMap<u64, usize>,
@@ -541,6 +600,15 @@ struct State {
     csr: Option<NativeCsr>,
     query_cache: Option<NativeQueryCache>,
 }
+#[derive(Debug, Default)]
+struct NavigationBuildStats {
+    published: u64,
+    declined: u64,
+    elapsed: std::time::Duration,
+    publish_wait: std::time::Duration,
+    last_decline: Option<std::time::Instant>,
+}
+
 #[derive(Debug)]
 pub(crate) struct NativeHnsw {
     datatype: VectorDataType,
@@ -550,6 +618,10 @@ pub(crate) struct NativeHnsw {
     ef_construction: usize,
     file: Option<Arc<VectorIndexFile>>,
     state: RwLock<State>,
+    navigation_requested: AtomicBool,
+    // Announce a writer before it waits for the shared build guard.
+    navigation_revision: std::sync::atomic::AtomicU64,
+    navigation_stats: Mutex<NavigationBuildStats>,
     valid: AtomicBool,
     pending: Mutex<HashSet<u64>>,
     quantizer: Option<Arc<super::quantization::Quantizer>>,
@@ -583,6 +655,9 @@ impl NativeHnsw {
             m,
             ef_construction,
             file,
+            navigation_requested: AtomicBool::new(false),
+            navigation_revision: std::sync::atomic::AtomicU64::new(0),
+            navigation_stats: Mutex::new(NavigationBuildStats::default()),
             state: RwLock::new(State {
                 cursor_epoch: 0,
                 exceptions: 0,
@@ -590,6 +665,7 @@ impl NativeHnsw {
                 baseline: Default::default(),
                 nodes: Vec::new(),
                 groups: Vec::new(),
+                empty_groups: 0,
                 group_heads: HashMap::new(),
                 rows: HashMap::new(),
                 by_vid: HashMap::new(),
@@ -777,6 +853,9 @@ impl NativeHnsw {
         model: Arc<super::quantization::Quantizer>,
         generation: u64,
     ) -> Result<(), QueryError> {
+        if self.file.is_some() {
+            self.navigation_revision.fetch_add(1, Ordering::AcqRel);
+        }
         let mut state = self.state.write();
         state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
         if self.quantizer().is_some() {
@@ -983,12 +1062,17 @@ impl NativeHnsw {
             let next_collision = hash.and_then(|hash| state.group_heads.insert(hash, node.group));
             state.groups.push(NavigationGroup {
                 representative: id,
-                members: Vec::new(),
+                members: GroupRows::Single(None),
                 next_collision,
             });
+            state.empty_groups += 1;
         }
-        state.groups[node.group].members.push(id);
         if !node.deleted {
+            let members = &mut state.groups[node.group].members;
+            if members.len() == 0 {
+                state.empty_groups -= 1;
+            }
+            members.insert(node.row);
             state.rows.insert(node.row, id);
         }
         if node.exception && !node.deleted {
@@ -1229,6 +1313,9 @@ impl NativeHnsw {
         let q = self
             .quantizer()
             .ok_or_else(|| codec::vector_err("compressed builder requires a trained model"))?;
+        if self.file.is_some() {
+            self.navigation_revision.fetch_add(1, Ordering::AcqRel);
+        }
         let mut state = self.state.write();
         state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
         let mut vector = Vec::new();
@@ -1352,7 +1439,7 @@ impl NativeHnsw {
             });
             state.groups.push(NavigationGroup {
                 representative: id,
-                members: vec![id],
+                members: GroupRows::Single(Some(row)),
                 next_collision: None,
             });
             state.rows.insert(row, id);
@@ -1420,6 +1507,9 @@ impl NativeHnsw {
         if vids.len() != rows || self.file.is_none() {
             return Err(super::persistence::corrupt());
         }
+        if self.file.is_some() {
+            self.navigation_revision.fetch_add(1, Ordering::AcqRel);
+        }
         let mut state = self.state.write();
         state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
         self.reserve_paged_metadata(&mut state, rows)?;
@@ -1438,7 +1528,7 @@ impl NativeHnsw {
             });
             state.groups.push(NavigationGroup {
                 representative: id,
-                members: vec![id],
+                members: GroupRows::Single(Some(row)),
                 next_collision: None,
             });
             state.rows.insert(row, id);
@@ -1554,6 +1644,43 @@ impl NativeHnsw {
         self.prepare_query_cache();
         Ok(())
     }
+    // Queries use the durable adjacency until the next maintenance round.
+    // Coalesce requests from both cursor and ordinary searches per graph.
+    fn prepare_search(&self) {
+        if self.file.is_some() && self.state.read().csr.is_none() {
+            self.navigation_requested.store(true, Ordering::Release);
+        }
+        self.prepare_query_cache();
+    }
+
+    pub(crate) fn refresh_requested_navigation(
+        &self,
+        stop: &impl Fn() -> bool,
+    ) -> Result<(), QueryError> {
+        if !self.navigation_requested.load(Ordering::Acquire)
+            || !self.is_valid()
+            || stop()
+            || self
+                .navigation_stats
+                .lock()
+                .last_decline
+                .is_some_and(|t| t.elapsed().as_secs() < 10)
+            || !self.navigation_requested.swap(false, Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+        let revision = self.navigation_revision.load(Ordering::Acquire);
+        self.prepare_csr_with_stop(&|| {
+            stop() || self.navigation_revision.load(Ordering::Acquire) != revision
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn navigation_builds_for_test(&self) -> (u64, u64) {
+        let stats = self.navigation_stats.lock();
+        (stats.published, stats.declined)
+    }
+
     pub(crate) fn evict_query_navigation(&self) {
         if let Some(mut state) = self.state.try_write() {
             state.csr = None;
@@ -1573,7 +1700,14 @@ impl NativeHnsw {
         else {
             return;
         };
-        let mut state = self.state.write();
+        let mut state = if self.file.is_some() {
+            let Some(state) = self.state.try_write() else {
+                return;
+            };
+            state
+        } else {
+            self.state.write()
+        };
         if state.query_cache.is_some() || state.nodes.is_empty() {
             return;
         }
@@ -1591,7 +1725,38 @@ impl NativeHnsw {
         }
     }
     fn prepare_csr(&self) -> Result<(), QueryError> {
-        match self.try_prepare_csr() {
+        self.prepare_csr_with_stop(&|| false)
+    }
+
+    fn prepare_csr_with_stop(&self, stop: &impl Fn() -> bool) -> Result<(), QueryError> {
+        if self.state.read().csr.is_some() {
+            return Ok(());
+        }
+        let start = std::time::Instant::now();
+        let result = self.try_prepare_csr(stop);
+        let published = self.state.read().csr.is_some();
+        let mut stats = self.navigation_stats.lock();
+        stats.elapsed += start.elapsed();
+        if published {
+            stats.published += 1;
+            stats.last_decline = None;
+        } else if !stop()
+            && (result.is_ok() || result.as_ref().is_err_and(|err| err.code() == 1037))
+        {
+            stats.declined += 1;
+            stats.last_decline = Some(std::time::Instant::now());
+        }
+        if std::env::var_os("WB_HNSW_BUILD_TIMING").is_some() {
+            eprintln!(
+                "[hnsw] native navigator builds={} declined={} elapsed_us={} publish_wait_us={}",
+                stats.published,
+                stats.declined,
+                stats.elapsed.as_micros(),
+                stats.publish_wait.as_micros()
+            );
+        }
+        drop(stats);
+        match result {
             Err(err) if err.code() == 1037 => {
                 // CSR is derived acceleration. A physical-pressure race while
                 // scanning pages must not invalidate a durable paged index.
@@ -1604,25 +1769,33 @@ impl NativeHnsw {
         }
     }
 
-    fn try_prepare_csr(&self) -> Result<(), QueryError> {
-        if self.state.read().csr.is_some() {
+    fn try_prepare_csr(&self, stop: &impl Fn() -> bool) -> Result<(), QueryError> {
+        let limit = super::hnsw_paged::PagedHnsw::query_navigation_limit_bytes();
+        if limit == 0 || stop() {
             return Ok(());
         }
-        // A declined optional cache must leave concurrent searches running.
-        // Upgrade only after its memory reservation succeeds; the upgradable
-        // reader also prevents duplicate reservations and topology changes.
+        // Pin this graph's topology and payloads with a shared guard. The
+        // expensive scan can overlap searches. Only publication is exclusive.
         let state = self.state.upgradable_read();
         if state.csr.is_some() || state.nodes.is_empty() || state.nodes.len() > u32::MAX as usize {
             return Ok(());
         }
-        let upper_nodes = state.nodes.iter().filter(|node| node.level != 0).count();
-        let Some(upper_layers) = state
-            .nodes
-            .iter()
-            .try_fold(0usize, |total, node| total.checked_add(node.level))
-        else {
-            return Ok(());
-        };
+        let epoch = state.cursor_epoch;
+        let mut upper_nodes = 0usize;
+        let mut upper_layers = 0usize;
+        for (id, node) in state.nodes.iter().enumerate() {
+            if id % 1024 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+                if stop() || !self.is_valid() {
+                    return Ok(());
+                }
+            }
+            upper_nodes += usize::from(node.level != 0);
+            let Some(sum) = upper_layers.checked_add(node.level) else {
+                return Ok(());
+            };
+            upper_layers = sum;
+        }
         let Some(wide_upper) =
             NativeUpper::allocation(state.nodes.len(), upper_nodes, upper_layers, self.m, false)
         else {
@@ -1653,7 +1826,6 @@ impl NativeHnsw {
             .saturating_add(edge_bytes)
             .saturating_add(packed_upper)
             .saturating_add(std::mem::size_of::<NativeCsr>());
-        let limit = super::hnsw_paged::PagedHnsw::query_navigation_limit_bytes();
         // Typed half payloads share the governed immutable navigation cache.
         // Align their first element directly; quantized rows align after their header.
         let prefix = if self.quantizer().is_some() {
@@ -1725,7 +1897,6 @@ impl NativeHnsw {
         } else {
             return Ok(());
         };
-        let mut state = parking_lot::RwLockUpgradableReadGuard::upgrade(state);
         let reserved = (if reserve_payloads {
             combined
         } else {
@@ -1809,7 +1980,7 @@ impl NativeHnsw {
         let ordinals = self
             .file
             .as_ref()
-            .map(|file| NativeOrdinalMap::try_new(file, &state.nodes))
+            .map(|file| NativeOrdinalMap::try_new(file, &state.nodes, stop))
             .transpose()?
             .flatten();
         let mut neighbors = Vec::new();
@@ -1838,6 +2009,9 @@ impl NativeHnsw {
             };
         for id in 0..state.nodes.len() {
             crate::engine::cancel::check_cancelled()?;
+            if id % 256 == 0 && (stop() || !self.is_valid()) {
+                return Ok(());
+            }
             if id % 64 == 0 {
                 upper.ranks.push(upper.starts.len());
             }
@@ -1887,8 +2061,13 @@ impl NativeHnsw {
         let mut payload_cache = payloads.map(NativePayloads::Resident);
         if payload_cache.is_none() && stride != 0 && payload_bytes <= limit {
             if let Some(file) = &self.file {
-                payload_cache =
-                    self.map_compact_payloads(file.spill_data_dir(), &state, width, payload_bytes)?;
+                payload_cache = self.map_compact_payloads(
+                    file.spill_data_dir(),
+                    &state,
+                    width,
+                    payload_bytes,
+                    stop,
+                )?;
             }
         }
         let actual = (offsets.capacity() * std::mem::size_of::<usize>()
@@ -1904,6 +2083,15 @@ impl NativeHnsw {
             charge.try_grow_recoverable(actual - reserved)?;
         } else {
             charge.shrink(reserved - actual);
+        }
+        if stop() {
+            return Ok(());
+        }
+        let wait = std::time::Instant::now();
+        let mut state = parking_lot::RwLockUpgradableReadGuard::upgrade(state);
+        self.navigation_stats.lock().publish_wait += wait.elapsed();
+        if !self.is_valid() || stop() || state.cursor_epoch != epoch {
+            return Ok(());
         }
         state.csr = Some(NativeCsr {
             offsets,
@@ -1935,6 +2123,7 @@ impl NativeHnsw {
         state: &State,
         width: usize,
         expected: usize,
+        stop: &impl Fn() -> bool,
     ) -> Result<Option<NativePayloads>, QueryError> {
         use crate::engine::executor::{
             select::grace::SpillTmpDir, spill_quota::TrackedSpillWriter,
@@ -1977,6 +2166,9 @@ impl NativeHnsw {
         }
         for node in &state.nodes {
             crate::engine::cancel::check_cancelled()?;
+            if stop() {
+                return Ok(None);
+            }
             let mut write_failed = false;
             let mut append = |bytes: &[u8]| {
                 if bytes.len() != width {
@@ -2366,6 +2558,7 @@ impl NativeHnsw {
         entries: &[usize],
         ef: usize,
         level: usize,
+        live_only: bool,
         query_code: Option<&super::quantization::QuantQuery>,
     ) -> Result<Vec<Scored<usize>>, QueryError> {
         let exact = self.prepare_exact_probe(query);
@@ -2375,6 +2568,7 @@ impl NativeHnsw {
             entries,
             ef,
             level,
+            live_only,
             self.explore_query_ties(query),
             |id| self.navigation_score(state, id, query, query_code, exact),
             |ids| self.navigation_scores4(state, ids, query, query_code, exact),
@@ -2395,6 +2589,7 @@ impl NativeHnsw {
         entries: &[usize],
         ef: usize,
         level: usize,
+        live_only: bool,
         explore_ties: bool,
         mut score_node: impl FnMut(usize) -> Result<f64, QueryError>,
         mut score_nodes4: impl FnMut([usize; 4]) -> Result<[f64; 4], QueryError>,
@@ -2429,6 +2624,10 @@ impl NativeHnsw {
                 }
                 None => NativeSearchScratch::new(state.nodes.len(), ef)?,
             };
+            // Tombstones still connect the graph. Construction also needs them
+            // as link targets, but query results only count nonempty groups.
+            let eligible =
+                |id: usize| !live_only || state.groups[state.nodes[id].group].members.len() != 0;
             for &id in entries {
                 if scratch.visit(id)? {
                     let score = Scored {
@@ -2440,10 +2639,12 @@ impl NativeHnsw {
                         ef,
                         explore_ties && level == 0,
                         self.metric == Metric::Dot,
+                        eligible(id),
                     )?;
                 }
             }
             let mut steps = 0usize;
+            let mut empty_steps = 0usize;
             while let Some(Reverse(current)) = scratch.todo.pop() {
                 if scratch.best.len() >= ef
                     && scratch
@@ -2452,6 +2653,13 @@ impl NativeHnsw {
                         .is_some_and(|worst: &Scored<usize>| current.dist > worst.dist)
                 {
                     break;
+                }
+                // Bound extra work even if almost the entire graph is deleted.
+                if !eligible(current.id) {
+                    if empty_steps >= ef.saturating_mul(8).max(64) {
+                        continue;
+                    }
+                    empty_steps += 1;
                 }
                 let compact = state.csr.as_ref().filter(|_| level == 0);
                 let owned = if compact.is_none() {
@@ -2511,6 +2719,7 @@ impl NativeHnsw {
                                 ef,
                                 explore_ties,
                                 self.metric == Metric::Dot,
+                                eligible(ids[j]),
                             )?;
                         }
                         position += 4;
@@ -2525,6 +2734,7 @@ impl NativeHnsw {
                             ef,
                             explore_ties,
                             self.metric == Metric::Dot,
+                            eligible(id),
                         )?;
                         position += 1;
                     }
@@ -2543,6 +2753,7 @@ impl NativeHnsw {
                                 ef,
                                 explore_ties && level == 0,
                                 self.metric == Metric::Dot,
+                                eligible(id),
                             )?;
                         }
                     }
@@ -2565,25 +2776,35 @@ impl NativeHnsw {
 
     fn all_group_scores(
         state: &State,
+        limit: usize,
         mut score_node: impl FnMut(usize) -> Result<f64, QueryError>,
     ) -> Result<Vec<Scored<usize>>, QueryError> {
-        let mut found = Vec::new();
-        found
-            .try_reserve_exact(state.groups.len())
+        // Each nonempty group contributes at least one row. No group
+        // beyond the best limit groups can enter the requested prefix.
+        let limit = limit.min(state.groups.len());
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut best = BinaryHeap::new();
+        best.try_reserve_exact(limit)
             .map_err(|_| codec::vector_err("native HNSW exhaustive score allocation failed"))?;
         for (ordinal, group) in state.groups.iter().enumerate() {
             if ordinal & 63 == 0 {
                 crate::engine::cancel::check_cancelled()?;
             }
-            if group.members.iter().any(|&id| !state.nodes[id].deleted) {
-                found.push(Scored {
+            if group.members.len() != 0 {
+                let score = Scored {
                     id: group.representative,
                     dist: score_node(group.representative)?,
-                });
+                };
+                if best.len() < limit {
+                    best.push(score);
+                } else if best.peek().is_some_and(|worst| score < *worst) {
+                    *best.peek_mut().unwrap() = score;
+                }
             }
         }
-        found.sort_unstable();
-        Ok(found)
+        Ok(best.into_sorted_vec())
     }
     fn select(
         &self,
@@ -2715,10 +2936,6 @@ impl NativeHnsw {
             .nodes
             .try_reserve(1)
             .map_err(|_| codec::vector_err("native HNSW member allocation failed"))?;
-        state.groups[group]
-            .members
-            .try_reserve(1)
-            .map_err(|_| codec::vector_err("native HNSW posting allocation failed"))?;
         let id = state.nodes.len();
         let vid = if let Some(file) = &self.file {
             let stored = if self.quantization_requested {
@@ -2746,7 +2963,10 @@ impl NativeHnsw {
             links: Vec::new(),
         });
         state.by_vid.insert(vid, id);
-        state.groups[group].members.push(id);
+        if state.groups[group].members.len() == 0 {
+            state.empty_groups -= 1;
+        }
+        state.groups[group].members.insert(row);
         if let Some(file) = &self.file {
             file.mark_node_linked(vid)?;
         }
@@ -2760,6 +2980,9 @@ impl NativeHnsw {
         }
         if value.datatype != self.datatype || value.dimension != self.dimension {
             return Err(codec::vector_err("native HNSW datatype/dimension mismatch"));
+        }
+        if self.file.is_some() {
+            self.navigation_revision.fetch_add(1, Ordering::AcqRel);
         }
         let mut state = self.state.write();
         state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
@@ -2835,11 +3058,6 @@ impl NativeHnsw {
             .groups
             .try_reserve(1)
             .map_err(|_| codec::vector_err("native HNSW group allocation failed"))?;
-        let mut members = Vec::new();
-        members
-            .try_reserve(1)
-            .map_err(|_| codec::vector_err("native HNSW posting allocation failed"))?;
-        members.push(id);
         let vid = if let Some(file) = &self.file {
             file.append_native_node(0, row, level, &payload.payload, group as u64)?
         } else {
@@ -2878,7 +3096,7 @@ impl NativeHnsw {
         let next_collision = state.group_heads.insert(hash, group);
         state.groups.push(NavigationGroup {
             representative: id,
-            members,
+            members: GroupRows::Single(Some(row)),
             next_collision,
         });
         state.by_vid.insert(vid, id);
@@ -2891,6 +3109,7 @@ impl NativeHnsw {
                     &[current],
                     self.ef_construction,
                     layer,
+                    false,
                     prepared.as_ref(),
                 )?;
                 let capacity = if layer == 0 { self.m * 2 } else { self.m };
@@ -2963,10 +3182,19 @@ impl NativeHnsw {
             state.exceptions = state.exceptions.saturating_sub(1);
         }
         state.nodes[id].deleted = true;
+        let group = state.nodes[id].group;
+        let row = state.nodes[id].row;
+        state.groups[group].members.remove(row);
+        if state.groups[group].members.len() == 0 {
+            state.empty_groups += 1;
+        }
         state.rows.remove(&state.nodes[id].row);
         Ok(())
     }
     pub(crate) fn delete(&self, row: RowId) -> Result<u32, QueryError> {
+        if self.file.is_some() {
+            self.navigation_revision.fetch_add(1, Ordering::AcqRel);
+        }
         let mut state = self.state.write();
         state.cursor_epoch = state.cursor_epoch.wrapping_add(1);
         let Some(&id) = state.rows.get(&row) else {
@@ -2978,13 +3206,102 @@ impl NativeHnsw {
     pub(crate) fn has_row(&self, row: RowId) -> bool {
         self.state.read().rows.contains_key(&row)
     }
+    fn discover_group(
+        state: &State,
+        hnsw: &mut super::cursor::HnswCursorState,
+        work: &mut super::cursor::CursorWork,
+        id: usize,
+        dist: f64,
+        sid: u64,
+        selection: Option<&super::selection::RowSelection>,
+    ) -> Result<(), QueryError> {
+        let index = state.nodes[id].group;
+        let group = &state.groups[index];
+        let row = match &group.members {
+            GroupRows::Single(row) => {
+                work.expanded_members += u64::from(row.is_some());
+                *row
+            }
+            GroupRows::Many(rows) => {
+                hnsw.charge_allocation(64)?;
+                hnsw.groups.push(Reverse(Scored {
+                    id: (*rows.first().expect("nonempty posting tree"), index),
+                    dist,
+                }));
+                None
+            }
+        };
+        hnsw.discover(id as u64, dist, row, sid, selection)
+    }
+
+    // Stage at most one requested prefix per refinement. Keep the remaining
+    // equal-distance members in the graph, never in a per-row cursor buffer.
+    fn stage_members(
+        state: &State,
+        cursor: &mut super::cursor::VectorSearchCursor,
+        limit: usize,
+    ) -> Result<(), QueryError> {
+        // Resume by physical key under the cursor epoch. Bound even rejected
+        // positions so a sparse selection cannot pin the graph for a full scan.
+        let mut remaining = 1024;
+        while cursor.hnsw.staged < limit {
+            let Some(Reverse(Scored {
+                id: (start, index),
+                dist,
+            })) = cursor.hnsw.groups.pop()
+            else {
+                break;
+            };
+            let GroupRows::Many(rows) = &state.groups[index].members else {
+                return Err(super::persistence::corrupt());
+            };
+            let next = cursor.hnsw.groups.peek().map(|other| other.0);
+            for &row in rows.range(start..) {
+                let key = Scored {
+                    id: (row, index),
+                    dist,
+                };
+                if cursor.hnsw.staged == limit
+                    || remaining == 0
+                    || next.is_some_and(|other| other < key)
+                {
+                    cursor.hnsw.groups.push(Reverse(key));
+                    break;
+                }
+                remaining -= 1;
+                cursor.work.expanded_members += 1;
+                if cursor
+                    .selection
+                    .as_ref()
+                    .is_none_or(|s| s.contains(cursor.sid, row))
+                {
+                    cursor.hnsw.push_pending(row, dist)?;
+                    cursor.hnsw.staged += 1;
+                }
+            }
+            if remaining == 0 {
+                cursor.resume_work = cursor.hnsw.staged < limit && !cursor.hnsw.groups.is_empty();
+                break;
+            }
+        }
+        if !cursor.resume_work {
+            cursor.hnsw.staged = 0;
+        }
+        cursor.work.pending_peak = cursor
+            .work
+            .pending_peak
+            .max(cursor.hnsw.pending_len() as u64);
+        Ok(())
+    }
+
     pub(crate) fn advance_cursor(
         &self,
         cursor: &mut super::cursor::VectorSearchCursor,
         effort: usize,
+        limit: usize,
     ) -> Result<bool, QueryError> {
         if !cursor.initialized {
-            self.prepare_navigation()?;
+            self.prepare_search();
             cursor.prepared = self
                 .quantizer()
                 .map(|q| q.prepare(&cursor.query))
@@ -3008,6 +3325,11 @@ impl NativeHnsw {
         if cursor.initialized && cursor.epoch != state.cursor_epoch {
             return Ok(false);
         }
+        cursor.work.effective_ef = cursor
+            .work
+            .effective_ef
+            .max(effort.min(state.groups.len()) as u64);
+        cursor.work.empty_groups = state.empty_groups as u64;
         if effort >= state.groups.len()
             && state.groups.len() > super::cursor::EXHAUSTIVE_HNSW_CURSOR_LIMIT
         {
@@ -3035,14 +3357,12 @@ impl NativeHnsw {
                         cursor.prepared.as_ref(),
                     )?;
                 }
-                let rows = state.groups[state.nodes[entry].group]
-                    .members
-                    .iter()
-                    .filter_map(|&id| (!state.nodes[id].deleted).then_some(state.nodes[id].row));
-                cursor.hnsw.discover(
-                    entry as u64,
+                Self::discover_group(
+                    &state,
+                    &mut cursor.hnsw,
+                    &mut cursor.work,
+                    entry,
                     score_node(entry)?,
-                    rows,
                     cursor.sid,
                     cursor.selection.as_deref(),
                 )?;
@@ -3059,14 +3379,12 @@ impl NativeHnsw {
                 if cursor.hnsw.visited.contains(&(id as u64)) {
                     continue;
                 }
-                let rows = group
-                    .members
-                    .iter()
-                    .filter_map(|&i| (!state.nodes[i].deleted).then_some(state.nodes[i].row));
-                cursor.hnsw.discover(
-                    id as u64,
+                Self::discover_group(
+                    &state,
+                    &mut cursor.hnsw,
+                    &mut cursor.work,
+                    id,
                     score_node(id)?,
-                    rows,
                     cursor.sid,
                     cursor.selection.as_deref(),
                 )?;
@@ -3081,9 +3399,13 @@ impl NativeHnsw {
             }
             cursor.hnsw.frontier.clear();
             cursor.hnsw.expanded = state.groups.len();
+            Self::stage_members(&state, cursor, limit)?;
             return Ok(true);
         }
         let end = cursor.hnsw.expanded.saturating_add(1024).min(effort);
+        // Reuse one page-edge buffer for this slice. When CSR is absent
+        // paged nodes have no in-memory links.
+        let mut disk_edges = Vec::new();
         while cursor.hnsw.expanded < end {
             crate::engine::cancel::check_cancelled()?;
             let Some(Reverse(candidate)) = cursor.hnsw.frontier.pop() else {
@@ -3092,25 +3414,43 @@ impl NativeHnsw {
             cursor.hnsw.expanded += 1;
             cursor.work.visited += 1;
             let id = candidate.id as usize;
-            let neighbors: Vec<_> = if let Some(csr) = &state.csr {
-                csr.neighbors(id).collect()
-            } else {
-                state.nodes[id].links.first().cloned().unwrap_or_default()
-            };
-            let mut position = 0;
-            while position < neighbors.len() {
+            let node = &state.nodes[id];
+            let compact = state.csr.as_ref();
+            let mut local = &[][..];
+            if compact.is_none() {
+                if let Some(file) = &self.file {
+                    file.read_neighbors_into(node.vid, 0, &mut disk_edges)?;
+                } else {
+                    local = node.links.first().map_or(&[][..], Vec::as_slice);
+                }
+            }
+            let mut neighbors = compact
+                .into_iter()
+                .flat_map(|csr| csr.neighbors(id))
+                .chain(local.iter().copied())
+                .map(Ok)
+                .chain(disk_edges.iter().map(|vid| {
+                    state
+                        .by_vid
+                        .get(vid)
+                        .copied()
+                        .ok_or_else(super::persistence::corrupt)
+                }));
+            loop {
                 let mut ids = [0usize; 4];
                 let mut length = 0;
-                while position < neighbors.len() && length < 4 {
-                    let neighbor =
-                        state.groups[state.nodes[neighbors[position]].group].representative;
-                    position += 1;
+                while length < 4 {
+                    let Some(next) = neighbors.next() else { break };
+                    let neighbor = state.groups[state.nodes[next?].group].representative;
                     if !cursor.hnsw.visited.contains(&(neighbor as u64))
                         && !ids[..length].contains(&neighbor)
                     {
                         ids[length] = neighbor;
                         length += 1;
                     }
+                }
+                if length == 0 {
+                    break;
                 }
                 let mut distances = [0.0; 4];
                 if length == 4 && self.quantizer().is_none() && cursor.native_prepared.is_some() {
@@ -3129,14 +3469,12 @@ impl NativeHnsw {
                 for i in 0..length {
                     let neighbor = ids[i];
                     cursor.work.distances += 1;
-                    let rows = state.groups[state.nodes[neighbor].group]
-                        .members
-                        .iter()
-                        .filter_map(|&i| (!state.nodes[i].deleted).then_some(state.nodes[i].row));
-                    cursor.hnsw.discover(
-                        neighbor as u64,
+                    Self::discover_group(
+                        &state,
+                        &mut cursor.hnsw,
+                        &mut cursor.work,
+                        neighbor,
                         distances[i],
-                        rows,
                         cursor.sid,
                         cursor.selection.as_deref(),
                     )?;
@@ -3144,6 +3482,9 @@ impl NativeHnsw {
             }
         }
         cursor.resume_work = cursor.hnsw.expanded < effort && !cursor.hnsw.frontier.is_empty();
+        if !cursor.resume_work {
+            Self::stage_members(&state, cursor, limit)?;
+        }
         Ok(true)
     }
     pub(crate) fn search(
@@ -3157,11 +3498,12 @@ impl NativeHnsw {
                 "native HNSW requires quantizer training or rebuild",
             ));
         }
-        self.prepare_navigation()?;
+        self.prepare_search();
         let state = self.state.read();
-        let Some(mut entry) = state.entry else {
+        let Some(mut entry) = state.entry.filter(|_| !state.rows.is_empty()) else {
             return Ok(VectorSearchResult {
                 exhausted: true,
+                empty_groups: state.empty_groups,
                 ..Default::default()
             });
         };
@@ -3172,9 +3514,17 @@ impl NativeHnsw {
             .max(request.rerank_limit)
             .max(request.candidate_limit)
             .min(state.groups.len());
-        let _scratch = ControlledMemoryCharge::try_new_recoverable(
-            ControlledMemoryCategory::StorageScratch,
+        let limit = request.candidate_limit.min(state.rows.len());
+        let scan_all = ef >= state.groups.len();
+        let score_bytes = if scan_all {
+            limit
+                .min(state.groups.len())
+                .saturating_mul(std::mem::size_of::<Scored<usize>>())
+        } else {
             ef.saturating_mul(128)
+        };
+        let _scratch = super::workspace::VectorQueryCharge::try_new_recoverable(
+            score_bytes
                 .saturating_add(self.dimension as usize * 4 + 12)
                 .saturating_add(
                     request
@@ -3186,7 +3536,6 @@ impl NativeHnsw {
         // Cache graph candidates only. The executor still checks heap/MVCC
         // visibility and exact native distances on every statement. Holding
         // the state read lock pairs cache lifetime with DML invalidation.
-        let limit = request.candidate_limit.min(state.rows.len());
         let cache_key = state
             .query_cache
             .as_ref()
@@ -3197,6 +3546,8 @@ impl NativeHnsw {
                 return Ok(VectorSearchResult {
                     candidates,
                     exact_order: self.quantizer().is_none(),
+                    native_ef: ef,
+                    empty_groups: state.empty_groups,
                     exhausted: ef >= state.groups.len(),
                     ..Default::default()
                 });
@@ -3221,6 +3572,8 @@ impl NativeHnsw {
                     return Ok(VectorSearchResult {
                         candidates,
                         exact_order: self.quantizer().is_none(),
+                        native_ef: ef,
+                        empty_groups: state.empty_groups,
                         exhausted: ef >= state.groups.len(),
                         ..Default::default()
                     });
@@ -3239,7 +3592,6 @@ impl NativeHnsw {
         // Full exploration budgets score every navigation group directly.
         // This avoids heap/edge traversal overhead and covers components that
         // heuristic neighbor pruning may disconnect after incremental writes.
-        let scan_all = ef >= state.groups.len();
         if !scan_all {
             for layer in (1..=state.nodes[entry].level).rev() {
                 entry = self.greedy(&state, query, entry, layer, query_code.as_ref())?;
@@ -3263,13 +3615,14 @@ impl NativeHnsw {
                         )
                     };
                     if scan_all {
-                        return Self::all_group_scores(&state, score_node);
+                        return Self::all_group_scores(&state, limit, score_node);
                     }
                     self.layer_scored(
                         &state,
                         &[entry],
                         ef,
                         0,
+                        true,
                         self.explore_query_ties(query),
                         score_node,
                         |ids| {
@@ -3301,7 +3654,7 @@ impl NativeHnsw {
         };
         let pool = match mapped {
             Some(result) => result?,
-            None if scan_all => Self::all_group_scores(&state, |id| {
+            None if scan_all => Self::all_group_scores(&state, limit, |id| {
                 self.navigation_score(
                     &state,
                     id,
@@ -3310,22 +3663,25 @@ impl NativeHnsw {
                     exact.as_ref().map(|probe| &probe.distance),
                 )
             })?,
-            None => self.layer(&state, query, &[entry], ef, 0, query_code.as_ref())?,
+            None => self.layer(&state, query, &[entry], ef, 0, true, query_code.as_ref())?,
         };
         let exhausted = ef >= state.groups.len();
         let mut candidates = Vec::new();
         candidates
             .try_reserve(limit)
             .map_err(|_| codec::vector_err("native HNSW candidate allocation failed"))?;
+        let mut expanded_members = 0;
         'groups: for score in pool {
             let group = &state.groups[state.nodes[score.id].group];
-            for &member in &group.members {
-                if !state.nodes[member].deleted {
-                    if candidates.len() == limit {
-                        break 'groups;
-                    }
-                    candidates.push((state.nodes[member].row, score.dist));
+            for row in group.members.iter() {
+                if candidates.len() == limit {
+                    break 'groups;
                 }
+                if expanded_members % 1024 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
+                expanded_members += 1;
+                candidates.push((row, score.dist));
             }
         }
         if let (Some(cache), Some((key, epoch))) = (&state.query_cache, &cache_key) {
@@ -3336,6 +3692,9 @@ impl NativeHnsw {
         Ok(VectorSearchResult {
             candidates,
             exact_order: self.quantizer().is_none(),
+            native_ef: ef,
+            empty_groups: state.empty_groups,
+            expanded_members,
             exhausted,
             ..Default::default()
         })
@@ -3779,7 +4138,13 @@ mod duplicate_regressions {
                     let blocked = tmp.path().join("blocked");
                     std::fs::write(&blocked, b"not a directory").unwrap();
                     assert!(graph
-                        .map_compact_payloads(&blocked, &state, stride, stride * state.nodes.len())
+                        .map_compact_payloads(
+                            &blocked,
+                            &state,
+                            stride,
+                            stride * state.nodes.len(),
+                            &|| false
+                        )
                         .unwrap()
                         .is_none());
                     assert!(graph
@@ -3787,7 +4152,8 @@ mod duplicate_regressions {
                             tmp.path(),
                             &state,
                             stride + 1,
-                            (stride + 1) * state.nodes.len()
+                            (stride + 1) * state.nodes.len(),
+                            &|| false
                         )
                         .is_err());
                     graph
@@ -3796,6 +4162,7 @@ mod duplicate_regressions {
                             &state,
                             stride,
                             native_payload_bytes(stride, state.nodes.len()),
+                            &|| false,
                         )
                         .unwrap()
                         .unwrap()
@@ -3954,6 +4321,38 @@ mod duplicate_regressions {
         }
         assert!(native_query_memo_allocation(usize::MAX, usize::MAX).is_none());
         assert!(native_query_memo_allocation(768, 0).is_none());
+    }
+
+    #[test]
+    fn hnsw_native_exhaustive_groups_respect_small_prefix_budget() {
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        let graph = NativeHnsw::new(VectorDataType::Float16, 2, Metric::L2, 4, 32, None).unwrap();
+        for id in 0..256 {
+            graph
+                .insert(
+                    RowId::new(id, 0),
+                    codec::parse_typed_text(&format!("[{},1]", id / 2), VectorDataType::Float16)
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        for id in [125, 126, 127] {
+            graph.delete(RowId::new(id, 0)).unwrap();
+        }
+        let query = codec::parse_text("[63.5,1]").unwrap();
+        let request = |limit| VectorSearchRequest {
+            candidate_limit: limit,
+            rerank_limit: limit,
+            effort: super::super::VectorSearchEffort::Hnsw { ef: 512 },
+        };
+        let oracle = graph.search(&query, request(256)).unwrap().candidates;
+        let budget = Arc::new(MemBudget::new(1024));
+        with_query_budget(budget.clone(), || {
+            let actual = graph.search(&query, request(5)).unwrap().candidates;
+            assert_eq!(actual, oracle[..5]);
+        });
+        assert!(budget.peak_used() > 0 && budget.peak_used() <= 1024);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

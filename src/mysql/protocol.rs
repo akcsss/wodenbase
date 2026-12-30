@@ -2091,6 +2091,7 @@ pub enum StmtParamValue {
     Double(f64),
     Bytes(Vec<u8>),
     Binary(Vec<u8>),
+    Vector(Vec<u8>),
     String(String),
     Temporal {
         kind: u8,
@@ -2340,12 +2341,12 @@ match $ty {
             | MYSQL_TYPE_LONG_BLOB
             | MYSQL_TYPE_BLOB
             | MYSQL_TYPE_GEOMETRY
-            | MYSQL_TYPE_VECTOR
             // BIT parameters arrive as a length-encoded big-endian byte
             // string; the BIT column coercion (`constraints`) reads
             // `Value::Bytes` as the big-endian bit value, so passing the raw
             // bytes through is correct.
             | MYSQL_TYPE_BIT => StmtParamValue::Binary($cursor.read_lenenc_bytes()?.to_vec()),
+            MYSQL_TYPE_VECTOR => StmtParamValue::Vector($cursor.read_lenenc_bytes()?.to_vec()),
             other => {
                 return Err(format!(
                     "unsupported {} parameter type: 0x{other:02x}", $context
@@ -2534,7 +2535,9 @@ pub(super) fn parse_stmt_execute_with_long_data(
             {
                 budget.charge(bytes.len())?;
             }
-            let value = if matches!(
+            let value = if ty == MYSQL_TYPE_VECTOR {
+                StmtParamValue::Vector(bytes)
+            } else if matches!(
                 ty,
                 MYSQL_TYPE_BIT
                     | MYSQL_TYPE_TINY_BLOB
@@ -2542,7 +2545,6 @@ pub(super) fn parse_stmt_execute_with_long_data(
                     | MYSQL_TYPE_LONG_BLOB
                     | MYSQL_TYPE_BLOB
                     | MYSQL_TYPE_GEOMETRY
-                    | MYSQL_TYPE_VECTOR
             ) {
                 StmtParamValue::Binary(bytes)
             } else if matches!(ty, MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL) {
@@ -2749,6 +2751,7 @@ fn parse_binary_time(cursor: &mut Cursor<'_>) -> Result<String, String> {
 }
 
 pub fn stmt_param_to_sql(value: &StmtParamValue, no_backslash_escapes: bool) -> String {
+    let native_vector = matches!(value, StmtParamValue::Vector(_));
     match value {
         StmtParamValue::Null => "NULL".to_string(),
         StmtParamValue::Int(value) => {
@@ -2764,7 +2767,7 @@ pub fn stmt_param_to_sql(value: &StmtParamValue, no_backslash_escapes: bool) -> 
             let mut buf = ryu::Buffer::new();
             crate::types::ryu_to_mysql_text(buf.format(*value), || value.to_string()).into_owned()
         }
-        StmtParamValue::Binary(value) => {
+        StmtParamValue::Vector(value) | StmtParamValue::Binary(value) => {
             let mut out = String::with_capacity(value.len() * 2 + 3);
             out.push_str("X'");
             for byte in value {
@@ -2772,7 +2775,11 @@ pub fn stmt_param_to_sql(value: &StmtParamValue, no_backslash_escapes: bool) -> 
                 write!(&mut out, "{byte:02X}").unwrap();
             }
             out.push('\'');
-            out
+            if native_vector {
+                format!("VECTOR_FROM_BINARY({out},'FLOAT32',{})", value.len() / 4)
+            } else {
+                out
+            }
         }
         StmtParamValue::Bytes(value) => match std::str::from_utf8(value) {
             Ok(text) => quote_sql_string(text, no_backslash_escapes),
@@ -4646,7 +4653,9 @@ mod tests {
         ] {
             for &ty in types {
                 let bytes = b"A\0'\\".to_vec();
-                let expected = if binary {
+                let expected = if ty == MYSQL_TYPE_VECTOR {
+                    StmtParamValue::Vector(bytes.clone())
+                } else if binary {
                     StmtParamValue::Binary(bytes.clone())
                 } else {
                     StmtParamValue::Bytes(bytes.clone())
@@ -4671,11 +4680,28 @@ mod tests {
                     std::slice::from_ref(&expected),
                     "inline type {ty}"
                 );
+                if ty == MYSQL_TYPE_VECTOR {
+                    let types = parsed.param_types.unwrap();
+                    payload.drain(11..13);
+                    payload[10] = 0;
+                    let reused =
+                        parse_stmt_execute_params(&payload, 1, Some(&types), None, false).unwrap();
+                    assert_eq!(reused.params.as_slice(), std::slice::from_ref(&expected));
+                    payload[9] = 1;
+                    payload.truncate(11);
+                    let null =
+                        parse_stmt_execute_params(&payload, 1, Some(&types), None, false).unwrap();
+                    assert_eq!(null.params.as_slice(), &[StmtParamValue::Null]);
+                }
                 if binary {
                     for no_backslash_escapes in [false, true] {
                         assert_eq!(
                             stmt_param_to_sql(&expected, no_backslash_escapes),
-                            "X'4100275C'"
+                            if ty == MYSQL_TYPE_VECTOR {
+                                "VECTOR_FROM_BINARY(X'4100275C','FLOAT32',1)"
+                            } else {
+                                "X'4100275C'"
+                            }
                         );
                     }
                 }

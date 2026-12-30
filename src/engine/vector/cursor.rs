@@ -12,6 +12,10 @@ pub(crate) struct CursorWork {
     pub(crate) visited: u64,
     pub(crate) distances: u64,
     pub(crate) predicate_skips: u64,
+    pub(crate) empty_groups: u64,
+    pub(crate) expanded_members: u64,
+    pub(crate) pending_peak: u64,
+    pub(crate) effective_ef: u64,
     pub(crate) connectors: u64,
 }
 /// Mapped SQ8 node addresses are immutable for the lifetime of a cursor.
@@ -52,6 +56,9 @@ pub(crate) struct HnswCursorState {
     pub(crate) frontier: BinaryHeap<Reverse<Scored<u64>>>,
     pub(crate) visited: AhHashSet<u64>,
     pub(crate) pending: BinaryHeap<Reverse<Scored<RowId>>>,
+    // One (next physical row, group) per duplicate coordinate, under the cursor epoch.
+    pub(super) groups: BinaryHeap<Reverse<Scored<(RowId, usize)>>>,
+    pub(super) staged: usize,
     mapped: Option<MappedFrontier>,
     pub(crate) expanded: usize,
     pub(crate) charge: VectorQueryCharge,
@@ -63,6 +70,8 @@ impl HnswCursorState {
             frontier: BinaryHeap::new(),
             visited: ah_hash_set(),
             pending: BinaryHeap::new(),
+            groups: BinaryHeap::new(),
+            staged: 0,
             mapped: None,
             expanded: 0,
             charge: VectorQueryCharge::try_new_recoverable(0)?,
@@ -72,7 +81,7 @@ impl HnswCursorState {
     /// Book bounded scratch slabs before mutation, amortizing the shared
     /// query/process ledger across discoveries. Tight budgets can still admit
     /// the minimum required allocation instead of paying for unused credit.
-    fn charge_allocation(&mut self, bytes: usize) -> Result<(), QueryError> {
+    pub(super) fn charge_allocation(&mut self, bytes: usize) -> Result<(), QueryError> {
         if self.allocation_credit < bytes {
             let required = bytes - self.allocation_credit;
             let reservation = required.max(16 * 1024);
@@ -91,7 +100,16 @@ impl HnswCursorState {
         Ok(())
     }
     pub(crate) fn push_pending(&mut self, row: RowId, distance: f64) -> Result<(), QueryError> {
-        self.charge_allocation(48)?;
+        if self.pending.len() == self.pending.capacity() {
+            let extra = self.pending.capacity().max(1);
+            self.charge_allocation(extra.saturating_mul(48))?;
+            self.pending.try_reserve_exact(extra).map_err(|_| {
+                crate::storage::error(
+                    crate::error::catalog::ER_OUTOFMEMORY,
+                    "vector pending heap allocation failed",
+                )
+            })?;
+        }
         self.pending.push(Reverse(Scored {
             id: row,
             dist: distance,
@@ -200,7 +218,9 @@ impl HnswCursorState {
     }
 
     pub(crate) fn pending_len(&self) -> usize {
-        self.pending.len() + self.mapped.as_ref().map_or(0, |mapped| mapped.deferred)
+        self.pending.len()
+            + self.groups.len()
+            + self.mapped.as_ref().map_or(0, |mapped| mapped.deferred)
     }
 
     pub(crate) fn frontier_distance(&self) -> Option<f64> {
@@ -351,6 +371,10 @@ impl VectorSearchCursor {
                 visited: 0,
                 distances: 0,
                 predicate_skips: 0,
+                empty_groups: 0,
+                expanded_members: 0,
+                pending_peak: 0,
+                effective_ef: 0,
                 connectors: 0,
             },
         })
@@ -366,7 +390,7 @@ impl VectorSearchCursor {
     }
 
     /// Revalidate and pin the backing pages for each bounded navigation slice.
-    /// None requests heap completion after a generation change.
+    /// None requests heap completion if the cursor cannot certify its prefix.
     pub(crate) fn next_batch_guarded<G>(
         &mut self,
         effort: usize,
@@ -385,8 +409,15 @@ impl VectorSearchCursor {
             let Some(lease) = acquire(&graph)? else {
                 return Ok(None);
             };
+            // The FLOAT32 cursor orders a decoded probe with FLOAT32
+            // reductions. At exhaustive width a prefix of that ordering
+            // cannot replace the typed SQL Top-K, even on a tiny graph.
+            if graph.has_mixed_float32_probe(&self.query) && navigation_effort >= graph.node_count()
+            {
+                return Ok(None);
+            }
             let valid = match graph.as_ref() {
-                VectorGraph::NativeHnsw(g) => g.advance_cursor(self, navigation_effort)?,
+                VectorGraph::NativeHnsw(g) => g.advance_cursor(self, navigation_effort, limit)?,
                 VectorGraph::NativeIvf(g) => g.advance_cursor(self, effort)?,
                 VectorGraph::Memory(g) => g.advance_cursor(self, navigation_effort)?,
                 VectorGraph::Paged(g) => g.advance_cursor(self, navigation_effort)?,
@@ -610,6 +641,77 @@ mod tests {
         });
         assert_eq!(budget.used(), 0);
     }
+    #[test]
+    fn vector_round2_duplicate_cursor_is_bounded_and_epoch_checked() {
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        use crate::vector::VectorDataType;
+        let graph = Arc::new(VectorGraph::NativeHnsw(
+            NativeHnsw::new(VectorDataType::Int8, 2, Metric::L2, 8, 64, None).unwrap(),
+        ));
+        let value = super::super::codec::parse_typed_text("[1,0]", VectorDataType::Int8).unwrap();
+        for i in 0..4096 {
+            graph.insert(RowId::new(i, 0), value.clone()).unwrap();
+        }
+        graph.mark_deleted_by_row_id(RowId::new(0, 0)).unwrap();
+        let mut selection = RowSelection::new().unwrap();
+        let ids = (0..4096)
+            .step_by(2)
+            .map(|i| RowId::new(i, 0))
+            .collect::<Vec<_>>();
+        selection.append(7, &ids).unwrap();
+        selection.seal().unwrap();
+        let budget = Arc::new(MemBudget::new(32 * 1024));
+        with_query_budget(budget.clone(), || {
+            let mut cursor =
+                VectorSearchCursor::new(graph.clone(), &value, 7, Some(Arc::new(selection)))
+                    .unwrap();
+            for batch in 0..2 {
+                let rows = cursor.next_batch(8, 8, false).unwrap().unwrap();
+                assert_eq!(rows.len(), 8);
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row.0, RowId::new((batch * 8 + i as u32 + 1) * 2, 0));
+                }
+            }
+            assert_eq!(cursor.work.distances, 1);
+            assert!(cursor.work.expanded_members <= 34);
+            assert!(cursor.work.pending_peak <= 9);
+            assert!(!cursor.exhausted());
+            graph.mark_deleted_by_row_id(RowId::new(34, 0)).unwrap();
+            assert!(cursor.next_batch(8, 8, false).unwrap().is_none());
+        });
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn vector_round3_sparse_duplicate_scan_releases_guard_between_slices() {
+        use crate::vector::VectorDataType;
+        let graph = Arc::new(VectorGraph::NativeHnsw(
+            NativeHnsw::new(VectorDataType::Int8, 2, Metric::L2, 8, 64, None).unwrap(),
+        ));
+        let v = super::super::codec::parse_typed_text("[1,0]", VectorDataType::Int8).unwrap();
+        for i in (0..4096).rev() {
+            graph.insert(RowId::new(i, 0), v.clone()).unwrap();
+        }
+        let mut selection = RowSelection::new().unwrap();
+        let last = RowId::new(4095, 0);
+        selection.append(7, &[last]).unwrap();
+        selection.seal().unwrap();
+        let mut cursor =
+            VectorSearchCursor::new(graph.clone(), &v, 7, Some(Arc::new(selection))).unwrap();
+        let mut slices = 0;
+        let rows = cursor
+            .next_batch_guarded(8, 1, false, |_| {
+                slices += 1;
+                Ok(Some(()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows, [(last, 0.0)]);
+        assert!(slices >= 4);
+        assert_eq!(cursor.work.expanded_members, 4096);
+        assert_eq!(cursor.work.distances, 1);
+    }
+
     #[test]
     fn filtered_vector_cursor_resumes_without_repeating_work_and_detects_mutations() {
         const ROWS: u32 = 1152;

@@ -177,16 +177,32 @@ pub(crate) fn eval(upper: &str, name: &str, values: &[Value]) -> Result<Value, Q
             let binary = explicit_binary
                 || matches!(&values[0], Value::Vector(v) if v.datatype == VectorDataType::Binary)
                 || matches!(&values[1], Value::Vector(v) if v.datatype == VectorDataType::Binary);
-            let context = (
-                if binary {
-                    VectorDataType::Binary
-                } else {
-                    VectorDataType::Float32
-                },
-                None,
-            );
-            let a = vector_operand(&values[0], name, context.0, context.1)?;
-            let b = vector_operand(&values[1], name, context.0, context.1)?;
+            let operand = |i: usize| {
+                if binary
+                    && (matches!(values[i], Value::Bytes(_))
+                        || matches!(&values[i],Value::Vector(v) if v.wire_f32))
+                {
+                    let width = match &values[1 - i] {
+                        Value::Vector(v) if v.datatype == VectorDataType::Binary => {
+                            Some(v.dimension)
+                        }
+                        _ => None,
+                    };
+                    return codec::binary_probe(values[i].clone(), width).map(Cow::Owned);
+                }
+                vector_operand(
+                    &values[i],
+                    name,
+                    if binary {
+                        VectorDataType::Binary
+                    } else {
+                        VectorDataType::Float32
+                    },
+                    None,
+                )
+            };
+            let a = operand(0)?;
+            let b = operand(1)?;
             let metric = match upper {
                 "L2_DISTANCE" => Metric::L2,
                 "COSINE_DISTANCE" => Metric::Cosine,

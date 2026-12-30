@@ -969,19 +969,24 @@ fn unpack_row(v: u64) -> RowId {
 /// total order with no NaN surprises.
 type Scored = super::hnsw_core::Scored<u32>;
 
-/// Reusable per-thread scratch for one graph traversal (a `search_layer` /
-/// `greedy_descend` call chain). Hoisting these allocations out of the hot
-/// loops is the single biggest build-throughput win: a 20k-node build runs
-/// ~40k `search_layer` calls, and a `HashSet` + two `BinaryHeap`s allocated
-/// per call dominated the profile.
-///
-/// `visited` is a **visit-generation array** (hnswlib's trick): `visited[id]`
-/// holds the generation stamp of the traversal that last touched node `id`.
-/// "Have I seen `id`?" is then a branchless `visited[id] == gen` — no hashing,
-/// no allocation, and resetting between traversals is just `gen += 1`. The
-/// array grows on demand (concurrent inserts can wire a neighbour id past the
-/// length captured at `begin`), and a `gen` wrap clears it every 255 traversals.
+/// Statement-local admission for memory graph searches.
+struct QueryTraversal {
+    // Avoid clearing a node-sized bitmap for narrow probes on large graphs.
+    sparse: Option<crate::util::fast_hash::AhHashSet<u32>>,
+    charge: super::workspace::VectorQueryCharge,
+}
+
+fn search_allocation_error() -> QueryError {
+    crate::storage::error(
+        crate::error::catalog::ER_OUTOFMEMORY,
+        "HNSW traversal allocation failed",
+    )
+}
+
+/// Construction threads reuse generation stamps. Queries keep a packed
+/// bitmap or sparse set for a single traversal and release it immediately.
 struct SearchScratch {
+    query: Option<QueryTraversal>,
     // Byte stamps keep random visited probes cache-resident. The occasional
     // wrap clears sequentially (one byte per node per 255 traversals).
     visited: Vec<u8>,
@@ -994,12 +999,109 @@ struct SearchScratch {
 impl SearchScratch {
     fn new() -> Self {
         SearchScratch {
+            query: None,
             visited: Vec::new(),
             gen: 0,
             frontier: BinaryHeap::new(),
             results: BinaryHeap::new(),
             nbr_buf: Vec::new(),
         }
+    }
+
+    // Build traversals keep their prepaid generation array. A query owns
+    // its bitmap, heaps and output, releasing everything on any exit.
+    fn for_query(nodes: usize, ef: usize, degree: usize) -> Result<Self, QueryError> {
+        let mut scratch = Self::new();
+        let sparse = nodes.div_ceil(8) > ef.saturating_mul(degree).saturating_mul(16).max(65536);
+        let bytes = if sparse { 0 } else { nodes.div_ceil(8) };
+        let scored = std::mem::size_of::<Scored>();
+        let neighbors = degree.saturating_mul(std::mem::size_of::<u32>());
+        // Include both the sorted layer output and the final row/score pairs.
+        let mut charge = super::workspace::VectorQueryCharge::try_new(
+            bytes
+                .saturating_add(neighbors)
+                .saturating_add(ef.saturating_mul(4 * scored)),
+        )?;
+        scratch
+            .visited
+            .try_reserve_exact(bytes)
+            .map_err(|_| search_allocation_error())?;
+        scratch.visited.resize(bytes, 0);
+        scratch
+            .nbr_buf
+            .try_reserve_exact(degree)
+            .map_err(|_| search_allocation_error())?;
+        scratch
+            .frontier
+            .try_reserve_exact(ef)
+            .map_err(|_| search_allocation_error())?;
+        scratch
+            .results
+            .try_reserve_exact(ef)
+            .map_err(|_| search_allocation_error())?;
+        let extra = scratch.visited.capacity() - bytes
+            + (scratch.nbr_buf.capacity() - degree) * std::mem::size_of::<u32>()
+            + (scratch.frontier.capacity() + scratch.results.capacity() - 2 * ef) * scored;
+        if extra != 0 {
+            charge.try_grow(extra)?;
+        }
+        scratch.query = Some(QueryTraversal {
+            sparse: sparse.then(crate::util::fast_hash::ah_hash_set),
+            charge,
+        });
+        Ok(scratch)
+    }
+
+    #[inline]
+    fn try_visit(&mut self, id: u32) -> Result<bool, QueryError> {
+        let Some(query) = &mut self.query else {
+            return Ok(self.visit(id));
+        };
+        if let Some(set) = &mut query.sparse {
+            if set.len() == set.capacity() {
+                let old = set.capacity();
+                let target = old.saturating_mul(2).max(64);
+                // Include the old allocation during rehash and bucket slack.
+                query.charge.try_grow(target.saturating_mul(16))?;
+                set.try_reserve(target - old)
+                    .map_err(|_| search_allocation_error())?;
+                query.charge.shrink((target * 2 - set.capacity() + old) * 8);
+            }
+            return Ok(set.insert(id));
+        }
+        let byte = id as usize / 8;
+        if byte >= self.visited.len() {
+            // A concurrent insert may have wired a new neighbor.
+            let old = self.visited.capacity();
+            let target = (byte + 1).max(old.saturating_mul(2));
+            query.charge.try_grow(target)?;
+            self.visited
+                .try_reserve_exact(target - self.visited.len())
+                .map_err(|_| search_allocation_error())?;
+            query.charge.shrink(old);
+            self.visited.resize(target, 0);
+        }
+        let mask = 1 << (id % 8);
+        let fresh = self.visited[byte] & mask == 0;
+        self.visited[byte] |= mask;
+        Ok(fresh)
+    }
+
+    #[inline]
+    fn push_frontier(&mut self, score: Scored) -> Result<(), QueryError> {
+        if self.frontier.len() == self.frontier.capacity() {
+            if let Some(query) = &mut self.query {
+                let old = self.frontier.capacity();
+                let width = std::mem::size_of::<Scored>();
+                query.charge.try_grow(old.saturating_mul(2 * width))?;
+                self.frontier
+                    .try_reserve_exact(old)
+                    .map_err(|_| search_allocation_error())?;
+                query.charge.shrink(old * width);
+            }
+        }
+        self.frontier.push(Reverse(score));
+        Ok(())
     }
 
     /// Start a fresh traversal: bump the generation (clearing all "visited"
@@ -1038,7 +1140,7 @@ impl SearchScratch {
 }
 
 thread_local! {
-    /// Per-thread traversal scratch, reused across every insert/search on this
+    /// Per-thread build scratch, reused across every insert on this
     /// thread (and across graphs — `begin` resets it by generation, so stale
     /// stamps from another graph never read as visited). Build worker threads
     /// and DML/insert threads both get amortised-zero allocation this way.
@@ -2747,10 +2849,15 @@ impl HnswIndex {
         entry: u32,
         level: usize,
         scratch: &mut SearchScratch,
-    ) -> u32 {
+    ) -> Result<u32, QueryError> {
         let mut cur = entry;
         let mut cur_d = self.probe_dist(probe, cur);
+        let mut steps = 0usize;
         loop {
+            if scratch.query.is_some() && steps % 64 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            steps += 1;
             let mut changed = false;
             // Borrow the buffer out of `scratch` so the loop can still touch
             // `self` (the buffer and the slab are disjoint).
@@ -2788,15 +2895,13 @@ impl HnswIndex {
                 break;
             }
         }
-        cur
+        Ok(cur)
     }
 
     /// Best-first search confined to a single `level`. Returns up to `ef`
     /// nearest nodes, ascending by distance. Each candidate expansion holds
     /// one slab read guard while scoring all of that candidate's neighbours,
-    /// reuses a neighbour-id buffer, and tracks "visited" through the scratch's
-    /// generation array — so a search visiting thousands of nodes takes one
-    /// lock per expansion and zero allocations per neighbour.
+    /// reuses a neighbour-id buffer, and tracks visits in traversal scratch.
     ///
     /// With `live_only`, tombstones remain navigation hops (they enter the
     /// frontier) but never occupy one of the `ef` result slots, so a cluster
@@ -2811,7 +2916,7 @@ impl HnswIndex {
         level: usize,
         live_only: bool,
         scratch: &mut SearchScratch,
-    ) -> Vec<Scored> {
+    ) -> Result<Vec<Scored>, QueryError> {
         self.search_layer_impl::<true>(probe, entries, ef, level, live_only, scratch)
     }
 
@@ -2823,7 +2928,7 @@ impl HnswIndex {
         level: usize,
         live_only: bool,
         scratch: &mut SearchScratch,
-    ) -> Vec<Scored> {
+    ) -> Result<Vec<Scored>, QueryError> {
         // Without tombstones every node is live; skip the per-admission flag
         // load so the common path is unchanged.
         let mut tie_hops = if live_only
@@ -2835,11 +2940,13 @@ impl HnswIndex {
         };
         let live_only = live_only && self.stale_count() > 0;
         let admits = |id: u32| !live_only || !self.nodes.get(id).deleted.load(Ordering::Acquire);
-        scratch.begin(self.nodes.len());
+        if scratch.query.is_none() {
+            scratch.begin(self.nodes.len());
+        }
         for &e in entries {
-            if scratch.visit(e) {
+            if scratch.try_visit(e)? {
                 let d = self.probe_dist(probe, e);
-                scratch.frontier.push(Reverse(Scored { dist: d, id: e }));
+                scratch.push_frontier(Scored { dist: d, id: e })?;
                 if admits(e) {
                     scratch.results.push(Scored { dist: d, id: e });
                 }
@@ -2849,7 +2956,12 @@ impl HnswIndex {
             scratch.results.pop();
         }
         let mut nbr_buf = std::mem::take(&mut scratch.nbr_buf);
+        let mut steps = 0usize;
         while let Some(Reverse(c)) = scratch.frontier.pop() {
+            if scratch.query.is_some() && steps % 64 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            steps += 1;
             let furthest = scratch
                 .results
                 .peek()
@@ -2863,13 +2975,22 @@ impl HnswIndex {
             // depends only on its id, not on whether it enters the heap.
             // This avoids fetching already-visited codes and lets independent
             // integer dot products overlap without changing admission order.
-            for &nb in &nbr_buf {
-                prefetch_read(scratch.visited.as_ptr().wrapping_add(nb as usize).cast());
+            if !scratch.visited.is_empty() {
+                let shift = if scratch.query.is_some() { 3 } else { 0 };
+                for &nb in &nbr_buf {
+                    prefetch_read(
+                        scratch
+                            .visited
+                            .as_ptr()
+                            .wrapping_add((nb as usize) >> shift)
+                            .cast(),
+                    );
+                }
             }
             let mut fresh = 0;
             for i in 0..nbr_buf.len() {
                 let nb = nbr_buf[i];
-                if scratch.visit(nb) {
+                if scratch.try_visit(nb)? {
                     nbr_buf[fresh] = nb;
                     fresh += 1;
                 }
@@ -2954,13 +3075,13 @@ impl HnswIndex {
                             // Equal-distance hops can lead out of a coincident
                             // coordinate component without entering the ef pool.
                             if tie_hops != 0 && d == furthest {
-                                scratch.frontier.push(Reverse(s));
+                                scratch.push_frontier(s)?;
                                 tie_hops -= 1;
                             }
                             continue;
                         }
                     }
-                    scratch.frontier.push(Reverse(s));
+                    scratch.push_frontier(s)?;
                     if !admits(nb) {
                         continue;
                     }
@@ -2977,11 +3098,10 @@ impl HnswIndex {
             }
         }
         scratch.nbr_buf = nbr_buf;
-        // Drain keeps the BinaryHeap allocation attached to thread-local
-        // scratch, avoiding a fresh candidate-buffer allocation per query.
+        // Drain preserves the reusable heap capacity on build workers.
         let mut out: Vec<Scored> = scratch.results.drain().collect();
         out.sort_unstable();
-        out
+        Ok(out)
     }
 
     /// Neighbour-selection heuristic (Algorithm 4): keep a candidate only if it
@@ -3545,7 +3665,9 @@ impl HnswIndex {
             let mut cur = ep;
             let mut l = max_level;
             while l > level {
-                cur = self.greedy_descend(&probe, cur, l, &mut scratch);
+                cur = self
+                    .greedy_descend(&probe, cur, l, &mut scratch)
+                    .expect("prepaid build traversal is infallible");
                 if l == 0 {
                     break;
                 }
@@ -3557,14 +3679,16 @@ impl HnswIndex {
             let mut entries = vec![cur];
             let start = level.min(max_level);
             for lc in (0..=start).rev() {
-                let found = self.search_layer(
-                    &probe,
-                    &entries,
-                    self.ef_construction,
-                    lc,
-                    false,
-                    &mut scratch,
-                );
+                let found = self
+                    .search_layer(
+                        &probe,
+                        &entries,
+                        self.ef_construction,
+                        lc,
+                        false,
+                        &mut scratch,
+                    )
+                    .expect("prepaid build traversal is infallible");
                 // Edges are chosen on exact distances (see `selection_arena`);
                 // re-score the SQ8-navigated pool once per layer.
                 let ranked: std::borrow::Cow<'_, [Scored]> =
@@ -4233,6 +4357,7 @@ impl HnswIndex {
         if k == 0 {
             return Ok(Vec::new());
         }
+        crate::engine::cancel::check_cancelled()?;
         // Shared for the whole search so a concurrent compaction can't free a
         // node we are about to index. Lock-free `get`s run inside it.
         let _structural = self.structural.read();
@@ -4306,22 +4431,26 @@ impl HnswIndex {
         };
         let score_epoch = self.update_epoch.load(Ordering::Acquire);
         let used_quant = probe.quant.is_some();
-        let found = SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            // Descend the upper layers greedily (ef = 1).
-            let mut cur = ep;
-            let mut l = max_level;
-            while l > 0 {
-                cur = self.greedy_descend(&probe, cur, l, &mut scratch);
-                l -= 1;
-            }
-            // Full search at layer 0.
-            self.search_layer(&probe, &[cur], ef, 0, true, &mut scratch)
-        });
+        crate::engine::cancel::check_cancelled()?;
+        let mut scratch = SearchScratch::for_query(node_count, ef, self.m0)?;
+        let mut cur = ep;
+        for level in (1..=max_level).rev() {
+            cur = self.greedy_descend(&probe, cur, level, &mut scratch)?;
+        }
+        let found = self.search_layer(&probe, &[cur], ef, 0, true, &mut scratch)?;
         let exact_unchanged =
             !used_quant && self.update_epoch.load(Ordering::Acquire) == score_epoch;
-        let mut out = Vec::with_capacity(k.min(found.len()));
-        for s in found {
+        let mut out = Vec::new();
+        out.try_reserve_exact(if exact_unchanged {
+            k.min(found.len())
+        } else {
+            found.len()
+        })
+        .map_err(|_| search_allocation_error())?;
+        for (position, s) in found.into_iter().enumerate() {
+            if position % 256 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
             let node = self.node_at(s.id);
             if node.deleted.load(Ordering::Acquire) {
                 continue;
@@ -5317,6 +5446,44 @@ mod tests {
     }
 
     #[test]
+    fn hnsw_query_workspace_admission_and_cancel_release() {
+        use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+        let index = HnswIndex::new(Metric::L2, 4, 16);
+        for id in 0..96 {
+            index
+                .insert(RowId::new(id, 0), vec![id as f32, 1.])
+                .unwrap();
+        }
+        let tiny = Arc::new(MemBudget::new(64));
+        let error =
+            with_query_budget(tiny.clone(), || index.try_search(&[1., 1.], 2, 16)).unwrap_err();
+        assert!(error.is(crate::error::catalog::ER_OUTOFMEMORY));
+        assert_eq!(tiny.used(), 0);
+        let budget = Arc::new(MemBudget::new(128 * 1024));
+        with_query_budget(budget.clone(), || {
+            let mut scratch = SearchScratch::for_query(10_000_000, 16, 8).unwrap();
+            for id in (0..1024).map(|i| i * 9000) {
+                assert!(scratch.try_visit(id).unwrap());
+                assert!(!scratch.try_visit(id).unwrap());
+            }
+            drop(scratch);
+            assert_eq!(budget.used(), 0);
+            let cancel = crate::engine::cancel::CancellationSnapshot::capture();
+            cancel.cancel_local();
+            {
+                let _guard = cancel.enter();
+                assert_eq!(index.try_search(&[1., 1.], 2, 16).unwrap_err().code(), 1317);
+            }
+            assert_eq!(
+                index.try_search(&[1., 1.], 2, 16).unwrap()[0].0,
+                RowId::new(1, 0)
+            );
+        });
+        assert!(budget.peak_used() > 0);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn batched_navigation_matches_single_distance_search() {
         for metric in [Metric::L2, Metric::Cosine, Metric::Dot] {
             for dim in [3, 31, 128, 257] {
@@ -5379,8 +5546,8 @@ mod tests {
                                     .collect::<Vec<_>>()
                             };
                             assert_eq!(
-                                identity(scalar),
-                                identity(batched),
+                                identity(scalar.unwrap()),
+                                identity(batched.unwrap()),
                                 "metric={metric:?} dim={dim} ef={ef} quantized={quantized}"
                             );
                         }
