@@ -56,8 +56,20 @@ pub(crate) struct VectorSearchRequest {
     pub effort: VectorSearchEffort,
 }
 
+/// Per-search level-zero work. No shared counters on the neighbor path.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NavigationWork {
+    pub visits: u64,
+    pub distances: u64,
+    pub edges: u64,
+    pub batches4: u64,
+    pub group_checks: u64,
+    pub index_reranks: u64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct VectorSearchResult {
+    pub navigation: NavigationWork,
     pub candidates: Vec<(RowId, f64)>,
     /// Scores order the indexed versions in the SQL scoring domain. Early
     /// exit also requires that the visible heap scores agree with this prefix.
@@ -537,6 +549,7 @@ impl VectorGraph {
         // pool, so it stops early only after draining its reachable frontier.
         // Paged exhaustion stays conservative because a bounded navigation
         // candidate pool can still be truncated before the heap recheck.
+        let mut navigation = NavigationWork::default();
         let (candidates, exhausted) = match (self, request.effort) {
             (VectorGraph::Memory(g), VectorSearchEffort::Hnsw { ef }) => {
                 let mut candidates =
@@ -560,7 +573,8 @@ impl VectorGraph {
                         });
                     }
                 }
-                let candidates = p.search(query, request.candidate_limit, ef)?;
+                let candidates =
+                    p.search_with_work(query, request.candidate_limit, ef, &mut navigation)?;
                 let exhausted = candidates.len() < request.candidate_limit
                     && ef.max(request.candidate_limit) as u64 >= p.node_count();
                 (candidates, exhausted)
@@ -575,6 +589,7 @@ impl VectorGraph {
         self.ensure_valid()?;
         Ok(VectorSearchResult {
             candidates,
+            navigation,
             exact_order,
             exhausted,
             ..Default::default()

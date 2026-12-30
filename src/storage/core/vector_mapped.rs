@@ -3,6 +3,41 @@
 // memo is filled only by validated accesses. Writers revoke the view before
 // publishing a page mutation; existing readers drain first.
 
+// One charged bitmap per worker. Never retain large or streaming searches.
+// Take it out before traversal so nested probes cannot alias its state.
+thread_local! {
+    static MAPPED_VISITED: std::cell::Cell<Option<MappedVisited>> = const { std::cell::Cell::new(None) };
+}
+
+struct MappedVisited {
+    words: Vec<u64>,
+    charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+impl MappedVisited {
+    fn acquire(bytes: usize) -> Result<Self, QueryError> {
+        if let Some(mut cached) = MAPPED_VISITED.with(|slot| slot.take()) {
+            if cached.charge.bytes() == bytes {
+                cached.words.fill(0);
+                return Ok(cached);
+            }
+        }
+        let charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
+            bytes,
+        )?;
+        Ok(Self { words: vec![0; bytes / 8], charge })
+    }
+
+    fn recycle(self) {
+        let limit = (crate::engine::executor::mem_budget::memory_target_bytes() / 4096)
+            .min(256 * 1024);
+        if !self.words.is_empty() && self.charge.bytes() <= limit {
+            MAPPED_VISITED.with(|slot| slot.set(Some(self)));
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MappedVectorNavigation {
     _mapping: crate::platform::mapping::FileMapping,
@@ -1555,15 +1590,25 @@ impl MappedVectorNavigation {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn search(
         &self,
         query: &[f32],
         k: usize,
         ef: usize,
     ) -> Result<Vec<(RowId, f64)>, QueryError> {
+        self.search_with_work(query, k, ef, &mut Default::default())
+    }
+    pub(crate) fn search_with_work(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        work: &mut crate::engine::vector::graph::NavigationWork,
+    ) -> Result<Vec<(RowId, f64)>, QueryError> {
         self.refresh_prefetch();
         if self.exact_navigation {
-            return self.search_impl::<true>(query, k, ef, None);
+            return self.search_impl::<true>(query, k, ef, None, work);
         }
         if let Some(codec) = &self.codec {
             if self.meta.nav_exact_nodes < self.meta.node_count && query.len() == codec.dimension()
@@ -1571,15 +1616,15 @@ impl MappedVectorNavigation {
                 // Zero or non-finite queries have no code estimate.
                 if let Some(code) = crate::engine::vector::scan_codes::ScanQuery::new(codec, query)
                 {
-                    return self.search_impl::<false>(query, k, ef, Some(&code));
+                    return self.search_impl::<false>(query, k, ef, Some(&code), work);
                 }
             }
-            return self.search_impl::<true>(query, k, ef, None);
+            return self.search_impl::<true>(query, k, ef, None, work);
         }
         if !self.meta.nav_quant_valid || self.meta.nav_exact_nodes >= self.meta.node_count {
-            self.search_impl::<true>(query, k, ef, None)
+            self.search_impl::<true>(query, k, ef, None, work)
         } else {
-            self.search_impl::<false>(query, k, ef, None)
+            self.search_impl::<false>(query, k, ef, None, work)
         }
     }
 
@@ -1592,6 +1637,7 @@ impl MappedVectorNavigation {
         k: usize,
         ef: usize,
         code: Option<&crate::engine::vector::scan_codes::ScanQuery>,
+        work: &mut crate::engine::vector::graph::NavigationWork,
     ) -> Result<Vec<(RowId, f64)>, QueryError> {
         use crate::engine::vector::distance::{dot_i8, quantize_into, Metric};
         use crate::engine::vector::hnsw_core::Scored;
@@ -1678,15 +1724,8 @@ impl MappedVectorNavigation {
         } else {
             0
         };
-        let _bitmap_charge = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
-            crate::engine::executor::mem_budget::ControlledMemoryCategory::StorageScratch,
-            bitmap_bytes,
-        )?;
-        let mut bitmap = if bits <= 16 * 1024 * 1024 * 8 {
-            vec![0u64; bits.div_ceil(64)]
-        } else {
-            Vec::new()
-        };
+        let mut visited = MappedVisited::acquire(bitmap_bytes)?;
+        let bitmap = &mut visited.words;
         let mut sparse = hashbrown::HashSet::new();
         let mut visit = |vid: VecId| -> Result<bool, QueryError> {
             if bitmap.is_empty() {
@@ -1727,6 +1766,7 @@ impl MappedVectorNavigation {
             results.push(first);
         }
         visit(current)?;
+        work.distances += 1;
         let prefetch_links = code.is_some() && self.cosine_codes.get().is_some();
         let mut steps = 0usize;
         while let Some(Reverse(candidate)) = frontier.pop() {
@@ -1747,11 +1787,17 @@ impl MappedVectorNavigation {
                 }
             }
             self.neighbors(candidate.id, 0, &mut neighbors)?;
+            work.visits += 1;
+            work.edges += neighbors.len() as u64;
             fresh.clear();
             for &vid in &neighbors {
                 if visit(vid)? {
                     fresh.push(vid);
                 }
+            }
+            work.distances += fresh.len() as u64;
+            if prefetch_links {
+                work.batches4 += (fresh.len() / 4) as u64;
             }
             match code {
                 Some(code) => self.code_distances(&fresh, &prepared, code, &mut distances)?,
@@ -1785,6 +1831,7 @@ impl MappedVectorNavigation {
             }
         }
         let candidates = results.into_vec();
+        if !EXACT { work.index_reranks += candidates.len() as u64; }
         let mut out = Vec::with_capacity(candidates.len());
         if EXACT {
             // These scores already use the same immutable FLOAT32 payloads
@@ -1848,6 +1895,9 @@ impl MappedVectorNavigation {
         out.truncate(k);
         if let Some(epoch) = memo_epoch {
             self.cache.insert_at(query, k, ef, &out, epoch);
+        }
+        if !self.bounded_streaming {
+            visited.recycle();
         }
         Ok(out)
     }

@@ -105,6 +105,11 @@ pub(crate) struct FilteredVectorStats {
     pub predicate_evaluations: u64,
     pub navigation_visits: u64,
     pub navigation_distances: u64,
+    pub navigation_edges: u64,
+    pub navigation_batches4: u64,
+    pub navigation_group_checks: u64,
+    pub index_reranks: u64,
+
     pub navigation_predicate_skips: u64,
     pub navigation_connectors: u64,
     pub reranks: u64,
@@ -162,6 +167,14 @@ impl FilteredVectorStats {
         self.navigation_distances = self
             .navigation_distances
             .saturating_add(other.navigation_distances);
+        self.navigation_edges = self.navigation_edges.saturating_add(other.navigation_edges);
+        self.navigation_batches4 = self
+            .navigation_batches4
+            .saturating_add(other.navigation_batches4);
+        self.navigation_group_checks = self
+            .navigation_group_checks
+            .saturating_add(other.navigation_group_checks);
+        self.index_reranks = self.index_reranks.saturating_add(other.index_reranks);
         self.navigation_predicate_skips = self
             .navigation_predicate_skips
             .saturating_add(other.navigation_predicate_skips);
@@ -2570,6 +2583,19 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 ("vector_ivf_cache_hits", s.filtered_vector.ivf_cache_hits),
                 ("vector_ivf_pruned", s.filtered_vector.ivf_pruned),
                 ("vector_ivf_tombstones", s.filtered_vector.ivf_tombstones),
+                (
+                    "vector_navigation_edges",
+                    s.filtered_vector.navigation_edges,
+                ),
+                (
+                    "vector_navigation_batches4",
+                    s.filtered_vector.navigation_batches4,
+                ),
+                (
+                    "vector_navigation_group_checks",
+                    s.filtered_vector.navigation_group_checks,
+                ),
+                ("vector_index_reranks", s.filtered_vector.index_reranks),
                 ("vector_lists_probed", s.filtered_vector.lists_probed),
                 ("vector_max_ef", s.filtered_vector.max_ef),
                 ("vector_requested_ef", s.filtered_vector.requested_ef),

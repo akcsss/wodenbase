@@ -9,6 +9,15 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub(super) fn cache_scalar_cosine_norm(header: &mut [u8]) {
+    if header[0] == 0 {
+        let norm = f64::from_le_bytes(header[1..9].try_into().unwrap());
+        if norm > 0. && norm.is_finite() {
+            header[1..9].copy_from_slice(&norm.sqrt().recip().to_le_bytes());
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Model {
     version: u32,
@@ -1237,6 +1246,10 @@ impl Quantizer {
         }))
     }
 
+    pub(super) fn is_sq8_cosine(&self) -> bool {
+        matches!(self.model.config, QuantizationConfig::Sq8) && self.metric() == Metric::Cosine
+    }
+
     pub(crate) fn code_len(&self) -> usize {
         self.model.config.code_len(self.model.dimension)
     }
@@ -1593,7 +1606,7 @@ impl Quantizer {
             let offset = if matches!(self.model.config, QuantizationConfig::Bq) {
                 9 + (self.model.dimension as usize).div_ceil(8) + 8
             } else {
-                1
+                return cache_scalar_cosine_norm(bytes);
             };
             let norm = f64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
             if norm > 0. && norm.is_finite() {
@@ -2487,6 +2500,50 @@ impl Quantizer {
             }
         }))
     }
+    /// Score separated private SQ8 lanes with exactly the packed record's
+    /// reduction and cancellation guard. Mixed batches use the record path.
+    #[inline]
+    pub(super) fn cached_sq8_scores<const N: usize>(
+        &self,
+        headers: [&[u8]; N],
+        codes: [&[u8]; N],
+        prepared: Option<&QuantQuery>,
+    ) -> Option<[f64; N]> {
+        let fast = prepared.filter(|q| q.ann_navigation && q.cached_norms && q.has_scan())?;
+        let norms = headers.map(|h| f64::from_le_bytes(h[1..9].try_into().unwrap()));
+        if !headers.iter().all(|h| h[0] == 0)
+            || !norms.iter().all(|n| *n > 0. && n.is_finite())
+            || !codes.iter().all(|code| code.len() == fast.values.len())
+        {
+            return None;
+        }
+        let scan = fast.sq_scan.as_ref()?;
+        let weighted = if N == 1 {
+            [scan.dot(codes[0]); N]
+        } else {
+            scan.dot_batch(codes)
+        };
+        Some(std::array::from_fn(|j| {
+            self.finish_scan_score(codes[j], fast, norms[j], weighted[j])
+        }))
+    }
+
+    #[inline]
+    fn finish_scan_score(&self, code: &[u8], fast: &QuantQuery, norm: f64, weighted: f64) -> f64 {
+        let dot = fast.center_dot + weighted;
+        if dot.abs()
+            <= 64. * fast.sq_scan.as_ref().unwrap().error()
+                + (fast.center_dot.abs() + weighted.abs()) * 1e-12
+        {
+            return self.score(code, fast);
+        }
+        match fast.scan_metric {
+            Metric::Dot => -dot,
+            Metric::Cosine if fast.norm2 > 0. => fast.navigation_cosine(dot, norm),
+            _ => f64::INFINITY,
+        }
+    }
+
     /// List-scan scores of four records: `score_payloads4`'s affine SQ8
     /// estimate reduced by the code kernel (see `scan_score`). Records that
     /// need the wide scorer keep it.
@@ -2591,15 +2648,7 @@ impl Quantizer {
         } else {
             scan.dot(&bytes[9..])
         };
-        let dot = prepared.center_dot + weighted;
-        if dot.abs() <= 64.0 * scan.error() + (prepared.center_dot.abs() + weighted.abs()) * 1e-12 {
-            return Some(self.score(&bytes[9..], prepared));
-        }
-        Some(match metric {
-            Metric::Dot => -dot,
-            Metric::Cosine if prepared.norm2 > 0.0 => prepared.navigation_cosine(dot, norm),
-            _ => f64::INFINITY,
-        })
+        Some(self.finish_scan_score(&bytes[9..], prepared, norm, weighted))
     }
 
     pub(crate) fn scan_lower_bound(&self, bytes: &[u8], query: &QuantQuery) -> Option<f64> {

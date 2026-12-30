@@ -789,6 +789,24 @@ impl Database {
         metric: crate::engine::vector::Metric,
         projection: Option<&[usize]>,
     ) -> Result<Vec<(RowId, f64, Vec<Value>)>, QueryError> {
+        self.score_vector_rows_counted(heap, table, row_ids, txn, column, query, metric, projection, &mut 0)
+    }
+
+    // Only scores produced in the page visitor count as fused. Undo and
+    // old-layout fallbacks still contribute to the total heap reranks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score_vector_rows_counted(
+        &self,
+        heap: &HeapHandle,
+        table: &TableSchema,
+        row_ids: &[RowId],
+        txn: TxnView,
+        column: usize,
+        query: &crate::vector::VectorValue,
+        metric: crate::engine::vector::Metric,
+        projection: Option<&[usize]>,
+        fused: &mut u64,
+    ) -> Result<Vec<(RowId, f64, Vec<Value>)>, QueryError> {
         self.check_primary_read_view(table, txn)?;
         let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
         let DataTypeKind::Vector {
@@ -911,6 +929,7 @@ impl Database {
                     })
                 })?
             };
+            *fused += (out.len() - base) as u64;
             _io.rows((out.len() - base) as u64);
         crate::engine::perf_events::record_work(crate::engine::perf_events::WorkField::HandlerReadRnd,(out.len() - base) as u64);
         crate::engine::perf_events::record_rows_examined((out.len() - base) as u64);

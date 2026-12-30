@@ -605,6 +605,24 @@ result slots. `vector_expanded_members` counts inspected member positions
 and `vector_pending_peak` measures queued rows and group continuations
 in a native filtered cursor. Cached candidates can avoid member expansion.
 
+On ordinary HNSW probes the mapped and native graph paths report
+`vector_navigation_visits` for expanded level-zero nodes,
+`vector_navigation_edges` for inspected adjacency entries, and
+`vector_navigation_distances` for scored nodes, including the entry point.
+An exhaustive native probe counts all groups as visits and scores only
+nonempty groups. Upper-level greedy descent is excluded. A candidate cache
+hit can return results without traversal.
+
+`vector_navigation_batches4` counts four-neighbor batches submitted by
+the compact cosine or native batch path. A batch can use scalar fallback.
+`vector_navigation_group_checks` counts actual native group membership
+checks during traversal. Graphs with no empty groups can skip them.
+`vector_index_reranks` counts exact index scores after mapped approximate
+navigation. Heap scores are reported separately by `vector_heap_reranks`.
+`vector_fused_reranks` counts scores obtained directly in the page visitor,
+excluding rows that required the fallback reader. Tree output omits zero
+counters. Other paths can leave unsupported traversal counters at zero.
+
 `vector_overlay_entries` and `vector_overlay_rows` count pending vector
 changes before and after deduplication within each partition search.
 `vector_memory_fallbacks`, `vector_visibility_fallbacks`,
