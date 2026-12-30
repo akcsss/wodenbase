@@ -34,22 +34,24 @@ wodenbase 兼容 MySQL 经典协议和常用 SQL，让**大部分应用无需改
 
 **实测亮点** · [16 vCPU 每秒约 133 万次点查](#点查询吞吐量) · [22 条 TPC-H 衍生查询加速 23.83 倍](#mysql-性能对比) · [32 GiB 内存限制下向量检索吞吐量达 pgvector 的 2.39 倍](#向量检索)
 
-**[下载 wodenbase 1.2.0](#快速开始)** · 2026 年 12 月 27 日发布 · [发布说明与升级检查](docs/release-notes-1.2.0.md) · [Docker](#docker) · [源码构建](#从源码构建)
+**[下载 wodenbase 1.2.1](#快速开始)** · 2026 年 12 月 30 日发布 · [发布说明与升级检查](docs/release-notes-1.2.1.md) · [Docker](#docker) · [源码构建](#从源码构建)
 
 ## 快速开始
 
-下载 [wodenbase 1.2.0](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup`、`wodenbase_replication` 和许可材料。Linux 包包含 systemd 安装脚本，Windows 包包含原生服务安装脚本。请使用 `SHA256SUMS` 校验下载文件。
+**从 1.2.0 升级前请先备份。** [原地存储升级](docs/release-notes-1.2.1.md#moving-from-120-to-121)是单向的，升级后不能直接换回旧版程序。
+
+下载 [wodenbase 1.2.1](https://github.com/yzsind/wodenbase/releases/tag/v1.2.1)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup`、`wodenbase_replication` 和许可材料。Linux 包包含 systemd 安装脚本，Windows 包包含原生服务安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 
 GitHub 与中国加速下载地址提供相同文件。
 
 | 平台或文件 | GitHub | 中国加速下载 |
 | --- | --- | --- |
-| macOS Apple Silicon | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.0/wodenbase-1.2.0-macos-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.0/wodenbase-1.2.0-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.0/wodenbase-1.2.0-linux-x86_64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.0/wodenbase-1.2.0-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.0/wodenbase-1.2.0-linux-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.0/wodenbase-1.2.0-linux-arm64.tar.gz) |
-| Windows x64 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.0/wodenbase-1.2.0-windows-x86_64.zip) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.0/wodenbase-1.2.0-windows-x86_64.zip) |
-| 构建信息 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.0/wodenbase-1.2.0-build-info.json) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.0/wodenbase-1.2.0-build-info.json) |
-| SHA-256 校验和 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.0/SHA256SUMS) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.0/SHA256SUMS) |
+| macOS Apple Silicon | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.1/wodenbase-1.2.1-macos-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.1/wodenbase-1.2.1-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.1/wodenbase-1.2.1-linux-x86_64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.1/wodenbase-1.2.1-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.1/wodenbase-1.2.1-linux-arm64.tar.gz) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.1/wodenbase-1.2.1-linux-arm64.tar.gz) |
+| Windows x64 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.1/wodenbase-1.2.1-windows-x86_64.zip) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.1/wodenbase-1.2.1-windows-x86_64.zip) |
+| 构建信息 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.1/wodenbase-1.2.1-build-info.json) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.1/wodenbase-1.2.1-build-info.json) |
+| SHA-256 校验和 | [下载](https://github.com/yzsind/wodenbase/releases/download/v1.2.1/SHA256SUMS) | [下载](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.2.1/SHA256SUMS) |
 
 ### 运行下载的二进制程序
 
@@ -131,10 +133,8 @@ ORDER BY revenue_rank, region;
 Cargo 使用仓库 `rust-toolchain.toml` 固定的 Rust 1.95.0；以下 shell 命令适用于 macOS 和 Linux。
 各平台要求见[源码构建环境](docs/hardware-and-os-requirements.md#build-toolchain-building-from-source)。
 
-从当前源码构建 **1.2.1** 时，在仓库根目录从 `cargo build` 开始执行。前两条命令用于获取已发布的 1.2.0 源码。
-
 ```bash
-git clone --branch v1.2.0 https://github.com/yzsind/wodenbase.git wodenbase
+git clone --branch v1.2.1 https://github.com/yzsind/wodenbase.git wodenbase
 cd wodenbase
 cargo build --release --locked --bin wodenbase
 

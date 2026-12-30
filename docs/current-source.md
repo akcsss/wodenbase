@@ -3,13 +3,15 @@
 This checkout builds the server, CLI and migration tool at **1.2.1**.
 The MySQL compatibility baseline remains **8.0.46**.
 
-The [1.2.0 release notes](release-notes-1.2.0.md) cover Jieba search,
-spatial SQL, the migration client, performance improvements and upgrade
-checks since [1.1.5](release-notes-1.1.5.md).
-The [official release](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)
-provides PGO packages, build information and SHA-256 checksums. See the
-[distribution notes](release-notes-1.2.0.md#validation-and-distribution)
-for platform and verification scope.
+The [1.2.1 release notes](release-notes-1.2.1.md) describe online configuration,
+SQL and JSON improvements, migration defaults and fixes since 1.2.0.
+The [official release](https://github.com/yzsind/wodenbase/releases/tag/v1.2.1)
+includes PGO packages, build information and SHA-256 checksums.
+
+**Back up before opening a 1.2.0 directory.** The
+[one-way upgrade](changing-versions.md#upgrading-a-v9-row-and-v15-undo-directory-in-place)
+supports eligible v9 rows and v15 undo. New rows and undo use v13 and v19.
+Create a new full backup and reseed native replicas with the same build.
 
 Physical compatibility is determined by the format versions below, including
 per-index Jieba versions. For a downloaded package, use the documentation at

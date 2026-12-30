@@ -1,6 +1,6 @@
 # wodenbase_replication
 
-The corrected [wodenbase 1.2.0 release packages](https://github.com/yzsind/wodenbase/releases/tag/v1.2.0)
+The [wodenbase 1.2.1 release packages](https://github.com/yzsind/wodenbase/releases/tag/v1.2.1)
 include this PGO-optimized executable for macOS ARM64, Linux x86_64, Linux ARM64
 and Windows x64. On Windows, use `wodenbase_replication.exe`. Source builds and
 standalone tests continue to use this directory's independent Cargo manifest.

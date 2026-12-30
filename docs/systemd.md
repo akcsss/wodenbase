@@ -1,7 +1,7 @@
 # Linux systemd Installation
 
 Install wodenbase as a systemd service with a dedicated account and private
-configuration. The [Linux x86_64 and ARM64 archives](release-notes-1.2.0.md#downloads)
+configuration. The [Linux x86_64 and ARM64 archives](release-notes-1.2.1.md#downloads)
 include `install-systemd.sh` and a prebuilt server. No Rust toolchain is required.
 
 The host must run systemd as its system manager and provide Bash,
