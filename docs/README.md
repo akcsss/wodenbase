@@ -12,8 +12,7 @@ Linux x86_64, Linux ARM64 or Windows x64, or [start with Docker](dockerhub.md#qu
 | **Speed up a report** | [Write analytical SQL](analytical-queries.md) · [Inspect the plan](optimizer-and-operators.md) · [Check scan pruning](zone-maps.md) · [Compare workloads](performance-comparison.md) |
 | **Deploy and operate** | [Configure access](security-deployment.md) · [Monitor the server](monitoring-pmm.md) · [Back up and restore](backup-and-recovery.md) · [Set up a standby](native-replication.md) |
 
-These guides cover **[1.2.1](release-notes-1.2.1.md)**. Back up before the
-[one-way storage upgrade](release-notes-1.2.1.md#moving-from-120-to-121). Review the
+These guides cover **[1.2.1](release-notes-1.2.1.md)**. Review the
 [current source changes](current-source.md) and [version compatibility](changing-versions.md)
 before upgrading an existing instance. For a downloaded release, use the
 documentation at the matching Git tag.

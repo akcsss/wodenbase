@@ -34,11 +34,9 @@ wodenbase 兼容 MySQL 经典协议和常用 SQL，让**大部分应用无需改
 
 **实测亮点** · [16 vCPU 每秒约 133 万次点查](#点查询吞吐量) · [22 条 TPC-H 衍生查询加速 23.83 倍](#mysql-性能对比) · [32 GiB 内存限制下向量检索吞吐量达 pgvector 的 2.39 倍](#向量检索)
 
-**[下载 wodenbase 1.2.1](#快速开始)** · 2026 年 12 月 30 日发布 · [发布说明与升级检查](docs/release-notes-1.2.1.md) · [Docker](#docker) · [源码构建](#从源码构建)
+**[下载 wodenbase 1.2.1](#快速开始)** · 2026 年 12 月 30 日发布 · [发布说明](docs/release-notes-1.2.1.md) · [Docker](#docker) · [源码构建](#从源码构建)
 
 ## 快速开始
-
-**从 1.2.0 升级前请先备份。** [原地存储升级](docs/release-notes-1.2.1.md#moving-from-120-to-121)是单向的，升级后不能直接换回旧版程序。
 
 下载 [wodenbase 1.2.1](https://github.com/yzsind/wodenbase/releases/tag/v1.2.1)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup`、`wodenbase_replication` 和许可材料。Linux 包包含 systemd 安装脚本，Windows 包包含原生服务安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 

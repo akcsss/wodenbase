@@ -2,53 +2,13 @@
 
 [Official release](https://github.com/yzsind/wodenbase/releases/tag/v1.2.1) ·
 [Downloads](#downloads) · [New features](#new-features) ·
-[Performance improvements](#performance-improvements) · [Fixes](#fixes)
+[Performance improvements](#performance-improvements) · [Fixes](#fixes) ·
+[Upgrade guide](changing-versions.md)
 
 Compared with [1.2.0](release-notes-1.2.0.md), this release lets operators
 change more settings online, reduces repeated work in joins and large JSON
 updates, and adds a way to compare read-only queries before migration.
 The MySQL compatibility baseline remains **8.0.46**.
-
-> **Back up before starting 1.2.1 on a 1.2.0 data directory.** The first
-> writable startup can perform a one-way storage upgrade. Keep the original
-> binary, a verified backup and its keys. Switching binaries alone cannot
-> roll back the upgrade.
-
-## Moving from 1.2.0 to 1.2.1
-
-| Physical format | 1.2.0 | 1.2.1 |
-| --- | --- | --- |
-| MVCC row | 9 | 13 |
-| Undo binary | 15 | 19 |
-| Catalog / WAL | 80 / 45 | 80 / 45 |
-| Heap page / overflow / JSONB | 15 / 4 / 1 | 15 / 4 / 1 |
-
-1. **Rehearse on a copy.** Check the [format registry](storage-format-versions.md).
-   An initialized directory with v9 rows and v15 undo qualifies only when all
-   other core formats match. Otherwise use a logical export and import into
-   a fresh directory. The intermediate v10/v16 through v12/v18 development
-   formats do not qualify.
-2. **Stop the old server.** Start 1.2.1 in normal writable mode with WAL
-   durability. Memory mode, read-only opens and offline backup preparation
-   cannot initiate the upgrade. The server records the upgrade before WAL
-   replay and keeps the storage UUID. If interrupted, restart with 1.2.1.
-   Never replace the control file or clear its flags.
-3. **Verify the result.** Wait for the MySQL listener, check critical queries,
-   indexes and historical reads, then test a restart. Old and new rows can
-   share a page. New writes convert legacy rows as needed, avoiding a full
-   rewrite at startup. Old undo remains readable until purged or compacted.
-4. **Create a new full backup and reseed native replicas** with the same
-   build. The directory upgrade does not authorize cross-version physical
-   restore or rolling native replication upgrades.
-5. **To roll back**, restore the pre-upgrade backup with 1.2.0 into a separate
-   directory and reconcile later writes, or transfer current data logically
-   to a fresh 1.2.0 instance. The mixed-format requirement survives checkpoints.
-   Review [stored name casing](changing-versions.md#stored-object-name-casing)
-   before moving routines, triggers or events back to 1.2.0.
-
-See the [in-place upgrade guide](changing-versions.md#upgrading-a-v9-row-and-v15-undo-directory-in-place)
-for recovery details and [migration defaults](#migration-defaults) before
-running existing transfer scripts.
 
 ## Downloads
 

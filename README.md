@@ -39,12 +39,10 @@ indexes alongside native vector search.
 [2.39× pgvector throughput at 32 GiB](#vector-retrieval)
 
 **[Download wodenbase 1.2.1](#quick-start)** · Released December 30, 2026 ·
-[Release notes and upgrade checks](docs/release-notes-1.2.1.md) ·
+[Release notes](docs/release-notes-1.2.1.md) ·
 [Docker](#docker) · [Build from source](#build-from-source)
 
 ## Quick Start
-
-**Upgrading from 1.2.0?** Back up first. The [in-place storage upgrade](docs/release-notes-1.2.1.md#moving-from-120-to-121) is one way.
 
 Download [wodenbase 1.2.1](https://github.com/yzsind/wodenbase/releases/tag/v1.2.1).
 Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup`, `wodenbase_replication` and license

@@ -8,7 +8,7 @@ reports keep their identified versions, settings and evaluation boundaries.
 The server, CLI and migration tool in this checkout use version `1.2.1`.
 The [1.2.1 release](https://github.com/yzsind/wodenbase/releases/tag/v1.2.1)
 provides PGO packages, build information and SHA-256 checksums. See the
-[release notes](release-notes-1.2.1.md) for changes, upgrade checks and
+[release notes](release-notes-1.2.1.md) for changes and
 validation scope. Read [current source changes](current-source.md) and
 [changing versions](changing-versions.md) before reusing a data directory,
 restoring a physical backup, or connecting native replicas. A product version

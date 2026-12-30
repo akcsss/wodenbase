@@ -1,7 +1,5 @@
 # Changing wodenbase Versions
 
-See the [1.2.1 upgrade checklist](release-notes-1.2.1.md#moving-from-120-to-121)
-before starting a 1.2.1 binary on a 1.2.0 directory.
 Check the [physical format versions](storage-format-versions.md) before
 changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
