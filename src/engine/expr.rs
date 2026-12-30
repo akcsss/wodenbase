@@ -263,32 +263,16 @@ pub(crate) fn capture_index_settings() -> PolicyExpressionSettings {
 /// Resolve SYSTEM to a portable IANA name instead of binding persistent
 /// membership to the machine that happens to replay a write.
 pub(crate) fn persistent_index_system_zone() -> Option<&'static str> {
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        #[cfg(windows)]
-        let name = iana_time_zone::get_timezone().ok();
-        #[cfg(not(windows))]
-        let name = {
-            let link = std::fs::read_link("/etc/localtime").ok();
-            link.as_ref()
-                .and_then(|p| p.to_str())
-                .and_then(|p| p.split_once("/zoneinfo/").map(|(_, name)| name.to_string()))
-                .or_else(|| {
-                    std::fs::read_to_string("/etc/timezone")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                })
-        };
-        name.filter(|name| crate::engine::tz::find_named_zone(name).is_some())
-    })
-    .as_deref()
+    crate::engine::tz::system_zone_name()
 }
 
 #[cfg(all(test, windows))]
 #[test]
 fn persistent_system_zone_uses_portable_windows_name() {
     let name = persistent_index_system_zone().expect("resolve the Windows system IANA time zone");
-    assert_eq!(name, iana_time_zone::get_timezone().unwrap());
+    if std::env::var_os("TZ").is_none() {
+        assert_eq!(name, iana_time_zone::get_timezone().unwrap());
+    }
     assert!(crate::engine::tz::find_named_zone(name).is_some());
     let settings = capture_index_settings();
     assert_eq!(settings.time_zone, name);
@@ -1870,16 +1854,13 @@ pub(crate) fn session_time_zone_is_fixed() -> bool {
 /// matters once `SET timestamp` rewinds the session clock.
 pub(crate) fn session_time_offset_seconds_at(utc_epoch: i64) -> i64 {
     with_session_view(|view| {
-        let tz = view.map(|v| v.time_zone().to_string()).unwrap_or_default();
+        let tz = view.as_ref().map(|v| v.time_zone()).unwrap_or_default();
         if tz.is_empty() || tz.eq_ignore_ascii_case("SYSTEM") {
             if let Some(zone) = INDEX_SYSTEM_ZONE.with(|s| s.borrow().clone()) {
                 return i64::from(zone.offset_at_utc(utc_epoch));
             }
-            return chrono::DateTime::from_timestamp(utc_epoch, 0)
-                .map(|dt| i64::from(dt.with_timezone(&chrono::Local).offset().local_minus_utc()))
-                .unwrap_or(0);
         }
-        crate::engine::sysvar::builtin::tz::session_offset_seconds_at(&tz, utc_epoch).unwrap_or(0)
+        crate::engine::sysvar::builtin::tz::session_offset_seconds_at(tz, utc_epoch).unwrap_or(0)
     })
 }
 
@@ -19443,10 +19424,7 @@ pub(crate) fn fill_session_timestamp_date_numbers(
 /// installed (matches `SYSTEM`).
 fn session_tz_spec() -> Result<TzSpec, QueryError> {
     let tz = with_session_view(|view| view.map(|v| v.time_zone().to_string()).unwrap_or_default());
-    if tz.is_empty() {
-        return Ok(TzSpec::System);
-    }
-    resolve_tz_spec(&tz)
+    resolve_tz_spec(if tz.is_empty() { "SYSTEM" } else { &tz })
 }
 
 pub(crate) const TZ_SPEC_CACHE_CAPACITY: usize = 64;

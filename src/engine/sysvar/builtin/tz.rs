@@ -230,29 +230,8 @@ fn parse_signed_offset(raw: &str) -> Option<(char, u32, u32)> {
     Some((sign, h, m))
 }
 
-static SYSTEM_TZ: OnceLock<String> = OnceLock::new();
-
 pub fn detect_system_time_zone() -> String {
-    SYSTEM_TZ
-        .get_or_init(|| {
-            if let Ok(tz) = std::env::var("TZ") {
-                if !tz.trim().is_empty() {
-                    return tz;
-                }
-            }
-            for path in ["/etc/localtime", "/var/db/timezone/localtime"] {
-                if let Ok(target) = std::fs::read_link(path) {
-                    let text = target.to_string_lossy();
-                    if let Some((_, zone)) = text.split_once("zoneinfo/") {
-                        if !zone.is_empty() {
-                            return zone.to_string();
-                        }
-                    }
-                }
-            }
-            chrono::Local::now().format("%Z").to_string()
-        })
-        .clone()
+    crate::engine::tz::system_zone_display().to_owned()
 }
 
 #[cfg(test)]
@@ -268,7 +247,10 @@ pub fn session_offset_seconds(tz: &str) -> Option<i64> {
 /// instant — named zones with DST resolve the offset in effect *then*,
 /// which matters when `SET timestamp` rewinds the session clock.
 pub fn session_offset_seconds_at(tz: &str, utc_epoch: i64) -> Option<i64> {
-    if tz.eq_ignore_ascii_case("SYSTEM") {
+    if tz.is_empty() || tz.eq_ignore_ascii_case("SYSTEM") || tz.eq_ignore_ascii_case("LOCAL") {
+        if let Some(zone) = crate::engine::tz::find_system_zone() {
+            return Some(i64::from(zone.offset_at_utc(utc_epoch)));
+        }
         return system_offset_seconds_at(utc_epoch);
     }
     if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {

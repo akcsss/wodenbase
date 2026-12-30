@@ -207,6 +207,18 @@ second range. With both log_bin and sql_log_bin enabled, values outside that wir
 are rejected with 1264 before row mutation. Native WAL replication preserves the full range;
 sql_log_bin=0 permits local extended-range writes that are absent from the MySQL binlog.
 
+With the default `time_zone = 'SYSTEM'`, the server resolves the process time
+zone once. Set `TZ=UTC` or an IANA name such as `TZ=Asia/Shanghai` before
+starting the server to override the host zone. An empty `TZ` selects UTC.
+Without `TZ`, the host configuration applies. Explicit session zones take
+precedence. Inspect `@@system_time_zone` and `@@session.time_zone` together.
+
+Functional and partial indexes keep the time zone recorded at creation.
+Changing `TZ` does not rewrite stored timestamps or existing index keys.
+If an expression depends on different time zone rules in the current session,
+the optimizer cannot assume its stored keys or membership still match.
+For portable index definitions, use a resolvable IANA zone or UTC.
+
 DATE assignment distinguishes numeric values from character fields: numeric `127`
 represents `2000-01-27`, while the incomplete character date `'127'` raises 1292
 in strict mode, or stores the zero date with a warning in non-strict mode.

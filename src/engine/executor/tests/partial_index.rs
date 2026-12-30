@@ -954,3 +954,95 @@ fn partial_index_sibling_does_not_disable_complete_point_cache() {
     };
     assert!(std::sync::Arc::ptr_eq(&first, second));
 }
+
+#[test]
+fn system_zone_override_preserves_history_and_index_bindings() {
+    const FIXTURE: &str = "WB_SYSTEM_TZ_REOPEN_FIXTURE";
+    let Some(path) = std::env::var_os(FIXTURE) else {
+        // Each server process resolves SYSTEM once. Never mutate the parent
+        // environment or rely on a particular time zone on the test runner.
+        let dir = tempfile::tempdir().unwrap();
+        for tz in ["Asia/Shanghai", "UTC"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::executor::tests::partial_index::system_zone_override_preserves_history_and_index_bindings",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, dir.path())
+                .env("TZ", tz)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "TZ={tz}: {}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    };
+    let e = open_strict_test_engine(std::path::Path::new(&path));
+    let tz = std::env::var("TZ").unwrap();
+    let shanghai = tz == "Asia/Shanghai";
+    let mut session = SessionContext::default();
+    let mut exec = |sql: &str| {
+        e.execute_with_session(&mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    };
+    exec("SET time_zone='SYSTEM'");
+    exec("SET timestamp=1704067200");
+    assert_eq!(
+        result_rows(exec(
+            "SELECT @@system_time_zone, HOUR(NOW()), UNIX_TIMESTAMP(NOW())"
+        )),
+        vec![vec![
+            Value::String(tz.clone()),
+            Value::Int(if shanghai { 8 } else { 0 }),
+            Value::Int(1704067200)
+        ]]
+    );
+    exec("SET timestamp=0");
+    if shanghai {
+        exec("CREATE TABLE tz_keys(id INT PRIMARY KEY, k INT, dt DATETIME)");
+        exec("CREATE UNIQUE INDEX p ON tz_keys(k) WHERE CONVERT_TZ(dt,'SYSTEM','UTC')='2024-01-01 00:00:00'");
+        exec("CREATE UNIQUE INDEX f ON tz_keys((HOUR(CONVERT_TZ(dt,'SYSTEM','UTC'))))");
+        exec("INSERT INTO tz_keys VALUES(1,10,'2024-01-01 08:00:00')");
+    } else {
+        // A new process must neither probe the old keys as UTC nor rebind
+        // membership/key generation to UTC for subsequent writes.
+        assert_eq!(
+            result_rows(exec(
+                "SELECT id FROM tz_keys WHERE HOUR(CONVERT_TZ(dt,'SYSTEM','UTC'))=8"
+            )),
+            vec![vec![Value::Int(1)]]
+        );
+        // The original row now has k=11. Only it belongs to the saved
+        // Shanghai predicate, while the UTC query must see only row 2.
+        exec("INSERT INTO tz_keys VALUES(2,11,'2024-01-01 00:00:00')");
+        assert_eq!(
+            result_rows(exec(
+                "SELECT id FROM tz_keys WHERE k=11 AND \
+                 CONVERT_TZ(dt,'SYSTEM','UTC')='2024-01-01 00:00:00'"
+            )),
+            vec![vec![Value::Int(2)]]
+        );
+    }
+    assert_physical_members(&e, "tz_keys", "p");
+    assert_physical_members(&e, "tz_keys", "f");
+    assert_eq!(
+        crate::engine::expr::persistent_index_system_zone(),
+        Some(tz.as_str())
+    );
+    exec("SET @cut=NOW(6)");
+    exec("UPDATE tz_keys SET k=k+1 WHERE id=1");
+    assert_physical_members(&e, "tz_keys", "p");
+    assert_physical_members(&e, "tz_keys", "f");
+    exec("PREPARE tz_read FROM 'SELECT k FROM tz_keys FOR SYSTEM_TIME AS OF ? WHERE id=1'");
+    assert_eq!(
+        result_rows(exec("EXECUTE tz_read USING @cut")),
+        vec![vec![Value::Int(if shanghai { 10 } else { 11 })]]
+    );
+    e.shutdown().unwrap();
+}
