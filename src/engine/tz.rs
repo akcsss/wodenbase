@@ -225,25 +225,94 @@ pub(crate) fn find_named_zone(name: &str) -> Option<Arc<TimeZoneData>> {
     loaded
 }
 
-/// Resolve the host zone once so SYSTEM shares the cached transition lookup
-/// with named zones. Unix reads the active TZif bytes; Windows resolves its
-/// system IANA name against the embedded database. Unresolved hosts retain
-/// the chrono/OS fallback in the caller.
+/// One process-wide snapshot for SQL, scheduler conversions and new index
+/// bindings. Only a resolved, portable name may be saved in the catalog.
+struct SystemZone {
+    name: Option<String>,
+    data: Option<Arc<TimeZoneData>>,
+    display: String,
+}
+
+fn system_zone() -> &'static SystemZone {
+    static SYSTEM: OnceLock<SystemZone> = OnceLock::new();
+    SYSTEM.get_or_init(|| resolve_system_zone(std::env::var("TZ").ok().as_deref()))
+}
+
 pub(crate) fn find_system_zone() -> Option<Arc<TimeZoneData>> {
-    static SYSTEM: OnceLock<Option<Arc<TimeZoneData>>> = OnceLock::new();
-    SYSTEM
-        .get_or_init(|| {
-            #[cfg(windows)]
-            {
-                return find_named_zone(crate::engine::expr::persistent_index_system_zone()?);
-            }
-            #[cfg(not(windows))]
-            std::fs::read("/etc/localtime")
-                .ok()
-                .and_then(|bytes| parse_tzif(&bytes))
-                .map(Arc::new)
+    system_zone().data.clone()
+}
+
+pub(crate) fn system_zone_name() -> Option<&'static str> {
+    system_zone().name.as_deref()
+}
+
+pub(crate) fn system_zone_display() -> &'static str {
+    &system_zone().display
+}
+
+fn resolve_system_zone(tz: Option<&str>) -> SystemZone {
+    if let Some(tz) = tz {
+        // An empty TZ denotes UTC. A leading colon requests a zoneinfo file.
+        // For POSIX rules and other paths leave conversion to chrono::Local;
+        // never substitute the machine's zone or persist it for this process.
+        let raw = if tz.is_empty() { "UTC" } else { tz };
+        let raw = raw.strip_prefix(':').unwrap_or(raw);
+        let name = SEARCH_DIRS
+            .iter()
+            .find_map(|dir| raw.strip_prefix(dir)?.strip_prefix('/'))
+            .unwrap_or(raw)
+            .trim();
+        let data = find_named_zone(name);
+        return SystemZone {
+            name: data
+                .as_ref()
+                .filter(|_| name != "localtime")
+                .map(|_| name.to_owned()),
+            data,
+            display: name.to_owned(),
+        };
+    }
+    #[cfg(windows)]
+    let name = iana_time_zone::get_timezone().ok();
+    #[cfg(not(windows))]
+    let name = std::fs::read_link("/etc/localtime")
+        .ok()
+        .and_then(|link| {
+            link.to_str()?
+                .split_once("zoneinfo/")
+                .map(|(_, name)| name.to_owned())
         })
+        .or_else(|| {
+            // A copied localtime file may outlive a stale /etc/timezone.
+            let name = std::fs::read_to_string("/etc/timezone")
+                .ok()?
+                .trim()
+                .to_owned();
+            let local = std::fs::read("/etc/localtime").ok()?;
+            (is_safe_zone_name(&name)
+                && SEARCH_DIRS.iter().any(|dir| {
+                    std::fs::read(std::path::Path::new(dir).join(&name))
+                        .is_ok_and(|bytes| bytes == local)
+                }))
+            .then_some(name)
+        });
+    let data = name.as_deref().and_then(find_named_zone);
+    let name = name.filter(|_| data.is_some());
+    #[cfg(not(windows))]
+    let data = data.or_else(|| {
+        std::fs::read("/etc/localtime")
+            .ok()
+            .and_then(|bytes| parse_tzif(&bytes))
+            .map(Arc::new)
+    });
+    let display = name
         .clone()
+        .unwrap_or_else(|| chrono::Local::now().format("%Z").to_string());
+    SystemZone {
+        name,
+        data,
+        display,
+    }
 }
 
 /// Zone names come from SQL text — restrict to the IANA charset and
@@ -278,6 +347,22 @@ fn load_zone(name: &str) -> Option<TimeZoneData> {
     #[cfg(windows)]
     if let Some((_, bytes)) = jiff_tzdb::get(name) {
         return parse_tzif(bytes);
+    }
+    // UTC must also be available to a saved SYSTEM binding on hosts
+    // without an installed zoneinfo database.
+    if name == "UTC" {
+        return Some(TimeZoneData {
+            transitions: Vec::new(),
+            offsets: Vec::new(),
+            first_offset: 0,
+            trans_types: Vec::new(),
+            types: vec![LocalTimeType {
+                utoff: 0,
+                is_dst: false,
+                abbreviation: "UTC".into(),
+            }],
+            future_rule: None,
+        });
     }
     None
 }
@@ -847,6 +932,32 @@ fn build_zone_catalog() -> ZoneCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_zone_without_override_uses_the_os_name() {
+        let zone = resolve_system_zone(None);
+        assert_eq!(zone.name.unwrap(), iana_time_zone::get_timezone().unwrap());
+        assert!(zone.data.is_some());
+    }
+
+    #[test]
+    fn system_zone_handles_tz_forms_without_guessing_index_bindings() {
+        for tz in ["", "UTC", ":UTC"] {
+            let zone = resolve_system_zone(Some(tz));
+            assert_eq!(zone.name.as_deref(), Some("UTC"));
+            assert_eq!(zone.data.unwrap().offset_at_utc(0), 0);
+        }
+        let berlin = resolve_system_zone(Some(":Europe/Berlin"));
+        assert_eq!(berlin.name.as_deref(), Some("Europe/Berlin"));
+        let data = berlin.data.unwrap();
+        assert_eq!(data.offset_at_utc(1_673_740_800), 3600);
+        assert_eq!(data.offset_at_utc(1_688_169_600), 7200);
+        for tz in ["EST5EDT,M3.2.0,M11.1.0", ":/custom/zonefile"] {
+            let zone = resolve_system_zone(Some(tz));
+            assert!(zone.name.is_none() && zone.data.is_none());
+        }
+    }
 
     #[test]
     fn rejects_unsafe_names() {

@@ -35,6 +35,13 @@ accepted; each AS OF expression is evaluated once at statement start.
 User variables cannot appear directly in AS OF: bind their values through
 EXECUTE USING as above, or submit a temporal literal.
 
+For a string or `DATETIME` target, `AS OF` interprets the wall clock in the
+session time zone at execution. A `TIMESTAMP` value already identifies an
+instant. With [the default SYSTEM zone](data-types.md), `NOW(6)` and
+`AS OF` use the same process zone even when `TZ` overrides the host zone.
+If you pass a UTC wall clock between sessions, set `time_zone = '+00:00'`
+in both sessions.
+
 `SET GLOBAL` changes the live node. To enable one hour of history now and on
 subsequent starts, run the following before the first change you need to track.
 
