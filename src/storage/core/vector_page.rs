@@ -2629,6 +2629,49 @@ impl VectorIndexFile {
         Ok(vid_make(new_page, index))
     }
 
+    // The mapping verifies the page on first touch and is revoked before
+    // writes. If it disappears between pages, resume through the pool.
+    fn with_ivf_page(
+        &self,
+        page_id: u64,
+        codes_only: bool,
+        mut visit: impl FnMut(&[u8]) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let wanted = |bytes: &[u8]| {
+            !codes_only
+                || (matches!(
+                    read_u32(bytes, IVF_CODE_OFF_TAG),
+                    IVF_CODE_TAG | IVF_SPLIT_CODE_TAG | IVF_PREFIX_TAG
+                ) && read_u16(bytes, NODE_OFF_SLOT_COUNT) == 0)
+        };
+        if let Some(result) = self.with_navigation_mapping(|view| {
+            let bytes = view
+                .page(vid_make(page_id, 0))
+                .map_err(|_| crate::engine::vector::persistence::corrupt())?;
+            if wanted(bytes) {
+                visit(bytes)
+            } else {
+                Ok(())
+            }
+        }) {
+            return result;
+        }
+        let require_checksum = !self.build_mode.load(Ordering::Acquire);
+        self.buffer_pool
+            .with_raw_page(self.page_key(page_id), |bytes| {
+                if !wanted(bytes) {
+                    return Ok(());
+                }
+                if read_u32(bytes, 0) != VEC_NODE_MAGIC
+                    || read_u16(bytes, 4) != VEC_PAGE_VERSION
+                    || (require_checksum && read_u32(bytes, 16) != page_checksum(bytes, 16))
+                {
+                    return Err(crate::engine::vector::persistence::corrupt());
+                }
+                visit(bytes)
+            })
+    }
+
     /// Visit the stable posting location and data vid of each IVF scan code.
     pub(crate) fn for_each_ivf_code_location(
         &self,
@@ -2637,39 +2680,25 @@ impl VectorIndexFile {
         mut f: impl FnMut(u64, VecId),
     ) -> Result<(), QueryError> {
         let next = self.meta_state.lock().meta.node_next_page_id;
-        let require_checksum = !self.build_mode.load(Ordering::Acquire);
         for page_id in 1..next {
-            self.buffer_pool
-                .with_raw_page(self.page_key(page_id), |bytes| {
-                    if read_u32(bytes, 0) != VEC_NODE_MAGIC
-                        || !matches!(
-                            read_u32(bytes, IVF_CODE_OFF_TAG),
-                            IVF_CODE_TAG | IVF_SPLIT_CODE_TAG | IVF_PREFIX_TAG
-                        )
-                        || read_u16(bytes, NODE_OFF_SLOT_COUNT) != 0
-                    {
-                        return Ok(());
-                    }
-                    if require_checksum && read_u32(bytes, 16) != page_checksum(bytes, 16) {
-                        return Err(error(
-                            crate::error::catalog::ER_INDEX_CORRUPT,
-                            "corrupt vector index page checksum",
-                        ));
-                    }
-                    let count = ivf_posting_count(bytes, code_len, first_len).ok_or_else(|| {
-                        error(
-                            crate::error::catalog::ER_INDEX_CORRUPT,
-                            "corrupt IVF scan-code page",
-                        )
-                    })?;
-                    let layout =
-                        IvfCodeLayout::new(code_len, first_len, read_u32(bytes, IVF_CODE_OFF_TAG));
-                    for index in 0..count {
-                        let (start, _) = layout.offsets(index);
-                        f(vid_make(page_id, index as u16), read_u64(bytes, start));
-                    }
-                    Ok(())
+            if page_id % 128 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            self.with_ivf_page(page_id, true, |bytes| {
+                let count = ivf_posting_count(bytes, code_len, first_len).ok_or_else(|| {
+                    error(
+                        crate::error::catalog::ER_INDEX_CORRUPT,
+                        "corrupt IVF scan-code page",
+                    )
                 })?;
+                let layout =
+                    IvfCodeLayout::new(code_len, first_len, read_u32(bytes, IVF_CODE_OFF_TAG));
+                for index in 0..count {
+                    let (start, _) = layout.offsets(index);
+                    f(vid_make(page_id, index as u16), read_u64(bytes, start));
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -3765,7 +3794,11 @@ impl VectorIndexFile {
         let next = self.meta_state.lock().meta.node_next_page_id;
         let require_checksum = !self.build_mode.load(Ordering::Acquire);
         for page_id in 1..next {
-            self.visit_node_page(page_id, require_checksum, &mut f)?;
+            self.visit_node_page(
+                page_id,
+                require_checksum,
+                &mut |vid, row, deleted, _, bytes| f(vid, row, deleted, bytes),
+            )?;
         }
         Ok(())
     }
@@ -3785,7 +3818,7 @@ impl VectorIndexFile {
                 return Ok(false);
             }
             page.clear();
-            self.visit_node_page(page_id, require_checksum, &mut |vid, _, deleted, _| {
+            self.visit_node_page(page_id, require_checksum, &mut |vid, _, deleted, _, _| {
                 page.push((vid, deleted));
                 Ok(())
             })?;
@@ -3796,11 +3829,36 @@ impl VectorIndexFile {
         Ok(true)
     }
 
+    /// Visit checked native level-zero records in increasing VID order.
+    pub(crate) fn visit_ivf_headers(
+        &self,
+        mut visit: impl FnMut(VecId, RowId, bool, usize, u8) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let next = self.meta_state.lock().meta.node_next_page_id;
+        let payload = self.native_payload_bytes()?;
+        let corrupt = crate::engine::vector::persistence::corrupt;
+        for page in 1..next {
+            if page % 128 == 0 {
+                crate::engine::cancel::check_cancelled()?;
+            }
+            self.with_ivf_page(page, false, |data| {
+                Self::visit_node_slots(page, data, &mut |vid, row, deleted, level, bytes| {
+                    if level != 0 || payload == 0 || bytes.len() < 8 + payload {
+                        return Err(corrupt());
+                    }
+                    let list = usize::try_from(read_u64(bytes, 0)).map_err(|_| corrupt())?;
+                    visit(vid, row, deleted, list, bytes[8])
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     fn visit_node_page(
         &self,
         page_id: u64,
         require_checksum: bool,
-        f: &mut impl FnMut(VecId, RowId, bool, &[u8]) -> Result<(), QueryError>,
+        f: &mut impl FnMut(VecId, RowId, bool, u8, &[u8]) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         // Reverse-index construction needs only the ten-byte header.
         // Borrow one page instead of cloning it and allocating/decoding
@@ -3815,23 +3873,32 @@ impl VectorIndexFile {
                         "corrupt vector index page checksum",
                     ));
                 }
-                let slot_count = read_u16(bytes, NODE_OFF_SLOT_COUNT);
-                for slot in 0..slot_count {
-                    let offset = node_record_offset(bytes, slot)?;
-                    let flags = bytes[offset];
-                    if flags & REC_FLAG_INITIALIZED != 0 {
-                        f(
-                            vid_make(page_id, slot),
-                            vec_unpack_row(read_u64(bytes, offset + 2)),
-                            flags & REC_FLAG_TOMBSTONE != 0,
-                            bytes
-                                .get(offset + 10..)
-                                .ok_or_else(crate::engine::vector::persistence::corrupt)?,
-                        )?;
-                    }
-                }
-                Ok(())
+                Self::visit_node_slots(page_id, bytes, f)
             })
+    }
+
+    fn visit_node_slots(
+        page_id: u64,
+        bytes: &[u8],
+        f: &mut impl FnMut(VecId, RowId, bool, u8, &[u8]) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let slot_count = read_u16(bytes, NODE_OFF_SLOT_COUNT);
+        for slot in 0..slot_count {
+            let offset = node_record_offset(bytes, slot)?;
+            let flags = bytes[offset];
+            if flags & REC_FLAG_INITIALIZED != 0 {
+                f(
+                    vid_make(page_id, slot),
+                    vec_unpack_row(read_u64(bytes, offset + 2)),
+                    flags & REC_FLAG_TOMBSTONE != 0,
+                    bytes[offset + 1],
+                    bytes
+                        .get(offset + 10..)
+                        .ok_or_else(crate::engine::vector::persistence::corrupt)?,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4860,6 +4927,65 @@ mod vector_page_tests {
                 assert!(view.record(good).is_ok());
             })
             .unwrap();
+    }
+
+    #[test]
+    fn ivf_header_reads_reuse_checked_pages_and_reject_unknown_versions() {
+        use crate::engine::vector::Metric;
+        use crate::vector::VectorDataType;
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(parking_lot::Mutex::new(
+            LogManager::open(dir.path()).unwrap(),
+        ));
+        let pool = test_pool(&log);
+        let file = VectorIndexFile::open_with_durability(
+            dir.path().join("ivf.hvec"),
+            log,
+            DurabilityMode::Relaxed,
+            pool,
+            native_vector_geometry(VectorDataType::Float32, 8),
+            Metric::L2.as_u8(),
+            2,
+            0,
+            1,
+        )
+        .unwrap();
+        file.begin_build();
+        let row = RowId::new(7, 3);
+        let vid = file
+            .append_native_ivf_entry(row, &[0; 32], 4, &AtomicU64::new(0))
+            .unwrap();
+        file.finalize_build(0).unwrap();
+        let read = || {
+            let mut records = Vec::new();
+            file.visit_ivf_headers(|vid, row, deleted, list, _| {
+                records.push((vid, row, deleted, list));
+                Ok(())
+            })?;
+            Ok::<_, QueryError>(records)
+        };
+        assert!(file.prepare_navigation_mapping().unwrap());
+        assert_eq!(read().unwrap(), vec![(vid, row, false, 4)]);
+        let page = vid_page(vid) as usize;
+        assert!(file
+            .with_navigation_mapping(|view| {
+                view.verified[page / 64].load(Ordering::Relaxed) & (1 << (page % 64)) != 0
+            })
+            .unwrap());
+        file.set_tombstone(0, vid, true).unwrap();
+        assert!(file.with_navigation_mapping(|_| ()).is_none());
+        assert_eq!(read().unwrap(), vec![(vid, row, true, 4)]);
+        assert!(file.prepare_navigation_mapping().unwrap());
+        assert_eq!(read().unwrap(), vec![(vid, row, true, 4)]);
+        // The ordinary page writer seals a valid checksum for the bad version.
+        file.rmw_node_page(0, vid_page(vid), |bytes| {
+            write_u16(bytes, 4, VEC_PAGE_VERSION + 1);
+            Ok(((), true))
+        })
+        .unwrap();
+        assert!(read().is_err());
+        assert!(file.prepare_navigation_mapping().unwrap());
+        assert!(read().is_err());
     }
 
     #[test]

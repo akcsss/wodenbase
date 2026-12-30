@@ -71,6 +71,13 @@ pub(crate) struct VectorSearchResult {
     pub training_pending: bool,
     /// The concrete backend may clamp the requested width to its population.
     pub effective_effort: usize,
+    /// All live postings in the selected lists fit, even at an exact size tie.
+    pub ivf_prefix_complete: bool,
+    pub ivf_centers: usize,
+    pub ivf_visited: usize,
+    pub ivf_tombstones: usize,
+    pub ivf_pruned: usize,
+    pub ivf_cache_hit: bool,
     pub native_ef: usize,
     pub empty_groups: usize,
     pub expanded_members: usize,
@@ -87,6 +94,8 @@ pub(crate) struct VectorSearchResult {
 pub(crate) struct VectorIndexRuntimeStats {
     /// How many per-partition graphs are warm (1 for an unpartitioned table).
     pub partitions_loaded: u32,
+    /// Per loaded IVF leaf, whether the persistent quantizer is pending.
+    pub ivf_pending: std::collections::HashMap<u64, bool>,
     /// Total nodes including tombstones, summed across loaded partitions.
     pub total_nodes: u64,
     /// Live (non-tombstoned) nodes.
@@ -193,6 +202,7 @@ impl VectorIndexRuntimeStats {
 
             ivf.accumulate_lists(self);
             if let Some(file) = ivf.file() {
+                self.tombstones_on_disk += u64::from(ivf.stale_count());
                 self.paged_file_size_bytes += file.file_size_bytes();
                 self.finalized =
                     (self.partitions_loaded == 1 || self.finalized) && file.is_finalized();

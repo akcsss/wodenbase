@@ -320,3 +320,92 @@ fn vector_release_purge_drain_preserves_oom_and_requeues_work() {
     assert!(err.is(crate::error::catalog::ER_OUTOFMEMORY), "{err:?}");
     assert!(db.vector_purges_pending.load(Ordering::Acquire) > 0);
 }
+
+#[test]
+fn ivf_image_admits_readers_but_fences_tail_and_registry_swap() {
+    if !vector_storage_paged() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = engine(dir.path());
+    engine
+        .execute("CREATE TABLE gate_test(id INT PRIMARY KEY,v VECTOR(2) NOT NULL)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO gate_test VALUES(1,'[1,2]'),(2,'[2,3]')")
+        .unwrap();
+    engine
+        .execute("CREATE INDEX ix ON gate_test(v) USING IVF WITH(nlist=2)")
+        .unwrap();
+    let db = engine.database();
+    let table = db.table("test.gate_test").unwrap();
+    let index = table.indexes.iter().find(|i| i.is_vector()).unwrap();
+    let old = db
+        .vector_graph_get_or_build_for_partition(&table, index, table.id)
+        .unwrap();
+    IVF_IMAGE_HOOK.set(Some(|db, id| {
+        assert!(db.vector_indexes.try_read().is_some());
+        assert!(db.vector_indexes.try_write().is_none());
+        assert!(db.vector_publish_gate(id).try_read().is_none());
+        assert!(db.vector_publish_gate(id + 1).try_read().is_some());
+    }));
+    let new = db.rebuild_vector_for_test(&table, index, table.id).unwrap();
+    assert!(IVF_IMAGE_HOOK.take().is_none());
+    assert!(!Arc::ptr_eq(&old, &new));
+    old.ensure_valid().unwrap();
+    engine
+        .execute("INSERT INTO gate_test VALUES(3,'[0,1]')")
+        .unwrap();
+    assert_eq!(new.len(), 3);
+}
+
+#[test]
+fn ivf_cleanup_defers_manifest_replacement_during_rebuild() {
+    if !vector_storage_paged() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = engine(dir.path());
+    engine
+        .execute("CREATE TABLE cleanup_test(id INT PRIMARY KEY,v VECTOR(2) NOT NULL)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO cleanup_test VALUES(1,'[1,2]'),(2,'[2,3]')")
+        .unwrap();
+    engine
+        .execute("CREATE INDEX ix ON cleanup_test(v) USING IVF WITH(nlist=2)")
+        .unwrap();
+    let db = engine.database();
+    let table = db.table("test.cleanup_test").unwrap();
+    let index = table.indexes.iter().find(|i| i.is_vector()).unwrap();
+    db.rebuild_vector_for_test(&table, index, table.id).unwrap();
+    let manifest = || {
+        db.read_vector_manifest(&table, index, table.id)
+            .unwrap()
+            .unwrap()
+    };
+    let before = manifest();
+    assert!(!before.retired.is_empty());
+    // Reproduce the interval between preparation and manifest publication.
+    // The sweep must leave the old file and the retirement list untouched.
+    IVF_IMAGE_HOOK.set(Some(|db, _| {
+        let table = db.table("test.cleanup_test").unwrap();
+        let index = table.indexes.iter().find(|i| i.is_vector()).unwrap();
+        let manifest = || {
+            db.read_vector_manifest(&table, index, table.id)
+                .unwrap()
+                .unwrap()
+        };
+        let before = manifest();
+        db.maintain_vector_indexes(|| false).unwrap();
+        assert_eq!(manifest().retired, before.retired);
+    }));
+    db.rebuild_vector_for_test(&table, index, table.id).unwrap();
+    assert!(IVF_IMAGE_HOOK.take().is_none());
+    let published = manifest();
+    assert_ne!(published.active, before.active);
+    db.maintain_vector_indexes(|| false).unwrap();
+    let cleaned = manifest();
+    assert_eq!(cleaned.active, published.active);
+    assert!(cleaned.retired.is_empty());
+}

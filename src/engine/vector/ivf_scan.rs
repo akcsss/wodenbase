@@ -558,9 +558,8 @@ impl IvfQuery {
         if let Self::Affine(q) = self {
             while len - start >= 8 {
                 let rows: [_; 8] = std::array::from_fn(|j| record(start + j).0);
-                for (j, (low, high)) in q.bounds_batch(rows).into_iter().enumerate() {
-                    threshold = visit(start + j, low, high);
-                }
+                threshold = q
+                    .visit_competitive(rows, threshold, |j, low, high| visit(start + j, low, high));
                 start += 8;
             }
         }

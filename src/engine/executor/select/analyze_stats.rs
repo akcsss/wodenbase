@@ -76,6 +76,9 @@ pub(super) fn add_fulltext_stats(key: PlanNodeId, work: FulltextStats) {
 pub(crate) struct FilteredVectorStats {
     /// Total IVF list probes across partitions and searches, including repeats.
     pub lists_probed: u64,
+    pub ivf_tombstones: u64,
+    pub ivf_pruned: u64,
+    pub ivf_cache_hits: u64,
     /// Largest admitted HNSW frontier across all passes and partitions.
     pub max_ef: u64,
     pub requested_ef: u64,
@@ -134,6 +137,9 @@ impl FilteredVectorStats {
             .completion_fallbacks
             .saturating_add(other.completion_fallbacks);
 
+        self.ivf_cache_hits = self.ivf_cache_hits.saturating_add(other.ivf_cache_hits);
+        self.ivf_pruned = self.ivf_pruned.saturating_add(other.ivf_pruned);
+        self.ivf_tombstones = self.ivf_tombstones.saturating_add(other.ivf_tombstones);
         self.lists_probed = self.lists_probed.saturating_add(other.lists_probed);
         self.training_fallbacks = self
             .training_fallbacks
@@ -2561,6 +2567,9 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                     "vector_navigation_connectors",
                     s.filtered_vector.navigation_connectors,
                 ),
+                ("vector_ivf_cache_hits", s.filtered_vector.ivf_cache_hits),
+                ("vector_ivf_pruned", s.filtered_vector.ivf_pruned),
+                ("vector_ivf_tombstones", s.filtered_vector.ivf_tombstones),
                 ("vector_lists_probed", s.filtered_vector.lists_probed),
                 ("vector_max_ef", s.filtered_vector.max_ef),
                 ("vector_requested_ef", s.filtered_vector.requested_ef),

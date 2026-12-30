@@ -482,7 +482,11 @@ impl ScanQuery {
     #[inline]
     #[cfg(test)]
     pub(crate) fn bounds(&self, record: &[u8]) -> (f64, f64) {
-        self.bounds_from_dot(record, self.weights.dot(&record[RECORD_HEADER..]))
+        self.bounds_from_dot(
+            record,
+            self.weights.dot(&record[RECORD_HEADER..]),
+            f64::INFINITY,
+        )
     }
 
     /// Each bound equals the single-row bound; integer kernels share weights
@@ -490,11 +494,30 @@ impl ScanQuery {
     #[inline]
     pub(crate) fn bounds_batch<const N: usize>(&self, records: [&[u8]; N]) -> [(f64, f64); N] {
         let dots = self.weights.dot_batch(records.map(|r| &r[RECORD_HEADER..]));
-        std::array::from_fn(|j| self.bounds_from_dot(records[j], dots[j]))
+        std::array::from_fn(|j| self.bounds_from_dot(records[j], dots[j], f64::INFINITY))
+    }
+
+    /// Visit competitive lanes in posting order. The cutoff can only
+    /// decrease, so rejected lanes need neither an upper bound nor a heap visit.
+    #[inline]
+    pub(super) fn visit_competitive(
+        &self,
+        records: [&[u8]; 8],
+        mut cutoff: f64,
+        mut visit: impl FnMut(usize, f64, f64) -> f64,
+    ) -> f64 {
+        let dots = self.weights.dot_batch(records.map(|r| &r[RECORD_HEADER..]));
+        for j in 0..8 {
+            let (lo, hi) = self.bounds_from_dot(records[j], dots[j], cutoff);
+            if lo <= cutoff {
+                cutoff = visit(j, lo, hi);
+            }
+        }
+        cutoff
     }
 
     #[inline]
-    fn bounds_from_dot(&self, record: &[u8], dot: f64) -> (f64, f64) {
+    fn bounds_from_dot(&self, record: &[u8], dot: f64, cutoff: f64) -> (f64, f64) {
         let residual = f64::from(f32::from_le_bytes([
             record[0], record[1], record[2], record[3],
         ]));
@@ -523,15 +546,19 @@ impl ScanQuery {
                     - 2.0 * (estimate + error))
                     .max(0.0)
                     .sqrt();
+                let magnitude = self.norm + coded_norm + residual;
+                let slack = self.exact_rounding * magnitude * magnitude;
+                let low = (near - residual).max(0.0);
+                let lower = low * low - slack;
+                if lower > cutoff {
+                    return (lower, f64::INFINITY);
+                }
                 let far = (self.squared + coded * (1.0 + 4.0 * ROUNDING)
                     - 2.0 * (estimate - error))
                     .max(0.0)
                     .sqrt();
-                let magnitude = self.norm + coded_norm + residual;
-                let slack = self.exact_rounding * magnitude * magnitude;
-                let low = (near - residual).max(0.0);
                 let high = far + residual;
-                (low * low - slack, high * high + slack)
+                (lower, high * high + slack)
             }
         }
     }
@@ -1749,6 +1776,48 @@ mod tests {
                 (got + 255.0 * 16384.0).abs() <= prepared.error() + 1e-6,
                 "{kernel:?} {got}"
             );
+        }
+    }
+
+    #[test]
+    fn ivf_competitive_lanes_match_full_bounds_at_and_around_ties() {
+        let mut rng = Rng(56789);
+        for dim in [33, 64, 133] {
+            let sample: Vec<_> = (0..96).map(|_| rng.vector(dim, 0.2, 2.0)).collect();
+            for metric in [Metric::L2, Metric::Dot, Metric::Cosine] {
+                let codec =
+                    ScanCodec::train(dim, metric, sample.iter().map(Vec::as_slice)).unwrap();
+                let codes = [5, 4, 3, 0, 0, 1, 2, 7].map(|i| {
+                    let mut bytes = vec![0; codec.record_len()];
+                    assert!(codec.encode(&sample[i], &mut bytes));
+                    bytes
+                });
+                let records = codes.each_ref().map(Vec::as_slice);
+                for kernel in CodeKernel::supported() {
+                    let query = ScanQuery::with_kernel(&codec, &sample[0], kernel).unwrap();
+                    let bounds = query.bounds_batch(records);
+                    let tie = bounds[3].0;
+                    for cutoff in [tie.next_down(), tie, tie.next_up(), f64::INFINITY] {
+                        let mut seen = Vec::new();
+                        let mut expected = Vec::new();
+                        let mut bar = cutoff;
+                        for (j, &(lo, hi)) in bounds.iter().enumerate() {
+                            if lo <= bar {
+                                expected.push((j, lo, hi));
+                                bar = bar.min(hi);
+                            }
+                        }
+                        let mut threshold = cutoff;
+                        let final_bar = query.visit_competitive(records, cutoff, |j, lo, hi| {
+                            seen.push((j, lo, hi));
+                            threshold = threshold.min(hi);
+                            threshold
+                        });
+                        assert_eq!(seen, expected);
+                        assert_eq!(final_bar, bar);
+                    }
+                }
+            }
         }
     }
 
