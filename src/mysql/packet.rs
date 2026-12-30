@@ -19,15 +19,28 @@ const DEFAULT_BATCH_FLUSH_BYTES: usize = 64 * 1024;
 const MAX_ALLOWED_PACKET_CEILING: usize = 1 << 30;
 const DEFAULT_BATCH_BUFFER_MAX: usize = 16 * 1024 * 1024;
 
-/// How long a single outbound `write_all` may block before the
-/// connection is treated as a slow-client and torn down. Mirrors
-/// MySQL's `net_write_timeout` semantics. Backed by the
-/// `net_write_timeout` system variable (seeded from
-/// `WB_NET_WRITE_TIMEOUT`, default 60s), so `SET GLOBAL
-/// net_write_timeout = N` takes effect for subsequent writes. `0`
-/// disables the timeout.
+// Packet writers also serve non-session callers (handshake, replication and
+// pre-handshake errors). Only an authenticated protocol task overrides defaults.
+// Tokio restores task locals on each poll, even across reactor migrations.
+tokio::task_local! {
+    static TIMEOUTS: std::cell::Cell<Option<(u64,u64)>>;
+}
+
+pub(super) async fn connection_io<T>(run: impl std::future::Future<Output = T>) -> T {
+    TIMEOUTS.scope(std::cell::Cell::new(None), run).await
+}
+
+pub(super) fn set_timeouts(read: u64, write: u64) {
+    let _ = TIMEOUTS.try_with(|v| v.set(Some((read, write))));
+}
+
 pub fn net_write_timeout() -> Option<Duration> {
-    let secs = crate::engine::sysvar::builtin::connection::net_write_timeout_secs();
+    let secs = TIMEOUTS
+        .try_with(|v| v.get())
+        .ok()
+        .flatten()
+        .map(|(_, w)| w)
+        .unwrap_or_else(crate::engine::sysvar::builtin::connection::net_write_timeout_secs);
     if secs == 0 {
         None
     } else {
@@ -36,14 +49,18 @@ pub fn net_write_timeout() -> Option<Duration> {
 }
 
 /// How long a single inbound payload read may block once the client has
-/// started sending a packet (i.e. after the 4-byte frame header has
-/// arrived). Mirrors MySQL's `net_read_timeout`: it bounds *mid-packet*
+/// sent the first byte of a packet. Mirrors MySQL's `net_read_timeout`: it bounds *mid-packet*
 /// stalls, not the idle wait between commands (that is governed by
 /// `wait_timeout` in the command loop). Backed by the `net_read_timeout`
 /// system variable (seeded from `WB_NET_READ_TIMEOUT`, default 30s).
 /// `0` disables.
 pub fn net_read_timeout() -> Option<Duration> {
-    let secs = crate::engine::sysvar::builtin::connection::net_read_timeout_secs();
+    let secs = TIMEOUTS
+        .try_with(|v| v.get())
+        .ok()
+        .flatten()
+        .map(|(r, _)| r)
+        .unwrap_or_else(crate::engine::sysvar::builtin::connection::net_read_timeout_secs);
     if secs == 0 {
         None
     } else {
@@ -1400,7 +1417,27 @@ impl PacketCodec {
         &mut self,
         reader: &mut R,
     ) -> io::Result<Option<Packet>> {
-        if self.compression.is_none() {
+        self.read_command_progress(reader, None).await
+    }
+
+    pub(super) async fn read_command_progress<R: AsyncBufRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        started: Option<&std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Option<Packet>> {
+        // Buffered compressed bytes can already contain the next command.
+        // Never wait for more socket input before consuming those bytes.
+        if self
+            .compression
+            .as_ref()
+            .is_some_and(|s| s.available() != 0)
+        {
+            if let Some(flag) = started {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return self.read_packet(reader).await;
+        }
+        {
             let bytes = match reader.fill_buf().await {
                 Ok(bytes) => bytes,
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -1408,6 +1445,12 @@ impl PacketCodec {
             };
             if bytes.is_empty() {
                 return Ok(None);
+            }
+            if let Some(flag) = started {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self.compression.is_some() {
+                return self.read_packet(reader).await;
             }
             if let Some(header) = bytes.first_chunk::<4>() {
                 let len = decode_payload_len(header);
@@ -2532,6 +2575,42 @@ mod tests {
                 assert_eq!(&wire[4..], payload);
             });
         });
+    }
+
+    #[tokio::test]
+    async fn packet_deadlines_follow_each_connection_and_partial_compressed_headers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let global = (net_read_timeout(), net_write_timeout());
+        let stalled = connection_io(async {
+            set_timeouts(1, 1);
+            let (rx, mut tx) = tokio::io::duplex(8);
+            tx.write_all(&[5]).await.unwrap();
+            let mut reader = BufReader::new(rx);
+            let mut codec = PacketCodec::plain();
+            codec.enable_zlib_compression();
+            let started = AtomicBool::new(false);
+            let (_sink, mut blocked) = tokio::io::duplex(8);
+            let (read, write) = tokio::join!(
+                codec.read_command_progress(&mut reader, Some(&started)),
+                write_all_with_timeout(&mut blocked, &[0; 20])
+            );
+            assert!(started.load(Ordering::Relaxed));
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(write.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        });
+        let other = connection_io(async {
+            set_timeouts(7, 11);
+            tokio::task::yield_now().await;
+            assert_eq!(net_read_timeout(), Some(Duration::from_secs(7)));
+            assert_eq!(net_write_timeout(), Some(Duration::from_secs(11)));
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(stalled, other);
+        })
+        .await
+        .unwrap();
+        assert_eq!((net_read_timeout(), net_write_timeout()), global);
     }
 
     #[tokio::test]

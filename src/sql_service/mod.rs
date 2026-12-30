@@ -698,6 +698,7 @@ pub async fn create_session<E: QueryEngine>(
         auth::charge_reauthenticated_connection(&account, None, limits.max_connections, limits.max_user_connections)?;
         let mut ctx = SessionContext::default();
         ctx.current_database.clear();
+        ctx.collect_session_track = false;
         ctx.authenticated_as = account.clone();
         ctx.user = account.user.clone();
         ctx.login_user = account.user.clone();
@@ -749,6 +750,8 @@ pub async fn create_session<E: QueryEngine>(
         } else if let Some(database) = database {
             state.engine.init_session_database(&mut context, &database).map_err(Failure::from)
         } else { Ok(()) };
+        session.handle.publish_session_variables(&mut context);
+        session.handle.mark_idle(&context.current_database);
         session.info.lock()["database"] = json!(context.current_database);
         *session.context.lock() = Some(context);
         session.busy.store(false, Ordering::Release);
@@ -1654,6 +1657,7 @@ pub async fn start<E: QueryEngine>(
             worker_session
                 .transaction_touched
                 .store(now(), Ordering::Release);
+            worker_session.handle.publish_session_variables(ctx);
             worker_session.handle.mark_idle(&ctx.current_database);
             let error = final_error.as_ref().map(|e| {
                 let mut value = e.value();

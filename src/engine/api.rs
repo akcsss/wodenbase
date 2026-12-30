@@ -3355,6 +3355,8 @@ pub struct SessionContext {
     /// report on this OK.
     pub pending_session_track_schema: Option<String>,
     pub session_track_schema: bool,
+    pub(crate) collect_session_track: bool,
+    pub(crate) tracking: super::session_tracking::Tracking,
     pub session_track_state_change: bool,
     /// MySQL 8.0 CLIENT_SESSION_TRACK aggregator bit: set whenever any
     /// tracked channel queued a payload this statement. The next OK
@@ -4303,6 +4305,8 @@ impl SessionContext {
             )),
             pending_session_track_schema: None,
             session_track_schema: true,
+            collect_session_track: true,
+            tracking: Default::default(),
             session_track_state_change: false,
             session_state_changed: false,
             session_track_system_variables:
@@ -4408,6 +4412,7 @@ impl SessionContext {
 
     pub(crate) fn note_write_intent(&mut self) {
         self.write_intent_seen = true;
+        self.track_statement_write();
     }
 
     /// CLIENT_SESSION_TRACK: queue a `SESSION_TRACK_SCHEMA` payload for
@@ -4416,7 +4421,7 @@ impl SessionContext {
     /// Also flips `session_state_changed` so the state-change channel
     /// fires in the same OK.
     pub fn note_schema_change(&mut self, new_schema: impl Into<String>) {
-        if !self.session_track_schema {
+        if !self.collect_session_track || !self.session_track_schema {
             return;
         }
         self.pending_session_track_schema = Some(new_schema.into());
@@ -4428,6 +4433,9 @@ impl SessionContext {
     /// variable. Also flips `session_state_changed` so the aggregate
     /// channel fires in the same OK.
     pub fn note_sysvar_change(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        if !self.collect_session_track {
+            return;
+        }
         self.pending_session_track_sysvars
             .push((name.into(), value.into()));
         self.session_state_changed = true;
@@ -4437,6 +4445,9 @@ impl SessionContext {
     /// `session_track_system_variables` subscription (`"*"` = all,
     /// comma-separated list otherwise, case-insensitive).
     pub fn tracks_sysvar(&self, name: &str) -> bool {
+        if !self.collect_session_track {
+            return false;
+        }
         let sub = self.session_track_system_variables.trim();
         if sub.is_empty() {
             return false;
@@ -4461,6 +4472,10 @@ impl SessionContext {
     /// then `SESSION_TRACK_STATE_CHANGE` last so a client reading
     /// linearly sees the data before the "did anything change?" bit.
     pub fn take_session_track_payload(&mut self) -> (Vec<u8>, bool) {
+        self.take_track_payload(false)
+    }
+
+    pub(crate) fn take_track_payload(&mut self, result: bool) -> (Vec<u8>, bool) {
         let mut buf = Vec::new();
         for (name, value) in self.pending_session_track_sysvars.drain(..) {
             crate::mysql::protocol::encode_session_track_system_variables(&mut buf, &name, &value);
@@ -4468,7 +4483,10 @@ impl SessionContext {
         if let Some(schema) = self.pending_session_track_schema.take() {
             crate::mysql::protocol::encode_session_track_schema(&mut buf, &schema);
         }
-        let state_changed = self.session_state_changed;
+        if self.collect_session_track && self.tracking.active() {
+            self.encode_transaction_changes(&mut buf, result);
+        }
+        let state_changed = self.session_state_changed || !buf.is_empty();
         if state_changed && self.session_track_state_change {
             crate::mysql::protocol::encode_session_track_state_change(&mut buf);
         }
@@ -4486,6 +4504,7 @@ impl SessionContext {
         if let Some(isolation) = self.active_txn_isolation {
             return isolation;
         }
+        self.track_transaction_start();
         if let Some(read_only) = self.next_txn_read_only.take() {
             self.read_only_txn = read_only;
         }
@@ -4508,6 +4527,7 @@ impl SessionContext {
         }
         let previous = self.effective_isolation();
         self.active_txn_isolation = None;
+        self.tracking.end();
         if self.effective_isolation() != previous {
             self.mark_pfs_variables_dirty();
         }

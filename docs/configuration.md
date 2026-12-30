@@ -982,10 +982,22 @@ session values. `SET SESSION ... = DEFAULT` takes the current global value, and
 `max_allowed_packet`, `net_buffer_length`, and `max_user_connections` are
 read-only, preventing session writes from polluting the globals.
 
-Incoming packet admission consults the live GLOBAL `max_allowed_packet`, even
-for existing connections; `@@SESSION.max_allowed_packet` remains its inherited
-snapshot. This lets an operator change the inbound resource ceiling without
-reconnecting every client.
+After login, `wait_timeout` covers the wait for the first command byte.
+Once that byte arrives, `net_read_timeout` bounds reads of the remaining
+header and payload, including compressed frames. The connection uses its
+session values for `net_read_timeout` and `net_write_timeout` from the next
+command. Global settings supply defaults for new and reset connections.
+
+`wb_cursor_per_session_max` and `wb_cursor_global_max` count SQL and binary
+protocol cursors together. Earlier versions counted each kind separately.
+When upgrading a workload that mixes both kinds, size each limit for their
+combined peak.
+
+The MySQL command loop enforces `@@SESSION.max_allowed_packet` for incoming
+commands and accumulated prepared statement long data. Existing sessions keep
+their limit after `SET GLOBAL max_allowed_packet`. New connections inherit the
+new default. A successful `COM_RESET_CONNECTION` or `COM_CHANGE_USER` also
+refreshes the limit, so connection pools can pick up a change on reset.
 
 `back_log` and `open_files_limit` are read-only startup settings and report the
 effective listener backlog and operating-system file limit. `lc_messages`
@@ -1150,10 +1162,12 @@ transactions, and SQL side effects are preserved. Accounts holding
 `CONNECTION_ADMIN` (including activated roles) or `SUPER` privileges, as well as
 accounts with expired passwords, skip execution.
 
-Assignment does not validate the SQL in advance. On execution failure, the
-original cause is written to the server log, and the first client command
-receives 1184 / 08S01 (`init_connect command failed`) before the connection is
-closed; uncommitted transactions are rolled back and committed prefixes are kept.
+Assignment does not validate the SQL in advance. During execution the process
+list shows `Init Connect`. On failure the server logs the cause, rolls back
+uncommitted work and releases session locks and cursors before waiting for
+a command. Earlier committed changes remain visible. The first command
+receives 1184 / 08S01 (`init_connect command failed`) and the connection
+closes. The connection counts against its account limit until it closes.
 Administrators can still log in to correct the configuration. `COM_RESET_CONNECTION`
 and `COM_CHANGE_USER` do not rerun the initialization SQL.
 
@@ -1171,9 +1185,10 @@ See the [compatibility reference](mysql80-compatibility.md) for connection initi
   Some clients initialize their TLS context and load system CA certificates
   after sending the MySQL SSLRequest; contention during this work can delay
   their TLS ClientHello beyond the default 10 seconds. A server-side handshake
-  timeout can therefore appear as an SSL unexpected EOF on the client. Check
-  the server log for `handshake timeout exceeded`, then configure a deadline
-  appropriate for the client's connection burst, for example
+  timeout can therefore appear as an SSL unexpected EOF on the client. Look
+  for `closed with error: TimedOut` in the server log and compare the elapsed
+  handshake time with `connect_timeout`. Other network timeouts can produce
+  the same log entry. For connection bursts that need more time, try
   `SET PERSIST connect_timeout=60`. This takes effect for new connections and
   survives restart. For a new data directory, the equivalent startup option is
   `handshake_timeout=60` in `[wodenbase]` (`WB_HANDSHAKE_TIMEOUT=60` in the

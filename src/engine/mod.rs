@@ -92,6 +92,7 @@ pub(crate) mod performance_schema_mysql80_generated;
 pub(crate) mod process_diagnostics;
 pub(crate) mod profiling;
 pub mod session_registry;
+mod session_tracking;
 pub(crate) mod show;
 pub(crate) mod status_counters;
 pub(crate) mod sys_schema;

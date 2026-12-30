@@ -399,6 +399,18 @@ pub(crate) fn enter_blocking_work(
     })
 }
 
+pub(crate) fn record_published_gtid(gtid: &str) {
+    CURRENT_TOKEN.with(|cell| {
+        if let Some(handle) = cell
+            .borrow()
+            .as_ref()
+            .and_then(QueryCancelToken::process_handle)
+        {
+            handle.published.record(gtid);
+        }
+    });
+}
+
 pub(crate) fn add_stage_work(stage: Option<&str>, unit: &'static str, amount: u64) {
     CURRENT_TOKEN.with(|cell| {
         let slot = cell.borrow();

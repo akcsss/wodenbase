@@ -157,12 +157,8 @@ pub(crate) fn register(reg: &mut Registry) {
         |s| s.sysvars.interactive_timeout,
         |s, n| s.sysvars.interactive_timeout = n,
     );
-    // `net_read_timeout` / `net_write_timeout`: the SESSION value is
-    // stored and faithfully echoed by `@@session.x` (so `SET SESSION`
-    // no longer clobbers the global the way the old shared-atomic
-    // backend did), but on-wire enforcement currently honours the
-    // GLOBAL value — per-session packet timeouts are advisory, in line
-    // with wodenbase's other advisory connection knobs. `SET GLOBAL` is live.
+    // Command I/O uses the owning session's snapshot. Before login and
+    // outside protocol sessions the packet codec falls back to GLOBAL.
     register_session_atomic_uint(
         reg,
         "net_read_timeout",
@@ -170,7 +166,7 @@ pub(crate) fn register(reg: &mut Registry) {
         30,
         1,
         31_536_000,
-        "Read timeout (seconds) for a single network packet (GLOBAL enforced).",
+        "Read timeout (seconds) for a single network packet.",
         |s| s.sysvars.net_read_timeout,
         |s, n| s.sysvars.net_read_timeout = n,
     );
@@ -181,7 +177,7 @@ pub(crate) fn register(reg: &mut Registry) {
         60,
         0,
         31_536_000,
-        "Write timeout (seconds) for a single network packet (GLOBAL enforced).",
+        "Write timeout (seconds) for a single network packet.",
         |s| s.sysvars.net_write_timeout,
         |s, n| s.sysvars.net_write_timeout = n,
     );
@@ -379,13 +375,48 @@ pub(crate) fn register(reg: &mut Registry) {
         ));
     }
 
-    for name in ["session_track_gtids", "session_track_transaction_info"] {
+    use crate::engine::session_tracking::{GTIDS, TRANSACTION_INFO};
+    for (name, global, values) in [
+        (
+            "session_track_gtids",
+            &GTIDS,
+            &["OFF", "OWN_GTID", "ALL_GTIDS"],
+        ),
+        (
+            "session_track_transaction_info",
+            &TRANSACTION_INFO,
+            &["OFF", "STATE", "CHARACTERISTICS"],
+        ),
+    ] {
+        let gtid = name == "session_track_gtids";
         let var = SysVar::settable(
-            SysVarDef::new(name, Scope::Both, DataType::Enum { values: &["OFF"] })
-                .with_doc("Only OFF is supported until the corresponding producer is implemented."),
-            |_ctx| SysVarValue::String("OFF".to_string()),
-            |_ctx: &mut WriteCtx<'_>, _value: SysVarValue| -> Result<(), QueryError> { Ok(()) },
-        );
+            SysVarDef::new(name, Scope::Both, DataType::Enum { values }).with_doc(
+                "Selects transaction notifications for clients using CLIENT_SESSION_TRACK.",
+            ),
+            move |ctx| {
+                let mode = match (ctx.scope, ctx.session) {
+                    (Scope::Session, Some(s)) if gtid => s.tracking.gtids,
+                    (Scope::Session, Some(s)) => s.tracking.transaction_info,
+                    _ => global.load(Ordering::Relaxed),
+                };
+                SysVarValue::String(values[mode as usize].to_string())
+            },
+            move |ctx: &mut WriteCtx<'_>, value: SysVarValue| -> Result<(), QueryError> {
+                let mode = values
+                    .iter()
+                    .position(|v| Some(*v) == value.as_str())
+                    .expect("validated enum") as u8;
+                if ctx.is_global() {
+                    global.store(mode, Ordering::Relaxed);
+                } else if gtid {
+                    ctx.session.set_track_gtids(mode);
+                } else {
+                    ctx.session.tracking.set_transaction_info(mode);
+                }
+                Ok(())
+            },
+        )
+        .with_default(SysVarValue::String("OFF".to_string()));
         reg.register(if name == "session_track_gtids" {
             var.with_validation(|ctx, _| {
                 if ctx.scope == Scope::Session

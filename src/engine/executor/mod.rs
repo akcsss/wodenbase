@@ -4315,6 +4315,8 @@ impl StorageQueryEngine {
     }
 
     pub fn reset_session(&self, session: &mut SessionContext) -> Result<(), QueryError> {
+        // SQL cursors belong to the engine session, including REST/MCP owners.
+        crate::engine::cursor_registry::named_close_for_connection(session.connection_id);
         session.saved_setup = None;
         session.digest_snapshot = None;
         session.profiling = Default::default();
