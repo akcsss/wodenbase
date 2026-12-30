@@ -1829,7 +1829,13 @@ pub(crate) fn global_status_pairs(
             registry.retained.lost(),
         );
     }
-    push("Wb_performance_schema_io_lost", super::perf_io::lost());
+    let (capacity, memory) = super::perf_io::losses();
+    push(
+        "Wb_performance_schema_io_lost",
+        capacity.saturating_add(memory),
+    );
+    push("Wb_performance_schema_io_capacity_lost", capacity);
+    push("Wb_performance_schema_io_memory_lost", memory);
     push(
         "Wb_performance_schema_statement_work_lost",
         super::perf_events::statement_work_lost(),

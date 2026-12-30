@@ -2160,7 +2160,7 @@ pub(crate) struct LockManager {
     pub(crate) lock_log: LockLogs,
     pub(crate) waits_for: FastHashMap<u64, LockWait>,
     pub(crate) lock_wait_count: u64,
-    pub(crate) lock_wait_time_ms: u64,
+    lock_wait_time: Duration,
     pub(crate) lock_wait_time_max_ms: u64,
     pub(crate) deadlock_count: u64,
     // M2.5 - Lock wait histogram
@@ -2176,7 +2176,7 @@ pub(crate) struct LockManager {
 
 pub(crate) struct LockRelease {
     pub(crate) rows: Vec<(u64, RowId)>,
-    pub(crate) affected_waiters: Vec<u64>,
+    pub(crate) affected_waiters: SmallVec<[u64; 4]>,
 }
 
 /// M2.1 - Lock mode for row locks (Oracle TX enqueue style: shared/exclusive).
@@ -3821,8 +3821,21 @@ pub(crate) struct LockWait {
     pub(crate) owners: LockBlockers,
     pub(crate) resource: LockWaitResource,
     pub(crate) started_unix_ms: u64,
+    pub(crate) started: Instant,
     #[allow(dead_code)]
     pub(crate) mode: Option<LockMode>,
+}
+
+impl LockWait {
+    // Dropping the last edge does not grant a row or table lock. Its
+    // shard may still be releasing the owner, or the FIFO may have other
+    // waiters ahead. Keep the timer without a dependency until grant,
+    // cancellation or a resource switch. Unique reservations end here
+    // under this same latch and have no queued grant callback.
+    fn release_owner(&mut self, owner: u64) -> bool {
+        self.owners.retain(|candidate| *candidate != owner);
+        self.owners.is_empty() && matches!(self.resource, LockWaitResource::Unique(_))
+    }
 }
 
 impl AutoIncrementManager {
@@ -5322,7 +5335,7 @@ impl LockManager {
             }
         }
         if !acquired.is_empty() {
-            self.waits_for.remove(&txn_id);
+            self.finish_wait(txn_id);
             self.lock_log
                 .entry(txn_id)
                 .or_default()
@@ -5648,7 +5661,7 @@ impl LockManager {
         let key = (table_id, row_id);
         match self.lock_owner_compat(key, txn_id, LockMode::Exclusive) {
             LockOwnerCheck::SelfHolds => {
-                self.waits_for.remove(&txn_id);
+                self.finish_wait(txn_id);
                 self.dequeue_row_waiter(txn_id, table_id, row_id);
                 Ok(false)
             }
@@ -5667,7 +5680,7 @@ impl LockManager {
             }
             LockOwnerCheck::Free => {
                 self.try_acquire_waited_row(txn_id, table_id, row_id, LockMode::Exclusive)?;
-                self.waits_for.remove(&txn_id);
+                self.finish_wait(txn_id);
                 self.unique_point_tables.budget.reserve(1)?;
                 self.locks
                     .insert(key, RowLockState::new(LockMode::Exclusive, txn_id));
@@ -5705,8 +5718,6 @@ impl LockManager {
         let key = (table_id, row_id);
         match self.lock_owner_compat(key, txn_id, mode) {
             LockOwnerCheck::SelfHolds => {
-                self.waits_for.remove(&txn_id);
-                self.dequeue_row_waiter(txn_id, table_id, row_id);
                 // Possibly upgrading S -> X.
                 if mode == LockMode::Exclusive {
                     if let Some(state) = self.locks.get_mut(&key) {
@@ -5726,11 +5737,13 @@ impl LockManager {
                         }
                     }
                 }
+                self.finish_wait(txn_id);
+                self.dequeue_row_waiter(txn_id, table_id, row_id);
                 Ok(())
             }
             LockOwnerCheck::CanShare => {
                 self.try_acquire_waited_row(txn_id, table_id, row_id, mode)?;
-                self.waits_for.remove(&txn_id);
+                self.finish_wait(txn_id);
                 if insert_if_free {
                     if let Some(state) = self.locks.get_mut(&key) {
                         state.owners.add(txn_id);
@@ -5750,7 +5763,7 @@ impl LockManager {
             }
             LockOwnerCheck::Free => {
                 self.try_acquire_waited_row(txn_id, table_id, row_id, mode)?;
-                self.waits_for.remove(&txn_id);
+                self.finish_wait(txn_id);
                 if insert_if_free {
                     self.unique_point_tables.budget.reserve(1)?;
                     self.locks.insert(key, RowLockState::new(mode, txn_id));
@@ -5892,7 +5905,6 @@ impl LockManager {
         table_id: u64,
         mode: TableLockMode,
     ) -> Result<(), QueryError> {
-        self.table_lock_waits = self.table_lock_waits.saturating_add(1);
         self.record_resource_wait(
             txn_id,
             owners,
@@ -5967,27 +5979,32 @@ impl LockManager {
                 rows.withdraw_row_wait(txn_id);
             }
         }
-        let existing_wait = self
+        // The blocker set may change during one wait (e.g. multiple S
+        // holders). Refresh the graph without restarting the timer or FIFO.
+        if let Some(wait) = self
             .waits_for
-            .get(&txn_id)
-            .is_some_and(|wait| wait.owners == owners && wait.resource == resource);
-        if !existing_wait {
-            if let Some(previous) = self
-                .waits_for
-                .get(&txn_id)
-                .map(|wait| wait.resource.clone())
-            {
-                if previous != resource {
-                    self.remove_waiter_for_resource(txn_id, &previous);
-                }
+            .get_mut(&txn_id)
+            .filter(|wait| wait.resource == resource)
+        {
+            if wait.owners != owners {
+                wait.owners.clone_from(&owners);
+            }
+            wait.mode = mode;
+        } else {
+            if let Some(previous) = self.finish_wait(txn_id) {
+                self.remove_waiter_for_resource(txn_id, &previous.resource);
             }
             self.lock_wait_count = self.lock_wait_count.saturating_add(1);
+            if matches!(resource, LockWaitResource::Table(..)) {
+                self.table_lock_waits = self.table_lock_waits.saturating_add(1);
+            }
             self.waits_for.insert(
                 txn_id,
                 LockWait {
                     owners: owners.clone(),
                     resource: resource.clone(),
                     started_unix_ms: current_unix_ms(),
+                    started: Instant::now(),
                     mode,
                 },
             );
@@ -6024,7 +6041,7 @@ impl LockManager {
                 txn_id,
                 cycle.join(" | ")
             ));
-            self.waits_for.remove(&txn_id);
+            self.finish_wait(txn_id);
             self.remove_waiter_for_resource(txn_id, &resource);
             return Err(error(
                 crate::error::catalog::ER_LOCK_DEADLOCK,
@@ -6128,7 +6145,7 @@ impl LockManager {
     /// successor even when this transaction released no held locks.
     pub(crate) fn clear_wait_with_change(&mut self, txn_id: u64) -> bool {
         let mut changed = false;
-        if let Some(wait) = self.waits_for.remove(&txn_id) {
+        if let Some(wait) = self.finish_wait(txn_id) {
             changed = true;
             self.remove_waiter_for_resource(txn_id, &wait.resource);
             if matches!(wait.resource, LockWaitResource::Row(_, _)) {
@@ -6400,17 +6417,26 @@ impl LockManager {
             .count()
     }
 
-    pub(crate) fn oldest_lock_wait_ms(
+    /// Evaluate each live blocker set once so both gauges describe the
+    /// same waiters, even as the row and table shards release their locks.
+    pub(crate) fn active_wait_summary(
         &self,
         mut is_blocked: impl FnMut(u64, &LockWait) -> bool,
-    ) -> u64 {
-        let now = current_unix_ms();
-        self.waits_for
-            .iter()
-            .filter(|(waiter, wait)| is_blocked(**waiter, wait))
-            .map(|(_, wait)| now.saturating_sub(wait.started_unix_ms))
-            .max()
-            .unwrap_or(0)
+    ) -> (usize, u64) {
+        let mut count = 0;
+        let mut oldest = None;
+        for (&waiter, wait) in &self.waits_for {
+            if is_blocked(waiter, wait) {
+                count += 1;
+                oldest = Some(wait.started.min(oldest.unwrap_or(wait.started)));
+            }
+        }
+        (
+            count,
+            oldest.map_or(0, |start| {
+                start.elapsed().as_millis().min(u64::MAX as u128) as u64
+            }),
+        )
     }
 
     pub(crate) fn blocked_row_wait(&self, txn_id: u64) -> Option<(u64, RowId)> {
@@ -6504,12 +6530,12 @@ impl LockManager {
             })
             .collect::<Vec<_>>();
         for waiter in released_edges {
-            let remove_wait = self.waits_for.get_mut(&waiter).is_some_and(|wait| {
-                wait.owners.retain(|candidate| *candidate != owner);
-                wait.owners.is_empty()
-            });
-            if remove_wait {
-                self.waits_for.remove(&waiter);
+            if self
+                .waits_for
+                .get_mut(&waiter)
+                .is_some_and(|wait| wait.release_owner(owner))
+            {
+                self.finish_wait(waiter);
             }
         }
     }
@@ -6669,28 +6695,30 @@ impl LockManager {
                 }
             }
         }
-        let affected_waiters = self
-            .waits_for
-            .iter()
-            .filter_map(|(waiter, wait)| wait.owners.contains(&txn_id).then_some(*waiter))
-            .collect::<Vec<_>>();
-        for &waiter in &affected_waiters {
-            let remove_wait = self.waits_for.get_mut(&waiter).is_some_and(|wait| {
-                if let LockWaitResource::Unique(lock) = &wait.resource {
-                    crate::util::lock_diagnostics::unique_owner_released(
-                        waiter,
-                        txn_id,
-                        lock.table_id,
-                        &lock.index_name,
-                        &lock.key,
-                    );
-                }
-                wait.owners.retain(|owner| *owner != txn_id);
-                wait.owners.is_empty()
-            });
-            if remove_wait {
-                self.waits_for.remove(&waiter);
+        // Update the graph in place. Handoff can leave many queued timers
+        // here, so avoid rehashing each waiter under the graph write latch.
+        let mut affected_waiters = SmallVec::new();
+        let mut completed = SmallVec::<[u64; 2]>::new();
+        for (&waiter, wait) in &mut self.waits_for {
+            if !wait.owners.contains(&txn_id) {
+                continue;
             }
+            affected_waiters.push(waiter);
+            if let LockWaitResource::Unique(lock) = &wait.resource {
+                crate::util::lock_diagnostics::unique_owner_released(
+                    waiter,
+                    txn_id,
+                    lock.table_id,
+                    &lock.index_name,
+                    &lock.key,
+                );
+            }
+            if wait.release_owner(txn_id) {
+                completed.push(waiter);
+            }
+        }
+        for waiter in completed {
+            self.finish_wait(waiter);
         }
         LockRelease {
             rows: released_rows,
@@ -6792,8 +6820,18 @@ impl TransactionManager {
 impl LockManager {
     // ====== M2.5 Lock wait histogram ======
 
-    pub(crate) fn record_lock_wait_duration(&mut self, duration_ms: u64) {
-        self.lock_wait_time_ms = self.lock_wait_time_ms.saturating_add(duration_ms);
+    pub(crate) fn lock_wait_time_ms(&self) -> u64 {
+        self.lock_wait_time.as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// A waiting request owns one timer. The last blocker, a retry, or transaction
+    /// cleanup may remove it first. Charge only the successful removal and
+    /// keep fractional milliseconds across short waits.
+    fn finish_wait(&mut self, txn_id: u64) -> Option<LockWait> {
+        let wait = self.waits_for.remove(&txn_id)?;
+        let elapsed = wait.started.elapsed();
+        self.lock_wait_time = self.lock_wait_time.saturating_add(elapsed);
+        let duration_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
         self.lock_wait_time_max_ms = self.lock_wait_time_max_ms.max(duration_ms);
         let bucket = match duration_ms {
             0 => 0,
@@ -6806,6 +6844,7 @@ impl LockManager {
             _ => 7,
         };
         self.lock_wait_histogram[bucket] = self.lock_wait_histogram[bucket].saturating_add(1);
+        Some(wait)
     }
 
     pub(crate) fn lock_wait_histogram(&self) -> [u64; 8] {
@@ -7507,6 +7546,124 @@ mod group_commit_tests {
     }
 
     #[test]
+    fn review_wait_status_counts_fifo_requests_across_successive_grants() {
+        let mut lm = LockManager::default();
+        let row = RowId::new(7, 0);
+        let acquire = |lm: &mut LockManager, txn| {
+            lm.acquire_row_lock_with_mode(txn, 77, row, LockMode::Exclusive, true)
+        };
+        acquire(&mut lm, 1).unwrap();
+        for waiter in 2..=13 {
+            assert_eq!(acquire(&mut lm, waiter).unwrap_err().code(), 1205);
+        }
+        for next in 2..=13 {
+            lm.unlock_txn(next - 1);
+            // Later waiters may be woken first, but cannot bypass the head.
+            for waiter in (next + 1..=13).rev() {
+                assert_eq!(acquire(&mut lm, waiter).unwrap_err().code(), 1205);
+            }
+            acquire(&mut lm, next).unwrap();
+        }
+        lm.unlock_txn(13);
+        assert!(lm.waits_for.is_empty());
+        assert!(lm.row_waiters.is_empty());
+        assert_eq!(lm.lock_wait_count, 12);
+        assert_eq!(lm.lock_wait_histogram().iter().sum::<u64>(), 12);
+    }
+
+    #[test]
+    fn review_wait_status_release_preserves_all_mixed_wakeups() {
+        let mut lm = LockManager::default();
+        let key = IndexKey::from(vec![crate::storage::KeyPart::Int(7)]);
+        let active = |_| Some(TxnStatus::Active);
+        lm.acquire_unique_key_lock(1, 9, "uk", &key, true, &active)
+            .unwrap();
+        for txn in 2..=8 {
+            assert_eq!(
+                lm.check_unique_key_lock(txn, 9, "uk", &key, &active)
+                    .unwrap_err()
+                    .code(),
+                1205
+            );
+        }
+        for txn in 9..=15 {
+            assert_eq!(
+                lm.record_table_lock_wait(txn, smallvec::smallvec![1], 7, TableLockMode::Exclusive)
+                    .unwrap_err()
+                    .code(),
+                1205
+            );
+        }
+        let mut release = lm.unlock_txn(1);
+        release.affected_waiters.sort_unstable();
+        assert_eq!(
+            release.affected_waiters.as_slice(),
+            (2..=15).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(lm.lock_wait_histogram().iter().sum::<u64>(), 7);
+        for txn in 9..=15 {
+            assert!(lm.waits_for[&txn].owners.is_empty());
+            lm.clear_wait(txn);
+        }
+        assert!(lm.waits_for.is_empty());
+        assert_eq!(lm.lock_wait_histogram().iter().sum::<u64>(), 14);
+    }
+
+    #[test]
+    fn review_table_wait_uses_one_registration_across_retries() {
+        let mut lm = LockManager::default();
+        for _ in 0..8 {
+            let err = lm
+                .record_table_lock_wait(7, smallvec::smallvec![9], 3, TableLockMode::Exclusive)
+                .unwrap_err();
+            assert_eq!(err.code(), 1205);
+        }
+        lm.clear_wait(7);
+        assert_eq!(lm.lock_wait_count, 1);
+        assert_eq!(lm.table_lock_waits, 1);
+        assert_eq!(lm.lock_wait_histogram().iter().sum::<u64>(), 1);
+    }
+
+    #[test]
+    fn monitor_wait_upgrade_retries_and_deadlock_finish_once() {
+        let mut manager = LockManager::default();
+        let row = RowId::new(1, 0);
+        for owner in 1..=3 {
+            manager
+                .acquire_row_lock_with_mode(owner, 1, row, LockMode::Shared, true)
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let e = manager
+                .acquire_row_lock_with_mode(1, 1, row, LockMode::Exclusive, true)
+                .unwrap_err();
+            assert_eq!(e.code(), 1205);
+        }
+        let started = manager.waits_for[&1].started;
+        manager
+            .record_lock_wait(1, smallvec::smallvec![2], 1, row, LockMode::Exclusive)
+            .unwrap_err();
+        assert_eq!(manager.waits_for[&1].started, started);
+        assert_eq!(manager.lock_wait_count, 1);
+        assert_eq!(manager.lock_wait_histogram().iter().sum::<u64>(), 0);
+        let victim = manager
+            .record_lock_wait(
+                2,
+                smallvec::smallvec![1],
+                1,
+                RowId::new(2, 0),
+                LockMode::Exclusive,
+            )
+            .unwrap_err();
+        assert_eq!(victim.code(), 1213);
+        manager.clear_wait(2);
+        assert_eq!(manager.lock_wait_histogram().iter().sum::<u64>(), 1);
+        manager.clear_wait(1);
+        assert_eq!(manager.lock_wait_histogram().iter().sum::<u64>(), 2);
+        assert_eq!(manager.lock_wait_count, 2);
+    }
+
+    #[test]
     fn deadlock_detection_traverses_every_shared_lock_owner() {
         let mut manager = LockManager::default();
         manager.waits_for.insert(
@@ -7515,6 +7672,7 @@ mod group_commit_tests {
                 owners: smallvec::smallvec![3],
                 resource: LockWaitResource::Table(20, TableLockMode::Exclusive),
                 started_unix_ms: 0,
+                started: std::time::Instant::now(),
                 mode: None,
             },
         );
@@ -7535,6 +7693,7 @@ mod group_commit_tests {
                 owners: smallvec::smallvec![1, 2],
                 resource: LockWaitResource::Row(30, RowId::new(1, 1)),
                 started_unix_ms: 0,
+                started: std::time::Instant::now(),
                 mode: Some(LockMode::Exclusive),
             },
         );
@@ -7579,7 +7738,7 @@ mod group_commit_tests {
                     .acquire_unique_key_lock(2, 9, "uk", &key(first), true, &|_| Some(status))
                     .unwrap_err();
                 assert!(crate::storage::core::is_lock_wait_pending_error(&error));
-                assert_eq!(manager.unlock_txn(1).affected_waiters, vec![2]);
+                assert_eq!(manager.unlock_txn(1).affected_waiters.as_slice(), &[2]);
                 assert_eq!(manager.unique_key_lock_count(), 0);
                 assert!(manager.unique_ranges.is_empty());
                 manager
@@ -8085,8 +8244,8 @@ mod group_commit_tests {
             assert_eq!(manager.lock_log_len(1), 0);
             assert!(release.rows.is_empty());
             assert_eq!(
-                release.affected_waiters,
-                if count == 0 { vec![] } else { vec![2] }
+                release.affected_waiters.as_slice(),
+                if count == 0 { &[][..] } else { &[2][..] }
             );
             assert_eq!(manager.chunked_release_chunks, count.div_ceil(1024) as u64);
         }
@@ -8152,7 +8311,7 @@ mod group_commit_tests {
             assert!(manager
                 .check_unique_key_lock(2, 9, "uk", &key, &active)
                 .is_err());
-            assert_eq!(manager.unlock_txn(1).affected_waiters, vec![2]);
+            assert_eq!(manager.unlock_txn(1).affected_waiters.as_slice(), &[2]);
         }
     }
 
@@ -8171,7 +8330,7 @@ mod group_commit_tests {
 
         let release = manager.unlock_txn(1);
         assert!(release.rows.is_empty());
-        assert_eq!(release.affected_waiters, vec![2]);
+        assert_eq!(release.affected_waiters.as_slice(), &[2]);
     }
 
     #[test]

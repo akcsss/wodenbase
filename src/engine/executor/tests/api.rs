@@ -2841,6 +2841,40 @@ fn performance_schema_error_summary_records_and_truncates() {
 }
 
 #[test]
+fn monitor_long_digest_distinguishes_hidden_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let cols = (0..42)
+        .map(|i| format!("id AS monitor_digest_column_{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let tail = (100..175)
+        .map(|i| format!(" AND id <> {i}"))
+        .collect::<String>();
+    for sql in [
+        "CREATE TABLE monitoring_long (id INT PRIMARY KEY)",
+        "INSERT INTO monitoring_long VALUES (1),(2),(3)",
+    ] {
+        engine.execute_with_session(&mut s, sql).unwrap();
+    }
+    for (op, value) in [("=", 1), ("=", 2), (">", 1)] {
+        let sql = format!("SELECT {cols} FROM monitoring_long WHERE id {op} {value}{tail}");
+        engine.execute_with_session(&mut s, &sql).unwrap();
+    }
+    let QueryResponse::ResultSet(rs) = engine.execute_with_session(&mut s,
+        "SELECT DIGEST, COUNT_STAR, SUM_ROWS_SENT, QUERY_SAMPLE_TEXT FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST_TEXT LIKE 'SELECT%monitor_digest_column_0%' ORDER BY COUNT_STAR").unwrap() else {panic!()};
+    assert_eq!(rs.rows.len(), 2);
+    assert_ne!(rs.rows[0][0], rs.rows[1][0]);
+    assert_eq!(&rs.rows[0][1..3], &[Value::UInt(1), Value::UInt(2)]);
+    assert_eq!(&rs.rows[1][1..3], &[Value::UInt(2), Value::UInt(2)]);
+    assert!(rs
+        .rows
+        .iter()
+        .all(|r| matches!(&r[3],Value::String(s) if s.len() <= 1024)));
+}
+
+#[test]
 fn performance_schema_digest_accumulates_by_statement_shape() {
     // Deterministic clean slate regardless of test runner (the digest table is
     // process-global static state shared across tests under `cargo test`).
@@ -4941,4 +4975,42 @@ fn shutdown_folds_auto_increment_metadata_without_losing_rows_or_watermarks() {
             .collect::<Vec<_>>();
         assert_eq!(rows, [["1", "1"], ["2", "2"], ["3", "3"]]);
     }
+}
+
+#[test]
+fn monitor_retry_wait_sample_matches_one_blocking_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE mon_wait (id INT PRIMARY KEY)")
+        .unwrap();
+    let db = &engine.db;
+    let owner = db.begin_txn().unwrap();
+    let waiter = db.begin_txn().unwrap();
+    let row = db
+        .insert_rows(owner, "test.mon_wait", vec![vec![Value::Int(1)]])
+        .unwrap()[0];
+    let table = db.table("test.mon_wait").unwrap();
+    let conflict = db.lock_row_for_update(waiter, &table, row).unwrap_err();
+    let mut stats = LockWaitStats::default();
+    let mut session = SessionContext::default();
+    session.current_txn = Some(waiter.txn_id);
+    crate::engine::perf_events::clear_thread_wait_samples();
+    wait_for_lock_signal_or_cancel(
+        db,
+        &session,
+        Instant::now(),
+        &mut stats,
+        &mut None,
+        &conflict,
+        None,
+    )
+    .unwrap();
+    let observed =
+        crate::engine::perf_events::observed_lock_wait_metadata(QueryLogMetadata::default());
+    db.rollback_txn(waiter.txn_id).unwrap();
+    db.rollback_txn(owner.txn_id).unwrap();
+    assert_eq!(stats.count, 1);
+    assert_eq!(observed.lock_wait_count, 1);
+    assert!(observed.lock_wait_ms > 0.);
 }

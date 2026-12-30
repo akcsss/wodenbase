@@ -1717,33 +1717,9 @@ impl Database {
         let lock_wait = self.lock_wait_timeout();
         let elapsed = started.elapsed();
         if elapsed >= lock_wait {
-            // M2.5 - Record histogram bucket for the timed-out wait.
-            let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-            {
-                let active = self.txns.read().active_txn_count();
-                let mut lm = self.lock_manager();
-                lm.record_lock_wait_duration(elapsed_ms);
-                if std::env::var_os("WB_LOCK_DIAGNOSTICS").is_some() {
-                    log_message(format_args!(
-                        "[lock-timeout] elapsed_ms={} {}",
-                        elapsed_ms,
-                        lm.lock_wait_diagnostics(16, active)
-                    ));
-                }
-            }
-            // M2.4 - Record wait event sample.
-            self.record_wait_event(
-                0,
-                WaitEvent::RowLockContention,
-                current_unix_ms().saturating_mul(1000),
-                elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
-                "lock_wait_timeout",
-            );
-            return Err(error(
-                crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-                "lock wait timeout exceeded",
-            ));
+            return Err(self.lock_wait_timeout_error(elapsed));
         }
+        let wait_started = Instant::now();
         let remaining = lock_wait.saturating_sub(elapsed);
         // Register as a parked waiter only for the span of the actual block, so
         // uncontended paths keep `lock_wait_waiters` at 0 and the gate in
@@ -1766,6 +1742,7 @@ impl Database {
                     )
                 })?,
         );
+        crate::engine::perf_events::record_lock_wait_sample(wait_started.elapsed());
         Ok(())
     }
 
@@ -2594,18 +2571,14 @@ impl Database {
     }
 
     fn lock_wait_timeout_error(&self, elapsed: Duration) -> QueryError {
-        let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-        {
+        if std::env::var_os("WB_LOCK_DIAGNOSTICS").is_some() {
             let active = self.txns.read().active_txn_count();
-            let mut lm = self.lock_manager();
-            lm.record_lock_wait_duration(elapsed_ms);
-            if std::env::var_os("WB_LOCK_DIAGNOSTICS").is_some() {
-                log_message(format_args!(
-                    "[lock-timeout] elapsed_ms={} {}",
-                    elapsed_ms,
-                    lm.lock_wait_diagnostics(16, active)
-                ));
-            }
+            let lm = self.lock_manager_read();
+            log_message(format_args!(
+                "[lock-timeout] elapsed_ms={} {}",
+                elapsed.as_millis(),
+                lm.lock_wait_diagnostics(16, active)
+            ));
         }
         self.record_wait_event(
             0,
@@ -5508,7 +5481,7 @@ impl Database {
                         .diagnostic_wait_blockers(&locks, waiter, wait)
                         .is_empty()
                 }),
-                locks.lock_wait_time_ms,
+                locks.lock_wait_time_ms(),
                 locks.lock_wait_time_max_ms,
                 locks.deadlock_count,
                 self.table_locks_sharded.grant_count(),
@@ -5705,24 +5678,15 @@ impl Database {
             let txns = self.txns.read();
             (txns.active_txn_count(), txns.oldest_active_txn_ms())
         };
-        let txn_stats = {
-            let lm = self.lock_manager_read();
-            (
-                active_txns,
-                oldest_active_txn_ms,
-                lm.lock_wait_count,
-                lm.active_lock_waits(|waiter, wait| {
-                    !self.diagnostic_wait_blockers(&lm, waiter, wait).is_empty()
-                }),
-                lm.oldest_lock_wait_ms(|waiter, wait| {
-                    !self.diagnostic_wait_blockers(&lm, waiter, wait).is_empty()
-                }),
-                lm.deadlock_count,
-                lm.lock_wait_time_ms,
-                lm.lock_wait_time_max_ms,
-            )
-        };
+        // Read registrations, completed waits and durations under one
+        // graph latch. A concurrent grant cannot advance just the histogram.
         let (
+            lock_waits,
+            active_lock_waits,
+            oldest_lock_wait_ms,
+            deadlocks,
+            lock_wait_time_ms,
+            lock_wait_time_max_ms,
             lock_wait_histogram,
             row_x_lock_acquires,
             row_s_lock_acquires,
@@ -5734,7 +5698,16 @@ impl Database {
         ) = {
             let grants = self.row_locks_sharded.grant_stats();
             let lm = self.lock_manager_read();
+            let (active, oldest) = lm.active_wait_summary(|waiter, wait| {
+                !self.diagnostic_wait_blockers(&lm, waiter, wait).is_empty()
+            });
             (
+                lm.lock_wait_count,
+                active,
+                oldest,
+                lm.deadlock_count,
+                lm.lock_wait_time_ms(),
+                lm.lock_wait_time_max_ms,
                 lm.lock_wait_histogram(),
                 lm.row_x_lock_acquires.saturating_add(grants.exclusive),
                 lm.row_s_lock_acquires.saturating_add(grants.shared),
@@ -5888,22 +5861,18 @@ impl Database {
             buffer_pool_small_scan_cold_accesses: buffer_pool.small_scan_cold_accesses,
             buffer_pool_small_scan_promotions: buffer_pool.small_scan_promotions,
             buffer_pool_small_scan_read_ios: buffer_pool.small_scan_read_ios,
-            active_transactions: txn_stats.0,
+            active_transactions: active_txns,
             oldest_snapshot_scn: snapshot_stats.0,
-            oldest_active_txn_ms: txn_stats.1,
+            oldest_active_txn_ms,
             latch_waits: 0,
-            lock_waits: txn_stats.2,
-            active_lock_waits: txn_stats.3,
-            oldest_lock_wait_ms: txn_stats.4,
-            deadlocks: txn_stats.5,
+            lock_waits,
+            active_lock_waits,
+            oldest_lock_wait_ms,
+            deadlocks,
             lock_wait_ms: crate::engine::sysvar::builtin::systems::wait(self.config.lock_wait).as_millis().min(u128::from(u64::MAX)) as u64,
-            lock_wait_time_ms: txn_stats.6,
-            lock_wait_time_avg_ms: if txn_stats.2 == 0 {
-                0
-            } else {
-                txn_stats.6 / txn_stats.2
-            },
-            lock_wait_time_max_ms: txn_stats.7,
+            lock_wait_time_ms,
+            lock_wait_time_avg_ms: lock_wait_time_ms.checked_div(lock_waits).unwrap_or(0),
+            lock_wait_time_max_ms,
             // Reflect the *runtime* window (settable via SET GLOBAL), not the
             // startup default.
             group_commit_us: runtime_config.group_commit_us,

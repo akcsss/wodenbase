@@ -34253,9 +34253,8 @@ fn compact_large_digest_literals(sql: &str) -> Option<String> {
 }
 
 /// Return a source prefix ending between lexer tokens.  The scan is purposely
-/// conservative: it understands MySQL quotes/comments and records boundaries
-/// only on ASCII punctuation/whitespace outside them.  `None` merely selects
-/// the full-tokenizer oracle.
+/// conservative: advance to the first complete delimiter at or after
+/// the target. A quoted token or a comment can straddle the batch boundary.
 fn digest_lexically_safe_prefix(sql: &str, target: usize) -> Option<&str> {
     #[derive(Clone, Copy)]
     enum State {
@@ -34266,11 +34265,11 @@ fn digest_lexically_safe_prefix(sql: &str, target: usize) -> Option<&str> {
     }
 
     let bytes = sql.as_bytes();
-    let limit = target.min(bytes.len());
+    let limit = bytes.len();
     let mut state = State::Plain;
     let mut index = 0usize;
     let mut last_safe = 0usize;
-    while index < limit {
+    while index < limit && last_safe < target {
         match state {
             State::Plain => match bytes[index] {
                 b'\'' | b'"' | b'`' => {
@@ -34291,22 +34290,8 @@ fn digest_lexically_safe_prefix(sql: &str, target: usize) -> Option<&str> {
                 }
                 byte => {
                     index += 1;
-                    if byte.is_ascii_whitespace()
-                        || matches!(
-                            byte,
-                            b',' | b'('
-                                | b')'
-                                | b'='
-                                | b'.'
-                                | b'+'
-                                | b'-'
-                                | b'*'
-                                | b'/'
-                                | b'<'
-                                | b'>'
-                                | b';'
-                        )
-                    {
+                    // Never cut a multi-byte operator or numeric token.
+                    if byte.is_ascii_whitespace() || matches!(byte, b',' | b'(' | b')' | b';') {
                         last_safe = index;
                     }
                 }
@@ -34367,6 +34352,66 @@ fn statement_digest_text_tokens<'a>(
     max_bytes: usize,
     max_digest_length: Option<usize>,
 ) -> (String, bool) {
+    render_statement_digest(tokens, source_len, max_bytes, max_digest_length, None)
+}
+
+/// Keep the displayed prefix bounded while hashing every normalized token.
+/// Batch large inputs at unambiguous SQL delimiters so bulk VALUES lists
+/// never need a second statement-sized token vector.
+pub(crate) fn performance_statement_digest(
+    sql: &str,
+    max_bytes: usize,
+) -> Option<(String, String)> {
+    use sha2::Digest;
+    use sqlparser::{dialect::MySqlDialect, tokenizer::Tokenizer};
+    const BATCH: usize = 16 * 1024;
+    let compact = compact_large_digest_literals(sql);
+    let mut remaining = compact.as_deref().unwrap_or(sql);
+    let mut failed = false;
+    let tokens = std::iter::from_fn(|| {
+        if remaining.is_empty() {
+            return None;
+        }
+        let batch = if remaining.len() > BATCH {
+            digest_lexically_safe_prefix(remaining, BATCH).unwrap_or(remaining)
+        } else {
+            remaining
+        };
+        remaining = &remaining[batch.len()..];
+        Tokenizer::new(&MySqlDialect {}, batch)
+            .tokenize()
+            .map_err(|_| failed = true)
+            .ok()
+    })
+    .flatten();
+    let mut hash = sha2::Sha256::new();
+    let (text, saturated) =
+        render_statement_digest(tokens, sql.len(), max_bytes, None, Some(&mut hash));
+    if failed || (text.is_empty() && !saturated) {
+        return None;
+    }
+    if !saturated {
+        hash.update(&text);
+    }
+    // Digest identity retains utf8mb4 identifiers even when DIGEST_TEXT
+    // cannot represent them. Re-render only if such a token actually made
+    // it into the bounded display prefix.
+    let text = if !text.is_ascii() && text.chars().any(|ch| u32::from(ch) > 0xFFFF) {
+        statement_digest_text_with_limits(sql, max_bytes, None)
+    } else {
+        text
+    };
+    Some((text, crate::util::hex::encode_lower(&hash.finalize())))
+}
+
+fn render_statement_digest<T: std::borrow::Borrow<sqlparser::tokenizer::Token>>(
+    tokens: impl IntoIterator<Item = T>,
+    source_len: usize,
+    max_bytes: usize,
+    max_digest_length: Option<usize>,
+    mut hash: Option<&mut sha2::Sha256>,
+) -> (String, bool) {
+    use sha2::Digest;
     use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::{Token, Whitespace};
 
@@ -34380,10 +34425,57 @@ fn statement_digest_text_tokens<'a>(
         Other,
     }
 
-    let tokens = tokens.into_iter();
-    let mut normalized: Vec<(String, DigestTokenKind)> = Vec::with_capacity(tokens.size_hint().0);
+    let full_identity = hash.is_some();
+    let mut out = String::with_capacity(source_len.min(max_bytes));
+    let mut previous_kind = None;
+    let mut saturated = false;
+    // MySQL's `max_digest_length` buffer also stores the terminating token;
+    // a configured length of 2 therefore retains one SQL token (`SELECT`).
+    let max_sql_tokens = max_digest_length.map(|limit| limit.saturating_sub(1));
+    let mut token_index = 0;
+    let mut emit = |(text, kind): (String, DigestTokenKind)| {
+        if max_sql_tokens.is_some_and(|limit| token_index >= limit) {
+            saturated = true;
+            return false;
+        }
+        token_index += 1;
+        let needs_space = previous_kind.is_some()
+            && kind != DigestTokenKind::RightParen
+            && kind != DigestTokenKind::Period
+            && previous_kind != Some(DigestTokenKind::LeftParen)
+            && previous_kind != Some(DigestTokenKind::Period);
+        let added = text.len() + usize::from(needs_space);
+        // The digest token buffer never contains a partial token.
+        if !saturated && out.len().saturating_add(added) > max_bytes {
+            saturated = true;
+            let Some(hash) = hash.as_deref_mut() else {
+                return false;
+            };
+            hash.update(&out);
+        }
+        if saturated {
+            if let Some(hash) = hash.as_deref_mut() {
+                if needs_space {
+                    hash.update(b" ");
+                }
+                hash.update(text.as_bytes());
+            }
+        } else {
+            if needs_space {
+                out.push(' ');
+            }
+            out.push_str(&text);
+        }
+        previous_kind = Some(kind);
+        true
+    };
+
+    // Only IS [NOT] NULL, TABLE parentheses and trailing FROM DUAL need
+    // lookbehind. Keep those two tokens pending across batch boundaries.
+    let mut normalized = smallvec::SmallVec::<[(String, DigestTokenKind); 2]>::new();
     let mut spaced_parens = Vec::new();
     for token in tokens {
+        let token = token.borrow();
         let item = match token {
             Token::EOF | Token::SemiColon => continue,
             Token::Whitespace(
@@ -34415,13 +34507,15 @@ fn statement_digest_text_tokens<'a>(
             | Token::HexStringLiteral(_) => ("?".to_string(), DigestTokenKind::Other),
             Token::Word(word) => {
                 let upper = word.value.to_ascii_uppercase();
-                // Performance Schema stores digest text as utf8mb3. A
-                // supplementary-plane identifier cannot be represented and
-                // its token is omitted (the conversion surface emits 1300).
-                if word.value.chars().any(|ch| u32::from(ch) > 0xFFFF) {
+                // Only the SQL display renderer omits utf8mb4 identifiers.
+                if !full_identity && word.value.chars().any(|ch| u32::from(ch) > 0xFFFF) {
                     continue;
                 }
-                if upper == "NULL" {
+                // Backticks turn literal keywords into identifiers. Keep
+                // them distinct from placeholders in PFS, including after
+                // the display limit and in cached parameterized shapes.
+                let literal = !full_identity || word.quote_style.is_none();
+                if literal && upper == "NULL" {
                     // NULL is a literal except in the `IS [NOT] NULL`
                     // predicate, where the second occurrence is grammar.
                     let is_predicate_null = normalized
@@ -34437,7 +34531,7 @@ fn statement_digest_text_tokens<'a>(
                     } else {
                         ("?".to_string(), DigestTokenKind::Other)
                     }
-                } else if matches!(upper.as_str(), "TRUE" | "FALSE") {
+                } else if literal && matches!(upper.as_str(), "TRUE" | "FALSE") {
                     ("?".to_string(), DigestTokenKind::Other)
                 } else if word.quote_style.is_none() && word.keyword != Keyword::NoKeyword {
                     (
@@ -34480,6 +34574,9 @@ fn statement_digest_text_tokens<'a>(
             Token::Period => (".".to_string(), DigestTokenKind::Period),
             other => (other.to_string(), DigestTokenKind::Other),
         };
+        if normalized.len() == 2 && !emit(normalized.remove(0)) {
+            return (out, saturated);
+        }
         normalized.push(item);
     }
 
@@ -34498,33 +34595,10 @@ fn statement_digest_text_tokens<'a>(
         }
     }
 
-    let mut out = String::with_capacity(source_len.min(max_bytes));
-    let mut previous_kind = None;
-    let mut saturated = false;
-    // MySQL's `max_digest_length` buffer also stores the terminating token;
-    // a configured length of 2 therefore retains one SQL token (`SELECT`).
-    let max_sql_tokens = max_digest_length.map(|limit| limit.saturating_sub(1));
-    for (token_index, (text, kind)) in normalized.into_iter().enumerate() {
-        if max_sql_tokens.is_some_and(|limit| token_index >= limit) {
-            saturated = true;
+    for item in normalized {
+        if !emit(item) {
             break;
         }
-        let needs_space = !out.is_empty()
-            && kind != DigestTokenKind::RightParen
-            && kind != DigestTokenKind::Period
-            && previous_kind != Some(DigestTokenKind::LeftParen)
-            && previous_kind != Some(DigestTokenKind::Period);
-        let added = text.len() + usize::from(needs_space);
-        // The digest token buffer never contains a partial token.
-        if out.len().saturating_add(added) > max_bytes {
-            saturated = true;
-            break;
-        }
-        if needs_space {
-            out.push(' ');
-        }
-        out.push_str(&text);
-        previous_kind = Some(kind);
     }
     (out, saturated)
 }
@@ -35268,6 +35342,45 @@ mod statement_digest_tests {
         statement_digest_text, statement_digest_text_tokenized, statement_digest_text_with_limit,
         with_statement_digest_token_limit,
     };
+
+    #[test]
+    fn review_digest_retains_quoted_and_unicode_identifiers() {
+        let prefix = format!("SELECT {} ", "x,".repeat(6000));
+        let digest = |suffix: &str| {
+            super::performance_statement_digest(&format!("{prefix}{suffix} FROM t"), 1024).unwrap()
+        };
+        assert_eq!(digest("NULL"), digest("123"));
+        assert_ne!(digest("`NULL`").1, digest("NULL").1);
+        assert_ne!(digest("`TRUE`").1, digest("`FALSE`").1);
+        assert_ne!(digest("`𩸽`").1, digest("`𩸾`").1);
+        assert_eq!(digest("`𩸽`").0, digest("`𩸾`").0);
+    }
+
+    #[test]
+    fn monitor_digest_batches_match_full_tokenizer() {
+        use sha2::Digest;
+        for sql in [
+            format!(
+                "SELECT {} 名称 IS NOT NULL FROM DUAL",
+                "1.2e-3 >= 0.01, /* x, */ `名称`, ".repeat(2000)
+            ),
+            format!(
+                "INSERT INTO t VALUES {}(4, 'last')",
+                "(1,'a,b'),".repeat(9000)
+            ),
+            // The closing slash falls just beyond the first batch.
+            format!("SELECT /*{}*/ 1 FROM DUAL", "x".repeat(16 * 1024 - 10)),
+            format!("SELECT '{}', 1 FROM DUAL", "a".repeat(100_000)),
+        ] {
+            let expected = statement_digest_text_tokenized(&sql, usize::MAX, None).0;
+            let (display, digest) = super::performance_statement_digest(&sql, 1024).unwrap();
+            assert_eq!(display, statement_digest_text_tokenized(&sql, 1024, None).0);
+            assert_eq!(
+                digest,
+                crate::util::hex::encode_lower(&sha2::Sha256::digest(expected))
+            );
+        }
+    }
 
     #[test]
     fn digest_text_uses_mysql_token_canonicalization() {

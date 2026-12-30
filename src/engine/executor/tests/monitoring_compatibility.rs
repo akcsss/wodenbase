@@ -588,6 +588,87 @@ fn monitoring_engine_text_alias_reports_real_pinned_read_views() {
 }
 
 #[test]
+fn review_file_event_totals_survive_instance_limit() {
+    std::env::set_var("WB_PERFORMANCE_SCHEMA_MAX_FILE_INSTANCES", "0");
+    let dir = fixture();
+    let engine = open_relaxed_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "UPDATE performance_schema.setup_instruments SET ENABLED='YES',TIMED='YES' WHERE NAME='wait/io/file/innodb/innodb_data_file'",
+        "CREATE TABLE mon_no_instances(id INT PRIMARY KEY,body VARCHAR(200))",
+        "INSERT INTO mon_no_instances VALUES(1,REPEAT('a',150)),(2,REPEAT('b',150))",
+    ] { engine.execute_with_session(&mut session,sql).unwrap(); }
+    engine.db.checkpoint().unwrap();
+    assert!(rows(
+        &engine,
+        &mut session,
+        "SELECT * FROM performance_schema.file_summary_by_instance"
+    )
+    .is_empty());
+    let totals = rows(&engine,&mut session,"SELECT COUNT_WRITE, SUM_NUMBER_OF_BYTES_WRITE FROM performance_schema.file_summary_by_event_name");
+    assert_eq!(totals.len(), 1);
+    assert!(totals[0][0].to_display_string().parse::<u64>().unwrap() > 0);
+    assert!(
+        totals[0][1].to_display_string().parse::<u64>().unwrap()
+            >= crate::storage::PAGE_SIZE as u64
+    );
+    engine
+        .execute_with_session(
+            &mut session,
+            "TRUNCATE TABLE performance_schema.file_summary_by_event_name",
+        )
+        .unwrap();
+    assert!(rows(
+        &engine,
+        &mut session,
+        "SELECT * FROM performance_schema.file_summary_by_event_name"
+    )
+    .is_empty());
+}
+
+#[test]
+fn review_file_event_counts_concurrent_misses_and_respects_disabled_instrument() {
+    let dir = fixture();
+    let engine = open_relaxed_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let set = |session: &mut SessionContext, value: &str| {
+        let sql = format!(
+            "UPDATE performance_schema.setup_instruments SET ENABLED='{value}',TIMED='NO' \
+             WHERE NAME='wait/io/file/innodb/innodb_data_file'"
+        );
+        engine.execute_with_session(session, &sql).unwrap();
+    };
+    set(&mut session, "YES");
+    engine
+        .execute_with_session(
+            &mut session,
+            "TRUNCATE TABLE performance_schema.file_summary_by_event_name",
+        )
+        .unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..12 {
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    crate::engine::perf_io::Observation::file(None, 1).completed(42);
+                }
+            });
+        }
+    });
+    set(&mut session, "NO");
+    crate::engine::perf_io::Observation::file(None, 1).completed(100);
+    let totals = rows(
+        &engine,
+        &mut session,
+        "SELECT COUNT_WRITE, SUM_NUMBER_OF_BYTES_WRITE, SUM_TIMER_WRITE \
+         FROM performance_schema.file_summary_by_event_name",
+    );
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0][0].to_display_string(), "12000");
+    assert_eq!(totals[0][1].to_display_string(), "504000");
+    assert_eq!(totals[0][2].to_display_string(), "0");
+}
+
+#[test]
 fn monitoring_file_io_reports_real_transfers_and_sys_byte_totals() {
     let dir = fixture();
     let engine = open_relaxed_test_engine(dir.path());

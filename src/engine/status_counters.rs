@@ -906,6 +906,8 @@ pub(crate) fn status_var_defs() -> &'static [StatusVarDef] {
                 "Wb_performance_schema_activity_overwritten",
                 "Wb_performance_schema_retained_lost",
                 "Wb_performance_schema_io_lost",
+                "Wb_performance_schema_io_capacity_lost",
+                "Wb_performance_schema_io_memory_lost",
                 "Wb_performance_schema_statement_work_lost",
                 "Wb_performance_schema_replication_workers_lost",
                 "Wb_workload_high_classified",
