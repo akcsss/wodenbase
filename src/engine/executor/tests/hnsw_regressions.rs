@@ -1937,3 +1937,82 @@ fn vector_round3_updated_duplicate_filter_and_effort() {
         }
     }
 }
+
+#[test]
+fn vector_round4_sq8_rescoring_retains_ranks_and_counts_real_navigation() {
+    let _env = environment("paged", false);
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    for reopen in [false, true] {
+        let engine = open_strict_test_engine(dir.path());
+        if !reopen {
+            engine
+                .execute("CREATE TABLE r4(id INT PRIMARY KEY, v VECTOR(3) NOT NULL, note TEXT)")
+                .unwrap();
+            let rows = (1..=257)
+                .map(|id| format!("({id},'[{},1,{}]','row{id}')", id, id % 13))
+                .collect::<Vec<_>>()
+                .join(",");
+            engine
+                .execute(&format!("INSERT INTO r4 VALUES {rows}"))
+                .unwrap();
+            engine
+                .execute("CREATE INDEX ix ON r4(v) USING HNSW WITH(metric=L2,m=8,quantization=sq8)")
+                .unwrap();
+        }
+        let mut session = SessionContext::default();
+        for setup in ["SET wb_vector_query_cache=0", "SET wb_hnsw_rerank_mult=2"] {
+            engine.execute_with_session(&mut session, setup).unwrap();
+        }
+        let query = |columns: &str, hint: &str| {
+            format!("SELECT /*+ {hint} */ {columns} FROM r4 ORDER BY L2_DISTANCE(v,'[41.125,1,2]') LIMIT 70")
+        };
+        let sql = query("id", "HNSW_EF(160)");
+        let expected = id_list_session(&engine, &mut session, &query("id", "HNSW_EF(512)"));
+        assert_eq!(expected.len(), 70);
+        let actual = id_list_session(&engine, &mut session, &sql);
+        assert_eq!(actual, expected);
+        // A text projection uses the late reader. Its order must agree with
+        // the bounded projection even after a multi-window heap reorder.
+        let QueryResponse::ResultSet(wide) = engine
+            .execute_with_session(&mut session, &query("id,note", "HNSW_EF(160)"))
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(wide.rows.len(), expected.len());
+        for (row, id) in wide.rows.iter().zip(&expected) {
+            assert_eq!(row[0].to_display_string(), id.to_string());
+            assert_eq!(row[1].to_display_string(), format!("row{id}"));
+        }
+        let QueryResponse::ResultSet(rs) = engine
+            .execute_with_session(&mut session, &format!("EXPLAIN ANALYZE FORMAT=JSON {sql}"))
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            panic!()
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&rs.rows[0][0].to_display_string()).unwrap();
+        fn work(node: &serde_json::Value) -> Option<&serde_json::Value> {
+            if let Some(stats) = node.get("filtered_vector_work") {
+                return Some(stats);
+            }
+            match node {
+                serde_json::Value::Object(map) => map.values().find_map(work),
+                serde_json::Value::Array(array) => array.iter().find_map(work),
+                _ => None,
+            }
+        }
+        let work = work(&json).unwrap_or_else(|| panic!("{json}"));
+        assert_eq!(work["heap_reranks"], 140, "{work}");
+        assert_eq!(work["materialized"], 70);
+        assert_eq!(work["navigation_group_checks"], 0);
+        assert!(work["navigation_visits"].as_u64().unwrap() > 0);
+        assert!(work["navigation_distances"].as_u64().unwrap() >= 140);
+        assert!(work["navigation_edges"].as_u64().unwrap() > 0);
+        assert_eq!(work["exact_fallbacks"], 0);
+    }
+}

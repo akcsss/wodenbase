@@ -7353,7 +7353,9 @@ pub(super) fn execute_vector_index_scan(
     // never re-reads or re-evaluates a row an earlier pass already judged, so
     // `examined` counts distinct heap reads against `max_scan_tuples`.
     let mut seen_charge = vector::workspace::VectorQueryCharge::try_new(0)?;
-    let mut seen = crate::util::fast_hash::ah_hash_set();
+    // Store the original candidate rank alongside the partition-qualified row.
+    // The same entry serves both cross-pass deduplication and heap-order repair.
+    let mut seen = crate::util::fast_hash::AhHashMap::default();
     let read_window = VectorReadWindow::new(table, &read_columns);
     let mut examined = 0usize;
     // A changed heap score invalidates early exit even when its difference
@@ -7438,6 +7440,13 @@ pub(super) fn execute_vector_index_scan(
                 work.native_ef = work.native_ef.max(part_result.native_ef as u64);
                 work.empty_groups = work.empty_groups.max(part_result.empty_groups as u64);
                 work.expanded_members += part_result.expanded_members as u64;
+                let nav = part_result.navigation;
+                work.navigation_visits += nav.visits;
+                work.navigation_distances += nav.distances;
+                work.navigation_edges += nav.edges;
+                work.navigation_batches4 += nav.batches4;
+                work.navigation_group_checks += nav.group_checks;
+                work.index_reranks += nav.index_reranks;
             }
             if secondary && !part_result.complete_pool {
                 // Only an exhaustive exact list scan proves a lower bound
@@ -7519,35 +7528,47 @@ pub(super) fn execute_vector_index_scan(
             let mut scoring_charge = retained_charge.sibling();
             scoring_charge
                 .add_non_spillable(candidate_count.saturating_mul(128 + cached_projection_bytes))?;
-            let mut pending = crate::util::fast_hash::AhHashMap::default();
+            let mut by_partition = crate::util::fast_hash::AhHashMap::default();
+            let mut prepaid = 0usize;
+            let start = examined;
             for (ordinal, (sid, row, _)) in candidates.by_ref().enumerate() {
                 if ordinal % 256 == 0 {
                     crate::engine::cancel::check_cancelled()?;
                 }
-                if seen.contains(&(sid, row)) {
+                if seen.contains_key(&(sid, row)) {
                     continue;
                 }
-                if pending.len() >= max_scan.saturating_sub(examined) {
+                if examined >= max_scan {
                     break 'candidate_search true;
                 }
-                seen_charge.try_grow(64)?;
-                seen.insert((sid, row));
-                pending.insert((sid, row), examined + pending.len());
+                if prepaid == 0 {
+                    // A widening pass may return mostly previously seen rows.
+                    // Never reject a single affordable row on a speculative batch.
+                    let count = (candidate_count - ordinal).min(max_scan - examined).min(64);
+                    if count > 1 && seen_charge.try_grow_recoverable(count * 64).is_ok() {
+                        prepaid = count;
+                    } else {
+                        seen_charge.try_grow(64)?;
+                        prepaid = 1;
+                    }
+                }
+                prepaid -= 1;
+                seen.insert((sid, row), examined);
+                examined += 1;
+                by_partition.entry(sid).or_insert_with(Vec::new).push(row);
             }
-            examined += pending.len();
+            if prepaid != 0 {
+                seen_charge.shrink(prepaid * 64);
+            }
             crate::engine::executor::mem_budget::try_reserve_vec_hard(
                 &mut late_scores,
-                pending.len(),
+                examined - start,
                 &mut retained_charge,
                 "vector candidate scores",
             )?;
-            let mut by_partition = crate::util::fast_hash::AhHashMap::default();
-            for &(sid, row) in pending.keys() {
-                by_partition.entry(sid).or_insert_with(Vec::new).push(row);
-            }
             for (sid, ids) in by_partition {
                 let heap = db.cached_heap_handle(sid)?;
-                let rows = db.score_vector_rows_many_with_handle(
+                let rows = db.score_vector_rows_counted(
                     &heap,
                     &table.schema,
                     &ids,
@@ -7556,6 +7577,7 @@ pub(super) fn execute_vector_index_scan(
                     query_vector,
                     metric,
                     cache_projection.then_some(output_columns.as_slice()),
+                    &mut work.fused_reranks,
                 )?;
                 work.reranks += rows.len() as u64;
                 if quantized {
@@ -7567,14 +7589,21 @@ pub(super) fn execute_vector_index_scan(
                         false,
                     );
                 }
+                if cache_projection {
+                    // All projected values already live in the admitted scoring
+                    // window. Admit their retained ownership once per partition.
+                    let bytes = rows.iter().fold(0usize, |total, (_, _, values)| {
+                        total.saturating_add(
+                            crate::engine::executor::mem_budget::estimate_row_bytes(values)
+                                .saturating_add(128),
+                        )
+                    });
+                    retained_charge.add_non_spillable(bytes)?;
+                }
                 for (row, distance, values) in rows {
-                    if let Some(&rank) = pending.get(&(sid, row)) {
+                    if let Some(&rank) = seen.get(&(sid, row)) {
                         late_scores.push((distance, sid, row, rank));
                         if cache_projection {
-                            retained_charge.add_non_spillable(
-                                crate::engine::executor::mem_budget::estimate_row_bytes(&values)
-                                    .saturating_add(128),
-                            )?;
                             late_values.insert((sid, row), values);
                         }
                     }
@@ -7609,7 +7638,7 @@ pub(super) fn execute_vector_index_scan(
                 budget_exhausted = true;
                 break;
             }
-            if seen.contains(&(sid, row_id)) {
+            if seen.contains_key(&(sid, row_id)) {
                 continue;
             }
             crate::engine::cancel::check_cancelled()?;
@@ -7624,7 +7653,7 @@ pub(super) fn execute_vector_index_scan(
             local_seen.insert(row_id);
             while window.len() < cap && candidates.peek().is_some_and(|next| next.0 == sid) {
                 let (_, next_row, distance) = candidates.next().unwrap();
-                if !seen.contains(&(sid, next_row)) && local_seen.insert(next_row) {
+                if !seen.contains_key(&(sid, next_row)) && local_seen.insert(next_row) {
                     window.push((next_row, distance));
                 }
             }
@@ -7646,7 +7675,7 @@ pub(super) fn execute_vector_index_scan(
                     std::mem::size_of::<(RowId, Option<f64>, Vec<Value>)>() + 32,
                 ))?;
             let mut values: crate::util::fast_hash::AhHashMap<_, _> = if fused {
-                db.score_vector_rows_many_with_handle(
+                db.score_vector_rows_counted(
                     &heap,
                     &table.schema,
                     &ids,
@@ -7655,6 +7684,7 @@ pub(super) fn execute_vector_index_scan(
                     query_vector,
                     metric,
                     Some(&output_columns),
+                    &mut work.fused_reranks,
                 )?
                 .into_iter()
                 .map(|(id, score, values)| (id, (Some(score), values)))
@@ -7695,14 +7725,12 @@ pub(super) fn execute_vector_index_scan(
             let scored_start = scored.len();
             let mut enough_exact = false;
             let mut rescored = 0u64;
+            // The window has already excluded duplicates and prior passes.
+            // Its cap cannot exceed the number needed for an exact early exit.
+            seen_charge.try_grow(window.len() * 64)?;
             for (row_id, graph_dist) in window {
-                // (storage_id, row_id) is the partition-disambiguated identity.
-                // A row judged by an earlier, narrower pass keeps its verdict.
-                seen_charge.try_grow(64)?;
-                if !seen.insert((sid, row_id)) {
-                    seen_charge.shrink(64);
-                    continue;
-                }
+                let prior = seen.insert((sid, row_id), examined);
+                debug_assert!(prior.is_none());
                 examined += 1;
                 // The batch's explicit heap handle already identifies its
                 // partition; restore graph order after page-coalesced reads.

@@ -409,7 +409,7 @@ pub(crate) fn parse_text(s: &str) -> Result<VectorValue, QueryError> {
     // high-dim literal never reallocates.
     let b = inner.as_bytes();
     let n = b.len();
-    let elems = b.iter().filter(|&&c| c == b',').count() + 1;
+    let elems = memchr::memchr_iter(b',', b).count() + 1;
     if elems > MAX_DIM {
         return Err(vector_err(format!(
             "VECTOR dimension exceeds the maximum of {MAX_DIM}"
@@ -446,10 +446,7 @@ pub(crate) fn parse_text(s: &str) -> Result<VectorValue, QueryError> {
             None => {
                 // Slow tail: delimit the element and let std define the result
                 // (and the exact error for malformed / empty tokens).
-                let mut j = start;
-                while j < n && b[j] != b',' {
-                    j += 1;
-                }
+                let j = memchr::memchr(b',', &b[start..]).map_or(n, |offset| start + offset);
                 let tok = inner[start..j].trim();
                 let v: f32 = tok
                     .parse()

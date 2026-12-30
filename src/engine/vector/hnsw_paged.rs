@@ -5524,11 +5524,22 @@ impl PagedHnsw {
         }
         self.file.read_neighbors_into(vid, level, out).map(|_| ())
     }
+
+    #[cfg(test)]
     pub(crate) fn search(
         &self,
         query: &[f32],
         k: usize,
         ef_search: usize,
+    ) -> Result<Vec<(RowId, f64)>, QueryError> {
+        self.search_with_work(query, k, ef_search, &mut Default::default())
+    }
+    pub(crate) fn search_with_work(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: usize,
+        work: &mut crate::engine::vector::graph::NavigationWork,
     ) -> Result<Vec<(RowId, f64)>, QueryError> {
         if self.query_nav_rebuild_requested.load(Ordering::Acquire) {
             self.start_query_navigation_build();
@@ -5569,7 +5580,7 @@ impl PagedHnsw {
         if retired.0.is_empty() {
             if let Some(result) = self
                 .file
-                .with_navigation_mapping(|mapping| mapping.search(query, k, ef))
+                .with_navigation_mapping(|mapping| mapping.search_with_work(query, k, ef, work))
             {
                 return result;
             }
