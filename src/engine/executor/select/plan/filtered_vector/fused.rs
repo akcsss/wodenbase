@@ -37,7 +37,7 @@ struct Candidates {
     _charge: VectorQueryCharge,
 }
 
-fn value_bound(kind: &DataTypeKind) -> Option<usize> {
+pub(in crate::engine::executor::select::plan) fn value_bound(kind: &DataTypeKind) -> Option<usize> {
     let bytes = match kind {
         DataTypeKind::Json
         | DataTypeKind::Geometry { .. }

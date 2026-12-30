@@ -2927,7 +2927,7 @@ fn eval_plan_expr_with_db_inner(
                     return in_subquery_result_3vl(values, &value, *negated, expr, subquery);
                 }
             }
-            let QueryResponse::ResultSet(result) =
+            let QueryResponse::ResultSet(mut result) =
                 execute_in_subquery_call(db, txn, call, subquery, &numeric)?
             else {
                 return Err(error(
@@ -2944,11 +2944,41 @@ fn eval_plan_expr_with_db_inner(
             // These sets are probed once per outer row. SipHash's collision
             // resistance is unnecessary for query-local typed values and was
             // a measurable hot path for large fact-table IN predicates.
-            let left_type = super::plan::plan_bound_expr_type(expr, row);
-            let right_type = crate::engine::expr_type::ExprType::from_column_type(
+            let mut left_type = super::plan::plan_bound_expr_type(expr, row);
+            let mut right_type = crate::engine::expr_type::ExprType::from_column_type(
                 result.columns[0].column_type,
                 &result.columns[0].source,
             );
+            // A native parameter is transported as FLOAT32 even for a bit
+            // vector. Resolve only untyped bindings before merging descriptors.
+            // An explicit numeric vector must still fail the domain check.
+            use crate::engine::expr_type::ExprTypeKind::Vector;
+            if let (Vector { datatype, dim }, Vector { .. }) = (left_type.kind, right_type.kind) {
+                if matches!(&value, Value::Vector(v) if v.wire_f32) {
+                    left_type.kind = right_type.kind;
+                } else {
+                    let mut bound = false;
+                    let mut all_bound = true;
+                    for row in &mut result.rows {
+                        match row.first_mut() {
+                            Some(v @ Value::Vector(_)) if matches!(&*v, Value::Vector(x) if x.wire_f32) =>
+                            {
+                                *v = Value::Vector(
+                                    crate::engine::vector::codec::coerce_comparison_value(
+                                        v, datatype, dim,
+                                    )?,
+                                );
+                                bound = true;
+                            }
+                            Some(Value::Null) => {}
+                            _ => all_bound = false,
+                        }
+                    }
+                    if bound && all_bound {
+                        right_type.kind = left_type.kind;
+                    }
+                }
+            }
             let collation =
                 crate::engine::expr_type::checked_branch_types(left_type, right_type)?.collation_id;
             use crate::engine::executor::{

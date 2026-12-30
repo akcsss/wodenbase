@@ -111,6 +111,19 @@ that become zero after narrowing. Hamming counts differing bits. Jaccard is
 `1 - popcount(a AND b)/popcount(a OR b)`; two all-zero bit vectors have
 Jaccard distance zero.
 
+Authoritative DOT scores use FLOAT64 products with compensated summation
+across all decoded blocks. INT8 pairs use integer accumulation. Results
+are rounded floating-point values. Approximate navigation and quantized
+estimates can still omit candidates.
+
+Sampling and residual conditions that cannot be evaluated by the nearest
+scan run before ranking in the relational plan. READ UNCOMMITTED uses
+the visible heap for exact completion, including other sessions' uncommitted
+changes. For a complete index, a transaction that changes only scalar
+columns can retain index navigation when predicates are rechecked on the
+visible row. Scalar prefilters use the heap when pending updates can change
+scalar keys. Partial indexes retain exact completion for pending writes.
+
 Unquantized native HNSW shares navigation for identical coordinates while
 retaining each row's native payload and visibility. Deleting one member
 preserves the other members.
@@ -121,6 +134,14 @@ ef or nprobe improves coverage; re-ranking cannot recover unvisited
 neighbors. Full probing of unquantized IVF evaluates all lists with exact native
 scores. Quantized IVF still uses approximate candidate scores: full probing
 with a finite candidate pool does not guarantee global exact TopK.
+
+For unquantized FLOAT32 HNSW, a FLOAT16, BFLOAT16 or INT8 probe can
+distinguish scores that tie during FLOAT32 navigation. Older snapshots can
+also keep several graph entries for one row. In either case the executor
+can read the entire retained frontier of an affected partition to rank
+distinct visible rows with the original probe type. Filtered queries can
+require exact completion, even with iterative scanning off. These checks
+can increase heap reads without changing the configured search breadth.
 
 A rebound NULL probe gives a tied distance key. A second ordering key still
 resolves the ties. Expressions with side effects or per-row volatility
@@ -138,6 +159,13 @@ rows at the exact kth distance. Comparing only against one fixed set of row IDs
 can report low recall even when the returned distances are optimal. Strictly
 closer missing neighbors still count as misses; increase search breadth when
 the measured coverage is insufficient.
+
+Native HNSW keeps live members of a duplicate coordinate in physical row
+order. A filtered scan can resume within a group, including after skipping
+members outside a preselection. A complete native HNSW preselection with
+at most the requested number of rows can be scored directly. Physical row order
+is internal and can change after a row moves. Use an explicit secondary
+key for stable SQL ordering.
 
 Large cold HNSW builds can use temporary calibrated SQ8 codes for construction
 navigation and neighbor selection, independently of persistent quantization.
@@ -250,6 +278,12 @@ effective pool. Larger ef or nprobe explores more candidates; a larger
 re-ranking pool can retain more of them for exact heap scoring. Check the
 effective values in `EXPLAIN` rather than inferring them from one option.
 
+With filtered HNSW and iterative scanning set to `off`, eligible partitions
+share the remaining candidate budget. Partitions eliminated by pruning
+or known to contain no selected rows need no share. If the budget cannot
+cover even one candidate per eligible partition, the executor completes
+the query exactly. A single ANN pass can still yield fewer than k matches.
+
 For unquantized HNSW inner-product searches, iterative scanning also widens
 a mixed-distance candidate pool when the LIMIT boundary lies in its final tied plateau.
 This prevents repeated default coordinates from hiding other regions behind
@@ -312,6 +346,12 @@ An index whose durable maintenance boundary is still pending can temporarily
 use an exact MVCC heap scan. This narrow fallback does not clear failure fences
 or hide corrupt files. LOAD DATA into an indexed vector table uses the same
 transactional batch maintenance and recovery journal as INSERT.
+
+At commit, repeated changes to one physical row are applied to the vector
+index as a single transition from its initial to its final state. Each
+partial index evaluates its own membership. Changes in different partitions
+remain separate. Savepoint rollback removes discarded changes before
+this step, and older snapshots retain their visibility guarantees.
 
 Resident structures use immutable snapshot generations and an atomic manifest;
 paged structures retain their source page identities and WAL ordering. A
@@ -531,6 +571,31 @@ searches and partitions. The largest HNSW frontier budget is distinct from
 the number of distances evaluated. JSON reports this work in
 `actual.filtered_vector_work` for both indexed execution paths.
 
+For HNSW, `vector_requested_ef` tracks the largest requested search width
+before applying the scan cap. `vector_max_ef` reports the admitted frontier
+budget capped at the physical node count of each graph. `vector_native_ef`
+shows the native graph width after clamping to coordinate groups.
+`vector_empty_groups` reports the largest number of empty groups in a
+searched partition. Empty groups may provide links. They do not take up
+result slots. `vector_expanded_members` counts inspected member positions
+and `vector_pending_peak` measures queued rows and group continuations
+in a native filtered cursor. Cached candidates can avoid member expansion.
+
+`vector_overlay_entries` and `vector_overlay_rows` count pending vector
+changes before and after deduplication within each partition search.
+`vector_memory_fallbacks`, `vector_visibility_fallbacks`,
+`vector_overlay_fallbacks`, `vector_cursor_fallbacks` and
+`vector_completion_fallbacks` identify memory, snapshot, pending-write,
+cursor and search-completion decisions. Several decisions can apply to
+one execution. `vector_retry_rows` counts discarded scoring work on
+retries. Rerank counts include repeated work across attempts.
+
+To check a deterministic query against a relational sort, use the same
+repeatable-read snapshot, omit LIMIT and OFFSET, and compare the desired
+slice on the client. Check EXPLAIN for a sort without a vector Top-K
+operator. The `NO_VECTOR_INDEX` hint alone still allows exact vector Top-K.
+Allow ties at the cutoff unless the query specifies a secondary key.
+
 A secondary sort key, including one appended by [RRF](hybrid-search.md),
 can require an exact ordered scan. `vector_secondary_preflights` counts
 decisions to skip an index search whose candidate limit cannot establish
@@ -588,6 +653,37 @@ representable FLOAT32 coordinates; this does not change stored payloads.
 Use `VECTOR_TO_STRING(value)` for readable SQL-client output, or
 `VECTOR_TO_BINARY(value)` when the native storage payload is required.
 
+### Binding vector parameters
+
+Bind a MySQL `MYSQL_TYPE_VECTOR` (0xF2) parameter as little-endian
+FLOAT32 coordinates. Inline and long-data bindings use the same format.
+Each coordinate must be finite. For a BINARY target or a Hamming or
+Jaccard probe, each coordinate must be 0 or 1. For example, bind the
+coordinates 1, 0, 1 to probe a three-bit column. This takes 12 wire bytes.
+The stored payload is the single byte `05`.
+
+A bare native parameter compared with a typed column uses the column's
+element type and dimension. This applies to `v = ?`, `v IN (?)` and
+`v IN (SELECT ?)`. FLOAT16 and BFLOAT16 can round the coordinates during
+conversion. An INT8 target requires integral values in range. To compare
+typed values explicitly, use `TO_VECTOR(?, 'FLOAT32')` or
+`CAST(? AS VECTOR(2,FLOAT32))` for a two-dimensional input. Equality of
+typed vectors compares the datatype, dimension and payload. For numeric
+coordinate equality across types, use `L2_DISTANCE(v, ?) = 0`.
+
+A distance probe bound directly to `?` can exceed 16383 coordinates when
+the target datatype supports that dimension. It retains FLOAT32 precision
+in both scalar evaluation and Top-K searches. The storage limit for a
+FLOAT32 column is unchanged.
+
+For a BLOB, a fixed-width assignment or comparison gives priority to the
+native payload when its byte length matches. A typed BINARY operand
+provides the bit count for a matching packed probe. Unused high bits must
+be zero. Use a text parameter for array text. To make the storage format
+and dimension explicit, use `VECTOR_FROM_BINARY(?, 'BINARY', 3)` with
+a one-byte BLOB or `VECTOR_FROM_BINARY(?, 'INT8', 3)` with three bytes.
+SQL payloads never require a replication envelope.
+
 ## Online index creation
 
 `CREATE INDEX ... USING HNSW` and `USING IVF`, and ALTER statements
@@ -617,6 +713,12 @@ precision and existing on-disk format. If admission declines, bounded or
 incremental construction remains available. Half-precision cosine probes use
 batched conversion and multiplication on AArch64 while preserving the typed
 distance reduction order, including zero-vector and tie behavior.
+
+After writes invalidate the optional adjacency cache of a paged native
+HNSW graph, queries can read the stored edges directly. Queries request
+a refresh from the maintenance worker, which combines requests and delays
+retries following a memory admission failure. This cache is independent
+of the session candidate memo controlled by `wb_vector_query_cache`.
 
 Half-precision HNSW can also retain aligned typed payloads in its governed
 immutable navigation cache, avoiding repeated page-file access during scoring.

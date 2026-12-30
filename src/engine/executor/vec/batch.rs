@@ -1738,6 +1738,9 @@ fn value_kind(v: &Value) -> Kind {
         Value::Timestamp(_) => Kind::Timestamp64,
         Value::Json(_) => Kind::Json,
         Value::Geometry(_) => Kind::Geometry,
+        // The packed lane stores typed vectors only. Encoding a parameter
+        // would discard its implicit comparison context.
+        Value::Vector(v) if v.wire_f32 => Kind::Generic,
         Value::Vector(_) => Kind::Vector,
         _ => Kind::Generic,
     }
@@ -2871,7 +2874,7 @@ impl ColumnAccumulator {
     }
 
     #[cold]
-    fn retain_wide_integer(&mut self, value: &Value) {
+    fn push_as_generic(&mut self, value: &Value) {
         let old = std::mem::replace(self, Self::Generic { values: Vec::new() }).finish();
         let mut values = Vec::with_capacity(old.len() + 1);
         values.extend((0..old.len()).map(|i| old.value_at(i)));
@@ -3052,7 +3055,7 @@ impl ColumnAccumulator {
                         if let Some(m) = Self::scaled_integer(value, *stored_scale) {
                             data.push(m);
                         } else {
-                            self.retain_wide_integer(value);
+                            self.push_as_generic(value);
                         }
                     }
                     _ => {
@@ -3083,7 +3086,7 @@ impl ColumnAccumulator {
                         if let Some(m) = Self::scaled_integer(value, *stored_scale) {
                             data.push(m);
                         } else {
-                            self.retain_wide_integer(value);
+                            self.push_as_generic(value);
                         }
                     }
                     _ => {
@@ -3151,7 +3154,7 @@ impl ColumnAccumulator {
                             data.push(m);
                             *max_abs = (*max_abs).max(m.unsigned_abs());
                         } else {
-                            self.retain_wide_integer(value);
+                            self.push_as_generic(value);
                         }
                     }
                     _ => {
@@ -3231,6 +3234,10 @@ impl ColumnAccumulator {
                         None
                     }
                     Value::Json(bytes) | Value::Geometry(bytes) => Some(bytes.as_slice()),
+                    Value::Vector(v) if v.wire_f32 => {
+                        self.push_as_generic(value);
+                        return;
+                    }
                     Value::Vector(bytes) => {
                         bytes.encode_into(data);
                         offsets.push(data.len() as u32);
@@ -4067,6 +4074,25 @@ mod tests {
                     assert_eq!(column.is_null(row), null_at(row), "row {row}");
                 }
                 assert_eq!(validity.count_ones(), rows - 8);
+            }
+        }
+    }
+
+    #[test]
+    fn vector_round3_batch_preserves_untyped_bindings() {
+        let mut vector = crate::engine::vector::codec::from_f32(&[1., 0., 1.]);
+        let typed = Value::Vector(vector.clone());
+        vector.wire_f32 = true;
+        let values = vec![typed.clone(), Value::Null, Value::Vector(vector), typed];
+        let mut acc = ColumnAccumulator::for_type(ColumnType::Vector, values.len());
+        for value in &values {
+            acc.push(value);
+        }
+        for batch in [acc.finish(), ColumnVector::from_values(values)] {
+            assert_eq!(batch.len(), 4);
+            assert!(batch.is_null(1));
+            for i in [0, 2, 3] {
+                assert!(matches!(batch.value_at(i), Value::Vector(v) if v.wire_f32 == (i == 2)));
             }
         }
     }

@@ -3145,6 +3145,17 @@ impl IndexSchema {
         }
     }
 
+    /// Only the native HNSW implementation groups equal coordinates.
+    pub(crate) fn uses_native_hnsw(&self, column: &DataTypeKind) -> bool {
+        self.vector_algo() == VectorAlgo::Hnsw
+            && (matches!(column, DataTypeKind::Vector { datatype, .. }
+                if *datatype != crate::vector::VectorDataType::Float32)
+                || self
+                    .vector
+                    .as_ref()
+                    .is_some_and(|v| v.quantization.enabled()))
+    }
+
     /// Resolve the persisted configuration against a column's native datatype.
     pub(crate) fn vector_meta_for_table(&self, table: &TableSchema) -> VectorIndexMeta {
         let mut meta = self.vector_meta();
@@ -3638,6 +3649,7 @@ pub enum ParamTarget {
     Bytes,
     Vector {
         datatype: crate::vector::VectorDataType,
+        dim: Option<u32>,
     },
     /// SQL scalar coerced into the canonical binary-JSON representation used
     /// by functional indexes such as `JSON_EXTRACT(doc, '$.x')`.
@@ -4098,8 +4110,9 @@ impl ParamTarget {
             | DataTypeKind::VarBinary { .. }
             | DataTypeKind::Blob { .. }
             | DataTypeKind::Geometry { .. } => ParamTarget::Bytes,
-            DataTypeKind::Vector { datatype, .. } => ParamTarget::Vector {
+            DataTypeKind::Vector { datatype, dim } => ParamTarget::Vector {
                 datatype: *datatype,
+                dim: *dim,
             },
             // BIT is decoded off the heap as `Value::UInt` and its stored
             // index key is `KeyPart::UInt` (via `KeyPart::from_value`), so a
@@ -4498,8 +4511,9 @@ impl KeyPart {
                 Value::Decimal(s) => KeyPart::Bytes(s.into_bytes()),
                 other => KeyPart::Bytes(other.to_display_string().into_bytes()),
             },
-            ParamTarget::Vector { datatype } => KeyPart::Bytes(
-                crate::engine::vector::codec::coerce_comparison_value(&value, datatype)?.encode(),
+            ParamTarget::Vector { datatype, dim } => KeyPart::Bytes(
+                crate::engine::vector::codec::coerce_comparison_value(&value, datatype, dim)?
+                    .encode(),
             ),
             ParamTarget::JsonScalar => match value {
                 Value::Json(bytes) => KeyPart::Bytes(bytes),

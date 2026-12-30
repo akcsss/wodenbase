@@ -12225,7 +12225,7 @@ fn stmt_param_to_expr(value: &StmtParamValue) -> Result<Expr, String> {
         StmtParamValue::Bytes(value) => {
             Literal::String(String::from_utf8_lossy(value).into_owned())
         }
-        StmtParamValue::Temporal { .. } => {
+        StmtParamValue::Temporal { .. } | StmtParamValue::Vector(_) => {
             return stmt_param_to_value(value, crate::charset::DEFAULT_CHARSET)
                 .map(Expr::BoundValue)
                 .map_err(|err| err.to_string());
@@ -12277,6 +12277,9 @@ fn stmt_param_to_value(
         StmtParamValue::UInt(v) => Value::UInt(*v),
         StmtParamValue::Float(v) => Value::Float(*v),
         StmtParamValue::Double(v) => Value::Double(*v),
+        StmtParamValue::Vector(bytes) => {
+            Value::Vector(crate::engine::vector::codec::wire_parameter(bytes)?)
+        }
         StmtParamValue::Binary(v) => Value::Bytes(v.clone()),
         StmtParamValue::Bytes(v) => {
             if connection_charset.eq_ignore_ascii_case("binary") {
@@ -16136,6 +16139,46 @@ SELECT 1 +";
                 stmt_param_to_value(&StmtParamValue::Bytes(bytes.clone()), "binary").unwrap(),
                 crate::types::Value::Bytes(bytes)
             );
+        }
+    }
+
+    #[test]
+    fn vector_round2_stmt_preserves_wire_coordinates() {
+        use crate::engine::vector::codec;
+        use crate::types::Value;
+        use crate::vector::VectorDataType;
+        let bytes = [1.0f32, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let param = StmtParamValue::Vector(bytes.clone());
+        let Expr::BoundValue(value) = stmt_param_to_expr(&param).unwrap() else {
+            panic!()
+        };
+        for bound in [value, stmt_param_to_value(&param, "binary").unwrap()] {
+            let Value::Vector(ref v) = bound else {
+                panic!()
+            };
+            assert_eq!(v.datatype, VectorDataType::Float32);
+            assert_eq!(v.dimension, 3);
+            assert_eq!(v.payload, bytes);
+            assert_eq!(codec::binary_probe(bound, Some(3)).unwrap().payload, [5]);
+        }
+        let n = VectorDataType::Float32.max_dimension() + 1;
+        let wide = StmtParamValue::Vector(vec![0; n as usize * 4]);
+        let value = stmt_param_to_value(&wide, "binary").unwrap();
+        assert!(codec::coerce_value(value.clone(), VectorDataType::Float32, Some(n)).is_err());
+        let packed = codec::coerce_value(value, VectorDataType::Binary, Some(n)).unwrap();
+        assert_eq!(packed.payload, vec![0; n as usize / 8]);
+        for bytes in [
+            vec![],
+            vec![0; 3],
+            f32::NAN.to_le_bytes().to_vec(),
+            f32::INFINITY.to_le_bytes().to_vec(),
+        ] {
+            let bad = StmtParamValue::Vector(bytes);
+            assert!(stmt_param_to_value(&bad, "binary").is_err());
+            assert!(stmt_param_to_expr(&bad).is_err());
         }
     }
 

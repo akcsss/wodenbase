@@ -925,7 +925,11 @@ pub(crate) fn convert_value(
         .into_query_error());
     }
     if value.datatype == datatype {
-        return Ok(value.clone());
+        // Explicit SQL conversion fixes the result domain even when no
+        // coordinates change. Subsequent comparisons must not rebind it.
+        let mut typed = value.clone();
+        typed.wire_f32 = false;
+        return Ok(typed);
     }
     if value.datatype == VectorDataType::Binary || datatype == VectorDataType::Binary {
         return Err(vector_err(
@@ -956,6 +960,20 @@ pub(crate) fn from_build_f32(
     Ok(VectorValue::new(datatype, values.len() as u32, payload))
 }
 
+pub(crate) fn wire_parameter(bytes: &[u8]) -> Result<VectorValue, QueryError> {
+    // A native wire vector may be destined for a wider binary or INT8 column.
+    if bytes.is_empty()
+        || bytes.len() % 4 != 0
+        || bytes.len() / 4 > VectorDataType::Binary.max_dimension() as usize
+        || !finite_float32_payload(bytes)
+    {
+        return Err(vector_err("invalid FLOAT32 VECTOR wire payload"));
+    }
+    let mut value = VectorValue::from(bytes.to_vec());
+    value.wire_f32 = true;
+    Ok(value)
+}
+
 fn from_wire_f32_payload(
     bytes: &[u8],
     datatype: VectorDataType,
@@ -980,19 +998,46 @@ fn from_wire_f32_payload(
     Ok(value)
 }
 
+/// Raw bit arrays need the other operand's logical width for the last byte.
+/// Typed numeric SQL vectors remain distinct from binary wire parameters.
+pub(crate) fn binary_probe(
+    value: crate::types::Value,
+    width: Option<u32>,
+) -> Result<VectorValue, QueryError> {
+    use crate::types::Value;
+    match value {
+        Value::Vector(v) if !v.wire_f32 => {
+            validate_internal(&v)?;
+            Ok(v)
+        }
+        Value::Bytes(ref b)
+            if width.is_some_and(|n| b.len() == VectorDataType::Binary.payload_len(n)) =>
+        {
+            coerce_value(value, VectorDataType::Binary, width)
+        }
+        _ => coerce_value(value, VectorDataType::Binary, None),
+    }
+}
+
 /// Comparisons accept raw binary protocol payloads as well as strict text.
 /// The column's scalar format also governs text literals and index probes.
 pub(crate) fn coerce_comparison_value(
     value: &crate::types::Value,
     datatype: VectorDataType,
+    dimension: Option<u32>,
 ) -> Result<VectorValue, QueryError> {
     use crate::types::Value;
     match value {
-        Value::Vector(value) => {
-            validate_internal(value)?;
-            Ok(value.clone())
+        Value::Vector(v) if !v.wire_f32 => {
+            validate_internal(v)?;
+            Ok(v.clone())
         }
-        Value::Bytes(_) => coerce_value(value.clone(), datatype, None),
+        Value::Vector(_) => coerce_value(value.clone(), datatype, dimension),
+        Value::Bytes(bytes)
+            if dimension.is_some_and(|n| bytes.len() == datatype.payload_len(n)) =>
+        {
+            coerce_value(value.clone(), datatype, dimension)
+        }
         _ => coerce_value(value.clone(), datatype, None),
     }
 }
@@ -1004,7 +1049,15 @@ pub(crate) fn coerce_value(
 ) -> Result<VectorValue, QueryError> {
     use crate::types::Value;
     let value = match value {
-        Value::Vector(value) => {
+        Value::Vector(value) if value.wire_f32 && datatype != VectorDataType::Float32 => {
+            return from_wire_f32_payload(
+                &value.payload,
+                datatype,
+                dimension.unwrap_or(value.dimension),
+            );
+        }
+        Value::Vector(mut value) => {
+            value.wire_f32 = false;
             if value.datatype == datatype {
                 validate_internal(&value)?;
                 if dimension.is_some_and(|d| d != value.dimension) {
@@ -1024,9 +1077,6 @@ pub(crate) fn coerce_value(
             datatype,
         )?,
         Value::Bytes(bytes) => {
-            if let Some(body) = bytes.strip_prefix(VECTOR_BINLOG_MAGIC) {
-                return convert_value(&decode_value(body)?, datatype, dimension);
-            }
             if let Some(dim) =
                 dimension.filter(|dim| *dim != 0 && bytes.len() == datatype.payload_len(*dim))
             {

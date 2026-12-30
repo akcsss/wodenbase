@@ -248,7 +248,7 @@ fn write_parameter_plan_signature(
             _ => param_type_tag(value) as char,
         })?;
         let shape = match value {
-            Value::Vector(v) => Some((3, v.dimension)),
+            Value::Vector(v) => Some((if v.wire_f32 { 4 } else { 3 }, v.dimension)),
             Value::String(s) => crate::vector::text_parameter_shape(s.as_bytes()),
             Value::Bytes(b) => crate::vector::text_parameter_shape(b),
             Value::SmallString(s) => crate::vector::text_parameter_shape(s.as_ref()),

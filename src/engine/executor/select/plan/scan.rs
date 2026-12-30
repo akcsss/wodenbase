@@ -6978,13 +6978,13 @@ pub(in crate::engine::executor::select) fn resolve_knn_query_vector(
         if matches!(value, Value::Null) {
             return Ok(None);
         }
-        (if binary && !matches!(value, Value::Vector(_)) {
-            crate::engine::vector::codec::coerce_value(
-                value,
-                crate::vector::VectorDataType::Binary,
-                None,
-            )
-            .ok()
+        (if binary {
+            let crate::storage::DataTypeKind::Vector { dim, .. } =
+                table.schema.columns[column_index].data_type
+            else {
+                unreachable!()
+            };
+            crate::engine::vector::codec::binary_probe(value, dim).ok()
         } else {
             crate::planner::value_to_vector_bytes(&value)
         })
@@ -7038,6 +7038,70 @@ pub(in crate::engine::executor::select) fn validate_knn_query_vector(
         ));
     }
     Ok(())
+}
+
+type VectorCandidateRun = (u64, Vec<(RowId, f64)>);
+
+/// Merge partition prefixes lazily. Run and position break ties in the same
+/// order as the previous stable sort, including transaction-local overlays.
+fn merge_vector_candidates(
+    mut runs: Vec<VectorCandidateRun>,
+    charge: &mut crate::engine::vector::workspace::VectorQueryCharge,
+) -> Result<impl Iterator<Item = (u64, RowId, f64)>, QueryError> {
+    use crate::engine::vector::hnsw_core::Scored;
+    use std::cmp::Reverse;
+    let mut heads = std::collections::BinaryHeap::new();
+    let single = runs.len() == 1;
+    if !single {
+        charge.try_grow(
+            runs.len()
+                .saturating_mul(std::mem::size_of::<Scored<(usize, usize)>>()),
+        )?;
+        heads.try_reserve_exact(runs.len()).map_err(|_| {
+            error(
+                crate::error::catalog::ER_OUTOFMEMORY,
+                "vector merge allocation failed",
+            )
+        })?;
+    }
+    for (run, (_, rows)) in runs.iter_mut().enumerate() {
+        crate::engine::cancel::check_cancelled()?;
+        // Compact navigation can emit an unsorted prefix.
+        if !rows.is_sorted_by(|a, b| a.1.total_cmp(&b.1).is_le()) {
+            let temporary = rows
+                .len()
+                .saturating_mul(std::mem::size_of::<(RowId, f64)>());
+            charge.try_grow(temporary)?;
+            rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+            charge.shrink(temporary);
+        }
+        if !single {
+            if let Some(&(_, dist)) = rows.first() {
+                heads.push(Reverse(Scored { id: (run, 0), dist }));
+            }
+        }
+    }
+    let mut position = 0usize;
+    Ok(std::iter::from_fn(move || {
+        let (run, i) = if single {
+            let i = position;
+            position += 1;
+            (0, i)
+        } else {
+            heads.pop()?.0.id
+        };
+        let (sid, rows) = &runs[run];
+        let &(row, distance) = rows.get(i)?;
+        if !single {
+            if let Some(&(_, dist)) = rows.get(i + 1) {
+                heads.push(Reverse(Scored {
+                    id: (run, i + 1),
+                    dist,
+                }));
+            }
+        }
+        Some((*sid, row, distance))
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7099,6 +7163,7 @@ pub(super) fn execute_vector_index_scan(
         || db.vector_snapshot_requires_exact(&table.schema, txn)
     {
         work.fallbacks = 1;
+        work.visibility_fallbacks = 1;
         super::super::analyze_stats::add_filtered_vector_stats(plan, work);
         if let Some(sid) = table.schema.storage_ids().first() {
             db.record_vector_query_work(&table.schema, index, *sid, 0, true);
@@ -7119,7 +7184,16 @@ pub(super) fn execute_vector_index_scan(
                 k,
                 residual,
             ),
-            None => execute_vector_brute_scan(db, txn, table, col_idx, query_vector, metric, k),
+            None => execute_vector_brute_scan(
+                db,
+                txn,
+                table,
+                col_idx,
+                query_vector,
+                metric,
+                k,
+                projection,
+            ),
         };
     }
     let hnsw_cfg = vector::session::current_config();
@@ -7200,11 +7274,17 @@ pub(super) fn execute_vector_index_scan(
         vec![table.schema.id]
     };
 
+    // Only the initial pool decisions share this snapshot. Candidate
+    // retrieval still rechecks publication after searching each partition.
+    let complete_column = index.predicate.is_none().then_some(col_idx);
+    let mut overlay =
+        db.vector_overlay(txn.txn_id, table.schema.id, &storage_ids, complete_column)?;
+    let pending_upserts = !overlay.is_empty();
     // Separate the HNSW exact re-rank pool from the number of returned rows.
     // `rerank_limit` below preserves the original scoring work for both the
     // slab and paged backends before returning the nearest candidates.
-    // For an unfiltered read, returning k per partition is therefore enough
-    // for the global top-k. Keep exploration unchanged, and retain the wider
+    // Request just k when the graph can order visible SQL scores. Storage
+    // keeps the frontier for mixed probes or retained versions. Use the wider
     // initial pool when widening is disabled or transaction-local vectors
     // require reordering by their heap values. Invisible rows are handled by
     // the existing candidate-limit widening loop below.
@@ -7217,10 +7297,7 @@ pub(super) fn execute_vector_index_scan(
         && order_by.len() == 1
         && filter.is_none()
         && !matches!(iterative_scan, IterativeScan::Off)
-        && storage_ids.iter().all(|sid| {
-            db.pending_vector_upsert_row_ids(txn.txn_id, table.schema.id, *sid)
-                .is_empty()
-        })
+        && !pending_upserts
     {
         candidate_want = k;
     }
@@ -7229,12 +7306,7 @@ pub(super) fn execute_vector_index_scan(
     // Score the complete ANN pool in place, then decode output columns only
     // for winners. Filters, secondary ordering keys and transaction-local
     // vector changes use the row-wise path.
-    let mut late_materialize = filter.is_none()
-        && order_by.len() == 1
-        && storage_ids.iter().all(|sid| {
-            db.pending_vector_upsert_row_ids(txn.txn_id, table.schema.id, *sid)
-                .is_empty()
-        });
+    let mut late_materialize = filter.is_none() && order_by.len() == 1 && !pending_upserts;
     let mut late_scores: Vec<(f64, u64, RowId, usize)> = Vec::new();
     // Retain bounded fixed-width projections during scoring to avoid a
     // second random read. This also covers vectors needed by internal order
@@ -7263,8 +7335,12 @@ pub(super) fn execute_vector_index_scan(
         };
         bytes.checked_add(width)
     });
-    let cache_projection =
-        output_columns.len() <= 8 && projection_bytes.is_some_and(|bytes| bytes <= 4096);
+    // The fused decoder only sees physical slots. Let the regular winner
+    // reader synthesize ROWID with the owning partition's address tag.
+    let cache_projection = output_columns.len() <= 8
+        && projection_bytes.is_some_and(|bytes| bytes <= 4096)
+        && !crate::storage::rowid::query_column_index(&table.schema)
+            .is_some_and(|column| output_columns.contains(&column));
     let cached_projection_bytes = if cache_projection {
         projection_bytes.unwrap()
     } else {
@@ -7276,9 +7352,13 @@ pub(super) fn execute_vector_index_scan(
     // row identity. Widening re-runs the graph search with a larger pool but
     // never re-reads or re-evaluates a row an earlier pass already judged, so
     // `examined` counts distinct heap reads against `max_scan_tuples`.
+    let mut seen_charge = vector::workspace::VectorQueryCharge::try_new(0)?;
     let mut seen = crate::util::fast_hash::ah_hash_set();
+    let read_window = VectorReadWindow::new(table, &read_columns);
     let mut examined = 0usize;
-    let mut merged_upserts = false;
+    // A changed heap score invalidates early exit even when its difference
+    // from the graph score is tiny. Keep the refill obligation across passes.
+    let mut recheck_boundary = false;
     let exact_fallback = 'candidate_search: loop {
         if !is_ivf && candidate_want.saturating_mul(storage_ids.len()) > max_scan {
             break true;
@@ -7289,11 +7369,17 @@ pub(super) fn execute_vector_index_scan(
         // `read_row`, so fetching ef_search of them was the dominant fixed
         // query cost. Widening below grows the pool when too few survive
         // MVCC visibility or the residual filter.
-        let mut candidates: Vec<(u64, RowId, f64)> = Vec::new();
+        let run_count = storage_ids.len().saturating_mul(2);
+        let mut candidate_charge = vector::workspace::VectorQueryCharge::try_new(
+            run_count.saturating_mul(std::mem::size_of::<VectorCandidateRun>()),
+        )?;
+        let mut runs = Vec::with_capacity(run_count);
+        let mut candidate_count = 0usize;
         let mut all_backends_exhausted = true;
         let mut pool_saturated = false;
         let mut unseen_bound = f64::INFINITY;
         let mut secondary_bound = f64::INFINITY;
+        let mut version_bound = f64::INFINITY;
         for sid in &storage_ids {
             let request = vector::VectorSearchRequest {
                 candidate_limit: candidate_want,
@@ -7338,6 +7424,10 @@ pub(super) fn execute_vector_index_scan(
                 work.lists_probed += part_result.effective_effort as u64;
             } else {
                 work.max_ef = work.max_ef.max(part_result.effective_effort as u64);
+                work.requested_ef = work.requested_ef.max(base_effort.max(effort) as u64);
+                work.native_ef = work.native_ef.max(part_result.native_ef as u64);
+                work.empty_groups = work.empty_groups.max(part_result.empty_groups as u64);
+                work.expanded_members += part_result.expanded_members as u64;
             }
             if secondary && !part_result.complete_pool {
                 // Only an exhaustive exact list scan proves a lower bound
@@ -7351,7 +7441,19 @@ pub(super) fn execute_vector_index_scan(
                 };
                 secondary_bound = secondary_bound.min(*last);
             }
-            exact_order &= part_result.exact_order;
+            if part_result.retained_versions && !part_result.complete_pool {
+                // Even a short or disconnected frontier can consist entirely
+                // of older positions. Require k visible scores no worse than
+                // its cutoff. Approximate codes cannot establish that cutoff.
+                let Some(&(_, cutoff)) = part_result.candidates.last() else {
+                    break 'candidate_search true;
+                };
+                if !part_result.exact_order || !cutoff.is_finite() {
+                    break 'candidate_search true;
+                }
+                version_bound = version_bound.min(cutoff);
+            }
+            exact_order &= part_result.exact_order && !part_result.retained_versions;
             let saturated = part_result.candidates.len() >= candidate_want;
             pool_saturated |= saturated;
             if part_result.exact_order && saturated {
@@ -7360,13 +7462,17 @@ pub(super) fn execute_vector_index_scan(
                 }
             }
             all_backends_exhausted &= part_result.exhausted;
-            candidates.extend(
+            candidate_charge.try_grow(
                 part_result
                     .candidates
-                    .into_iter()
-                    .map(|(rid, d)| (*sid, rid, d)),
-            );
-            let txn_delta = db.pending_vector_upsert_row_ids(txn.txn_id, table.schema.id, *sid);
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(RowId, f64)>()),
+            )?;
+            candidate_count = candidate_count.saturating_add(part_result.candidates.len());
+            runs.push((*sid, part_result.candidates));
+            let (txn_delta, before) = overlay.partition(*sid)?;
+            work.overlay_entries += before as u64;
+            work.overlay_rows += txn_delta.len() as u64;
             if !txn_delta.is_empty() {
                 // The graph distance for a transaction-local UPDATE would be
                 // stale, so exact-score the complete merged pool below and
@@ -7376,45 +7482,46 @@ pub(super) fn execute_vector_index_scan(
                     // already retained heap scores predate this overlay.
                     break 'candidate_search true;
                 }
-                merged_upserts = true;
+                recheck_boundary = true;
                 late_materialize = false;
                 exact_order = false;
-                candidates.extend(
+                candidate_charge.try_grow(
                     txn_delta
-                        .into_iter()
-                        .map(|rid| (*sid, rid, f64::NEG_INFINITY)),
-                );
+                        .len()
+                        .saturating_mul(std::mem::size_of::<(RowId, f64)>()),
+                )?;
+                candidate_count = candidate_count.saturating_add(txn_delta.len());
+                runs.push((
+                    *sid,
+                    txn_delta
+                        .iter()
+                        .map(|&rid| (rid, f64::NEG_INFINITY))
+                        .collect(),
+                ));
             }
         }
-        // Sort the merged pool by graph distance so subsequent dedup keeps
-        // the closest copy in stale-graph cases.
-        candidates.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let mut candidates = merge_vector_candidates(runs, &mut candidate_charge)?;
         if exact_order {
             late_materialize = false;
         }
         if late_materialize {
             let mut scoring_charge = retained_charge.sibling();
-            scoring_charge.add_non_spillable(
-                candidates
-                    .len()
-                    .saturating_mul(128 + cached_projection_bytes),
-            )?;
+            scoring_charge
+                .add_non_spillable(candidate_count.saturating_mul(128 + cached_projection_bytes))?;
             let mut pending = crate::util::fast_hash::AhHashMap::default();
-            for &(sid, row, _) in &candidates {
+            for (ordinal, (sid, row, _)) in candidates.by_ref().enumerate() {
+                if ordinal % 256 == 0 {
+                    crate::engine::cancel::check_cancelled()?;
+                }
                 if seen.contains(&(sid, row)) {
                     continue;
                 }
                 if pending.len() >= max_scan.saturating_sub(examined) {
-                    break;
+                    break 'candidate_search true;
                 }
+                seen_charge.try_grow(64)?;
                 seen.insert((sid, row));
                 pending.insert((sid, row), examined + pending.len());
-            }
-            if candidates
-                .iter()
-                .any(|&(sid, row, _)| !seen.contains(&(sid, row)))
-            {
-                break true;
             }
             examined += pending.len();
             crate::engine::executor::mem_budget::try_reserve_vec_hard(
@@ -7423,14 +7530,11 @@ pub(super) fn execute_vector_index_scan(
                 &mut retained_charge,
                 "vector candidate scores",
             )?;
-            for &sid in &storage_ids {
-                let ids: Vec<_> = pending
-                    .keys()
-                    .filter_map(|&(part, row)| (part == sid).then_some(row))
-                    .collect();
-                if ids.is_empty() {
-                    continue;
-                }
+            let mut by_partition = crate::util::fast_hash::AhHashMap::default();
+            for &(sid, row) in pending.keys() {
+                by_partition.entry(sid).or_insert_with(Vec::new).push(row);
+            }
+            for (sid, ids) in by_partition {
                 let heap = db.cached_heap_handle(sid)?;
                 let rows = db.score_vector_rows_many_with_handle(
                     &heap,
@@ -7465,6 +7569,16 @@ pub(super) fn execute_vector_index_scan(
                     }
                 }
             }
+            if version_bound.is_finite()
+                && late_scores
+                    .iter()
+                    .filter(|score| score.0 <= version_bound)
+                    .take(k)
+                    .count()
+                    < k
+            {
+                break true;
+            }
             let boundary_ties = !is_ivf
                 && metric == vector::Metric::Dot
                 && !quantized
@@ -7478,7 +7592,7 @@ pub(super) fn execute_vector_index_scan(
         }
 
         let mut budget_exhausted = false;
-        let mut candidates = candidates.into_iter().peekable();
+        let mut candidates = candidates.peekable();
         'candidate_batches: while let Some((sid, row_id, graph_dist)) = candidates.next() {
             if examined >= max_scan {
                 budget_exhausted = true;
@@ -7490,7 +7604,7 @@ pub(super) fn execute_vector_index_scan(
             crate::engine::cancel::check_cancelled()?;
             // Coalesce a bounded, partition-local window without changing the
             // candidate order, exploration budget or exact rerank policy.
-            let mut cap = 64usize.min(max_scan - examined);
+            let mut cap = 64usize.min(max_scan - examined).min(read_window.limit());
             if filter.is_none() && exact_order {
                 cap = cap.min(k.saturating_sub(scored.len()).max(1));
             }
@@ -7573,7 +7687,9 @@ pub(super) fn execute_vector_index_scan(
             for (row_id, graph_dist) in window {
                 // (storage_id, row_id) is the partition-disambiguated identity.
                 // A row judged by an earlier, narrower pass keeps its verdict.
+                seen_charge.try_grow(64)?;
                 if !seen.insert((sid, row_id)) {
+                    seen_charge.shrink(64);
                     continue;
                 }
                 examined += 1;
@@ -7599,10 +7715,9 @@ pub(super) fn execute_vector_index_scan(
                 // A superseded version kept for older snapshots sits at its old
                 // graph position; the candidate order no longer matches the heap,
                 // so this statement must rank the whole pool exactly.
-                if exact_order
-                    && (dist - graph_dist).abs() > 1e-3 * dist.abs().max(graph_dist.abs()).max(1e-6)
-                {
+                if exact_order && dist != graph_dist {
                     exact_order = false;
+                    recheck_boundary = true;
                 }
                 let mut row = projected_values_to_plan_row(table, columns, values)?;
                 if columns.len() == read_columns.len() {
@@ -7641,6 +7756,16 @@ pub(super) fn execute_vector_index_scan(
         if budget_exhausted {
             break true;
         }
+        if version_bound.is_finite()
+            && scored
+                .iter()
+                .filter(|score| score.0 <= version_bound)
+                .take(k)
+                .count()
+                < k
+        {
+            break true;
+        }
         if secondary_bound.is_finite() {
             // Compare in the SQL domain. Squared L2 scores can map to the
             // same displayed distance after square root rounding.
@@ -7663,11 +7788,10 @@ pub(super) fn execute_vector_index_scan(
                 break true;
             }
         }
-        // A locally updated nearest row can move behind the first unseen
-        // posting. Merely retaining k visible rows would leave that displaced
-        // row at rank k. Refill the same lists until k authoritative heap
-        // distances beat the frontier of every still-saturated partition.
-        if merged_upserts
+        // A local update or a version retained for an older snapshot can
+        // displace a winner beyond the returned prefix. Refill until k heap
+        // scores beat or tie every saturated partition's unseen suffix.
+        if recheck_boundary
             && unseen_bound.is_finite()
             && scored.len() >= k
             && scored
@@ -7737,7 +7861,21 @@ pub(super) fn execute_vector_index_scan(
             candidate_want = next.max(k);
         }
     };
-    let exact_fallback = exact_fallback || db.vector_snapshot_requires_exact(&table.schema, txn);
+    drop(overlay);
+    drop(seen);
+    drop(seen_charge);
+    let visibility_retry = db.vector_snapshot_requires_exact(&table.schema, txn);
+    if visibility_retry {
+        work.visibility_fallbacks += 1;
+        work.retry_rows += work.reranks;
+    } else if exact_fallback
+        && work.training_fallbacks == 0
+        && work.secondary_preflights == 0
+        && work.secondary_incomplete == 0
+    {
+        work.completion_fallbacks += 1;
+    }
+    let exact_fallback = exact_fallback || visibility_retry;
     work.fallbacks = u64::from(exact_fallback);
     work.materialized = if exact_fallback {
         0
@@ -7775,7 +7913,16 @@ pub(super) fn execute_vector_index_scan(
                 k,
                 residual,
             ),
-            None => execute_vector_brute_scan(db, txn, table, col_idx, query_vector, metric, k),
+            None => execute_vector_brute_scan(
+                db,
+                txn,
+                table,
+                col_idx,
+                query_vector,
+                metric,
+                k,
+                projection,
+            ),
         };
     }
 
@@ -7783,36 +7930,39 @@ pub(super) fn execute_vector_index_scan(
         late_scores.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
         late_scores.truncate(k);
         let mut values_by_row = late_values;
-        for &sid in storage_ids.iter().filter(|_| !cache_projection) {
-            let ids: Vec<_> = late_scores
-                .iter()
-                .filter_map(|&(_, part, row, _)| (part == sid).then_some(row))
-                .collect();
-            if ids.is_empty() {
-                continue;
+        let mut by_partition = crate::util::fast_hash::AhHashMap::default();
+        if !cache_projection {
+            for &(_, sid, row, _) in &late_scores {
+                by_partition.entry(sid).or_insert_with(Vec::new).push(row);
             }
+        }
+        let output_window = VectorReadWindow::new(table, &output_columns);
+        for (sid, ids) in by_partition {
             let heap = db.cached_heap_handle(sid)?;
-            let values = db.read_row_columns_many_with_handle(
-                &heap,
-                &table.schema,
-                &ids,
-                txn,
-                &output_columns,
-            )?;
-            let headers = output_columns
-                .len()
-                .saturating_mul(std::mem::size_of::<PlanField>() + 32)
-                .saturating_add(std::mem::size_of::<PlanRow>());
-            retained_charge.add_non_spillable(
-                values
-                    .iter()
-                    .map(|(_, row)| {
-                        crate::engine::executor::mem_budget::estimate_row_bytes(row)
-                            .saturating_add(headers)
-                    })
-                    .sum(),
-            )?;
-            values_by_row.extend(values.into_iter().map(|(row, values)| ((sid, row), values)));
+            for batch in output_window.batches(&ids) {
+                crate::engine::cancel::check_cancelled()?;
+                let values = db.read_row_columns_many_with_handle(
+                    &heap,
+                    &table.schema,
+                    batch,
+                    txn,
+                    &output_columns,
+                )?;
+                let headers = output_columns
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PlanField>() + 32)
+                    .saturating_add(std::mem::size_of::<PlanRow>());
+                retained_charge.add_non_spillable(
+                    values
+                        .iter()
+                        .map(|(_, row)| {
+                            crate::engine::executor::mem_budget::estimate_row_bytes(row)
+                                .saturating_add(headers)
+                        })
+                        .sum(),
+                )?;
+                values_by_row.extend(values.into_iter().map(|(row, values)| ((sid, row), values)));
+            }
         }
         let mut out = Vec::with_capacity(late_scores.len());
         for (_, sid, row, _) in late_scores {
@@ -7820,7 +7970,16 @@ pub(super) fn execute_vector_index_scan(
                 if quantized {
                     db.record_vector_query_work(&table.schema, index, sid, 0, true);
                 }
-                return execute_vector_brute_scan(db, txn, table, col_idx, query_vector, metric, k);
+                return execute_vector_brute_scan(
+                    db,
+                    txn,
+                    table,
+                    col_idx,
+                    query_vector,
+                    metric,
+                    k,
+                    projection,
+                );
             };
             let mut row = projected_values_to_plan_row(table, &output_columns, values)?;
             if output_columns == read_columns {
@@ -7973,6 +8132,46 @@ pub(super) fn ordered_vector_fallback_input(
     }
 }
 
+#[test]
+fn hnsw_partition_merge_preserves_ties_and_releases_budget() {
+    use crate::engine::executor::mem_budget::{with_query_budget, MemBudget};
+    use crate::engine::vector::workspace::VectorQueryCharge;
+    let runs = vec![
+        (
+            11,
+            vec![
+                (RowId::new(7, 0), 2.),
+                (RowId::new(1, 0), 1.),
+                (RowId::new(2, 0), 1.),
+            ],
+        ),
+        (12, vec![]),
+        (13, vec![(RowId::new(1, 0), 1.), (RowId::new(3, 0), 3.)]),
+        (13, vec![(RowId::new(3, 0), f64::NEG_INFINITY)]),
+    ];
+    let mut oracle = runs
+        .iter()
+        .flat_map(|(sid, rows)| rows.iter().map(move |&(row, d)| (*sid, row, d)))
+        .collect::<Vec<_>>();
+    oracle.sort_by(|a, b| a.2.total_cmp(&b.2));
+    for limit in [16, 4096] {
+        let budget = Arc::new(MemBudget::new(limit));
+        with_query_budget(budget.clone(), || {
+            let mut charge = VectorQueryCharge::try_new(0).unwrap();
+            let result = merge_vector_candidates(runs.clone(), &mut charge);
+            if limit == 16 {
+                assert!(result
+                    .err()
+                    .unwrap()
+                    .is(crate::error::catalog::ER_OUTOFMEMORY));
+            } else {
+                assert_eq!(result.unwrap().collect::<Vec<_>>(), oracle);
+            }
+        });
+        assert_eq!(budget.used(), 0);
+    }
+}
+
 /// A mixed-distance pool whose k-th row lies in its final tied plateau may
 /// have been filled by coincident coordinates before reaching other regions.
 /// Widen under the ordinary iterative budget. An entirely tied pool already
@@ -8110,9 +8309,7 @@ pub(super) fn execute_vector_brute_scan_filtered(
 /// `VectorIndexScan`, and `provided_order_prefix_len` has already suppressed
 /// the redundant Sort.
 ///
-/// The planner only emits this node for unpartitioned tables (RowIds are
-/// unique only within a partition), so a plain `read_row` correctly locates
-/// each winner.
+/// Materialize projected winners in rank order, routing by partition.
 pub(super) fn execute_vector_brute_scan(
     db: &Arc<Database>,
     txn: TxnView,
@@ -8121,31 +8318,133 @@ pub(super) fn execute_vector_brute_scan(
     query_vector: &crate::vector::VectorValue,
     metric: crate::engine::vector::Metric,
     k: usize,
+    projection: Option<&[usize]>,
 ) -> Result<Vec<PlanRow>, QueryError> {
     if k == 0 {
         return Ok(Vec::new());
     }
     db.validate_vector_table_backend(&table.schema)?;
     let winners = db.vector_brute_knn(&table.schema, txn, col_idx, query_vector, metric, k)?;
-    let partitioned = table.schema.is_partitioned();
-    let mut rows = Vec::with_capacity(winners.len());
-    for (_dist, sid, row_id) in winners {
-        // Same snapshot as the scan, so a winner is still visible; defensively
-        // skip a row that somehow vanished rather than emitting a stub. For a
-        // partitioned table, route the read to the winner's partition (RowIds
-        // are only unique within one partition).
-        let stored_opt = if partitioned {
-            crate::engine::executor::partition_router::with_pruned_partitions(vec![sid], || {
-                db.read_row(&table.schema, row_id, txn)
-            })?
-        } else {
-            db.read_row(&table.schema, row_id, txn)?
-        };
-        if let Some(stored) = stored_opt {
-            rows.push(stored_row_to_plan_row(table, stored.values)?);
+    let columns = projection
+        .map(<[usize]>::to_vec)
+        .unwrap_or_else(|| logical_visible_column_indices(&table.schema));
+    let mut charge = crate::engine::vector::workspace::VectorQueryCharge::try_new(0)?;
+    materialize_vector_winners(
+        db,
+        txn,
+        table,
+        &columns,
+        winners.iter().map(|&(_, sid, row)| (sid, row)),
+        &mut charge,
+    )
+}
+
+// A page reader returns a whole decoded batch before its caller can charge
+// the retained values. Bound the transient window by projected bytes and
+// current headroom. Unknown or oversized LOBs are admitted one row at a time.
+struct VectorReadWindow {
+    row_bytes: usize,
+    budget: Option<Arc<crate::engine::executor::mem_budget::MemBudget>>,
+}
+
+impl VectorReadWindow {
+    fn new(table: &PlanTable, columns: &[usize]) -> Self {
+        let row_bytes = columns
+            .iter()
+            .try_fold(64usize, |size, &column| {
+                size.checked_add(super::filtered_vector::value_bound(
+                    &table.schema.columns[column].data_type,
+                )?)
+            })
+            .unwrap_or(usize::MAX);
+        Self {
+            row_bytes,
+            budget: crate::engine::executor::mem_budget::current_budget(),
         }
     }
-    Ok(rows)
+
+    fn limit(&self) -> usize {
+        let available = self
+            .budget
+            .as_ref()
+            .map_or(usize::MAX, |b| b.remaining() / 4);
+        (available.min(1024 * 1024) / self.row_bytes).clamp(1, 256)
+    }
+
+    fn batches<'a>(&'a self, mut ids: &'a [RowId]) -> impl Iterator<Item = &'a [RowId]> + 'a {
+        std::iter::from_fn(move || {
+            if ids.is_empty() {
+                return None;
+            }
+            let (next, rest) = ids.split_at(self.limit().min(ids.len()));
+            ids = rest;
+            Some(next)
+        })
+    }
+}
+
+#[test]
+fn vector_round3_winner_window_adapts_to_remaining_bytes() {
+    use crate::engine::executor::mem_budget::MemBudget;
+    let budget = Arc::new(MemBudget::new(64 * 1024));
+    let window = VectorReadWindow {
+        row_bytes: 1024,
+        budget: Some(budget.clone()),
+    };
+    let ids = vec![RowId::new(0, 0); 40];
+    let mut batches = window.batches(&ids);
+    assert_eq!(batches.next().unwrap().len(), 16);
+    budget.charge(60 * 1024).unwrap();
+    assert_eq!(batches.next().unwrap().len(), 1);
+    budget.release(60 * 1024);
+    assert_eq!(
+        batches.map(|batch| batch.len()).collect::<Vec<_>>(),
+        [16, 7]
+    );
+    assert_eq!(
+        VectorReadWindow {
+            row_bytes: usize::MAX,
+            budget: None
+        }
+        .limit(),
+        1
+    );
+}
+
+pub(super) fn materialize_vector_winners(
+    db: &Arc<Database>,
+    txn: TxnView,
+    table: &PlanTable,
+    columns: &[usize],
+    winners: impl ExactSizeIterator<Item = (u64, RowId)> + Clone,
+    charge: &mut crate::engine::vector::workspace::VectorQueryCharge,
+) -> Result<Vec<PlanRow>, QueryError> {
+    charge.try_grow(winners.len().saturating_mul(128))?;
+    let mut partitions = crate::util::fast_hash::AhHashMap::default();
+    for (sid, row) in winners.clone() {
+        partitions.entry(sid).or_insert_with(Vec::new).push(row);
+    }
+    let mut values = crate::util::fast_hash::AhHashMap::default();
+    let window = VectorReadWindow::new(table, columns);
+    for (sid, ids) in partitions {
+        let heap = db.cached_heap_handle(sid)?;
+        for batch in window.batches(&ids) {
+            crate::engine::cancel::check_cancelled()?;
+            for (row, v) in
+                db.read_row_columns_many_with_handle(&heap, &table.schema, batch, txn, columns)?
+            {
+                charge.try_grow(crate::engine::executor::mem_budget::estimate_row_bytes(&v))?;
+                values.insert((sid, row), v);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(winners.len());
+    for key in winners {
+        if let Some(row) = values.remove(&key) {
+            out.push(projected_values_to_plan_row(table, columns, row)?);
+        }
+    }
+    Ok(out)
 }
 
 pub(in crate::engine::executor::select) fn stored_row_to_plan_row(

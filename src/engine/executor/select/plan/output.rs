@@ -1025,6 +1025,11 @@ pub(in crate::engine::executor::select) fn collect_plan_fields(
             projected_columns,
             ..
         }
+        | PhysicalPlan::VectorBruteScan {
+            table,
+            projected_columns,
+            ..
+        }
         | PhysicalPlan::VectorIndexScan {
             table,
             projected_columns,
@@ -1041,9 +1046,7 @@ pub(in crate::engine::executor::select) fn collect_plan_fields(
                 projected_columns.as_deref().map(|v| v.as_slice()),
             );
         }
-        PhysicalPlan::VectorBruteScan { table, .. } => {
-            push_table_fields(out, table, None);
-        }
+
         PhysicalPlan::IndexLookup {
             table,
             projected_columns,

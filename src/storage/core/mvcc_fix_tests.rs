@@ -787,15 +787,15 @@ fn mvcc_fix_compaction_preserves_pending_vector_identity() {
     // deferred maintenance. No graph access is needed to verify queue pruning.
     db.pending_vector_deletes.lock().unwrap().insert(
         writer.txn_id,
-        vec![PendingVectorMutation {
-                resolved_indexes: None,
+        Arc::new(vec![PendingVectorMutation {
+            resolved_indexes: None,
             undo_id: original,
             table_id: table.id,
             storage_id: table.id,
             row_id,
             new_values: Some(vec![Value::Int(1), Value::Int(11)]),
             old_values: None,
-        }],
+        }]),
     );
     for v in 0..50 {
         let churn = db.begin_txn().unwrap();
@@ -817,7 +817,7 @@ fn mvcc_fix_compaction_preserves_pending_vector_identity() {
             .lock()
             .unwrap()
             .get(&writer.txn_id)
-            .map(Vec::len),
+            .map(|log| log.len()),
         Some(1)
     );
     db.rollback_txn(writer.txn_id).unwrap();

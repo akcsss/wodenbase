@@ -3765,38 +3765,73 @@ impl VectorIndexFile {
         let next = self.meta_state.lock().meta.node_next_page_id;
         let require_checksum = !self.build_mode.load(Ordering::Acquire);
         for page_id in 1..next {
-            // Reverse-index construction needs only the ten-byte header.
-            // Borrow one page instead of cloning it and allocating/decoding
-            // every vector and every adjacency list in the entire graph.
-            self.buffer_pool
-                .with_raw_page(self.page_key(page_id), |bytes| {
-                    if read_u32(bytes, 0) != VEC_NODE_MAGIC
-                        || (require_checksum && read_u32(bytes, 16) != page_checksum(bytes, 16))
-                    {
-                        return Err(error(
-                            crate::error::catalog::ER_INDEX_CORRUPT,
-                            "corrupt vector index page checksum",
-                        ));
-                    }
-                    let slot_count = read_u16(bytes, NODE_OFF_SLOT_COUNT);
-                    for slot in 0..slot_count {
-                        let offset = node_record_offset(bytes, slot)?;
-                        let flags = bytes[offset];
-                        if flags & REC_FLAG_INITIALIZED != 0 {
-                            f(
-                                vid_make(page_id, slot),
-                                vec_unpack_row(read_u64(bytes, offset + 2)),
-                                flags & REC_FLAG_TOMBSTONE != 0,
-                                bytes
-                                    .get(offset + 10..)
-                                    .ok_or_else(crate::engine::vector::persistence::corrupt)?,
-                            )?;
-                        }
-                    }
-                    Ok(())
-                })?;
+            self.visit_node_page(page_id, require_checksum, &mut f)?;
         }
         Ok(())
+    }
+
+    /// Stage just one page of identities so repair never follows an edge or
+    /// rewrites a list while holding the source buffer latch.
+    pub(crate) fn visit_repair_pages(
+        &self,
+        stop: &impl Fn() -> bool,
+        mut visit: impl FnMut(&[(VecId, bool)]) -> Result<bool, QueryError>,
+    ) -> Result<bool, QueryError> {
+        let next = self.meta_state.lock().meta.node_next_page_id;
+        let require_checksum = !self.build_mode.load(Ordering::Acquire);
+        let mut page = Vec::new();
+        for page_id in 1..next {
+            if stop() {
+                return Ok(false);
+            }
+            page.clear();
+            self.visit_node_page(page_id, require_checksum, &mut |vid, _, deleted, _| {
+                page.push((vid, deleted));
+                Ok(())
+            })?;
+            if !visit(&page)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn visit_node_page(
+        &self,
+        page_id: u64,
+        require_checksum: bool,
+        f: &mut impl FnMut(VecId, RowId, bool, &[u8]) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        // Reverse-index construction needs only the ten-byte header.
+        // Borrow one page instead of cloning it and allocating/decoding
+        // every vector and every adjacency list in the entire graph.
+        self.buffer_pool
+            .with_raw_page(self.page_key(page_id), |bytes| {
+                if read_u32(bytes, 0) != VEC_NODE_MAGIC
+                    || (require_checksum && read_u32(bytes, 16) != page_checksum(bytes, 16))
+                {
+                    return Err(error(
+                        crate::error::catalog::ER_INDEX_CORRUPT,
+                        "corrupt vector index page checksum",
+                    ));
+                }
+                let slot_count = read_u16(bytes, NODE_OFF_SLOT_COUNT);
+                for slot in 0..slot_count {
+                    let offset = node_record_offset(bytes, slot)?;
+                    let flags = bytes[offset];
+                    if flags & REC_FLAG_INITIALIZED != 0 {
+                        f(
+                            vid_make(page_id, slot),
+                            vec_unpack_row(read_u64(bytes, offset + 2)),
+                            flags & REC_FLAG_TOMBSTONE != 0,
+                            bytes
+                                .get(offset + 10..)
+                                .ok_or_else(crate::engine::vector::persistence::corrupt)?,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
     }
 }
 

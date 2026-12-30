@@ -3228,16 +3228,36 @@ impl PagedHnsw {
         &self,
         should_stop: impl Fn() -> bool,
     ) -> Result<u64, QueryError> {
+        let count = self.tombstones.load(Ordering::Acquire) as usize;
+        if count == 0 || should_stop() {
+            return Ok(0);
+        }
+        // Admit hash buckets (including slack and control bytes) and one
+        // page of staged identities before modifying any list. Under pressure
+        // defer this optional pass, leaving the repair watermark unchanged.
+        let Some(_charge) = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::StorageScratch,
+            count.saturating_mul(32).saturating_add(32 * 1024),
+        ) else {
+            return Ok(0);
+        };
         let mut deleted = std::collections::HashSet::new();
-        let mut live = Vec::new();
-        self.file.for_each_node(|vid, _row, is_deleted| {
-            if is_deleted {
-                deleted.insert(vid);
-            } else {
-                live.push(vid);
+        if deleted.try_reserve(count).is_err() {
+            return Ok(0);
+        }
+        let complete = self.file.visit_repair_pages(&should_stop, |page| {
+            for &(vid, removed) in page {
+                if removed {
+                    if deleted.len() == count {
+                        // A concurrent deletion exceeded this pass's admission.
+                        return Ok(false);
+                    }
+                    deleted.insert(vid);
+                }
             }
+            Ok(true)
         })?;
-        if deleted.is_empty() {
+        if !complete || deleted.is_empty() {
             return Ok(0);
         }
         let mut scratch = Scratch::default();
@@ -3246,35 +3266,46 @@ impl PagedHnsw {
         let mut detached = Vec::new();
         let mut vector = Vec::with_capacity(self.dim());
         let mut best_entry: Option<(VecId, usize)> = None;
-        for &vid in &live {
-            if should_stop() {
-                break;
+        let complete = self.file.visit_repair_pages(&should_stop, |page| {
+            for &(vid, removed) in page {
+                if removed {
+                    continue;
+                }
+                if should_stop() {
+                    return Ok(false);
+                }
+                // Take the gates per node so DML can interleave with a long repair.
+                let _gate = self.navigation_gate.read();
+                let _mutation = self.mutation_gate.read();
+                let mut level = 0;
+                loop {
+                    if !self.file.read_neighbors_into(vid, level, &mut neighbors)? {
+                        break;
+                    }
+                    if best_entry.is_none_or(|(_, top)| level > top) {
+                        best_entry = Some((vid, level));
+                    }
+                    if neighbors.iter().any(|nb| deleted.contains(nb)) {
+                        self.invalidate_query_topology();
+                        if !self.repair_adjacency(
+                            vid,
+                            level,
+                            &deleted,
+                            &mut neighbors,
+                            &mut detached,
+                            &mut vector,
+                            &mut scratch,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    level += 1;
+                }
             }
-            // Take the gates per node so DML can interleave with a long repair.
-            let _gate = self.navigation_gate.read();
-            let _mutation = self.mutation_gate.read();
-            let mut level = 0;
-            loop {
-                if !self.file.read_neighbors_into(vid, level, &mut neighbors)? {
-                    break;
-                }
-                if best_entry.is_none_or(|(_, top)| level > top) {
-                    best_entry = Some((vid, level));
-                }
-                if neighbors.iter().any(|nb| deleted.contains(nb)) {
-                    self.invalidate_query_topology();
-                    self.repair_adjacency(
-                        vid,
-                        level,
-                        &deleted,
-                        &mut neighbors,
-                        &mut detached,
-                        &mut vector,
-                        &mut scratch,
-                    )?;
-                }
-                level += 1;
-            }
+            Ok(true)
+        })?;
+        if !complete || should_stop() {
+            return Ok(0);
         }
         {
             let _gate = self.navigation_gate.read();
@@ -3307,12 +3338,10 @@ impl PagedHnsw {
         detached: &mut Vec<VecId>,
         vector: &mut Vec<f32>,
         scratch: &mut Scratch,
-    ) -> Result<(), QueryError> {
+    ) -> Result<bool, QueryError> {
         let cap = if level == 0 { self.m0 } else { self.m };
-        // Same latch as reverse-edge wiring into `vid`: no concurrent insert
-        // can add an edge between our read and the rewrite.
-        let _target = self.reverse_latches[((vid >> 16) ^ vid) as usize & 255].lock();
-        self.file.read_neighbors_into(vid, level, neighbors)?;
+        // The caller supplied an atomic page snapshot. Expand and score
+        // without blocking reverse inserts, then compare under the target latch.
         let mut candidates: Vec<VecId> = Vec::with_capacity(cap * 2);
         for &nb in neighbors.iter() {
             if deleted.contains(&nb) {
@@ -3323,10 +3352,13 @@ impl PagedHnsw {
                         .copied()
                         .filter(|&two_hop| two_hop != vid && !deleted.contains(&two_hop)),
                 );
-            } else {
+            } else if nb != vid {
                 candidates.push(nb);
             }
         }
+        // Multiple deleted neighbors may lead to the same survivor.
+        candidates.sort_unstable();
+        candidates.dedup();
         if candidates.len() < cap / 2 {
             // Every route out of this node was deleted: re-link it by search.
             if self.file.read_vector_meta_into(vid, vector)?.is_some() {
@@ -3340,7 +3372,7 @@ impl PagedHnsw {
                         &[cur],
                         self.ef_construction,
                         level,
-                        None,
+                        Some(deleted),
                         scratch,
                     )?;
                     candidates.extend(
@@ -3351,11 +3383,17 @@ impl PagedHnsw {
                     );
                 }
             }
+            candidates.sort_unstable();
+            candidates.dedup();
         }
-        candidates.sort_unstable();
-        candidates.dedup();
         let pruned = self.prune_select(vid, &candidates, cap, scratch)?;
-        self.file.set_neighbors(VEC_DDL_TXN, vid, level, &pruned)
+        let _target = self.reverse_latches[((vid >> 16) ^ vid) as usize & 255].lock();
+        if !self.file.read_neighbors_into(vid, level, detached)? || detached != neighbors {
+            // Leave the watermark dirty and retry on the next maintenance pass.
+            return Ok(false);
+        }
+        self.file.set_neighbors(VEC_DDL_TXN, vid, level, &pruned)?;
+        Ok(true)
     }
 
     fn mark_deleted_with(
@@ -6875,6 +6913,39 @@ mod source_audit_tests {
             graph.has_query_navigation_for_test(),
             "queued build must publish the current epoch"
         );
+    }
+
+    #[test]
+    fn hnsw_repair_stops_before_publication_and_retries() {
+        let (_dir, file) = crate::storage::source_audit_vector_file();
+        let graph = PagedHnsw::new(file);
+        for id in 0..120 {
+            graph.insert_ddl(row(id), &[id as f32, 1.0]).unwrap();
+        }
+        for id in 0..50 {
+            graph.mark_deleted_by_row_id(row(id)).unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        let epoch = graph.query_nav_epoch.load(Ordering::Acquire);
+        assert_eq!(
+            graph
+                .repair_tombstones(|| {
+                    calls.set(calls.get() + 1);
+                    calls.get() >= 2
+                })
+                .unwrap(),
+            0
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(graph.query_nav_epoch.load(Ordering::Acquire), epoch);
+        assert_eq!(graph.unrepaired_tombstones(), 50);
+        assert_eq!(graph.repair_tombstones(|| false).unwrap(), 50);
+        assert_eq!(graph.unrepaired_tombstones(), 0);
+        assert!(graph
+            .search(&[0., 1.], 10, 64)
+            .unwrap()
+            .iter()
+            .all(|(id, _)| id.page_id >= 50));
     }
 
     #[test]
