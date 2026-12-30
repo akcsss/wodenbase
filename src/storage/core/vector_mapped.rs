@@ -872,6 +872,62 @@ impl MappedVectorNavigation {
         Ok(&page[start..start + datatype.payload_len(dimension)])
     }
 
+    /// Seed sequential reads at 4 KiB boundaries, where hardware streams
+    /// typically stop. Only hint mapped bytes, never trust a slot speculatively.
+    #[inline]
+    pub(crate) fn prefetch_native_ivf_page(&self, first: VecId) {
+        let page = vid_page(first) as usize;
+        if page == 0 || page >= self.len / PAGE_SIZE {
+            return;
+        }
+        for offset in (0..PAGE_SIZE).step_by(4096) {
+            // SAFETY: the complete page lies inside the live mapping.
+            let p = unsafe { self.address.cast::<i8>().add(page * PAGE_SIZE + offset) };
+            crate::engine::vector::distance::prefetch_read(p);
+        }
+    }
+
+    /// Consecutive native IVF slots share a checked page and one contiguous
+    /// slice of the mapping's location memo. Never infer a record address
+    /// from the stride: legacy layouts and individually bad slots still go
+    /// through the same validation as a single native payload.
+    pub(crate) fn native_ivf_run<'a>(
+        &'a self,
+        first: VecId,
+        len: usize,
+    ) -> Result<impl Fn(usize) -> Result<&'a [u8], QueryError> + 'a, QueryError> {
+        let corrupt = crate::engine::vector::persistence::corrupt;
+        let (datatype, dimension) = native_geometry(self.meta.dim as usize).ok_or_else(corrupt)?;
+        let width = datatype.payload_len(dimension);
+        let page = self.page(first)?;
+        let slot = usize::from(vid_slot(first));
+        let end = slot.checked_add(len).ok_or_else(corrupt)?;
+        let count = read_u16(page, NODE_OFF_SLOT_COUNT);
+        if count > NODE_ID_SLOTS_PER_PAGE || end > usize::from(count) {
+            return Err(corrupt());
+        }
+        let locations = self.records.as_ref().and_then(|cache| {
+            if end > cache.slots_per_page {
+                return None;
+            }
+            let start = cache.position(first)?;
+            cache.offsets.get(start..start + len)
+        });
+        Ok(move |i: usize| {
+            if i >= len {
+                return Err(corrupt());
+            }
+            if let Some(locations) = locations {
+                let word = locations[i].load(Ordering::Acquire);
+                if word != 0 {
+                    let start = MappedRecordLocation(word).offset() + 18;
+                    return Ok(&page[start..start + width]);
+                }
+            }
+            self.native_payload(first + i as u64)
+        })
+    }
+
     fn ivf_posting_page(
         &self,
         location: u64,

@@ -2508,9 +2508,10 @@ impl Quantizer {
         if matches!(
             self.model.config,
             QuantizationConfig::Sq8 | QuantizationConfig::Sq4
-        ) && rows
-            .iter()
-            .all(|row| row.len() == fast.scan_record_len && row[0] == 0)
+        ) && rows.iter().all(|row| row.len() == fast.scan_record_len)
+            // Check the tags together after validating every length, so
+            // independent record loads need not wait on earlier branches.
+            && (rows[0][0] | rows[1][0] | rows[2][0] | rows[3][0]) == 0
         {
             let norms = rows.map(|row| f64::from_le_bytes(row[1..9].try_into().unwrap()));
             if fast.scan_metric == Metric::Dot || norms.iter().all(|n| *n > 0. && n.is_finite()) {
@@ -2523,19 +2524,30 @@ impl Quantizer {
                 } else {
                     scan.dot_batch(codes)
                 };
-                return Ok(std::array::from_fn(|j| {
-                    let dot = fast.center_dot + weighted[j];
-                    if dot.abs()
-                        <= 64. * scan.error() + (fast.center_dot.abs() + weighted[j].abs()) * 1e-12
+                // Keep metric dispatch outside the lane loop. Independent
+                // square roots and divisions can then overlap without changing
+                // the order of operations within a score. Cancellation is rare
+                // and still uses the original wide reconstruction.
+                let dots = weighted.map(|w| fast.center_dot + w);
+                let mut scores = match fast.scan_metric {
+                    Metric::Dot => dots.map(|dot| -dot),
+                    Metric::Cosine if fast.norm2 > 0. => {
+                        let mut scores = [0.; 4];
+                        for j in 0..4 {
+                            scores[j] = fast.navigation_cosine(dots[j], norms[j]);
+                        }
+                        scores
+                    }
+                    _ => [f64::INFINITY; 4],
+                };
+                let error = 64. * scan.error();
+                for j in 0..4 {
+                    if dots[j].abs() <= error + (fast.center_dot.abs() + weighted[j].abs()) * 1e-12
                     {
-                        return self.score(&rows[j][9..], fast);
+                        scores[j] = self.score(codes[j], fast);
                     }
-                    match fast.scan_metric {
-                        Metric::Dot => -dot,
-                        Metric::Cosine if fast.norm2 > 0. => fast.navigation_cosine(dot, norms[j]),
-                        _ => f64::INFINITY,
-                    }
-                }));
+                }
+                return Ok(scores);
             }
         }
         let mut scores = [0.0; 4];
@@ -3332,6 +3344,52 @@ mod tests {
                             "n={n} prefix={prefix} row={j}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sq8_scan_batch_preserves_mixed_cancellation_and_normal_lanes() {
+        // One query is orthogonal to two rows. The remaining two must
+        // retain their ordinary code scores even when their neighbors cancel.
+        for metric in [Metric::Dot, Metric::Cosine] {
+            let mut trainer = Trainer::new(
+                QuantizationConfig::Sq8,
+                VectorDataType::Float32,
+                128,
+                metric,
+            )
+            .unwrap();
+            let vectors = [1.0f32, -1., 0.5, -0.5].map(|x| {
+                let mut v = [x; 128];
+                if x.abs() < 1. {
+                    v[1] = -x;
+                }
+                codec::from_f32(&v)
+            });
+            for v in &vectors {
+                trainer.observe(v).unwrap();
+            }
+            let model = trainer.finish().unwrap().unwrap();
+            let stored = vectors.each_ref().map(|v| model.store(v, None).unwrap());
+            let mut q = [0.; 128];
+            q[0] = 1.;
+            q[1] = -1.;
+            let query = codec::from_f32(&q);
+            let prepared = model.prepare(&query).unwrap();
+            let rows = stored.each_ref().map(|v| v.payload.as_slice());
+            let batch = model
+                .scan_payloads4(rows, None, &query, Some(&prepared))
+                .unwrap();
+            for (j, row) in rows.into_iter().enumerate() {
+                let scalar = model.scan_score(row, &prepared).unwrap();
+                assert_eq!(batch[j].to_bits(), scalar.to_bits());
+                if j < 2 {
+                    assert_eq!(
+                        batch[j].to_bits(),
+                        model.score(&row[9..], &prepared).to_bits()
+                    );
                 }
             }
         }

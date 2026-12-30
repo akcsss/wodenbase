@@ -4930,6 +4930,108 @@ mod vector_page_tests {
     }
 
     #[test]
+    fn mapped_ivf_sq8_runs_match_single_slots_after_split_and_reopen() {
+        use crate::engine::vector::{
+            codec, native_ivf::NativeIvf, quantization::Trainer, IvfParams, Metric,
+            VectorSearchEffort, VectorSearchRequest,
+        };
+        use crate::storage::vector_config::QuantizationConfig;
+        use crate::vector::VectorDataType::{Float32, Int8};
+        for (dim, metric) in [(97, Metric::Dot), (256, Metric::Cosine)] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = Arc::new(parking_lot::Mutex::new(
+                LogManager::open(dir.path()).unwrap(),
+            ));
+            let file = Arc::new(
+                VectorIndexFile::open_with_durability(
+                    dir.path().join("sq8.hvec"),
+                    log.clone(),
+                    DurabilityMode::Strict,
+                    test_pool(&log),
+                    native_vector_geometry(Int8, dim + 9),
+                    metric.as_u8(),
+                    2,
+                    0,
+                    1,
+                )
+                .unwrap(),
+            );
+            file.begin_build();
+            let mut trainer = Trainer::new(QuantizationConfig::Sq8, Float32, dim, metric).unwrap();
+            // Stay below the lookup-table threshold even on non-VNNI hosts.
+            // Repeated rows force ties across page boundaries.
+            let rows: Vec<_> = (0..231)
+                .map(|i| {
+                    let v = codec::from_f32(
+                        &(0..dim)
+                            .map(|j| ((i % 41 * 37 + j * 23) % 101) as f32 - 50.)
+                            .collect::<Vec<_>>(),
+                    );
+                    trainer.observe(&v).unwrap();
+                    (RowId::new(i + 1, 0), v)
+                })
+                .collect();
+            let model = trainer.finish().unwrap().unwrap();
+            let params = IvfParams {
+                nlist: 1,
+                ..Default::default()
+            };
+            let mut ivf = NativeIvf::new(Float32, dim, metric, params, Some(file.clone())).unwrap();
+            ivf.set_lineage(1);
+            ivf.set_quantizer(true, Some(model.clone()), 1);
+            ivf.initialize_from_sample(rows.clone(), 1).unwrap();
+            ivf.insert_batch(rows.clone()).unwrap();
+            ivf.persist_definition().unwrap();
+            file.finalize_build(0).unwrap();
+            assert!(file.prepare_navigation_mapping().unwrap());
+            let query = &rows[7].1;
+            let search = |graph: &NativeIvf, k| {
+                graph
+                    .search(
+                        query,
+                        VectorSearchRequest {
+                            candidate_limit: k,
+                            rerank_limit: k,
+                            effort: VectorSearchEffort::Ivf { nprobe: 1 },
+                        },
+                    )
+                    .unwrap()
+                    .candidates
+                    .into_iter()
+                    .map(|(id, d)| (id, d.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            let mut expected = search(&ivf, rows.len());
+            assert_eq!(expected.len(), rows.len());
+            ivf.cluster_entries_by_list();
+            assert_eq!(search(&ivf, rows.len()), expected);
+            assert_eq!(search(&ivf, 13), expected[..13]);
+            for index in [0, 2, 3, 11, 28, 47, 58, 59, 115, 229] {
+                ivf.delete(rows[index].0).unwrap();
+                expected.retain(|(id, _)| *id != rows[index].0);
+            }
+            assert!(file.prepare_navigation_mapping().unwrap());
+            assert_eq!(search(&ivf, rows.len()), expected);
+            let extra = RowId::new(500, 0);
+            ivf.insert(extra, query.clone()).unwrap();
+            let scores = search(&ivf, rows.len());
+            assert_eq!(scores.len(), expected.len() + 1);
+            assert!(scores.iter().any(|(id, _)| *id == extra));
+            assert_eq!(
+                scores
+                    .iter()
+                    .copied()
+                    .filter(|(id, _)| *id != extra)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let reopened = NativeIvf::load_paged(file.clone()).unwrap();
+            assert_eq!(search(&reopened, rows.len()), scores);
+            assert_eq!(search(&reopened, 13), scores[..13]);
+        }
+    }
+
+    #[test]
     fn ivf_header_reads_reuse_checked_pages_and_reject_unknown_versions() {
         use crate::engine::vector::Metric;
         use crate::vector::VectorDataType;
@@ -4967,6 +5069,15 @@ mod vector_page_tests {
         assert!(file.prepare_navigation_mapping().unwrap());
         assert_eq!(read().unwrap(), vec![(vid, row, false, 4)]);
         let page = vid_page(vid) as usize;
+        file.with_navigation_mapping(|view| {
+            let record = view.native_ivf_run(vid, 1).unwrap();
+            assert_eq!(record(0).unwrap(), &[0; 32]);
+            assert_eq!(record(0).unwrap(), view.native_payload(vid).unwrap());
+            assert!(record(1).is_err());
+            assert!(view.native_ivf_run(vid, 2).is_err());
+            assert!(view.native_ivf_run(vid + 1, usize::MAX).is_err());
+        })
+        .unwrap();
         assert!(file
             .with_navigation_mapping(|view| {
                 view.verified[page / 64].load(Ordering::Relaxed) & (1 << (page % 64)) != 0
@@ -4986,6 +5097,10 @@ mod vector_page_tests {
         assert!(read().is_err());
         assert!(file.prepare_navigation_mapping().unwrap());
         assert!(read().is_err());
+        file.with_navigation_mapping(|view| {
+            assert!(view.native_ivf_run(vid, 1).is_err());
+        })
+        .unwrap();
     }
 
     #[test]
