@@ -9,7 +9,8 @@ Use the bundled SQL client for a first query, then connect your application
 over the MySQL classic protocol.
 
 Run a published image using the [Docker Hub quick start](dockerhub.md#quick-start),
-or build this checkout locally as `wodenbase:local` using the commands below.
+[package a GitHub release](#build-from-a-github-release), or build this checkout
+locally as `wodenbase:local` using the commands below.
 The image enables TLS, `fast-alloc`, and `zstd-compression` by default, and the
 database process runs as the non-root user with UID/GID `10001:10001`. It contains
 the server, `wodenbase-backup`, the native Rust `wodenbase-cli`, a MySQL-compatible SQL
@@ -151,6 +152,56 @@ docker start wodenbase
 docker logs --tail 100 wodenbase
 ```
 
+## Choose a build mode
+
+| Build arguments | Binary source |
+| --- | --- |
+| `BUILD_MODE=source` | Compile the local checkout, ignoring `RELEASE_VERSION`. |
+| `BUILD_MODE=release` | Use the latest stable GitHub release. |
+| `BUILD_MODE=release` and `RELEASE_VERSION=1.2.1` | Use the specified release. |
+| No `BUILD_MODE` | Compile locally by default. Setting `RELEASE_VERSION` alone selects the release build. |
+
+## Build from a GitHub release
+
+Set `BUILD_MODE=release` to package prebuilt Linux binaries without compiling
+Rust. From the repository root, run the following commands to build from the
+[latest stable release](https://github.com/yzsind/wodenbase/releases/latest)
+and print the server version.
+
+```bash
+docker build --platform linux/amd64 \
+  --build-arg BUILD_MODE=release \
+  -t wodenbase:latest .
+docker run --rm --platform linux/amd64 --entrypoint wodenbase \
+  wodenbase:latest --version
+```
+
+BuildKit checks the latest release's `SHA256SUMS` on each build. The build
+reads the version for the target architecture from that file and downloads
+the archive by version. An unchanged manifest allows reuse of the cached
+download. If the manifest lacks a unique match, the build fails.
+
+To pin a release and skip the latest lookup, set `RELEASE_VERSION`. For example,
+[v1.2.1](release-notes-1.2.1.md#build-and-validation-scope) includes
+profile-guided optimization (PGO).
+
+```bash
+version=1.2.1
+docker build --platform linux/amd64 \
+  --build-arg BUILD_MODE=release \
+  --build-arg RELEASE_VERSION="$version" \
+  -t "wodenbase:$version" .
+docker run --rm --platform linux/amd64 --entrypoint wodenbase \
+  "wodenbase:$version" --version
+```
+
+Use `linux/arm64` in both commands for ARM64. The build accepts `1.2.1` or
+`v1.2.1`, selects the matching `linux-x86_64` or `linux-arm64` archive, and
+checks it against the release's `SHA256SUMS` before extraction. A missing
+archive or failed checksum stops the build. The server, backup launcher, SQL
+CLI and third-party notices come from the archive. The Docker entrypoint and
+configuration come from this checkout.
+
 ## Cross-platform source build
 
 The repository root provides the Dockerfile used above.
@@ -162,6 +213,7 @@ cd wodenbase
 
 docker buildx build \
   --platform linux/amd64 \
+  --build-arg BUILD_MODE=source \
   --progress=plain \
   -t wodenbase:local \
   --load \
