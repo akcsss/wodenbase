@@ -6520,7 +6520,7 @@ impl BufferPool {
         }
         let file = self.open_cached_file(&first_key.file)?;
         let offset = first_key.page_id * PAGE_SIZE as u64;
-        let mut observation = crate::engine::perf_io::Observation::new(file.observation.clone(), 1, 1, 0);
+        let mut observation = crate::engine::perf_io::Observation::file(file.observation.clone(), 1);
         write_all_at(&file.file, bytes, offset).map_err(io_err)?;
         observation.completed(bytes.len() as u64);
         file.update_len_at_least(offset + bytes.len() as u64);
@@ -6770,7 +6770,7 @@ impl BufferPool {
             self.file_sync_skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let _io = crate::engine::perf_io::Observation::new(file.observation.clone(), 2, 1, 0);
+        let _io = crate::engine::perf_io::Observation::file(file.observation.clone(), 2);
         let result = sync_buffer_file_data(&file.file);
         match result {
             Ok(()) => {
@@ -8754,7 +8754,7 @@ impl BufferPool {
 /// read. The scratch allocation remains governed and has ordinary Vec
 /// ownership: only a suitably aligned subslice is passed to the kernel.
 fn read_cached_page_at(file: &CachedFile, buf: &mut [u8], offset: u64) -> std::io::Result<u64> {
-    let mut io = crate::engine::perf_io::Observation::new(file.observation.clone(), 0, 1, 0);
+    let mut io = crate::engine::perf_io::Observation::file(file.observation.clone(), 0);
     let result = read_cached_page_at_inner(file, buf, offset);
     if result.is_ok() { io.completed(buf.len() as u64); }
     result
@@ -8898,7 +8898,7 @@ fn read_cached_pages_at(
 }
 
 fn write_cached_page_at(file: &CachedFile, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-    let mut io = crate::engine::perf_io::Observation::new(file.observation.clone(), 1, 1, 0);
+    let mut io = crate::engine::perf_io::Observation::file(file.observation.clone(), 1);
     let result = write_cached_page_at_inner(file, bytes, offset);
     if result.is_ok() { io.completed(bytes.len() as u64); }
     result

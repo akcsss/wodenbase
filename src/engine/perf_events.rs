@@ -1150,13 +1150,20 @@ impl Drop for RowsExaminedBatch {
 }
 
 pub(crate) fn record_lock_wait_sample(elapsed: Duration) {
+    record_lock_wait_samples(1, elapsed);
+}
+
+pub(crate) fn record_lock_wait_samples(samples: u64, elapsed: Duration) {
     let sample_ps = duration_to_ps(elapsed);
     if sample_ps == 0 {
         return;
     }
     THREAD_LOCK_WAIT_PS.with(|cell| {
         let (count, total_ps) = cell.get();
-        cell.set((count.saturating_add(1), total_ps.saturating_add(sample_ps)));
+        cell.set((
+            count.saturating_add(samples),
+            total_ps.saturating_add(sample_ps),
+        ));
     });
 }
 
@@ -1382,7 +1389,7 @@ pub(crate) fn begin_statement(session: &SessionContext, sql: &str) {
 /// combined). Prepared statements re-submit byte-identical SQL, so an
 /// exact-text cache hits nearly always. Bounded; cleared wholesale on
 /// overflow (a burst of distinct literal-heavy texts just stops caching).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StatementTexts {
     sql_text: Arc<str>,
     digest: Option<(Arc<str>, Arc<str>)>,
@@ -1483,7 +1490,17 @@ pub(crate) struct SessionTextIdentity {
 }
 
 fn session_text_identity(session: &SessionContext, sql: &str) -> (Arc<str>, StatementEventClass) {
-    if sql.len() <= TEXT_STATEMENT_MEMO_MAX_LEN || sql.len() > 1024 * 1024 {
+    let (text, class, _) = session_text_with_digest_source(session, sql);
+    (text, class)
+}
+
+/// Only a truncated, non-sensitive source needs a separate digest input.
+/// Carry the verdict even when the session memo cannot be admitted.
+fn session_text_with_digest_source(
+    session: &SessionContext,
+    sql: &str,
+) -> (Arc<str>, StatementEventClass, bool) {
+    if sql.len() <= TEXT_STATEMENT_MEMO_MAX_LEN {
         return text_statement_identity(sql);
     }
     let generation = crate::engine::http::dependency_generation();
@@ -1493,12 +1510,15 @@ fn session_text_identity(session: &SessionContext, sql: &str) -> (Arc<str>, Stat
         .as_ref()
         .filter(|memo| memo.generation == generation && memo.raw.as_ref() == sql)
     {
-        return (Arc::clone(&hit.trimmed), hit.class);
+        return (Arc::clone(&hit.trimmed), hit.class, hit.process_safe);
     }
     session.statement_text_identity.borrow_mut().take();
     let (safe, process_safe) = crate::engine::logging::redact_sql_with_source_verdict(sql);
     let trimmed: Arc<str> = Arc::from(safe.trim());
     let class = statement_event_class(&trimmed);
+    if sql.len() > 1024 * 1024 {
+        return (trimmed, class, process_safe);
+    }
     if let Some(charge) =
         crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new_optional(
             crate::engine::executor::mem_budget::ControlledMemoryCategory::ProtocolTransient,
@@ -1516,7 +1536,7 @@ fn session_text_identity(session: &SessionContext, sql: &str) -> (Arc<str>, Stat
             _charge: charge,
         }));
     }
-    (trimmed, class)
+    (trimmed, class, process_safe)
 }
 
 /// A positive verdict is reusable only for the full immutable source and the
@@ -1539,6 +1559,7 @@ struct TextStatementMemo {
     generation: u64,
     trimmed: Arc<str>,
     class: StatementEventClass,
+    process_safe: bool,
 }
 
 /// Slots in the per-thread text identity memo. Drivers interleave several
@@ -1569,7 +1590,7 @@ fn text_statement_memo_slot(sql: &str) -> usize {
 /// probes) many times per transaction. Redaction rescans the text and reads
 /// the shared HTTP dependency cache, so its verdict is keyed by that cache's
 /// generation as well as the exact text.
-fn text_statement_identity(sql: &str) -> (Arc<str>, StatementEventClass) {
+fn text_statement_identity(sql: &str) -> (Arc<str>, StatementEventClass, bool) {
     let generation = crate::engine::http::dependency_generation();
     let memoizable = sql.len() <= TEXT_STATEMENT_MEMO_MAX_LEN;
     let slot = if memoizable {
@@ -1582,13 +1603,13 @@ fn text_statement_identity(sql: &str) -> (Arc<str>, StatementEventClass) {
             memo.borrow()[slot]
                 .as_ref()
                 .filter(|memo| memo.generation == generation && memo.raw.as_ref() == sql)
-                .map(|memo| (Arc::clone(&memo.trimmed), memo.class))
+                .map(|memo| (Arc::clone(&memo.trimmed), memo.class, memo.process_safe))
         });
         if let Some(hit) = hit {
             return hit;
         }
     }
-    let safe = crate::engine::logging::redact_sql_for_log_borrowed(sql);
+    let (safe, process_safe) = crate::engine::logging::redact_sql_with_source_verdict(sql);
     let trimmed: Arc<str> = Arc::from(safe.trim());
     let class = statement_event_class(&trimmed);
     if memoizable {
@@ -1602,10 +1623,11 @@ fn text_statement_identity(sql: &str) -> (Arc<str>, StatementEventClass) {
                 generation,
                 trimmed: Arc::clone(&trimmed),
                 class,
+                process_safe,
             });
         });
     }
-    (trimmed, class)
+    (trimmed, class, process_safe)
 }
 
 /// Traits of `sql` when it is the executable text of the prepared statement
@@ -1637,8 +1659,8 @@ pub(crate) fn prepared_statement_texts(sql: &str) -> PreparedStatementTexts {
     // PFS/logging security boundary and the immutable text cached on the
     // prepared handle; record_statement and begin_statement can therefore
     // borrow it without rescanning or allocating on every execution.
-    let safe = crate::engine::logging::redact_sql_for_log(sql);
-    let cached = statement_texts(safe.trim());
+    let (safe, allowed) = crate::engine::logging::redact_sql_with_source_verdict(sql);
+    let cached = statement_texts_for(safe.trim(), allowed.then_some(sql));
     let event_class = statement_event_class(cached.sql_text.as_ref());
     Arc::new(PreparedStatementData(
         StatementTexts {
@@ -1712,108 +1734,63 @@ const STATEMENT_TEXT_CACHE_MAX: usize = 512;
 /// verbatim.
 const STATEMENT_TEXT_CACHE_MAX_KEY_LEN: usize = 4096;
 
-/// Fetch (or compute and cache) the derived texts for `trimmed`.
+#[cfg(test)]
 fn statement_texts(trimmed: &str) -> StatementTexts {
+    statement_texts_for(trimmed, Some(trimmed))
+}
+
+/// The display sample may omit the middle of a statement. Cache only by
+/// the full, redaction-approved source or the parser-proven shape.
+fn statement_texts_for(trimmed: &str, source: Option<&str>) -> StatementTexts {
     if let Some(texts) = PREPARED_STATEMENT_TEXTS.with(|slot| slot.borrow().clone()) {
-        return StatementTexts {
-            sql_text: Arc::clone(&texts.0.sql_text),
-            digest: texts
-                .0
-                .digest
-                .as_ref()
-                .map(|(text, digest)| (Arc::clone(text), Arc::clone(digest))),
-        };
+        return texts.0.clone();
     }
-    let digest_override = STATEMENT_DIGEST_SQL_OVERRIDE.with(|slot| slot.borrow().clone());
-    if let Some(shape) = digest_override {
-        // Literal COM_QUERY traffic has a distinct SQL sample on every
-        // execution but a small, parser-proven set of digest shapes. Cache
-        // the expensive tokenizer + SHA-256 result by that shape while still
-        // returning the exact (truncated) SQL_TEXT sample. Reuse the existing
-        // bounded cache rather than adding another thread-local allocation
-        // owner; shape entries use an empty sql_text because only their digest
-        // is shared.
+    // A redacted statement must not inherit even a parser-provided shape.
+    if let Some(shape) = source.and_then(|_| statement_digest_override()) {
+        // Literal COM_QUERY executions share a digest, but each keeps its own sample.
+        if shape.len() > STATEMENT_TEXT_CACHE_MAX_KEY_LEN {
+            return compute_statement_texts(trimmed, &shape);
+        }
         return STATEMENT_SHAPE_DIGEST_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(entry) = cache.get(shape.as_ref()) {
                 return StatementTexts {
                     sql_text: Arc::from(char_prefix(trimmed, MAX_TEXT_LEN)),
-                    digest: entry
-                        .as_ref()
-                        .map(|(text, hash)| (Arc::clone(text), Arc::clone(hash))),
+                    digest: entry.clone(),
                 };
             }
-            let digest_text = crate::engine::expr::statement_digest_text(shape.as_ref());
-            let digest = if digest_text.is_empty() {
-                None
-            } else {
-                let digest_text = char_prefix(&digest_text, MAX_TEXT_LEN);
-                let hash = sha256_hex(digest_text);
-                Some((Arc::<str>::from(digest_text), Arc::<str>::from(hash)))
-            };
+            let texts = compute_statement_texts(trimmed, &shape);
             if cache.len() >= STATEMENT_TEXT_CACHE_MAX {
                 cache.clear();
             }
-            cache.insert(
-                Box::from(shape.as_ref()),
-                digest
-                    .as_ref()
-                    .map(|(text, hash)| (Arc::clone(text), Arc::clone(hash))),
-            );
-            StatementTexts {
-                sql_text: Arc::from(char_prefix(trimmed, MAX_TEXT_LEN)),
-                digest,
-            }
+            cache.insert(Box::from(shape.as_ref()), texts.digest.clone());
+            texts
         });
     }
-    if trimmed.len() > STATEMENT_TEXT_CACHE_MAX_KEY_LEN {
-        return compute_statement_texts(trimmed);
+    let source = source
+        .filter(|sql| sql.len() > TEXT_STATEMENT_MEMO_MAX_LEN)
+        .unwrap_or(trimmed);
+    if source.len() > STATEMENT_TEXT_CACHE_MAX_KEY_LEN {
+        return compute_statement_texts(trimmed, source);
     }
     STATEMENT_TEXT_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(entry) = cache.get(trimmed) {
-            return StatementTexts {
-                sql_text: Arc::clone(&entry.sql_text),
-                digest: entry
-                    .digest
-                    .as_ref()
-                    .map(|(t, h)| (Arc::clone(t), Arc::clone(h))),
-            };
+        if let Some(entry) = cache.get(source) {
+            return entry.clone();
         }
-        let texts = compute_statement_texts(trimmed);
+        let texts = compute_statement_texts(trimmed, source);
         if cache.len() >= STATEMENT_TEXT_CACHE_MAX {
             cache.clear();
         }
-        cache.insert(
-            Box::from(trimmed),
-            StatementTexts {
-                sql_text: Arc::clone(&texts.sql_text),
-                digest: texts
-                    .digest
-                    .as_ref()
-                    .map(|(t, h)| (Arc::clone(t), Arc::clone(h))),
-            },
-        );
+        cache.insert(Box::from(source), texts.clone());
         texts
     })
 }
 
-fn compute_statement_texts(trimmed: &str) -> StatementTexts {
-    let sql_text: Arc<str> = Arc::from(char_prefix(trimmed, MAX_TEXT_LEN));
-    let digest_text = STATEMENT_DIGEST_SQL_OVERRIDE.with(|slot| {
-        let slot = slot.borrow();
-        crate::engine::expr::statement_digest_text(slot.as_deref().unwrap_or(trimmed))
-    });
-    let digest = if digest_text.is_empty() {
-        None
-    } else {
-        let digest_text = char_prefix(&digest_text, MAX_TEXT_LEN);
-        let hash = sha256_hex(digest_text);
-        Some((
-            Arc::<str>::from(digest_text),
-            Arc::<str>::from(hash.as_str()),
-        ))
-    };
+fn compute_statement_texts(trimmed: &str, source: &str) -> StatementTexts {
+    let sql_text = Arc::from(char_prefix(trimmed, MAX_TEXT_LEN));
+    let digest = crate::engine::expr::performance_statement_digest(source.trim(), MAX_TEXT_LEN)
+        .map(|(text, hash)| (Arc::from(text), Arc::from(hash)));
     StatementTexts { sql_text, digest }
 }
 
@@ -1889,11 +1866,13 @@ pub(crate) fn record_statement(
     let prepared_texts = PREPARED_STATEMENT_TEXTS.with(|slot| slot.borrow().clone());
     let text = prepared_texts
         .is_none()
-        .then(|| session_text_identity(session, sql));
+        .then(|| session_text_with_digest_source(session, sql));
     session.statement_text_identity.borrow_mut().take();
-    let (trimmed, event_class) = match (&prepared_texts, &text) {
-        (Some(texts), _) => (texts.0.sql_text.as_ref(), texts.1),
-        (None, Some((trimmed, class))) => (trimmed.as_ref(), *class),
+    let (trimmed, event_class, source) = match (&prepared_texts, &text) {
+        (Some(texts), _) => (texts.0.sql_text.as_ref(), texts.1, None),
+        (None, Some((trimmed, class, allowed))) => {
+            (trimmed.as_ref(), *class, allowed.then_some(sql))
+        }
         (None, None) => return,
     };
     if trimmed.is_empty() {
@@ -1937,7 +1916,7 @@ pub(crate) fn record_statement(
     let texts = match &prepared_texts {
         Some(prepared) => &prepared.0,
         None => {
-            derived = statement_texts(trimmed);
+            derived = statement_texts_for(trimmed, source);
             &derived
         }
     };
@@ -3069,11 +3048,6 @@ fn opt_arc_str(value: Option<&str>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn sha256_hex(text: &str) -> String {
-    use sha2::Digest;
-    crate::util::hex::encode_lower(&sha2::Sha256::digest(text.as_bytes()))
-}
-
 fn fnv1a_64(text: &str) -> u64 {
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
@@ -3458,6 +3432,37 @@ mod tests {
     }
 
     #[test]
+    fn monitor_prepared_digest_preserves_late_operators_and_redaction() {
+        let sql = |op: &str| {
+            format!(
+                "SELECT {} id FROM t WHERE id {op} ? {}",
+                "price,".repeat(180),
+                " AND id <> ?".repeat(70)
+            )
+        };
+        let digest = |s: &str| prepared_statement_texts(s).0.digest.clone().unwrap().1;
+        assert_ne!(digest(&sql("=")), digest(&sql(">")));
+        for op in ["=", ">"] {
+            let shape = sql(op);
+            let from_override =
+                with_statement_digest_sql_override(shape.clone(), || statement_texts("SELECT 1"));
+            assert_eq!(from_override.digest.unwrap().1, digest(&shape));
+        }
+        let sensitive =
+            |value: &str| format!("ALTER USER u IDENTIFIED BY '{}{value}'", "x".repeat(1400));
+        let protected = with_statement_digest_sql_override(sql("="), || digest(&sensitive("a")));
+        assert_eq!(protected, digest(&sensitive("a")));
+        assert_eq!(digest(&sensitive("a")), digest(&sensitive("b")));
+        assert_eq!(
+            prepared_statement_texts(&sensitive("a"))
+                .0
+                .sql_text
+                .as_ref(),
+            "[redacted credential statement]"
+        );
+    }
+
+    #[test]
     fn prepared_statement_texts_redact_once_before_caching() {
         STATEMENT_TEXT_CACHE.with(|cache| cache.borrow_mut().clear());
         let raw = "ALTER USER u IDENTIFIED BY 'secret-value'";
@@ -3544,12 +3549,12 @@ mod tests {
             "ALTER USER u IDENTIFIED BY 'secret-value'",
             "SELECT @@session.transaction_read_only",
         ] {
-            let (trimmed, class) = text_statement_identity(raw);
+            let (trimmed, class, _) = text_statement_identity(raw);
             let expected = crate::engine::logging::redact_sql_for_log(raw);
             assert_eq!(trimmed.as_ref(), expected.trim());
             assert_eq!(class.name, statement_event_class(expected.trim()).name);
         }
-        let (trimmed, _) = text_statement_identity("ALTER USER u IDENTIFIED BY 'secret-value'");
+        let (trimmed, _, _) = text_statement_identity("ALTER USER u IDENTIFIED BY 'secret-value'");
         assert!(!trimmed.contains("secret-value"));
         text_statement_identity("SELECT 42");
         TEXT_STATEMENT_MEMO.with(|memo| {
@@ -3579,7 +3584,7 @@ mod tests {
             .map(|sql| text_statement_memo_slot(sql))
             .collect::<std::collections::BTreeSet<_>>();
         for (sql, first) in texts.iter().zip(&first) {
-            let (again, class) = text_statement_identity(sql);
+            let (again, class, _) = text_statement_identity(sql);
             assert_eq!(class.name, statement_event_class(sql).name);
             // A memo hit returns the very allocation stored on the first call.
             if distinct_slots.len() == texts.len() {

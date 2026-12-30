@@ -6128,6 +6128,9 @@ where
         let saved_precision = self.context.prepared_div_precision_increment;
         let saved_parameter_types = self.context.prepared_numeric_parameter_types.take();
         let result = self.handle_stmt_execute_inner(payload).await;
+        // A declined execution or early protocol error may have no SQL
+        // completion to drain a pending async wait.
+        self.context.async_row_wait.take();
         self.workload_permit.take();
         if let Some(execution) = self.context.workload.take() {
             execution.ticket.finish(false);
@@ -10193,7 +10196,14 @@ where
                     .workload
                     .as_ref()
                     .and_then(|execution| execution.ticket.park_for_lock());
-                match tokio::time::timeout_at(deadline, signal.changed()).await {
+                let started = std::time::Instant::now();
+                let outcome = tokio::time::timeout_at(deadline, signal.changed()).await;
+                let (count, elapsed) = self.context.async_row_wait.get();
+                self.context.async_row_wait.set((
+                    count.saturating_add(1),
+                    elapsed.saturating_add(started.elapsed()),
+                ));
+                match outcome {
                     Ok(Ok(())) => {
                         ASYNC_ROW_LOCK_WAKEUPS.fetch_add(1, Ordering::Relaxed);
                     }
@@ -14846,6 +14856,127 @@ SELECT 1 +";
         })
         .join()
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_prepared_async_wait_reaches_completion_once() {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_ASYNC_ROW_LOCK_RETRY_ENABLED.store(self.0, Ordering::Release);
+            }
+        }
+        let _reset = Reset(TEST_ASYNC_ROW_LOCK_RETRY_ENABLED.swap(true, Ordering::AcqRel));
+        std::env::set_var("WB_ROW_LOCK_SHARDS", "8");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(crate::engine::StorageQueryEngine::open(dir.path()).unwrap());
+        engine
+            .execute("CREATE TABLE test.retry_mon (id INT PRIMARY KEY, v INT)")
+            .unwrap();
+        engine
+            .execute("INSERT INTO test.retry_mon VALUES(1,10)")
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let mut session = Session::try_new(
+            4242,
+            peer,
+            stream,
+            None,
+            engine.clone(),
+            Arc::new(SessionRegistry::new()),
+        )
+        .unwrap();
+        session.authenticated = true;
+        let sql = "UPDATE test.retry_mon SET v=v+1 WHERE id=?";
+        let parsed = engine.prepare_cached(&mut session.context, sql, 1).unwrap();
+        let args = [crate::types::Value::Int(1)];
+        let texts = crate::engine::perf_events::prepared_statement_texts(sql);
+        let mut owner = SessionContext::default();
+        let summary = || {
+            let QueryResponse::ResultSet(rs) = engine.execute("SELECT COUNT_STAR, SUM_LOCK_TIME, SUM_TIMER_WAIT FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST_TEXT LIKE 'UPDATE%retry_mon%'").unwrap() else { panic!() };
+            assert_eq!(rs.rows.len(), 1);
+            let number = |i: usize| rs.rows[0][i].to_display_string().parse::<u64>().unwrap();
+            assert!(number(2) >= number(1));
+            (number(0), number(1))
+        };
+        for (i, fallback) in [false, true].into_iter().enumerate() {
+            engine.execute_with_session(&mut owner, "BEGIN").unwrap();
+            engine
+                .execute_with_session(
+                    &mut owner,
+                    "SELECT * FROM test.retry_mon WHERE id=1 FOR UPDATE",
+                )
+                .unwrap();
+            engine
+                .execute_with_session(&mut session.context, "BEGIN")
+                .unwrap();
+            let (state, first) = session.try_execute_prepared_dml_inline(
+                sql,
+                &parsed,
+                false,
+                Default::default(),
+                &args,
+                &texts,
+            );
+            assert!(crate::storage::is_lock_would_block_error(
+                &first.unwrap().unwrap_err()
+            ));
+            let retry =
+                session.retry_prepared_dml_after_async_row_wake(sql, &parsed, state, &args, &texts);
+            let (state, result, completed) = if fallback {
+                let returned = retry.await;
+                engine.execute_with_session(&mut owner, "ROLLBACK").unwrap();
+                returned
+            } else {
+                tokio::join!(biased; retry, async {
+                    tokio::time::sleep(std::time::Duration::from_millis(6)).await;
+                    engine.execute_with_session(&mut owner,"ROLLBACK").unwrap();
+                })
+                .0
+            };
+            assert_eq!(completed, !fallback);
+            if completed {
+                result.unwrap().unwrap();
+            } else {
+                let (_, r, _) = session
+                    .try_execute_prepared_dml_blocking(
+                        Arc::from(sql),
+                        parsed.clone(),
+                        state,
+                        args.to_vec(),
+                        texts.clone(),
+                    )
+                    .await;
+                r.unwrap().unwrap();
+            }
+            let (count, wait) = summary();
+            assert_eq!(count, 2 * i as u64 + 1);
+            assert!(
+                wait >= if fallback {
+                    50_000_000_000
+                } else {
+                    4_000_000_000
+                },
+                "wait={wait}"
+            );
+            let (_, ok) = session.try_execute_prepared_dml_inline(
+                sql,
+                &parsed,
+                false,
+                Default::default(),
+                &args,
+                &texts,
+            );
+            ok.unwrap().unwrap();
+            assert_eq!(summary(), (count + 1, wait));
+            engine
+                .execute_with_session(&mut session.context, "ROLLBACK")
+                .unwrap();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

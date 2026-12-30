@@ -3127,6 +3127,9 @@ pub struct SessionContext {
     pub(crate) prepared_numeric_parameter_types: Option<Arc<PreparedNumericParameters>>,
     pub(crate) xml_parameter_binding: usize,
     pub(crate) xml_parameter_types: Option<Arc<Vec<crate::engine::expr::xml::ParameterType>>>,
+    /// COM_STMT_EXECUTE can wait on the reactor before a synchronous retry.
+    /// These samples belong to this execution, never to a Tokio worker.
+    pub(crate) async_row_wait: std::cell::Cell<(u64, std::time::Duration)>,
     /// Governed identity for the current large text command across workers.
     pub(crate) statement_text_identity:
         std::cell::RefCell<Option<Arc<super::perf_events::SessionTextIdentity>>>,
@@ -4220,6 +4223,7 @@ impl SessionContext {
             prepared_numeric_parameter_types: None,
             xml_parameter_binding: 0,
             xml_parameter_types: None,
+            async_row_wait: Default::default(),
             statement_text_identity: Default::default(),
             pfs_variables_dirty: true,
             pfs_variable_dirty_name: None,

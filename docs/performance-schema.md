@@ -25,7 +25,14 @@ and replication diagnostics. Its compatibility baseline is MySQL 8.0.46 Communit
   index name, the event records a compact message naming the key. The client
   still receives the original error. Redacted statements keep their redaction.
 - Statement digests have a default total capacity of 10000. Latency histograms
-  provide 95th, 99th, and 99.9th percentiles.
+  provide 95th, 99th, and 99.9th percentiles. For text and prepared statements,
+  `DIGEST` identifies the complete normalized SQL shape after redaction. Literal
+  values share a shape. Quoted identifiers, including literal keywords and
+  supplementary Unicode characters, participate in the digest. `DIGEST_TEXT`
+  retains up to 1024 bytes of complete tokens within the utf8mb3 display limit.
+  Different digests can therefore share the same displayed prefix. Group by
+  schema and `DIGEST` when comparing samples. SQL text and samples retain their
+  independent display limits.
 - Setup data, event history, digests, error summaries, and retained connection
   groups share the Performance Schema memory budget. When capacity is exhausted,
   optional collection is skipped and the relevant lost counters increase.
@@ -78,13 +85,40 @@ their file path in `variables_info.VARIABLE_PATH`.
   wait accounting remains available. Interpret optional work totals alongside
   this lost counter.
 
+### Lock wait accounting
+
+`Innodb_row_lock_waits` counts registrations in the native transaction wait graph,
+including row, unique-key and table lock conflicts. Retrying the same resource
+while its blockers change keeps the original timer. This includes retries
+during FIFO and shard handoffs. Table wait counts also track registrations.
+`Innodb_row_lock_time`,
+`Innodb_row_lock_time_max` and the engine wait histogram include each completed
+wait once, including release, cancellation, timeout and deadlock victim cleanup.
+Total time accumulates fractional milliseconds before conversion to milliseconds.
+The average divides total milliseconds by registrations, including open waits.
+
+Statement `LOCK_TIME` includes asynchronous row waits during prepared execution
+and any subsequent blocking waits on a worker. A single graph wait may
+span several calls. Metadata waits can contribute to statement time separately
+from the transaction graph.
+
 ### Table, index and file observations
 
 `table_io_waits_summary_by_table`, `table_io_waits_summary_by_index_usage`,
 `table_lock_waits_summary_by_table`, `file_summary_by_event_name`, and
-`file_summary_by_instance` have native runtime producers. The registry is bounded
-by 64 shards with up to 64 entries per shard; admission/capacity failures increment
-`Wb_performance_schema_io_lost`. Collection observes setup instruments, table
+`file_summary_by_instance` have native runtime producers. The 64 shards share
+4096 table, index and lock entries and an independent file pool. The file pool
+defaults to 8192 instances. Set `WB_PERFORMANCE_SCHEMA_MAX_FILE_INSTANCES` at
+startup to override this limit. Zero prevents new file registrations.
+When file registration fails, enabled transfers still contribute to event,
+thread and statement totals. Instance rows and file-specific history require
+a registered identity. The event total can therefore exceed the sum of the
+instance rows.
+`Wb_performance_schema_io_capacity_lost` counts refused registrations at capacity.
+`Wb_performance_schema_io_memory_lost` counts failed memory admissions for IO
+observations and history. `Wb_performance_schema_io_lost` reports their sum.
+These are failed admissions, so repeated attempts for one object can contribute
+multiple times. Collection observes setup instruments, table
 objects, foreground actors and thread/global instrumentation controls. TRUNCATE
 resets the corresponding measurements. Queries size and admit their snapshots
 before copying data; telemetry does not reclaim memory under storage latches.

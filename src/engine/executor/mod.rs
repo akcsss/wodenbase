@@ -8980,6 +8980,21 @@ impl StorageQueryEngine {
         let work = crate::engine::perf_events::take_statement_work();
         metadata.rows_examined = crate::engine::perf_events::take_rows_examined();
         metadata.sequential_rows_examined = crate::engine::perf_events::take_scan_rows_examined();
+        // The reactor can resume on another worker. Merge its wait into
+        // the final statement sample before prepared counters are drained.
+        // Internal would-block attempts do not complete this command.
+        let elapsed = if session.async_row_wait.get().0 != 0
+            && !result
+                .as_ref()
+                .err()
+                .is_some_and(crate::storage::is_lock_would_block_error)
+        {
+            let (count, waited) = session.async_row_wait.take();
+            crate::engine::perf_events::record_lock_wait_samples(count, waited);
+            elapsed.saturating_add(waited)
+        } else {
+            elapsed
+        };
         metadata = crate::engine::perf_events::observed_lock_wait_metadata(metadata);
         crate::engine::perf_events::clear_statement_rows_examined();
         metadata = Self::enrich_dml_metadata(metadata);
@@ -9425,8 +9440,8 @@ fn wait_for_lock_signal_or_cancel(
         db.wait_for_lock_signal_for_txn(session.current_txn, started)?;
     }
     let elapsed = wait_started.elapsed();
+    // The storage wait primitive already sampled this slice for PFS.
     stats.record(elapsed);
-    crate::engine::perf_events::record_lock_wait_sample(elapsed);
     session.check_cancelled()
 }
 

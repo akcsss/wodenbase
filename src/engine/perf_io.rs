@@ -5,13 +5,33 @@ use crate::types::Value;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const SHARDS: usize = 64;
-const PER_SHARD: usize = 64;
-static LOST: AtomicU64 = AtomicU64::new(0);
+// Shards partition the locks, not the capacity. Keep file churn from
+// consuming the table/index registry. Slots are acquired on misses only.
+const HANDLER_LIMIT: usize = 4096;
+static FILES: AtomicUsize = AtomicUsize::new(0);
+static HANDLERS: AtomicUsize = AtomicUsize::new(0);
+static CAPACITY_LOST: AtomicU64 = AtomicU64::new(0);
+static MEMORY_LOST: AtomicU64 = AtomicU64::new(0);
+
+fn registry(kind: u8) -> (&'static AtomicUsize, usize) {
+    if kind == 2 {
+        static LIMIT: OnceLock<usize> = OnceLock::new();
+        (
+            &FILES,
+            *LIMIT.get_or_init(|| {
+                super::perf_setup::configured_usize("performance_schema_max_file_instances", 8192)
+            }),
+        )
+    } else {
+        (&HANDLERS, HANDLER_LIMIT)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) struct Key {
     pub identity: u64,
@@ -72,11 +92,19 @@ fn entry(key: Key) -> Option<Arc<Entry>> {
     let bytes = std::mem::size_of::<Entry>()
         + 256
         + 2 * (key.schema.len() + key.name.len() + key.index.len());
-    let charge = (shard.len() < PER_SHARD)
-        .then(|| ControlledMemoryCharge::try_observation(bytes))
-        .flatten();
-    let Some(charge) = charge else {
-        LOST.fetch_add(1, Ordering::Relaxed);
+    let (count, limit) = registry(key.kind);
+    if count
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < limit).then(|| n + 1)
+        })
+        .is_err()
+    {
+        CAPACITY_LOST.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let Some(charge) = ControlledMemoryCharge::try_observation(bytes) else {
+        count.fetch_sub(1, Ordering::Relaxed);
+        MEMORY_LOST.fetch_add(1, Ordering::Relaxed);
         return None;
     };
     let entry = Arc::new(Entry {
@@ -201,7 +229,7 @@ pub(crate) fn table(
         let mut cache = cache.borrow_mut();
         if cache.is_none() {
             let Some(admitted) = init_cache() else {
-                LOST.fetch_add(1, Ordering::Relaxed);
+                MEMORY_LOST.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
             *cache = Some(admitted);
@@ -243,8 +271,33 @@ fn event(kind: u8) -> &'static str {
         "wait/io/table/sql/handler"
     }
 }
+// File registration is optional. A refused handle still contributes to the
+// event, thread and statement totals. Use fixed stripes only on that path,
+// without allocating per missing file or serializing normal file transfers.
+static UNATTRIBUTED: [Mutex<[Metric; 4]>; SHARDS] = [const {
+    Mutex::new(
+        [Metric {
+            count: 0,
+            sum: 0,
+            min: 0,
+            max: 0,
+            bytes: 0,
+            rows: 0,
+        }; 4],
+    )
+}; SHARDS];
+
+fn unattributed_file_metrics() -> &'static Mutex<[Metric; 4]> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    }
+    &UNATTRIBUTED[SLOT.with(|slot| *slot)]
+}
+
 pub(crate) struct Observation {
     entry: Option<Arc<Entry>>,
+    unattributed_file: bool,
     op: usize,
     start: Option<Instant>,
     count: u64,
@@ -252,12 +305,28 @@ pub(crate) struct Observation {
     rows: std::cell::Cell<u64>,
 }
 impl Observation {
-    pub(crate) fn new(mut entry: Option<Arc<Entry>>, op: usize, count: u64, bytes: u64) -> Self {
+    pub(crate) fn new(entry: Option<Arc<Entry>>, op: usize, count: u64, bytes: u64) -> Self {
+        Self::start(entry, op, count, bytes, false)
+    }
+
+    pub(crate) fn file(entry: Option<Arc<Entry>>, op: usize) -> Self {
+        let missing = entry.is_none();
+        Self::start(entry, op, 1, 0, missing)
+    }
+
+    fn start(
+        mut entry: Option<Arc<Entry>>,
+        op: usize,
+        count: u64,
+        bytes: u64,
+        mut unattributed_file: bool,
+    ) -> Self {
         if !super::perf_setup::enabled()
             || !super::perf_setup::global_instrumentation_enabled()
             || !super::perf_events::query_io_instrumentation_enabled()
         {
             entry = None;
+            unattributed_file = false;
         }
         static INDICES: OnceLock<[Option<usize>; 3]> = OnceLock::new();
         let indices = INDICES.get_or_init(|| {
@@ -268,6 +337,11 @@ impl Observation {
             ]
         });
         let mut timed = false;
+        if unattributed_file {
+            let flags = indices[1].map_or(0, super::perf_setup::instrument_flags_at);
+            unattributed_file = flags & 1 != 0;
+            timed = unattributed_file && flags & 2 != 0;
+        }
         let entry = entry.filter(|entry| {
             let flags = indices[if entry.key.kind == 2 {
                 1
@@ -300,6 +374,7 @@ impl Observation {
         });
         Self {
             entry,
+            unattributed_file,
             op,
             start: timed.then(Instant::now),
             count,
@@ -316,8 +391,10 @@ impl Observation {
 }
 impl Drop for Observation {
     fn drop(&mut self) {
-        let Some(entry) = &self.entry else {
-            return;
+        let metrics = match &self.entry {
+            Some(entry) => &entry.metrics,
+            None if self.unattributed_file => unattributed_file_metrics(),
+            None => return,
         };
         let time = self.start.map_or(0, |start| {
             start
@@ -326,7 +403,7 @@ impl Drop for Observation {
                 .saturating_mul(1000)
                 .min(u64::MAX as u128) as u64
         });
-        entry.metrics.lock()[self.op].merge(Metric {
+        metrics.lock()[self.op].merge(Metric {
             count: self.count,
             sum: time,
             min: time,
@@ -334,8 +411,8 @@ impl Drop for Observation {
             bytes: self.bytes,
             rows: self.rows.get(),
         });
-        if entry.key.kind == 2 {
-            record_file(entry, self.op, time, self.bytes, self.count);
+        if self.unattributed_file || self.entry.as_ref().is_some_and(|entry| entry.key.kind == 2) {
+            record_file(self.entry.as_ref(), self.op, time, self.bytes, self.count);
             super::perf_events::record_work(super::perf_events::WorkField::FileIos, self.count);
             super::perf_events::record_work(super::perf_events::WorkField::FileIoTime, time);
             super::perf_events::record_work(super::perf_events::WorkField::MaxFileIoTime, time);
@@ -366,24 +443,53 @@ impl IntoIterator for Snapshot {
         }
     }
 }
+fn capture_entries(
+    kind: u8,
+) -> Result<(Vec<Arc<Entry>>, super::executor::mem_budget::ScopedCharge), crate::types::QueryError>
+{
+    // Capture bounded Arc handles first. Admission/reclamation occurs before
+    // any registry or entry lock; immutable keys can then be sized safely.
+    let mut charge = super::executor::mem_budget::ScopedCharge::new(0);
+    // Size from actual occupancy rather than a user-supplied capacity.
+    let (count, _) = registry(kind);
+    let capacity = count.load(Ordering::Relaxed);
+    charge.add_non_spillable(capacity.saturating_mul(std::mem::size_of::<Arc<Entry>>()))?;
+    let mut entries = Vec::with_capacity(capacity);
+    for shard in shards() {
+        loop {
+            let map = shard.lock();
+            let matches = |key: &Key| key.kind == kind || (kind == 1 && key.kind == 0);
+            let required = entries.len()
+                + if map.len() <= entries.capacity() - entries.len() {
+                    map.len()
+                } else {
+                    map.keys().filter(|key| matches(key)).count()
+                };
+            if required <= entries.capacity() {
+                entries.extend(
+                    map.iter()
+                        .filter(|(key, _)| matches(key))
+                        .map(|(_, entry)| Arc::clone(entry)),
+                );
+                break;
+            }
+            // Concurrent admissions since the initial count. Grow without
+            // the shard latch and recheck after reacquiring it.
+            drop(map);
+            charge.add_non_spillable(
+                (required - entries.capacity()) * std::mem::size_of::<Arc<Entry>>(),
+            )?;
+            entries.reserve_exact(required - entries.len());
+        }
+    }
+    Ok((entries, charge))
+}
+
 pub(crate) fn snapshot(
     kind: u8,
     db: &crate::storage::Database,
 ) -> Result<Snapshot, crate::types::QueryError> {
-    // Capture bounded Arc handles first. Admission/reclamation occurs before
-    // any registry or entry lock; immutable keys can then be sized safely.
-    let mut charge = super::executor::mem_budget::ScopedCharge::new(0);
-    charge.add_non_spillable(SHARDS * PER_SHARD * std::mem::size_of::<Arc<Entry>>())?;
-    let mut entries = Vec::with_capacity(SHARDS * PER_SHARD);
-    for shard in shards() {
-        entries.extend(
-            shard
-                .lock()
-                .iter()
-                .filter(|(key, _)| key.kind == kind || (kind == 1 && key.kind == 0))
-                .map(|(_, entry)| Arc::clone(entry)),
-        );
-    }
+    let (mut entries, mut charge) = capture_entries(kind)?;
     // Validate outside telemetry locks: catalog publication can itself open
     // instrumented handles. Retire old physical table identities after DROP,
     // TRUNCATE or rename, then let warmed caches admit the new identity.
@@ -420,6 +526,9 @@ pub(crate) fn snapshot(
             {
                 entry.retired.store(true, Ordering::Release);
                 shard.remove(&entry.key);
+                // A retired cache handle still owns its memory charge, but
+                // no longer occupies a registry slot.
+                HANDLERS.fetch_sub(1, Ordering::Relaxed);
             }
         }
         live
@@ -443,6 +552,11 @@ pub(crate) fn snapshot(
 }
 
 pub(crate) fn reset(kind: u8) {
+    if kind == 2 {
+        for stripe in &UNATTRIBUTED {
+            *stripe.lock() = [Metric::default(); 4];
+        }
+    }
     for shard in shards() {
         for (key, entry) in shard.lock().iter() {
             if key.kind == kind {
@@ -451,8 +565,11 @@ pub(crate) fn reset(kind: u8) {
         }
     }
 }
-pub(crate) fn lost() -> u64 {
-    LOST.load(Ordering::Relaxed)
+pub(crate) fn losses() -> (u64, u64) {
+    (
+        CAPACITY_LOST.load(Ordering::Relaxed),
+        MEMORY_LOST.load(Ordering::Relaxed),
+    )
 }
 fn total(metrics: &[Metric]) -> Metric {
     let mut sum = Metric::default();
@@ -491,14 +608,29 @@ pub(crate) fn rows(
     } else {
         0
     };
-    let mut snapshot = snapshot(kind, db)?;
-    if name == "file_summary_by_event_name" {
+    let snapshot = if name == "file_summary_by_event_name" {
+        // This view has one row. Pin the handles but avoid materializing
+        // instance names and budgeting a full result row for every file.
+        let (entries, mut charge) = capture_entries(2)?;
+        charge.add_non_spillable(
+            std::mem::size_of::<(Key, [Metric; 4])>()
+                + columns.len() * std::mem::size_of::<Value>(),
+        )?;
         let mut metrics = [Metric::default(); 4];
-        for (_, values) in snapshot.rows.drain(..) {
+        for source in entries
+            .iter()
+            .map(|entry| &entry.metrics)
+            .chain(UNATTRIBUTED.iter())
+        {
+            let values = *source.lock();
             for (m, v) in metrics.iter_mut().zip(values) {
                 m.merge(v);
             }
         }
+        let mut snapshot = Snapshot {
+            rows: Vec::new(),
+            charge,
+        };
         if total(&metrics).count > 0 {
             snapshot.rows.push((
                 Key {
@@ -511,7 +643,10 @@ pub(crate) fn rows(
                 metrics,
             ));
         }
-    }
+        snapshot
+    } else {
+        snapshot(kind, db)?
+    };
     Ok(snapshot
         .into_iter()
         .map(|(key, metrics)| {
@@ -594,6 +729,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn monitor_io_admits_skewed_files_with_room_in_registry() {
+        // Model a hot shard in a mostly empty registry without needing a large data directory.
+        let before = losses();
+        let mut admitted = 0;
+        for id in 1..100_000 {
+            let path = format!("monitoring/data-{id}");
+            let key = Key {
+                identity: id,
+                kind: 2,
+                schema: String::new(),
+                name: path.clone(),
+                index: String::new(),
+            };
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hash);
+            if hash.finish() as usize % SHARDS != 0 {
+                continue;
+            }
+            let handle = file(std::path::Path::new(&path), id).expect("unused registry capacity");
+            let same = file(std::path::Path::new(&path), id).unwrap();
+            assert!(Arc::ptr_eq(&handle, &same));
+            admitted += 1;
+            if admitted == 128 {
+                break;
+            }
+        }
+        assert_eq!(admitted, 128);
+        assert_eq!(losses(), before);
+    }
+
+    #[test]
+    fn monitor_io_separates_capacity_and_memory_losses() {
+        let path = std::path::Path::new("monitoring/limit");
+        let before = losses();
+        let (files, limit) = registry(2);
+        let occupied = files.load(Ordering::Relaxed);
+        crate::engine::executor::mem_budget::with_test_effective_memory_limit(1, || {
+            assert!(file(path, 1).is_none());
+        });
+        assert_eq!(files.load(Ordering::Relaxed), occupied);
+        assert_eq!(losses(), (before.0, before.1 + 1));
+        let first = file(path, 1).unwrap();
+        // Reserve all remaining slots, then release them before returning.
+        let reserved = limit - files.load(Ordering::Relaxed);
+        files.fetch_add(reserved, Ordering::Relaxed);
+        let overflow = file(path, 2);
+        let hit = file(path, 1);
+        let handler = entry(Key {
+            identity: 1,
+            kind: 0,
+            schema: "test".into(),
+            name: "limit".into(),
+            index: String::new(),
+        });
+        files.fetch_sub(reserved, Ordering::Relaxed);
+        assert!(overflow.is_none());
+        assert!(Arc::ptr_eq(&first, &hit.unwrap()));
+        assert!(handler.is_some());
+        assert_eq!(losses(), (before.0 + 1, before.1 + 1));
+        assert!(file(path, 2).is_some());
+    }
+
+    #[test]
     fn native_observations_follow_catalog_scope_and_exact_index() {
         let lookup = |db, epoch, index: Option<&str>, name: &str| {
             native(db, epoch, 42, index, || Some(("test".into(), name.into()))).unwrap()
@@ -624,7 +822,7 @@ struct FileEvent {
 }
 static RECENT: Mutex<std::collections::VecDeque<FileEvent>> =
     Mutex::new(std::collections::VecDeque::new());
-fn record_file(file: &Arc<Entry>, op: usize, elapsed: u64, bytes: u64, count: u64) {
+fn record_file(file: Option<&Arc<Entry>>, op: usize, elapsed: u64, bytes: u64, count: u64) {
     use super::perf_setup as setup;
     super::expr::with_active_session(|session| {
         let Some(session) = session else { return };
@@ -643,6 +841,7 @@ fn record_file(file: &Arc<Entry>, op: usize, elapsed: u64, bytes: u64, count: u6
             bytes,
             rows: 0,
         });
+        let Some(file) = file else { return };
         let required = setup::CONSUMER_WAITS_CURRENT | setup::CONSUMER_WAITS_HISTORY_LONG;
         if setup::wait_consumer_mask() & required != required
             || !setup::thread_history_enabled("thread/sql/one_connection")
@@ -665,7 +864,7 @@ fn record_file(file: &Arc<Entry>, op: usize, elapsed: u64, bytes: u64, count: u6
         {
             c
         } else {
-            LOST.fetch_add(1, Ordering::Relaxed);
+            MEMORY_LOST.fetch_add(1, Ordering::Relaxed);
             return;
         };
         history.push_back(FileEvent {

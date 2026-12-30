@@ -421,6 +421,7 @@ fn engine_monitor_bounds_wait_edges_and_preserves_multiple_blockers() {
                     owners: owners.into_iter().collect(),
                     resource: LockWaitResource::Table(999, TableLockMode::Exclusive),
                     started_unix_ms: started,
+                    started: std::time::Instant::now(),
                     mode: None,
                 },
             );
@@ -471,11 +472,12 @@ fn engine_monitor_wait_metrics_use_live_row_and_table_shards() {
         acquire(waiter, LockMode::Exclusive).unwrap_err().code(),
         1205
     );
-    db.lock_manager()
-        .waits_for
-        .get_mut(&waiter)
-        .unwrap()
-        .started_unix_ms = current_unix_ms().saturating_sub(100);
+    {
+        let mut locks = db.lock_manager();
+        let wait = locks.waits_for.get_mut(&waiter).unwrap();
+        wait.started_unix_ms = current_unix_ms().saturating_sub(100);
+        wait.started -= std::time::Duration::from_millis(100);
+    }
     assert_eq!(db.mysql_status().active_lock_waits, 1);
     let storage = db.storage_status();
     assert_eq!(storage.active_lock_waits, 1);
@@ -13761,6 +13763,151 @@ fn wait_cleanup_reports_fifo_entries_after_wait_graph_edge_is_removed() {
     assert!(!lm.clear_wait_with_change(2));
     lm.try_acquire_waited_row(3, 1, row, LockMode::Exclusive)
         .unwrap();
+}
+
+#[test]
+fn review_wait_status_keeps_one_timer_through_shard_handoff() {
+    std::env::set_var("WB_ROW_LOCK_SHARDS", "8");
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let owner = db.begin_txn().unwrap().txn_id;
+    let waiter = db.begin_txn().unwrap().txn_id;
+    let row = RowId {
+        page_id: 7,
+        slot_id: 0,
+    };
+    let acquire = |txn| db.row_lock_acquire_sharded(txn, 77, row, LockMode::Exclusive, true);
+    acquire(owner).unwrap();
+    assert_eq!(acquire(waiter).unwrap_err().code(), 1205);
+    // Transaction cleanup releases the graph before the row shard.
+    db.lock_manager().unlock_txn(owner);
+    assert_eq!(acquire(waiter).unwrap_err().code(), 1205);
+    let status = db.storage_status();
+    assert_eq!(status.lock_waits, 1);
+    assert_eq!(status.lock_wait_histogram.iter().sum::<u64>(), 0);
+    db.row_locks_sharded.release_txn(owner);
+    acquire(waiter).unwrap();
+    db.rollback_txn(waiter).unwrap();
+    db.rollback_txn(owner).unwrap();
+    let status = db.storage_status();
+    assert_eq!(status.lock_waits, 1);
+    assert_eq!(status.lock_wait_histogram.iter().sum::<u64>(), 1);
+}
+
+#[test]
+fn review_wait_status_keeps_one_timer_through_table_handoff() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let owner = db.begin_txn().unwrap().txn_id;
+    let waiter = db.begin_txn().unwrap().txn_id;
+    let acquire = |txn| db.acquire_table_lock_sharded(txn, 77, TableLockMode::Exclusive);
+    acquire(owner).unwrap();
+    assert_eq!(acquire(waiter).unwrap_err().code(), 1205);
+    db.lock_manager().unlock_txn(owner);
+    assert_eq!(acquire(waiter).unwrap_err().code(), 1205);
+    db.table_locks_sharded.release_txn(owner);
+    acquire(waiter).unwrap();
+    db.rollback_txn(waiter).unwrap();
+    db.rollback_txn(owner).unwrap();
+    let status = db.storage_status();
+    assert_eq!(status.lock_waits, 1);
+    assert_eq!(status.table_lock_waits, 1);
+    assert_eq!(status.lock_wait_histogram.iter().sum::<u64>(), 1);
+}
+
+#[test]
+fn review_wait_status_samples_count_and_histogram_together() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let start = std::sync::Barrier::new(2);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            start.wait();
+            for i in 0..20000 {
+                let mut locks = db.lock_manager();
+                locks
+                    .record_table_lock_wait(5, smallvec::smallvec![6], i, TableLockMode::Exclusive)
+                    .unwrap_err();
+                locks.clear_wait(5);
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        start.wait();
+        for _ in 0..500 {
+            let st = db.storage_status();
+            // Publication and cleanup are under one write latch. A reader
+            // cannot see an open wait or a duration from a later registration.
+            assert_eq!(st.lock_wait_histogram.iter().sum::<u64>(), st.lock_waits);
+            if done.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+        }
+        writer.join().unwrap();
+    });
+}
+
+#[test]
+fn monitor_wait_lifetime_tracks_grant_and_cancellation_once() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let db = open_memory_test_db(dir.path());
+    let owner = db.begin_txn().unwrap().txn_id;
+    let waiter = db.begin_txn().unwrap().txn_id;
+    let row = RowId::new(7, 0);
+    let acquire = |id| db.acquire_row_lock_blocking(id, 77, row, LockMode::Exclusive);
+    acquire(owner).unwrap();
+    let before = db.mysql_status();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| acquire(waiter));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while db.mysql_status().active_lock_waits == 0 {
+            assert!(std::time::Instant::now() < deadline, "waiter never blocked");
+            std::thread::yield_now();
+        }
+        // Span more than one deadlock recheck interval.
+        std::thread::sleep(std::time::Duration::from_millis(65));
+        db.rollback_txn(owner).unwrap();
+        handle.join().unwrap().unwrap();
+    });
+    let granted = db.mysql_status();
+    assert_eq!(granted.active_lock_waits, 0);
+    assert_eq!(granted.lock_waits, before.lock_waits + 1);
+    assert!(granted.lock_wait_time_ms >= before.lock_wait_time_ms + 60);
+    assert!(granted.lock_wait_time_max_ms >= 60);
+    let victim = db.begin_txn().unwrap().txn_id;
+    for _ in 0..3 {
+        let err = if row_lock_sharding_enabled() {
+            db.row_lock_acquire_sharded(victim, 77, row, LockMode::Exclusive, true)
+        } else {
+            db.lock_manager()
+                .acquire_row_lock_with_mode(victim, 77, row, LockMode::Exclusive, true)
+        };
+        assert_eq!(err.unwrap_err().code(), 1205);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(8));
+    db.clear_txn_wait(victim).unwrap();
+    db.clear_txn_wait(victim).unwrap();
+    db.rollback_txn(victim).unwrap();
+    let timed_out = db.begin_txn().unwrap().txn_id;
+    {
+        let _timeout = crate::storage::LockWaitTimeoutGuard::new(Some(0));
+        assert_eq!(acquire(timed_out).unwrap_err().code(), 1205);
+    }
+    db.rollback_txn(timed_out).unwrap();
+    db.rollback_txn(waiter).unwrap();
+    let after = db.mysql_status();
+    assert_eq!(after.lock_waits, before.lock_waits + 3);
+    assert!(after.lock_wait_time_ms >= granted.lock_wait_time_ms + 7);
+    assert_eq!(
+        after.lock_wait_time_avg_ms,
+        after.lock_wait_time_ms / after.lock_waits
+    );
+    let stats = db.storage_status();
+    assert_eq!(stats.lock_wait_time_ms, after.lock_wait_time_ms);
+    assert_eq!(
+        stats.lock_wait_histogram.iter().sum::<u64>(),
+        after.lock_waits
+    );
 }
 
 #[test]
