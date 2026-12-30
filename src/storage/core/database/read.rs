@@ -2160,6 +2160,39 @@ impl Database {
         Ok(())
     }
 
+    /// Bind the table once before an ordered series of current-row probes.
+    /// NOWAIT must apply to the table intention as well as the row.
+    pub(crate) fn bind_locking_read(
+        &self,
+        txn: TxnView,
+        table: &TableSchema,
+        mode: LockMode,
+        nowait: bool,
+    ) -> Result<(), QueryError> {
+        self.check_primary_read_view(table, txn)?;
+        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
+        if !nowait && mode == LockMode::Exclusive {
+            return self.acquire_table_write_binding(txn.txn_id, table);
+        }
+        if txn.txn_id != 0 {
+            let table_mode = match mode {
+                LockMode::Shared => TableLockMode::IntentShared,
+                LockMode::Exclusive => TableLockMode::IntentExclusive,
+            };
+            if !nowait {
+                return self.acquire_table_lock_sharded(txn.txn_id, table.id, table_mode);
+            }
+            let outcome = self
+                .table_locks_sharded
+                .try_acquire(txn.txn_id, table.id, table_mode);
+            if matches!(outcome, TableAcquireOutcome::Conflict { .. }) {
+                return Err(crate::error::catalog::ER_LOCK_NOWAIT.error("Statement aborted because table lock could not be acquired immediately and NOWAIT is set"));
+            }
+            self.handle_table_lock_outcome(txn.txn_id, table.id, outcome)?;
+        }
+        Ok(())
+    }
+
     /// M1.3 - Try to acquire row locks with NOWAIT semantics.
     /// Returns error 3572 immediately if any row is held by another transaction.
     pub fn try_acquire_row_locks_nowait(
@@ -2169,21 +2202,7 @@ impl Database {
         row_refs: &[crate::storage::DmlRowRef],
         mode: LockMode,
     ) -> Result<(), QueryError> {
-        self.check_primary_read_view(table, txn)?;
-        let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 0, 1, 0);
-        if txn.txn_id != 0 {
-            let table_mode = match mode {
-                LockMode::Shared => TableLockMode::IntentShared,
-                LockMode::Exclusive => TableLockMode::IntentExclusive,
-            };
-            let outcome = self
-                .table_locks_sharded
-                .try_acquire(txn.txn_id, table.id, table_mode);
-            if matches!(outcome, TableAcquireOutcome::Conflict { .. }) {
-                return Err(crate::error::catalog::ER_LOCK_NOWAIT.error("Statement aborted because table lock could not be acquired immediately and NOWAIT is set"));
-            }
-            self.handle_table_lock_outcome(txn.txn_id, table.id, outcome)?;
-        }
+        self.bind_locking_read(txn, table, mode, true)?;
         for row_ref in row_refs {
             let storage_id = row_ref.storage_id;
             let row_id = row_ref.row_id;

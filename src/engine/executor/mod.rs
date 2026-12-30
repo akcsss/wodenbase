@@ -90,6 +90,7 @@ pub(crate) mod events;
 pub(crate) mod hash_aggregate;
 mod indexes;
 pub(crate) mod insert;
+mod join_inputs;
 mod load_data;
 mod locking_join;
 mod login;

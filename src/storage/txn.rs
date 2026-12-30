@@ -4310,7 +4310,7 @@ impl LockManager {
             }
         }
         if released_tail {
-            log.entries.pop();
+            log.pop();
         }
         if found {
             Self::release_row_owner(
@@ -5713,6 +5713,10 @@ impl LockManager {
                         if state.mode == LockMode::Shared && state.sole_owner(txn_id) {
                             state.mode = LockMode::Exclusive;
                             self.lock_upgrades = self.lock_upgrades.saturating_add(1);
+                            self.lock_log
+                                .entry(txn_id)
+                                .or_default()
+                                .push(HeldLock::RowUpgrade(table_id, row_id));
                         } else if state.mode == LockMode::Shared {
                             // Cannot upgrade with multiple S holders without waiting.
                             self.lock_upgrade_failures =
@@ -5798,6 +5802,10 @@ impl LockManager {
                         if state.mode == LockMode::Shared && state.sole_owner(txn_id) {
                             state.mode = LockMode::Exclusive;
                             self.lock_upgrades = self.lock_upgrades.saturating_add(1);
+                            self.lock_log
+                                .entry(txn_id)
+                                .or_default()
+                                .push(HeldLock::RowUpgrade(table_id, row_id));
                         } else if state.mode == LockMode::Shared {
                             return Ok(false);
                         }

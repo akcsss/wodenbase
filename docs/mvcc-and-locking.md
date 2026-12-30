@@ -140,6 +140,44 @@ Lock clauses in expression subqueries apply to their own sources. The same
 wait policy applies when an IN subquery could otherwise supply index keys.
 A self-join can refer to a single physical row through several aliases.
 Paging with `SKIP LOCKED` retains a lock needed by any selected lock target.
+Within each lock pass, a join takes blocking row locks in physical storage
+and row order across aliases. A conflicting row is waited on before later
+rows in that order. If aliases request both shared and exclusive locks
+on one row with the same wait policy, the exclusive request goes first.
+Locks held by earlier statements and changes to the candidate set after
+a wait can still lead to deadlocks.
+
+For ordinary joined results, `SKIP LOCKED` discards a matching combination
+if one of its requested locks conflicts. A locked match on the right of
+a LEFT JOIN does not produce a substitute NULL row. Only successful
+combinations count toward OFFSET and LIMIT. When a combination conflicts
+or counts toward OFFSET, the executor undoes the row locks and shared-to-
+exclusive upgrades made by that attempt.
+
+Locking joins and multi-table UPDATE and DELETE choose candidate access
+separately for each base-table alias. For example, with a primary key on
+`parents.id` and an ordinary index on `children.parent_id`, the following
+query can look up one parent and all its matching children.
+
+```sql
+SELECT p.id, c.id
+FROM parents AS p LEFT JOIN children AS c ON c.parent_id = p.id
+WHERE p.id = 42 FOR UPDATE OF c;
+```
+
+If the child index is unavailable, the parent lookup can still be used.
+A parent with no matches produces a NULL-extended row and takes no child
+lock. Each alias retains its own read view and lock target. Visible rows
+can supply keys to later inner and left joins. The executor rebuilds those
+keys after a lock wait and rechecks the original predicates.
+
+Supported access includes equality on complete keys or leading columns
+of a composite B-tree, one varying `IN` list per lookup, and two-sided
+ranges on eligible single-column indexes. Text comparisons require
+compatible collations. An index on a truncated text prefix or a lossy
+conversion cannot establish an exact lookup. Repeated keys and historical
+index entries do not duplicate a physical input row. Distinct matching
+rows on a non-unique index still participate in the join.
 
 A locking join can start with a tableless SELECT of literals or parameters,
 or with multiple such rows combined by `UNION ALL`.

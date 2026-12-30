@@ -7315,6 +7315,41 @@ impl Database {
         }
     }
 
+    /// Try one joined tuple after acquiring the table intents. No user code
+    /// or writes may run between these probes. Undo only this tuple's grants
+    /// (including S-to-X upgrades) on conflict or when counting an OFFSET row.
+    pub(crate) fn try_lock_join_tuple(
+        &self,
+        txn_id: u64,
+        rows: impl ExactSizeIterator<Item = (crate::storage::DmlRowRef, LockMode)>,
+        retain: bool,
+    ) -> Result<Option<usize>, QueryError> {
+        let mark = (!retain || rows.len() > 1).then(|| self.locking_read_lock_watermark(txn_id));
+        let mut conflict = None;
+        for (i, (row, mode)) in rows.enumerate() {
+            if !self.try_row_lock_without_wait(txn_id, row.storage_id, row.row_id, mode)? {
+                conflict = Some(i);
+                break;
+            }
+        }
+        if !retain || conflict.is_some() {
+            if let Some(mark) = mark {
+                let released = match mark {
+                    LockingReadLockWatermark::Sharded(len) => {
+                        self.row_locks_sharded.restore_savepoint(txn_id, len)
+                    }
+                    LockingReadLockWatermark::Legacy(len) => {
+                        self.lock_manager().restore_savepoint_locks(txn_id, len)
+                    }
+                };
+                if !released.is_empty() {
+                    self.notify_lock_waiters_for_rows(released);
+                }
+            }
+        }
+        Ok(conflict)
+    }
+
     /// The read left undo, binlog, index repairs and live-row deltas unchanged.
     /// Snapshot them now for the existing compensation path, replacing only
     /// the lock boundary captured before the read acquired its candidate.

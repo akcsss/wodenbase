@@ -77,6 +77,13 @@ matching rows from inputs locked before grouping or window paging.
 Transaction isolation and earlier statements can require stronger table
 locks. The plan cannot predict the rows that `SKIP LOCKED` will omit.
 
+For a top-level locking join of base tables, traditional EXPLAIN shows
+the candidate access and key per input. TREE lists locking join inputs
+and JSON includes `query_block.locking_inputs` with `table`, `access_type`
+and `key`. These describe the physical rows supplied to the join. The
+executor rechecks predicates after locking. An index that is unavailable
+in a transaction's read view can require a scan at execution time.
+
 `EXPLAIN ANALYZE` executes supported locking SELECTs under the caller's
 transaction, including NOWAIT conflicts and row-lock retention. Locking
 windows, derived sources, and locking SELECTs with a top-level WITH or set

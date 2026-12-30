@@ -184,6 +184,15 @@ pub(crate) struct ColumnRange {
     pub(crate) like_param: Option<(usize, Option<char>)>,
 }
 
+/// Exact stored domain used for JOIN equality, including CHAR padding.
+pub(crate) fn join_column_target(column: &crate::storage::ColumnSchema) -> ParamTarget {
+    ParamTarget::for_column_with_collation(
+        &column.data_type,
+        column.unsigned,
+        column.collation.as_deref(),
+    )
+}
+
 pub(crate) fn target_for_index_column(
     table: &TableSchema,
     index: &IndexSchema,
@@ -202,13 +211,7 @@ pub(crate) fn target_for_index_column(
         .columns
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case(column_name))
-        .map(|c| {
-            crate::storage::ParamTarget::for_column_with_collation(
-                &c.data_type,
-                c.unsigned,
-                c.collation.as_deref(),
-            )
-        })
+        .map(join_column_target)
         .unwrap_or(crate::storage::ParamTarget::String);
     match target {
         ParamTarget::CharString => ParamTarget::String,

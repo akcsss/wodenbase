@@ -378,331 +378,6 @@ fn row_security_read_references(
     super::auth_recipe::BoundAccessRecipe::dml_read_references(db, session, &statement())
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum LiteralRow<'a> {
-    Projection(&'a [crate::parser::SelectItem]),
-    Materialized(&'a [crate::types::Column], &'a [Value]),
-}
-
-/// Propagate only exact integral equalities between single-column primary
-/// keys of inner inputs. Never infer a key through a string, float, cast,
-/// outer join or disjunction. The original joins remain the final check.
-pub(super) fn integer_join_keys(
-    tables: &[(&str, &TableSchema)],
-    joins: &[Join],
-    selection: Option<&Expr>,
-    literal: Option<(&str, LiteralRow<'_>)>,
-) -> Vec<Option<crate::storage::IndexKey>> {
-    use crate::parser::{BinaryOp, SelectItem};
-    use crate::storage::{IndexKey, KeyPart};
-    if joins
-        .iter()
-        .any(|j| j.join_type != JoinType::Inner || j.derived.is_some() || j.table.sample.is_some())
-    {
-        return vec![];
-    }
-    fn integer(expr: &Expr) -> Option<i128> {
-        let v = match expr {
-            Expr::Placeholder(i) => crate::engine::params::current_param(*i)?,
-            Expr::Literal(_) | Expr::BoundValue(_) => crate::planner::expr_literal_value(expr)?,
-            _ => return None,
-        };
-        integer_value(&v)
-    }
-    fn integer_value(v: &Value) -> Option<i128> {
-        match v {
-            Value::Int(i) => Some(*i as i128),
-            Value::UInt(i) => Some(*i as i128),
-            _ => None,
-        }
-    }
-    let keys = tables
-        .iter()
-        .map(|(_, t)| {
-            let idx = t.iter_queryable_indexes().find(|i| i.primary)?;
-            if t.system
-                || t.is_partitioned()
-                || t.id == 0
-                || t.row_security.enabled
-                || !idx.supports_scalar_access()
-                || idx.columns.len() != 1
-                || !idx.key_parts_are_exact(1)
-                || idx.key_expression(0).is_some()
-                || idx.predicate.is_some()
-            {
-                return None;
-            }
-            let c = &t.columns[t.find_column_index(&idx.columns[0])?];
-            c.data_type.is_integer().then_some(c)
-        })
-        .collect::<Vec<_>>();
-    let slot = |e: &Expr| {
-        let Expr::CompoundIdentifier(parts) = e else {
-            return None;
-        };
-        let [alias, col] = parts.as_slice() else {
-            return None;
-        };
-        tables.iter().zip(&keys).position(|((name, _), key)| {
-            name.eq_ignore_ascii_case(alias)
-                && key.is_some_and(|c| c.name.eq_ignore_ascii_case(col))
-        })
-    };
-    let constant = |e: &Expr| {
-        if let Expr::CompoundIdentifier(parts) = e {
-            let (alias, items) = literal?;
-            let [a, c] = parts.as_slice() else {
-                return None;
-            };
-            if !alias.eq_ignore_ascii_case(a) {
-                return None;
-            }
-            let items = match items {
-                LiteralRow::Projection(items) => items,
-                LiteralRow::Materialized(columns, row) => {
-                    let mut matches = columns
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, column)| column.name.eq_ignore_ascii_case(c));
-                    let (index, _) = matches.next()?;
-                    return matches
-                        .next()
-                        .is_none()
-                        .then(|| integer_value(row.get(index)?))?;
-                }
-            };
-            let mut found = items.iter().filter_map(|item| match item {
-                SelectItem::Expr {
-                    expr,
-                    alias: Some(n),
-                } if n.eq_ignore_ascii_case(c) => Some(expr),
-                _ => None,
-            });
-            let value = integer(found.next()?)?;
-            return found.next().is_none().then_some(value);
-        }
-        integer(e)
-    };
-    let mut values = vec![None; tables.len()];
-    let mut edges = Vec::new();
-    for term in selection
-        .into_iter()
-        .chain(joins.iter().filter_map(|j| j.condition.as_ref()))
-        .flat_map(crate::planner::expr_conjuncts)
-    {
-        if let Expr::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } = term
-        {
-            match (slot(left), slot(right)) {
-                (Some(i), Some(j)) => edges.push((i, j)),
-                (Some(i), None) => {
-                    values[i] = values[i].or_else(|| constant(right));
-                }
-                (None, Some(i)) => {
-                    values[i] = values[i].or_else(|| constant(left));
-                }
-                _ => (),
-            }
-        }
-    }
-    for _ in 0..tables.len() {
-        let mut changed = false;
-        for &(i, j) in &edges {
-            match (values[i], values[j]) {
-                (None, Some(v)) => {
-                    values[i] = Some(v);
-                    changed = true;
-                }
-                (Some(v), None) => {
-                    values[j] = Some(v);
-                    changed = true;
-                }
-                _ => (),
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    keys.into_iter()
-        .zip(values)
-        .map(|(c, v)| {
-            let v = v?;
-            let part = if c?.unsigned {
-                KeyPart::UInt(v.try_into().ok()?)
-            } else {
-                KeyPart::Int(v.try_into().ok()?)
-            };
-            Some(IndexKey::from(vec![part]))
-        })
-        .collect()
-}
-
-/// For a single LEFT JOIN only WHERE can constrain the preserved input.
-/// Once a unique left row is visible, its integer field may drive the
-/// right unique key. The original ON and WHERE still decide the result.
-pub(super) fn left_probe_columns<'a>(
-    left: (&str, &TableSchema),
-    right: (&str, &TableSchema),
-    joins: &'a [Join],
-    selection: Option<&'a Expr>,
-) -> Option<(usize, &'a Expr)> {
-    use crate::parser::BinaryOp;
-    let [join] = joins else { return None };
-    if join.join_type != JoinType::Left
-        || join.derived.is_some()
-        || join.table.sample.is_some()
-        || [left.1, right.1]
-            .iter()
-            .any(|t| t.id == 0 || t.system || t.is_partitioned() || t.row_security.enabled)
-    {
-        return None;
-    }
-    let qualified = |expr: &Expr, (alias, table): (&str, &TableSchema)| {
-        let Expr::CompoundIdentifier(path) = expr else {
-            return None;
-        };
-        let [name, col] = path.as_slice() else {
-            return None;
-        };
-        if !alias.eq_ignore_ascii_case(name) {
-            return None;
-        }
-        table.find_column_index(col)
-    };
-    let Expr::Binary {
-        left: a,
-        op: BinaryOp::Eq,
-        right: b,
-    } = join.condition.as_ref()?
-    else {
-        return None;
-    };
-    let (source, target) = if let Some(i) = qualified(a, left) {
-        (i, b.as_ref())
-    } else {
-        (qualified(b, left)?, a.as_ref())
-    };
-    let target_idx = qualified(target, right)?;
-    if !left.1.columns[source].data_type.is_integer()
-        || !right.1.columns[target_idx].data_type.is_integer()
-    {
-        return None;
-    }
-    // Do not skip evaluation of warnings or side effects on unrelated rows.
-    for term in crate::planner::expr_conjuncts(selection?) {
-        let Expr::Binary {
-            left: a,
-            op: BinaryOp::Eq,
-            right: b,
-        } = term
-        else {
-            return None;
-        };
-        let (i, value) = if let Some(i) = qualified(a, left) {
-            (i, b)
-        } else {
-            (qualified(b, left)?, a)
-        };
-        let field = &left.1.columns[i];
-        let value = crate::engine::expr::expr_literal_value(value)?;
-        match value {
-            Value::Null => {}
-            Value::Int(_) | Value::UInt(_) if field.data_type.is_integer() => {}
-            Value::String(_) | Value::SmallString(_)
-                if matches!(
-                    field.data_type,
-                    crate::storage::DataTypeKind::VarChar { .. }
-                ) => {}
-            _ => return None,
-        }
-    }
-    Some((source, target))
-}
-
-/// Keep the scan path for null-extending joins and expressions that may
-/// execute routines or change session state while enumerating candidates.
-pub(super) fn probe_filter<'a>(
-    joins: &'a [Join],
-    selection: Option<&'a Expr>,
-) -> Option<(&'a Expr, &'a [Join])> {
-    fn simple(expr: &Expr) -> bool {
-        use crate::parser::BinaryOp;
-        match expr {
-            Expr::Binary {
-                left,
-                op:
-                    BinaryOp::And
-                    | BinaryOp::Or
-                    | BinaryOp::Eq
-                    | BinaryOp::NotEq
-                    | BinaryOp::Gt
-                    | BinaryOp::GtEq
-                    | BinaryOp::Lt
-                    | BinaryOp::LtEq,
-                right,
-            } => simple(left) && simple(right),
-            Expr::IsNull(inner) | Expr::IsNotNull(inner) => simple(inner),
-            Expr::Function {
-                name,
-                args,
-                distinct: false,
-            } => {
-                // Constant folding can wrap a literal CONCAT path with
-                // its result domain. Only accept a validated constant
-                // here, never strip the domain to derive an index key.
-                if name.eq_ignore_ascii_case("__TYPED_CONST") {
-                    return matches!(
-                        crate::engine::expr_type::typed_constant_payload(args),
-                        Ok(Expr::Literal(_) | Expr::BoundValue(_))
-                    );
-                }
-                // These builtins are local and have no side effects. The
-                // clock is statement-stable and never a lookup key here.
-                [
-                    "IFNULL",
-                    "COALESCE",
-                    "CAST",
-                    // A computed residual (e.g. a JSON path) does not
-                    // invalidate independent mandatory key equalities.
-                    // Recurse into every argument before allowing probes.
-                    "CONCAT",
-                    "JSON_UNQUOTE",
-                    "JSON_EXTRACT",
-                    "NOW",
-                    "CURRENT_TIMESTAMP",
-                    "__ENUM_CMP",
-                    "__SET_CMP",
-                    "__SET_CMP_BINARY",
-                ]
-                .iter()
-                .any(|builtin| name.eq_ignore_ascii_case(builtin))
-                    && args.iter().all(simple)
-            }
-            Expr::InList { expr, list, .. } => simple(expr) && list.iter().all(simple),
-            Expr::Identifier(_)
-            | Expr::CompoundIdentifier(_)
-            | Expr::Literal(_)
-            | Expr::BoundValue(_)
-            | Expr::Placeholder(_) => true,
-            _ => false,
-        }
-    }
-    selection
-        .filter(|filter| {
-            simple(filter)
-                && joins.iter().all(|join| {
-                    matches!(join.join_type, JoinType::Inner | JoinType::Cross)
-                        && join.derived.is_none()
-                        && join.condition.as_ref().is_none_or(simple)
-                })
-        })
-        .map(|selection| (selection, joins))
-}
-
 /// Keep a correlated probe with the residual, so candidate enumeration
 /// and the post-lock current-row check always run the same predicate.
 struct MultiExists {
@@ -977,41 +652,34 @@ impl MultiContext {
         command: crate::parser::rls::Command,
         targets: &HashSet<usize>,
         reads: Option<&std::collections::BTreeSet<usize>>,
-        (joins, selection): (&[Join], Option<&Expr>),
+        (joins, selection, hints): (&[Join], Option<&Expr>, &[crate::parser::QueryHint]),
     ) -> Result<(), QueryError> {
         let budget = super::mem_budget::current_budget()
             .unwrap_or_else(|| Arc::new(super::mem_budget::MemBudget::from_env()));
-        let filter = probe_filter(joins, selection);
-        let left_probe = match self.participants.as_slice() {
-            [left, right]
-                if !txn.dirty_read
-                    && left.cte.is_none()
-                    && right.cte.is_none()
-                    && !left.rowid
-                    && !right.rowid =>
-            {
-                left_probe_columns(
-                    (&left.alias, &left.schema),
-                    (&right.alias, &right.schema),
-                    joins,
-                    selection,
-                )
-            }
-            _ => None,
+        let plan = if !txn.dirty_read
+            && self
+                .participants
+                .iter()
+                .all(|p| p.cte.is_none() && !p.rowid)
+        {
+            use crate::planner::join_access::{Plan, Source};
+            let tables = self
+                .participants
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Source {
+                    alias: &p.alias,
+                    hints,
+                    table: &p.schema,
+                    reference: i.checked_sub(1).map(|j| &joins[j].table),
+                })
+                .collect::<Vec<_>>();
+            Some(Plan::build(&tables, joins, selection, None)?)
+        } else {
+            None
         };
-        let mut right_equality = None;
-        let mut no_match = false;
-        let inferred = filter
-            .filter(|_| !txn.dirty_read && self.participants.iter().all(|p| p.cte.is_none()))
-            .map(|(expr, joins)| {
-                let tables = self
-                    .participants
-                    .iter()
-                    .map(|p| (p.alias.as_str(), &p.schema))
-                    .collect::<Vec<_>>();
-                integer_join_keys(&tables, joins, Some(expr), None)
-            })
-            .unwrap_or_default();
+        let mut pass =
+            super::join_inputs::Pass::new(plan.as_ref(), super::join_inputs::Purpose::Write);
         for (index, participant) in self.participants.iter_mut().enumerate() {
             participant.row_charge =
                 super::mem_budget::ScopedCharge::for_budget(Some(budget.clone()));
@@ -1088,31 +756,7 @@ impl MultiContext {
             let _scope = ids.map(super::partition_router::push_pruned_partitions);
             let mut rows = Vec::new();
             let table = &participant.schema;
-            if index == 1 && no_match && !participant.enforce_rls {
-                participant.rows.clear();
-                continue;
-            }
-            let local = match (left_probe, index) {
-                (Some(_), 0) => selection,
-                (Some(_), 1) => right_equality.as_ref(),
-                _ => None,
-            };
-            let probe = filter
-                .or_else(|| local.map(|expr| (expr, &[][..])))
-                .filter(|_| !participant.enforce_rls && !participant.rowid && !txn.dirty_read)
-                .and_then(|expr| {
-                    crate::planner::multi_write_probe(table, &participant.alias, expr).or_else(
-                        || {
-                            let key = inferred.get(index)?.as_ref()?;
-                            Some((
-                                table.iter_queryable_indexes().find(|i| i.primary)?,
-                                key.clone(),
-                            ))
-                        },
-                    )
-                })
-                .filter(|(index, _)| txn.snapshot_scn >= index.readable_from_scn);
-            let mut retain = |row: crate::storage::DmlStoredRow| -> Result<(), QueryError> {
+            let retain = |row: crate::storage::DmlStoredRow| -> Result<(), QueryError> {
                 participant.row_charge.add(
                     super::mem_budget::estimate_row_bytes(&row.values)
                         .saturating_add(2 * std::mem::size_of::<StoredJoinRow>()),
@@ -1124,32 +768,15 @@ impl MultiContext {
                 });
                 Ok(())
             };
-            if let Some((index, key)) = &probe {
-                // Index repair may include obsolete locations. Use the same
-                // snapshot as the scan, then keep all original predicates
-                // and the writer's current-row checks under the lock.
-                let mut ids = db.lookup_index_visible(table, index, key.clone(), txn)?;
-                ids.sort_unstable();
-                ids.dedup();
-                let examined =
-                    crate::engine::perf_events::RowsExaminedBatch::for_table(table, false);
-                for row_id in ids {
-                    examined.add(1);
-                    if let Some(row) = db.read_row(table, row_id, txn)? {
-                        if table.stored_key_matches(index, &row.values, key)? {
-                            retain(crate::storage::DmlStoredRow {
-                                row_ref: crate::storage::DmlRowRef {
-                                    storage_id: table.id,
-                                    row_id,
-                                },
-                                values: row.values,
-                            })?;
-                        }
-                    }
-                }
-            } else {
-                db.scan_rows_ordered_streaming_owned(&participant.storage_key, txn, retain)?;
-            }
+            pass.read(
+                db,
+                index,
+                &participant.storage_key,
+                table,
+                txn,
+                None,
+                retain,
+            )?;
             if participant.enforce_rls {
                 let mut failure = None;
                 // Scanning has released heap/page latches. Policy subqueries
@@ -1195,23 +822,6 @@ impl MultiContext {
                 });
                 if let Some(error) = failure {
                     return Err(error);
-                }
-            }
-            if let Some((source, target)) = left_probe.filter(|_| index == 0 && probe.is_some()) {
-                match rows.as_slice() {
-                    [] => no_match = true,
-                    [row] => match &row.values[source] {
-                        Value::Null => no_match = true,
-                        value @ (Value::Int(_) | Value::UInt(_)) => {
-                            right_equality = Some(Expr::Binary {
-                                left: Box::new(target.clone()),
-                                op: crate::parser::BinaryOp::Eq,
-                                right: Box::new(Expr::BoundValue(value.clone())),
-                            });
-                        }
-                        _ => {}
-                    },
-                    _ => {}
                 }
             }
             participant.rows = rows;
@@ -1946,7 +1556,7 @@ pub(super) fn execute_multi_update(
         crate::parser::rls::Command::Update,
         &targets,
         read_references.as_ref(),
-        (&stmt.joins, stmt.selection.as_ref()),
+        (&stmt.joins, stmt.selection.as_ref(), &stmt.query_hints),
     )?;
     let join_types: Vec<JoinType> = std::iter::once(JoinType::Inner)
         .chain(stmt.joins.iter().map(|j| j.join_type.clone()))
@@ -2448,7 +2058,7 @@ pub(super) fn execute_multi_delete(
         crate::parser::rls::Command::Delete,
         &targets,
         read_references.as_ref(),
-        (&stmt.joins, stmt.selection.as_ref()),
+        (&stmt.joins, stmt.selection.as_ref(), &stmt.query_hints),
     )?;
     let join_types: Vec<JoinType> = std::iter::once(JoinType::Inner)
         .chain(stmt.joins.iter().map(|j| j.join_type.clone()))
