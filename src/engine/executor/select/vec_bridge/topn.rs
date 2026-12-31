@@ -3264,88 +3264,92 @@ pub(super) fn aggregate_input_without_ordering(plan: &PhysicalPlan) -> &Physical
     }
 }
 
-pub(super) fn narrow_duplicate_first_pass_projection(
+/// Both COUNT Top-K proofs consume a compact input in a fixed column order.
+/// A scan still evaluates its residual predicate against that same layout.
+fn narrow_duplicate_first_pass_projection(
     plan: &mut PhysicalPlan,
-    group_positions: &[usize],
+    required_positions: &[usize],
 ) -> bool {
-    match plan {
+    let (table, filter, projected_columns) = match plan {
         PhysicalPlan::Exchange { input, .. } => {
-            narrow_duplicate_first_pass_projection(input, group_positions)
+            return narrow_duplicate_first_pass_projection(input, required_positions);
         }
         PhysicalPlan::SeqScan {
             table,
+            filter,
             projected_columns,
             ..
         }
         | PhysicalPlan::ZoneMapScan {
             table,
+            filter,
             projected_columns,
             ..
         }
         | PhysicalPlan::IndexFastScan {
             table,
+            filter,
             projected_columns,
             ..
-        } => {
-            let current = projected_columns.as_deref().cloned().unwrap_or_else(|| {
-                crate::engine::executor::select::plan::logical_visible_column_indices(&table.schema)
-            });
-            let Some(narrowed) = group_positions
-                .iter()
-                .map(|&position| current.get(position).copied())
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            *projected_columns = Some(Arc::new(narrowed));
-            true
         }
+        | PhysicalPlan::ParallelIndexFastScan {
+            table,
+            filter,
+            projected_columns,
+            ..
+        } => (table, filter, projected_columns),
         PhysicalPlan::ParallelSeqScan {
             table,
+            filter,
             projected_columns,
             output_columns_in_projection,
             ..
         }
         | PhysicalPlan::ParallelZoneMapScan {
             table,
+            filter,
             projected_columns,
             output_columns_in_projection,
             ..
         } => {
-            let current = projected_columns.as_deref().cloned().unwrap_or_else(|| {
-                crate::engine::executor::select::plan::logical_visible_column_indices(&table.schema)
-            });
-            let Some(narrowed) = group_positions
-                .iter()
-                .map(|&position| current.get(position).copied())
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            *projected_columns = Some(Arc::new(narrowed));
             *output_columns_in_projection = None;
-            true
+            (table, filter, projected_columns)
         }
-        PhysicalPlan::ParallelIndexFastScan {
-            table,
-            projected_columns,
-            ..
-        } => {
-            let current = projected_columns.as_deref().cloned().unwrap_or_else(|| {
-                crate::engine::executor::select::plan::logical_visible_column_indices(&table.schema)
-            });
-            let Some(narrowed) = group_positions
-                .iter()
-                .map(|&position| current.get(position).copied())
-                .collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            *projected_columns = Some(Arc::new(narrowed));
-            true
+        _ => return false,
+    };
+    let visible;
+    let current = match projected_columns.as_deref() {
+        Some(columns) => columns,
+        None => {
+            visible = crate::engine::executor::select::plan::logical_visible_column_indices(
+                &table.schema,
+            );
+            &visible
         }
-        _ => false,
+    };
+    let Some(narrowed) = required_positions
+        .iter()
+        .map(|&position| current.get(position).copied())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    if let Some(predicate) = filter {
+        // Extra columns would change the proof's key and aggregate slots.
+        // Keep the ordinary filtered aggregate when a dependency is missing
+        // or cannot be established before opening the scan.
+        let mut columns = std::collections::BTreeSet::new();
+        if !crate::engine::executor::select::plan::collect_table_column_refs(
+            predicate,
+            &table.schema,
+            &mut columns,
+        ) || !columns.iter().all(|column| narrowed.contains(column))
+        {
+            return false;
+        }
     }
+    *projected_columns = Some(Arc::new(narrowed));
+    true
 }
 
 pub(super) fn fixed_integer_group_type(column_type: ColumnType) -> bool {
@@ -5134,6 +5138,21 @@ pub(super) fn try_build_vec_topn_input<'a>(
         }
         _ => return Ok(None),
     };
+    // Recheck each binding without changing the cached plan. The partitioned
+    // stream captures the selected leaf when its cursor is opened.
+    if parallel_workers == 1 {
+        if let Some(ids) = crate::planner::ordered_index_leaf_for_bindings(input, order_by) {
+            return crate::engine::executor::partition_router::with_pruned_partitions(ids, || {
+                build_vec_limit_stream(
+                    db,
+                    txn,
+                    input,
+                    output_offset,
+                    k.saturating_sub(output_offset),
+                )
+            });
+        }
+    }
     // Prefer a bounded prefix scan before choosing a full-input compact sort.
     if parallel_workers == 1 && k <= vec_topn::max_topn_k_for_budget() {
         if let Some(rows) = super::super::plan::try_mixed_index_topk(db, txn, input, order_by, k)? {

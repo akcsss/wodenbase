@@ -4573,6 +4573,16 @@ fn try_build_vec_limit_input<'a>(
     };
     let skip = binding.resolve_offset(*offset).unwrap_or(0);
     let remaining = binding.resolve_limit(*limit).unwrap_or(usize::MAX);
+    build_vec_limit_stream(db, txn, input, skip, remaining)
+}
+
+fn build_vec_limit_stream<'a>(
+    db: &'a Arc<Database>,
+    txn: TxnView,
+    input: &'a PhysicalPlan,
+    skip: usize,
+    remaining: usize,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let target = skip.saturating_add(remaining);
     // A small unordered LIMIT should not make the leaf fill the ordinary
     // sixteen-page throughput morsel before the window can stop it. This is a

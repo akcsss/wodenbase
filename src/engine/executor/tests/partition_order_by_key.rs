@@ -224,3 +224,98 @@ fn range_partition_index_access_matches_seq_scan() {
         vec![vec![Value::Int(15), Value::Int(150)]]
     );
 }
+
+#[test]
+fn single_leaf_ordered_limit_uses_local_index_order() {
+    use crate::engine::executor::vec::config::{with_vec_mode, VecMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE messages (id INT NOT NULL, tenant INT NOT NULL, room INT NOT NULL, \
+         stamp INT NOT NULL, visible INT, PRIMARY KEY(id,tenant,stamp), \
+         KEY recent(tenant,room,stamp,id) INCLUDE (visible)) \
+         PARTITION BY RANGE(stamp) SUBPARTITION BY HASH(tenant) SUBPARTITIONS 2 (\
+         PARTITION p0 VALUES LESS THAN(100), PARTITION p1 VALUES LESS THAN MAXVALUE)",
+        )
+        .unwrap();
+    engine.execute(
+        "INSERT INTO messages SELECT n,1,7,100 + n DIV 2,n % 5 FROM generate_series(1,128) s(n)"
+    ).unwrap();
+    engine
+        .execute("INSERT INTO messages VALUES (201,1,7,5,1),(202,2,7,140,1)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE messages").unwrap();
+    let check = |sql: &str, ids: &[i64]| {
+        let expected: Vec<_> = ids.iter().map(|&id| vec![Value::Int(id)]).collect();
+        for mode in [VecMode::On, VecMode::Off] {
+            let actual = with_vec_mode(mode, || {
+                rows(engine.execute(sql).unwrap().materialize().unwrap())
+            });
+            assert_eq!(actual, expected, "{sql}");
+        }
+    };
+    for (direction, ids) in [("ASC", [2, 3, 4]), ("DESC", [127, 126, 125])] {
+        let sql = format!(
+            "SELECT id FROM messages FORCE INDEX(recent) WHERE tenant=1 AND room=7 \
+             AND stamp>=100 AND stamp<200 ORDER BY stamp {direction},id {direction} LIMIT 3 OFFSET 1"
+        );
+        check(&sql, &ids);
+        let tree = with_vec_mode(VecMode::On, || explain_analyze_tree(&engine, &sql));
+        assert!(
+            tree.contains("index_entries_examined=4 ") && tree.contains("row_goal=4 "),
+            "{tree}"
+        );
+        assert!(!tree.contains("TopK"), "{tree}");
+    }
+    // Filtering must continue beyond the first candidate window.
+    check(
+        "SELECT id FROM messages PARTITION(p1sp1) FORCE INDEX(recent) \
+           WHERE tenant=1 AND room=7 AND visible=0 ORDER BY stamp DESC,id DESC LIMIT 3",
+        &[125, 120, 115],
+    );
+    // Concatenating local indexes in storage order would start at stamp 5.
+    check(
+        "SELECT id FROM messages FORCE INDEX(recent) WHERE tenant=1 AND room=7 \
+           AND stamp>=0 ORDER BY stamp DESC,id DESC LIMIT 3",
+        &[128, 127, 126],
+    );
+
+    // The same prepared query can switch between one and several leaves.
+    let mut session = SessionContext::default();
+    let query = "SELECT id FROM messages FORCE INDEX(recent) WHERE tenant=1 AND room=7 \
+                 AND stamp>=? ORDER BY stamp DESC,id DESC LIMIT 3";
+    for sql in [
+        format!("PREPARE recent_msgs FROM '{query}'"),
+        format!("PREPARE recent_stats FROM 'EXPLAIN ANALYZE {query}'"),
+    ] {
+        engine.execute_with_session(&mut session, &sql).unwrap();
+    }
+    for (bound, expected) in [
+        (100, vec![128, 127, 126]),
+        (1, vec![128, 127, 126]),
+        (164, vec![128]),
+    ] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @bound={bound}"))
+            .unwrap();
+        let result = engine
+            .execute_with_session(&mut session, "EXECUTE recent_msgs USING @bound")
+            .unwrap();
+        assert_eq!(
+            rows(result.materialize().unwrap()),
+            expected
+                .into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>()
+        );
+        let tree = with_vec_mode(VecMode::On, || {
+            let result = engine
+                .execute_with_session(&mut session, "EXECUTE recent_stats USING @bound")
+                .unwrap();
+            rows(result)[0][0].to_display_string()
+        });
+        assert_eq!(tree.contains("row_goal=3 "), bound >= 100, "{tree}");
+    }
+}
