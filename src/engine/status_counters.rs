@@ -169,6 +169,15 @@ impl Default for SessionStatusValues {
 }
 
 impl SessionStatusValues {
+    pub(crate) fn since(mut self, baseline: Option<&Self>) -> Self {
+        if let Some(baseline) = baseline {
+            for (counter, previous) in self.values.iter_mut().zip(&baseline.values) {
+                *counter = counter.saturating_sub(*previous);
+            }
+        }
+        self
+    }
+
     pub(crate) fn add_snapshot(&mut self, snapshot: &SessionStatus) {
         for (value, counter) in self.values.iter_mut().zip(&snapshot.counters) {
             *value = value.saturating_add(counter.load(Ordering::Relaxed));

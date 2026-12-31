@@ -21,6 +21,16 @@ struct Client {
 
 impl Client {
     async fn connect(engine: Arc<StorageQueryEngine>, user: &str, database: Option<&str>) -> Self {
+        Self::login(engine, user, database, 0, false).await
+    }
+
+    async fn login(
+        engine: Arc<StorageQueryEngine>,
+        user: &str,
+        database: Option<&str>,
+        extra_flags: u32,
+        fail_attrs: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -32,14 +42,21 @@ impl Client {
                 peer,
                 socket,
                 None,
-                engine,
-                Arc::new(SessionRegistry::new()),
+                engine.clone(),
+                engine.registry().clone(),
             );
-            session.run().await.unwrap();
+            session.fail_attrs_charge = fail_attrs;
+            let result = session.run().await;
+            if fail_attrs {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            } else {
+                result.unwrap();
+            }
         });
         let mut client = Self { stream, server };
         assert_eq!(client.packet().await.sequence_id, 0);
-        let flags = CLIENT_PROTOCOL_41
+        let flags = extra_flags
+            | CLIENT_PROTOCOL_41
             | CLIENT_SECURE_CONNECTION
             | CLIENT_PLUGIN_AUTH
             | CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS
@@ -66,7 +83,12 @@ impl Client {
             .unwrap();
         let ok = client.packet().await;
         assert_eq!(ok.sequence_id, 2);
-        assert_eq!(ok.payload[0], 0, "{:?}", ok.payload);
+        assert_eq!(
+            ok.payload[0],
+            if fail_attrs { 0xff } else { 0 },
+            "{:?}",
+            ok.payload
+        );
         client
     }
 
@@ -329,4 +351,400 @@ fn init_connect_drains_streams_and_propagates_deferred_errors() {
         assert_eq!(result.is_err(), fail);
         assert_eq!(consumed.load(Ordering::Relaxed), 1000);
     }
+}
+
+#[tokio::test]
+async fn failed_init_connect_releases_locks_before_client_command() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    for sql in [
+        "CREATE USER 'init_client'@'%' IDENTIFIED BY ''",
+        "CREATE TABLE test.init_lock (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO test.init_lock VALUES(1,0)",
+        "GRANT SELECT, UPDATE ON test.init_lock TO 'init_client'@'%'",
+        "SET GLOBAL init_connect='SELECT GET_LOCK(''init_guard'',0); UPDATE test.init_lock SET v=5; BEGIN; UPDATE test.init_lock SET v=1; SELECT missing FROM test.init_lock'",
+    ] { execute(&engine,sql); }
+    let client = Client::connect(engine.clone(), "init_client", None).await;
+    // Wait for the failed initialization to complete without sending a command.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let QueryResponse::ResultSet(result) = execute(
+            &engine,
+            "SELECT v,IS_FREE_LOCK('init_guard') FROM test.init_lock",
+        ) else {
+            panic!()
+        };
+        if result.rows[0][0].to_display_string() == "5"
+            && result.rows[0][1].to_display_string() == "1"
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "init_connect still owns its named lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    execute(&engine, "UPDATE test.init_lock SET v=v+10");
+    client.rejected().await;
+    let QueryResponse::ResultSet(result) = execute(&engine, "SELECT v FROM test.init_lock") else {
+        panic!()
+    };
+    assert_eq!(result.rows, vec![vec![Value::Int(15)]]);
+}
+
+#[test]
+fn unnegotiated_session_tracking_discards_all_variable_payloads() {
+    let mut ctx = SessionContext::default();
+    let mut packet = Vec::new();
+    for _ in 0..64 {
+        ctx.note_sysvar_change("time_zone", "+00:00");
+        ctx.note_schema_change("test");
+        build_ok_packet_into(&mut ctx, CLIENT_PROTOCOL_41, 0, 0, &mut packet);
+        assert!(ctx.pending_session_track_sysvars.is_empty());
+        assert!(ctx.pending_session_track_schema.is_none());
+    }
+}
+
+#[tokio::test]
+async fn reset_discards_previous_optimizer_trace() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(&engine, "CREATE USER 'trace_client'@'%' IDENTIFIED BY ''");
+    execute(&engine, "GRANT ALL PRIVILEGES ON *.* TO 'trace_client'@'%'");
+    let mut client = Client::connect(engine, "trace_client", None).await;
+    for (command, payload) in [
+        (COM_RESET_CONNECTION, vec![]),
+        (COM_CHANGE_USER, {
+            let mut data = b"trace_client\0\0\0".to_vec();
+            data.extend_from_slice(&crate::charset::UTF8MB4_0900_AI_CI_ID.to_le_bytes());
+            data.extend_from_slice(b"caching_sha2_password\0");
+            data
+        }),
+    ] {
+        let enable = b"SET optimizer_trace='enabled=on'";
+        assert_eq!(client.command(COM_QUERY, enable).await.payload[0], 0);
+        client.scalar("SELECT 456").await;
+        let count = "SELECT COUNT(*) FROM information_schema.optimizer_trace";
+        assert_eq!(client.scalar(count).await, b"\x011");
+        assert_eq!(client.command(command, &payload).await.payload[0], 0);
+        assert_eq!(client.command(COM_QUERY, enable).await.payload[0], 0);
+        assert_eq!(client.scalar(count).await, b"\x010");
+    }
+    client.quit().await;
+}
+
+#[tokio::test]
+async fn failed_attribute_charge_returns_the_login_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(
+        &engine,
+        "CREATE USER 'limited'@'%' IDENTIFIED BY '' WITH MAX_USER_CONNECTIONS 1",
+    );
+    let failed = Client::login(engine.clone(), "limited", None, 0, true).await;
+    failed.server.await.unwrap();
+    Client::connect(engine, "limited", None).await.quit().await;
+}
+
+#[tokio::test]
+async fn process_database_follows_committed_session_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(&engine, "CREATE USER 'viewer'@'%' IDENTIFIED BY ''");
+    execute(&engine, "GRANT ALL PRIVILEGES ON *.* TO 'viewer'@'%'");
+    execute(&engine, "CREATE DATABASE stage");
+    let mut c = Client::connect(engine.clone(), "viewer", Some("test")).await;
+    for (sql, header, expected) in [
+        ("/* test */ USE stage", 0, Some("stage")),
+        ("USE absent", 255, Some("stage")),
+        ("DROP DATABASE stage", 0, None),
+    ] {
+        assert_eq!(
+            c.command(COM_QUERY, sql.as_bytes()).await.payload[0],
+            header
+        );
+        assert_eq!(c.command(COM_PING, &[]).await.payload[0], 0);
+        let row = engine
+            .registry()
+            .snapshot()
+            .into_iter()
+            .find(|p| p.id == 10)
+            .unwrap();
+        assert_eq!(row.database.as_deref(), expected);
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn first_command_byte_ends_idle_timeout() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(&engine, "CREATE USER 'slow'@'%' IDENTIFIED BY ''");
+    let mut c = Client::connect(engine, "slow", None).await;
+    assert_eq!(
+        c.command(COM_QUERY, b"SET SESSION wait_timeout=1, net_read_timeout=4")
+            .await
+            .payload[0],
+        0
+    );
+    c.stream.write_all(&[1]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+    c.stream.write_all(&[0, 0, 0, COM_PING]).await.unwrap();
+    assert_eq!(c.packet().await.payload[0], 0);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn session_track_transaction_wire_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(&engine, "CREATE USER 'tracker'@'%' IDENTIFIED BY ''");
+    execute(&engine, "GRANT ALL PRIVILEGES ON *.* TO 'tracker'@'%'");
+    execute(&engine, "CREATE TABLE test.tracked(id INT PRIMARY KEY)");
+    let mut c = Client::login(
+        engine,
+        "tracker",
+        Some("test"),
+        CLIENT_SESSION_TRACK
+            | CLIENT_DEPRECATE_EOF
+            | CLIENT_MULTI_STATEMENTS
+            | CLIENT_MULTI_RESULTS,
+        false,
+    )
+    .await;
+    let set = c
+        .command(
+            COM_QUERY,
+            b"SET session_track_transaction_info='CHARACTERISTICS'",
+        )
+        .await;
+    assert!(set.payload.ends_with(b"\x04\x01\x00"), "{:?}", set.payload);
+    let begin = c.command(COM_QUERY, b"START TRANSACTION READ ONLY").await;
+    assert!(begin.payload.windows(8).any(|w| w == b"T_______"));
+    assert!(begin.payload.ends_with(b"START TRANSACTION READ ONLY;"));
+    assert_eq!(c.command(COM_QUERY, b"SELECT 1").await.payload[0], 1);
+    c.packet().await;
+    c.packet().await;
+    assert!(c.packet().await.payload.ends_with(b"T_____S_"));
+    assert_eq!(
+        c.command(COM_QUERY, b"SELECT * FROM tracked").await.payload[0],
+        1
+    );
+    c.packet().await;
+    let eof = c.packet().await;
+    assert_eq!(eof.payload[0], 0xfe);
+    assert!(eof.payload.ends_with(b"T_R___S_"), "{:?}", eof.payload);
+    let end = c
+        .command(
+            COM_QUERY,
+            b"ROLLBACK; BEGIN; INSERT INTO tracked VALUES(1); COMMIT",
+        )
+        .await;
+    assert!(end.payload.ends_with(b"________\x04\x01\x00"));
+    assert!(c.packet().await.payload.ends_with(b"START TRANSACTION;"));
+    let write = c.packet().await;
+    assert!(write.payload.ends_with(b"T___W___"), "{:?}", write.payload);
+    assert!(c.packet().await.payload.ends_with(b"________\x04\x01\x00"));
+    let isolation = c
+        .command(COM_QUERY, b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .await;
+    assert!(isolation
+        .payload
+        .ends_with(b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;"));
+    let start = c.command(COM_QUERY, b"START TRANSACTION READ ONLY").await;
+    assert!(start
+        .payload
+        .ends_with(b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION READ ONLY;"));
+    assert_eq!(
+        c.command(COM_QUERY, b"SELECT * FROM tracked").await.payload[0],
+        1
+    );
+    c.packet().await;
+    c.packet().await;
+    assert!(c.packet().await.payload.ends_with(b"T_R___S_"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn session_track_gtids_reports_only_this_connections_publications() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(&engine, "CREATE USER 'tracker'@'%' IDENTIFIED BY ''");
+    execute(&engine, "GRANT ALL PRIVILEGES ON *.* TO 'tracker'@'%'");
+    let binlog_dir = dir.path().join("binlog");
+    std::fs::create_dir_all(&binlog_dir).unwrap();
+    crate::binlog::init_global(
+        binlog_dir,
+        crate::binlog::BinlogConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut c = Client::login(
+        engine.clone(),
+        "tracker",
+        Some("test"),
+        CLIENT_SESSION_TRACK,
+        false,
+    )
+    .await;
+    let changed = |p: &Packet| {
+        assert_eq!(p.payload[0], 0, "{:?}", p.payload);
+        u16::from_le_bytes([p.payload[3], p.payload[4]]) & SERVER_SESSION_STATE_CHANGED != 0
+    };
+    assert!(!changed(
+        &c.command(COM_QUERY, b"SET session_track_gtids='OWN_GTID'")
+            .await
+    ));
+    let ddl = c
+        .command(COM_QUERY, b"CREATE TABLE t (id INT PRIMARY KEY)")
+        .await;
+    assert!(changed(&ddl), "{:?}", ddl.payload);
+    assert_eq!(ddl.payload[9], 3);
+    assert_eq!(ddl.payload[11], 0);
+    let uuid = String::from_utf8(ddl.payload[13..].to_vec()).unwrap();
+    let (sid, n) = uuid.split_once(':').unwrap();
+    let next = n.parse::<u64>().unwrap() + 2;
+    execute(&engine, "INSERT INTO test.t VALUES(5)");
+    for sql in [
+        "BEGIN",
+        "INSERT INTO t VALUES(1)",
+        "ROLLBACK",
+        "BEGIN",
+        "INSERT INTO t VALUES(2)",
+    ] {
+        assert!(
+            !changed(&c.command(COM_QUERY, sql.as_bytes()).await),
+            "{sql}"
+        );
+    }
+    let commit = c.command(COM_QUERY, b"COMMIT").await;
+    assert!(changed(&commit), "{:?}", commit.payload);
+    assert_eq!(&commit.payload[13..], format!("{sid}:{next}").as_bytes());
+    assert_eq!(
+        c.command(COM_QUERY, b"INSERT INTO t VALUES(2)")
+            .await
+            .payload[0],
+        0xff
+    );
+    assert!(!changed(&c.command(COM_QUERY, b"SET @v=1").await));
+    assert!(!changed(
+        &c.command(COM_QUERY, b"SET session_track_gtids='ALL_GTIDS'")
+            .await
+    ));
+    let insert = c.command(COM_QUERY, b"INSERT INTO t VALUES(3)").await;
+    assert!(changed(&insert));
+    assert_eq!(
+        &insert.payload[13..],
+        crate::binlog::protocol_gtid_snapshot().0.as_bytes()
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn init_connect_observes_disconnect_and_kill_while_running() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(&engine, "CREATE USER 'init_wait'@'%' IDENTIFIED BY ''");
+    execute(
+        &engine,
+        "SET GLOBAL init_connect='SELECT GET_LOCK(''init_wait_lock'',0); SELECT SLEEP(30)'",
+    );
+    for kill in [false, true] {
+        let Client { stream, mut server } =
+            Client::connect(engine.clone(), "init_wait", None).await;
+        let locked = || {
+            let QueryResponse::ResultSet(result) =
+                execute(&engine, "SELECT IS_FREE_LOCK('init_wait_lock')")
+                    .materialize()
+                    .unwrap()
+            else {
+                panic!()
+            };
+            result.rows[0][0].to_display_string() == "0"
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !locked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(engine
+            .registry()
+            .snapshot()
+            .iter()
+            .any(|p| p.id == 10 && p.command == "Init Connect"));
+        if kill {
+            engine.registry().kill_connection(10).unwrap();
+        } else {
+            let socket = tokio::net::TcpSocket::from_std_stream(stream.into_std().unwrap());
+            socket.set_zero_linger().unwrap();
+            drop(socket);
+        }
+        if tokio::time::timeout(Duration::from_secs(4), &mut server)
+            .await
+            .map(|r| r.unwrap())
+            .is_err()
+        {
+            let _ = engine.registry().kill_connection(10);
+            let _ = server.await;
+            panic!("init_connect did not stop after kill={kill}");
+        }
+        assert!(!locked());
+        assert!(!engine.registry().contains_connection(10));
+    }
+}
+
+#[tokio::test]
+async fn incremental_prepared_snapshots_preserve_named_statements() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageQueryEngine::open(dir.path()).unwrap());
+    execute(&engine, "CREATE USER 'ps'@'%' IDENTIFIED BY ''");
+    let mut c = Client::connect(engine.clone(), "ps", None).await;
+    assert_eq!(
+        c.command(COM_QUERY, b"PREPARE named_sql FROM 'SELECT 3'")
+            .await
+            .payload[0],
+        0
+    );
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let p = c.command(COM_STMT_PREPARE, b"SELECT 1").await;
+        assert_eq!(p.payload[0], 0);
+        ids.push(u32::from_le_bytes(p.payload[1..5].try_into().unwrap()));
+        c.packet().await;
+        c.packet().await;
+    }
+    let mut close = vec![COM_STMT_CLOSE];
+    close.extend_from_slice(&ids[1].to_le_bytes());
+    write_packet(&mut c.stream, 0, &close).await.unwrap();
+    c.command(COM_PING, &[]).await;
+    let snapshots = || {
+        engine
+            .registry()
+            .snapshot()
+            .into_iter()
+            .find(|p| p.id == 10)
+            .unwrap()
+            .prepared_statements
+    };
+    let rows = snapshots();
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .any(|s| s.statement_name.as_deref() == Some("named_sql")));
+    for (index, id) in ids.into_iter().enumerate() {
+        assert_eq!(
+            rows.iter().any(|s| s.statement_id == u64::from(id)),
+            index != 1
+        );
+    }
+    assert_eq!(c.command(COM_RESET_CONNECTION, &[]).await.payload[0], 0);
+    assert!(snapshots().is_empty());
+    c.quit().await;
 }

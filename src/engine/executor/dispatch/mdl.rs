@@ -265,6 +265,11 @@ pub(super) fn acquire_statement_mdl_with_routines(
         return Ok(PreparedMdlGuard::None);
     }
     let uses = collect_statement_table_uses(statement);
+    // Opening a read view alone does not imply a table read (SELECT 1).
+    // The dependency list also covers locking, serializable and nested reads.
+    if session.tracking.transaction_info != 0 && uses.iter().any(|usage| !usage.write) {
+        session.note_table_read();
+    }
     enforce_explicit_table_locks(session, statement, &uses)?;
     let mut requests = mdl_requests_for_statement(db, session, statement, &uses);
     requests.extend(routine_mdl.iter().map(|routine| MdlRequest {
@@ -421,6 +426,9 @@ pub(in crate::engine::executor) fn acquire_prepared_select_mdl(
         let statement = Statement::Select(select.clone());
         let uses = collect_statement_table_uses(&statement);
         enforce_explicit_table_locks(session, &statement, &uses)?;
+    }
+    if !requests.is_empty() {
+        session.note_table_read();
     }
     acquire_prepared_mdl_requests(db, session, requests, false)
 }

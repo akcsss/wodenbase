@@ -12,7 +12,7 @@
 //!   * `try_register` enforces the `wb_cursor_per_session_max` and
 //!     `wb_cursor_global_max` caps so a misbehaving client can no
 //!     longer leak unbounded server-side cursors.
-//!   * `evict_idle` marks stale entries before each new registration.
+//!   * Owners expire prepared cursors. The maintenance worker sweeps named cursors.
 //!     The owning session checks its cursors before dispatching commands
 //!     and drops expired ones, releasing their execution state.
 //!
@@ -146,8 +146,72 @@ pub struct CursorSnapshot {
     pub idle_ms: u64,
 }
 
+// Both protocols share one admission point. The final reference releases
+// the slot, including when an in-flight fetch outlives registry removal.
+#[derive(Default)]
+struct CursorUsage {
+    total: usize,
+    sessions: hashbrown::HashMap<u32, usize>,
+}
+fn usage() -> &'static Mutex<CursorUsage> {
+    static USAGE: OnceLock<Mutex<CursorUsage>> = OnceLock::new();
+    USAGE.get_or_init(Default::default)
+}
+#[derive(Debug)]
+struct CursorSlot(u32);
+impl CursorSlot {
+    fn acquire(id: u32, stats: &CursorStats) -> Result<Self, RegisterError> {
+        let mut result = Self::reserve(id);
+        if result.is_err() && named_may_need_sweep() && named_evict_idle() > 0 {
+            result = Self::reserve(id);
+        }
+        if let Err(ref failure) = result {
+            match failure {
+                RegisterError::SessionCapExceeded { .. } => &stats.rejected_session_cap,
+                RegisterError::GlobalCapExceeded { .. } => &stats.rejected_global_cap,
+            }
+            .fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn reserve(id: u32) -> Result<Self, RegisterError> {
+        let mut used = usage().lock();
+        let current = used.sessions.get(&id).copied().unwrap_or(0);
+        let limit = per_session_max();
+        if current >= limit {
+            return Err(RegisterError::SessionCapExceeded { current, limit });
+        }
+        let limit = global_max();
+        if used.total >= limit {
+            return Err(RegisterError::GlobalCapExceeded {
+                current: used.total,
+                limit,
+            });
+        }
+        *used.sessions.entry(id).or_default() += 1;
+        used.total += 1;
+        Ok(Self(id))
+    }
+}
+impl Drop for CursorSlot {
+    fn drop(&mut self) {
+        let mut used = usage().lock();
+        used.total -= 1;
+        let n = used
+            .sessions
+            .get_mut(&self.0)
+            .expect("charged cursor owner");
+        *n -= 1;
+        if *n == 0 {
+            used.sessions.remove(&self.0);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CursorEntry {
+    _slot: CursorSlot,
     expired: AtomicBool,
     fetching: Mutex<bool>,
     sql: Arc<str>,
@@ -283,35 +347,10 @@ impl CursorRegistry {
         sql: Arc<str>,
         columns: u32,
     ) -> Result<CursorHandle, RegisterError> {
-        // Mark expired handles for their owners to release.
-        self.evict_idle();
-        let session_max = per_session_max();
-        let global_max = global_max();
+        let slot = CursorSlot::acquire(key.connection_id, &self.stats)?;
         let now = now_unix_ms();
-        let mut map = self.map.lock();
-        let session_count = map
-            .keys()
-            .filter(|k| k.connection_id == key.connection_id)
-            .count();
-        if session_count >= session_max {
-            self.stats
-                .rejected_session_cap
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(RegisterError::SessionCapExceeded {
-                current: session_count,
-                limit: session_max,
-            });
-        }
-        if map.len() >= global_max {
-            self.stats
-                .rejected_global_cap
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(RegisterError::GlobalCapExceeded {
-                current: map.len(),
-                limit: global_max,
-            });
-        }
         let entry = Arc::new(CursorEntry {
+            _slot: slot,
             expired: AtomicBool::new(false),
             fetching: Mutex::new(false),
             sql,
@@ -323,7 +362,7 @@ impl CursorRegistry {
         // Replace any stale entry for the same key (e.g. previous EXECUTE
         // on this prepared statement died without reaching close). Drop
         // the replacement outside the lock to be safe.
-        let stale = map.insert(key, Arc::clone(&entry));
+        let stale = self.map.lock().insert(key, Arc::clone(&entry));
         self.stats.opened_total.fetch_add(1, Ordering::Relaxed);
         drop(stale);
         Ok(CursorHandle {
@@ -515,6 +554,47 @@ mod tests {
         let r = global();
         r.clear();
         (r, guard)
+    }
+
+    #[test]
+    fn shared_capacity_is_returned_after_both_cursor_kinds_close() {
+        let (registry, _guard) = fresh_registry();
+        named_clear();
+        set_per_session_max(1).unwrap();
+        set_global_max(2).unwrap();
+        let open = |id| {
+            named_open(
+                id,
+                "c".to_string(),
+                Arc::from("SELECT 1"),
+                vec![make_column()],
+                Box::new(CountingCursor { next: 1, limit: 2 }),
+            )
+        };
+        open(44).unwrap();
+        let binary = |id| {
+            registry.try_register(
+                CursorKey {
+                    connection_id: id,
+                    statement_id: 1,
+                },
+                Arc::from("SELECT 1"),
+                1,
+            )
+        };
+        assert!(matches!(
+            binary(44),
+            Err(RegisterError::SessionCapExceeded { .. })
+        ));
+        let h = binary(45).unwrap();
+        assert_eq!(open(46).unwrap_err().code(), 1461);
+        named_close_for_connection(44);
+        open(46).unwrap();
+        drop(h);
+        assert!(binary(44).is_ok());
+        named_clear();
+        set_global_max(DEFAULT_GLOBAL_MAX).unwrap();
+        set_per_session_max(DEFAULT_PER_SESSION_MAX).unwrap();
     }
 
     #[test]
@@ -836,6 +916,7 @@ struct NamedCursorState {
 }
 
 pub struct NamedCursorEntry {
+    _slot: CursorSlot,
     pub columns: Vec<Column>,
     pub sql: Arc<str>,
     /// Per-cursor lock isolates this cursor's pull/advance from the
@@ -901,18 +982,21 @@ pub(crate) fn named_evict_idle() -> usize {
     }
     let now = now_unix_ms();
     let mut storage = named_registry().lock();
-    let before = storage.cursors.len();
-    storage.cursors.retain(|_key, entry| {
-        // FETCH clones under this lock, before waiting for its state lock.
-        // This covers both waiting and running pulls without blocking DECLARE.
-        if Arc::strong_count(entry) > 1 {
-            return true;
-        }
-        let last = entry.last_active_unix_ms.load(Ordering::Relaxed) as i64;
-        let idle = now.saturating_sub(last).max(0) as u64;
-        idle < max_idle
-    });
-    let evicted = before - storage.cursors.len();
+    let removed: Vec<_> = storage
+        .cursors
+        .extract_if(|_key, entry| {
+            // FETCH clones under this lock, before waiting for its state lock.
+            // This covers both waiting and running pulls without blocking DECLARE.
+            if Arc::strong_count(entry) > 1 {
+                return false;
+            }
+            let last = entry.last_active_unix_ms.load(Ordering::Relaxed) as i64;
+            let idle = now.saturating_sub(last).max(0) as u64;
+            idle >= max_idle
+        })
+        .collect();
+    drop(storage);
+    let evicted = removed.len();
     if evicted > 0 {
         named_stats()
             .evicted_idle_total
@@ -935,40 +1019,9 @@ pub fn named_open(
     columns: Vec<Column>,
     inner: Box<dyn crate::engine::api::ResultCursor>,
 ) -> Result<(), QueryError> {
-    named_evict_idle();
-    let session_max = per_session_max();
-    let global_max = global_max();
+    let slot = CursorSlot::acquire(connection_id, named_stats())
+        .map_err(RegisterError::into_query_error)?;
     let mut storage = named_registry().lock();
-    let session_count = storage
-        .cursors
-        .keys()
-        .filter(|(conn, _)| *conn == connection_id)
-        .count();
-    if session_count >= session_max {
-        named_stats()
-            .rejected_session_cap
-            .fetch_add(1, Ordering::Relaxed);
-        return Err(error(
-            crate::error::catalog::ER_MAX_PREPARED_STMT_COUNT_REACHED,
-            format!(
-                "Cannot DECLARE CURSOR '{name}': connection already holds {session_count} \
-                 (wb_cursor_per_session_max={session_max})"
-            ),
-        ));
-    }
-    if storage.cursors.len() >= global_max {
-        named_stats()
-            .rejected_global_cap
-            .fetch_add(1, Ordering::Relaxed);
-        return Err(error(
-            crate::error::catalog::ER_MAX_PREPARED_STMT_COUNT_REACHED,
-            format!(
-                "Cannot DECLARE CURSOR '{name}': server already holds {} \
-                 (wb_cursor_global_max={global_max})",
-                storage.cursors.len()
-            ),
-        ));
-    }
     let key = (connection_id, name.clone());
     if storage.cursors.contains_key(&key) {
         return Err(error(
@@ -978,7 +1031,8 @@ pub fn named_open(
     }
     let now = now_unix_ms();
     let entry = Arc::new(NamedCursorEntry {
-        columns: columns.clone(),
+        _slot: slot,
+        columns,
         sql,
         state: parking_lot::Mutex::new(NamedCursorState {
             inner,
@@ -1113,12 +1167,15 @@ pub fn named_close(connection_id: u32, name: &str) -> Result<(), QueryError> {
 /// `connection_id`. Called from `Session::Drop` so a disconnected client
 /// can't leak named cursors past its lifetime.
 pub fn named_close_for_connection(connection_id: u32) -> usize {
-    let mut storage = named_registry().lock();
-    let before = storage.cursors.len();
-    storage
+    if !named_may_need_sweep() {
+        return 0;
+    }
+    let entries: Vec<_> = named_registry()
+        .lock()
         .cursors
-        .retain(|(conn, _name), _entry| *conn != connection_id);
-    let removed = before - storage.cursors.len();
+        .extract_if(|(conn, _), _| *conn == connection_id)
+        .collect();
+    let removed = entries.len();
     if removed > 0 {
         named_stats()
             .closed_total

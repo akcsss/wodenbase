@@ -519,14 +519,16 @@ fn retry_admission(admission: &Arc<Admission>, workers: &[Worker], next: &mut us
 }
 
 fn control_loop(workers: &[Worker], drain: &Drain, events: mpsc::Receiver<Event>) {
-    let mut watches = Vec::<Watch>::new();
+    // The retry delay is constant. New and retried tickets are appended
+    // in deadline order, so arrivals never scan outstanding admissions.
+    let mut watches = std::collections::VecDeque::<Watch>::new();
     let mut stopping = false;
     let mut next = 0;
     loop {
         if stopping && drain.load.load(Ordering::Acquire) == 0 {
             break;
         }
-        let event = match watches.iter().map(|watch| watch.retry_at).min() {
+        let event = match watches.front().map(|watch| watch.retry_at) {
             Some(deadline) => {
                 events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             }
@@ -535,7 +537,7 @@ fn control_loop(workers: &[Worker], drain: &Drain, events: mpsc::Receiver<Event>
                 .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         match event {
-            Ok(Event::Watch(admission)) => watches.push(Watch {
+            Ok(Event::Watch(admission)) => watches.push_back(Watch {
                 admission,
                 retry_at: Instant::now() + ADMISSION_RETRY,
             }),
@@ -544,16 +546,13 @@ fn control_loop(workers: &[Worker], drain: &Drain, events: mpsc::Receiver<Event>
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         let now = Instant::now();
-        watches.retain_mut(|watch| {
-            if watch.admission.pending.lock().job.is_none() {
-                return false;
+        while watches.front().is_some_and(|watch| watch.retry_at <= now) {
+            let mut watch = watches.pop_front().unwrap();
+            if retry_admission(&watch.admission, workers, &mut next) {
+                watch.retry_at = now + ADMISSION_RETRY;
+                watches.push_back(watch);
             }
-            if watch.retry_at > now {
-                return true;
-            }
-            watch.retry_at = now + ADMISSION_RETRY;
-            retry_admission(&watch.admission, workers, &mut next)
-        });
+        }
     }
 }
 

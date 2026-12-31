@@ -267,6 +267,7 @@ impl ProcessState {
 /// [`SessionRegistry::register`] and stored on the session so the
 /// hot path bypasses the global hashmap.
 pub struct SessionHandle {
+    pub(crate) published: super::session_tracking::Published,
     pub(crate) samplers: Arc<super::sys_schema::sampling::Hub>,
     kill_flag: Arc<AtomicBool>,
     connection_kill_generation: AtomicU64,
@@ -361,7 +362,8 @@ struct SessionEntry {
     user_variables: crate::engine::user_variables::UserVariables,
     pfs_autocommit: bool,
     pfs_isolation: String,
-    prepared_statements: Vec<PreparedStatementSnapshot>,
+    identity_baseline: Option<Box<SessionStatusValues>>,
+    prepared_statements: std::collections::BTreeMap<(bool, u64), PreparedStatementSnapshot>,
     // Keep the identity alongside the weak reference: detaching a finishing
     // query must not temporarily own (and possibly destroy) its replacement.
     active_query_memory: Option<(u64, Weak<crate::engine::executor::mem_budget::MemBudget>)>,
@@ -832,10 +834,12 @@ impl SessionRegistry {
             user_variables: Default::default(),
             pfs_autocommit: true,
             pfs_isolation: "REPEATABLE READ".to_string(),
-            prepared_statements: Vec::new(),
+            identity_baseline: None,
+            prepared_statements: Default::default(),
             active_query_memory: None,
         };
         let handle = Arc::new(SessionHandle {
+            published: Default::default(),
             samplers: self.samplers.clone(),
             kill_flag,
             connection_kill_generation: AtomicU64::new(0),
@@ -923,6 +927,31 @@ impl SessionRegistry {
         })
     }
 
+    // Serialize account boundaries with FLUSH, retirement and aggregate readers.
+    // Keep the physical thread counters intact for thread and global views.
+    pub(crate) fn change_identity(
+        &self,
+        handle: &SessionHandle,
+        user: String,
+        database: String,
+        account: crate::engine::auth::AccountKey,
+    ) {
+        let _sessions = self.sessions.write();
+        let mut entry = handle.entry.lock();
+        if entry.user != user {
+            let status = handle.status.snapshot();
+            let delta = status.clone().since(entry.identity_baseline.as_deref());
+            self.retired_status_groups.lock().merge(
+                &entry.user,
+                &normalize_status_host(&entry.host),
+                &delta,
+            );
+            entry.identity_baseline = Some(Box::new(status));
+        }
+        drop(entry);
+        handle.set_identity(user, database, account);
+    }
+
     pub fn unregister(&self, connection_id: u32) {
         crate::engine::cbo::trace::clear_connection(connection_id);
         let mut sessions = self.sessions.write();
@@ -938,8 +967,11 @@ impl SessionRegistry {
                     total.merge(m);
                 }
             }
-            let status = handle.status.snapshot();
             let mut entry = handle.entry.lock();
+            let status = handle
+                .status
+                .snapshot()
+                .since(entry.identity_baseline.as_deref());
             entry.retired = true;
             self.retained.retire(connection_id);
             if entry.kind == ProcessKind::Foreground {
@@ -997,7 +1029,9 @@ impl SessionRegistry {
     pub(crate) fn flush_session_status(&self) {
         let sessions = self.sessions.write();
         for handle in sessions.values() {
-            if handle.entry.lock().kind == ProcessKind::Foreground {
+            let mut entry = handle.entry.lock();
+            if entry.kind == ProcessKind::Foreground {
+                entry.identity_baseline = None;
                 self.retired_status.merge(&handle.status);
                 handle.status.reset();
             }
@@ -1009,11 +1043,14 @@ impl SessionRegistry {
         let sessions = self.sessions.write();
         let mut groups = self.retired_status_groups.lock();
         for handle in sessions.values() {
-            let entry = handle.entry.lock();
+            let mut entry = handle.entry.lock();
             if entry.kind != ProcessKind::Foreground {
                 continue;
             }
-            let status = handle.status.snapshot();
+            let status = handle
+                .status
+                .snapshot()
+                .since(entry.identity_baseline.take().as_deref());
             self.retired_status.merge(&handle.status);
             groups.merge(&entry.user, &normalize_status_host(&entry.host), &status);
             handle.status.reset();
@@ -1106,10 +1143,12 @@ impl SessionRegistry {
         for handle in sessions.values() {
             let entry = handle.entry.lock();
             if entry.kind == ProcessKind::Foreground {
-                groups
-                    .entry(key(&entry))
-                    .or_default()
-                    .add_snapshot(&handle.status);
+                let group = groups.entry(key(&entry)).or_default();
+                if let Some(previous) = entry.identity_baseline.as_deref() {
+                    group.add_values(&handle.status.snapshot().since(Some(previous)));
+                } else {
+                    group.add_snapshot(&handle.status);
+                }
             }
         }
         drop(sessions);
@@ -1611,7 +1650,7 @@ impl SessionRegistry {
                     user_variables: entry.user_variables.clone(),
                     autocommit: entry.pfs_autocommit,
                     isolation: entry.pfs_isolation.clone(),
-                    prepared_statements: entry.prepared_statements.clone(),
+                    prepared_statements: entry.prepared_statements.values().cloned().collect(),
                     current_txn,
                     lazy_trx_started_ms: handle.lazy_trx_started_ms.load(Ordering::Relaxed),
                     query_id,
@@ -2166,6 +2205,58 @@ impl SessionHandle {
         self.entry.lock().connection_attrs = attrs;
     }
 
+    pub(crate) fn publish_session_variables(
+        &self,
+        context: &mut crate::engine::api::SessionContext,
+    ) {
+        if !context.pfs_variables_need_publish() {
+            return;
+        }
+        if let Some(name) = context.pfs_incremental_variable() {
+            if let Ok(value) = crate::engine::sysvar::registry().read(
+                name,
+                crate::engine::sysvar::Scope::Session,
+                Some(context),
+                None,
+            ) {
+                self.publish_pfs_variable(name, value.to_display_string());
+                context.mark_pfs_variables_published();
+                return;
+            }
+            // The name came from the immutable registry, so a failed read is
+            // unexpected. Retain correctness by falling through to the full
+            // snapshot rather than leaving PFS stale.
+        }
+        let session_variables = match crate::engine::sysvar::snapshot(
+            crate::engine::sysvar::Scope::Session,
+            Some(context),
+            None,
+        ) {
+            Ok(rows) => rows,
+            Err(error) => {
+                crate::util::logging::log_message(format_args!(
+                    "session variable snapshot failed: {error}"
+                ));
+                return;
+            }
+        }
+        .into_iter()
+        .map(|row| (row.name.to_string(), row.value))
+        .collect();
+        let user_variables = context.user_variables.clone();
+        self.publish_pfs_variables(
+            session_variables,
+            user_variables,
+            context.autocommit,
+            context
+                .effective_isolation()
+                .as_mysql_name()
+                .replace('-', " "),
+            context.last_insert_id.clone(),
+        );
+        context.mark_pfs_variables_published();
+    }
+
     /// Publish session-owned variable state for lock-bounded PFS snapshots.
     /// Writers replace one compact vector at command boundaries; readers never
     /// invent another session's values from the global defaults.
@@ -2208,14 +2299,17 @@ impl SessionHandle {
         }
     }
 
-    /// Replace the protocol prepared-statement rows. Every snapshot's
-    /// `sql_text` must already be redacted by the caller.
-    pub(crate) fn publish_pfs_redacted_prepared(&self, prepared: Vec<PreparedStatementSnapshot>) {
-        let mut entry = self.entry.lock();
-        entry
+    pub(crate) fn remove_protocol_prepared(&self, id: u32) {
+        self.entry
+            .lock()
             .prepared_statements
-            .retain(|row| row.statement_name.is_some());
-        entry.prepared_statements.extend(prepared);
+            .remove(&(false, u64::from(id)));
+    }
+    pub(crate) fn clear_protocol_prepared(&self) {
+        self.entry
+            .lock()
+            .prepared_statements
+            .retain(|(named, _), _| *named);
     }
 
     pub(crate) fn publish_pfs_prepared_statement(&self, mut prepared: PreparedStatementSnapshot) {
@@ -2230,14 +2324,10 @@ impl SessionHandle {
         prepared: PreparedStatementSnapshot,
     ) {
         let mut entry = self.entry.lock();
-        if let Some(current) = entry.prepared_statements.iter_mut().find(|current| {
-            current.statement_id == prepared.statement_id
-                && current.statement_name.is_some() == prepared.statement_name.is_some()
-        }) {
-            *current = prepared;
-        } else {
-            entry.prepared_statements.push(prepared);
-        }
+        entry.prepared_statements.insert(
+            (prepared.statement_name.is_some(), prepared.statement_id),
+            prepared,
+        );
     }
 
     pub(crate) fn publish_pfs_sql_prepared(&self, mut prepared: Vec<PreparedStatementSnapshot>) {
@@ -2245,10 +2335,12 @@ impl SessionHandle {
             redact_ai_prepared(row);
         }
         let mut entry = self.entry.lock();
-        entry
-            .prepared_statements
-            .retain(|row| row.statement_name.is_none());
-        entry.prepared_statements.extend(prepared);
+        entry.prepared_statements.retain(|(named, _), _| !*named);
+        entry.prepared_statements.extend(
+            prepared
+                .into_iter()
+                .map(|row| ((true, row.statement_id), row)),
+        );
     }
 
     pub(crate) fn set_background_event_identity(&self, account: crate::engine::auth::AccountKey) {

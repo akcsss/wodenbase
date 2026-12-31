@@ -239,20 +239,20 @@ Index-side DECIMAL keys pack at most 28 signed bytes per value.
 | --- | --- | --- |
 | `max_connections` | 1000 | 1 – 1,000,000; excess connections return error 1040 |
 | Admin connection reserve | 10 extra slots for `CONNECTION_ADMIN` | fixed |
-| Effective fd-derived ordinary-connection cap | `min(config, max(1, nofile − reserve − 10))`; reserve defaults to 512 (`WB_OPEN_FILES_RESERVE`) | — |
+| Effective ordinary-connection cap | `min(max_connections, max(1, floor((soft_limit − reserve) / 2) − 10))` | The server budgets two descriptors per connection, including the 10 admin slots. `WB_OPEN_FILES_RESERVE` defaults to 512. If the OS limit is unavailable, the configured cap applies. |
 | `max_user_connections` | 0 (unlimited) | 0 – 100,000 |
 | `back_log` | 4096 | 1 – 65,535; OS listen backlog uses WB_LISTEN_BACKLOG, default 4096 |
 | `wait_timeout` / `interactive_timeout` | 28,800 s | 1 – 31,536,000 |
-| `net_read_timeout` / `net_write_timeout` | 30 / 60 s | SQL: 1 – 31,536,000; GLOBAL values enforced on the wire; startup `WB_NET_WRITE_TIMEOUT=0` disables the write timeout |
+| `net_read_timeout` / `net_write_timeout` | 30 / 60 s | Session values apply from the next command. SQL accepts 1 – 31,536,000 s. Startup `WB_NET_WRITE_TIMEOUT=0` disables the write timeout. |
 | `connect_timeout` | 10 s | SQL: 2 – 31,536,000; startup `WB_HANDSHAKE_TIMEOUT=0` disables the handshake timeout |
 | `max_execution_time` | 0 (off) | 0 – 18,446,744,073,709,551,615 ms |
 | `max_prepared_stmt_count` | 16,382 | 0 – 1,048,576 |
 | Placeholders per prepared statement | 65,535 (u16 wire encoding) | Excess parameters return ER_PS_MANY_PARAM |
 | Result columns per prepared statement | 65,535 (u16 prepare-response field) | Excess columns return ER_TOO_MANY_FIELDS; no equivalent explicit text-query column cap |
-| Cursors per session / global | 64 / 4096 | 1 – platform address-size limit; controlled by WB_CURSOR_PER_SESSION_MAX and WB_CURSOR_GLOBAL_MAX |
+| Cursors per session / global | 64 / 4096 | 1 – platform address-size limit. Named SQL and binary prepared statement cursors share both limits. A running fetch retains its slot until it releases the cursor. |
 | Session temporary tables | 1024 tables / 1 GiB storage / 64 MiB undo | 0 = unlimited |
 | OS file-descriptor limit request (`WB_OPEN_FILES_LIMIT`) | 65,535 | Positive u64 startup request; constrained by the OS hard limit |
-| `open_files_limit` sysvar | 65,535 | 0 – 4,294,967,295; advisory, changing it does not change the OS limit |
+| `open_files_limit` sysvar | Effective OS soft limit at startup | Read-only. Reports 0 when the limit is unavailable. |
 
 Account-level quotas (`GRANT ... WITH MAX_...`): `max_questions`,
 `max_updates`, `max_connections_per_hour`, `MAX_USER_CONNECTIONS` are all u32

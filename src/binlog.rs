@@ -4761,6 +4761,7 @@ impl BinlogSourceManager {
         drop(state);
         self.commit_order.finish_publish(order);
         persist_result?;
+        crate::engine::cancel::record_published_gtid(&id);
         crate::replication::wait::notify();
         self.notify.notify_waiters();
         Ok(target)
@@ -5157,6 +5158,7 @@ impl BinlogSourceManager {
         drop(state);
         self.commit_order.finish_publish(commit.order);
         commit.published = true;
+        crate::engine::cancel::record_published_gtid(gtid);
         crate::replication::wait::notify();
         self.notify.notify_waiters();
         Ok(())

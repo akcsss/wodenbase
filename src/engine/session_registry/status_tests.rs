@@ -213,3 +213,44 @@ fn concurrent_retirement_and_thread_truncation_preserve_group_totals() {
         assert_eq!(total, 528);
     }
 }
+
+#[test]
+fn change_user_attributes_only_new_questions_to_new_identity() {
+    let registry = SessionRegistry::new();
+    let handle = registry.register(7, "a".into(), "localhost:55".into(), "".into());
+    let count = |user: &str| {
+        registry
+            .user_status_snapshots()
+            .into_iter()
+            .find(|row| row.user.as_deref() == Some(user))
+            .unwrap()
+            .status
+            .value(SessionCounter::Questions)
+    };
+    handle.status.add(SessionCounter::Questions, 5);
+    registry.change_identity(
+        &handle,
+        "b".into(),
+        "".into(),
+        crate::engine::auth::AccountKey::new("b", "%"),
+    );
+    handle.status.add(SessionCounter::Questions, 2);
+    assert_eq!((count("a"), count("b")), (5, 2));
+    assert_eq!(
+        registry.thread_status_snapshots()[0]
+            .status
+            .value(SessionCounter::Questions),
+        7
+    );
+    registry.truncate_thread_status();
+    handle.status.add(SessionCounter::Questions, 3);
+    assert_eq!((count("a"), count("b")), (5, 5));
+    registry.unregister(7);
+    assert_eq!((count("a"), count("b")), (5, 5));
+    assert_eq!(
+        registry
+            .global_session_status()
+            .value(SessionCounter::Questions),
+        10
+    );
+}

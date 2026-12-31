@@ -210,11 +210,6 @@ impl ParkedSessionContext {
         self.recovery.finished.notify_all();
         context
     }
-
-    fn with_inner(mut self, context: Box<SessionContext>) -> Self {
-        self.context = Some(context);
-        self
-    }
 }
 
 pub struct Session<E: QueryEngine> {
@@ -245,6 +240,7 @@ pub struct Session<E: QueryEngine> {
     /// True only when the connection used a normal protocol close path.
     /// A clean TCP EOF without COM_QUIT is still an aborted client in MySQL.
     normal_close: bool,
+    retired: bool,
     context: Box<SessionContext>,
     /// Recycled placeholder installed in `self.context` while the real
     /// context is moved into a blocking-pool closure. `SessionContext::
@@ -275,22 +271,19 @@ pub struct Session<E: QueryEngine> {
     /// std SipHash-1-3 on the `u32` key so every prepared-heavy client
     /// (sysbench, JDBC, ORM) takes a small but free win here.
     prepared: PreparedMap,
-    /// Set when a binary-protocol cursor is installed. It may stay set
-    /// until the next command after the last cursor closes.
-    has_prepared_cursors: bool,
+    /// Only handles with open cursors need idle-time checks.
+    cursor_ids: Vec<u32>,
     /// Incrementally maintained total for the memory retained by `prepared`.
     /// `performance_schema` reads this through the session registry, so the
     /// command hot path must not rescan every prepared handle after each
     /// COM_STMT_EXECUTE.
     prepared_memory_bytes: u64,
+    #[cfg(test)]
+    fail_attrs_charge: bool,
     connection_attrs_charge_bytes: usize,
     prepared_execute_failed: bool,
     prepared_metadata_changed: bool,
     next_statement_id: u32,
-    /// Database explicitly selected by the client. Execution retains wodenbase's
-    /// internal `test` fallback, but MySQL PROCESSLIST must report NULL until
-    /// the handshake, COM_INIT_DB, or USE selects a schema.
-    process_database: Option<String>,
     command_response_sequence: u8,
     routine_response_sequence: Option<u8>,
     /// Transaction-admission permit (opt-in via `WB_TXN_ADMISSION`). Held
@@ -345,6 +338,26 @@ struct TextBatchProgress {
 }
 
 type PreparedMap = hashbrown::HashMap<u32, PreparedStatement, ahash::RandomState>;
+
+fn expire_prepared_cursors(ids: &mut Vec<u32>, prepared: &mut PreparedMap) {
+    if ids.is_empty() {
+        return;
+    }
+    let check = crate::engine::cursor_registry::CursorIdleCheck::now();
+    ids.retain(|id| {
+        let Some(entry) = prepared.get_mut(id) else {
+            return false;
+        };
+        let Some(cursor) = &entry.cursor else {
+            return false;
+        };
+        if cursor.registry_handle.expire_if_idle(&check) {
+            entry.cursor = None;
+            return false;
+        }
+        true
+    });
+}
 
 #[cfg(not(unix))]
 const LOCAL_INFILE_MEMORY_LIMIT: usize = 1024 * 1024;
@@ -451,6 +464,7 @@ fn build_ok_packet_into(
     let (state_info, state_changed) = if track_negotiated {
         context.take_session_track_payload()
     } else {
+        context.pending_session_track_sysvars.clear();
         context.pending_session_track_schema = None;
         context.session_state_changed = false;
         (Vec::new(), false)
@@ -856,8 +870,9 @@ impl<E: QueryEngine> Drop for Session<E> {
         }
         self.context.set_cancel_handle(None);
         self.handle = None;
-        self.registry.unregister(self.connection_id);
-        crate::engine::cursor_registry::named_close_for_connection(self.connection_id);
+        if !self.retired {
+            self.registry.unregister(self.connection_id);
+        }
         // Keep the global `Prepared_stmt_count` gauge accurate when a
         // connection disconnects without an explicit COM_STMT_CLOSE /
         // reset for each statement (the common case).
@@ -1264,6 +1279,11 @@ where
         &mut self,
         attrs: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), QueryError> {
+        #[cfg(test)]
+        if self.fail_attrs_charge {
+            return Err(crate::error::catalog::ER_OUTOFMEMORY
+                .error("injected attribute allocation failure"));
+        }
         let bytes = attrs
             .iter()
             .fold(0usize, |bytes, (key, value)| {
@@ -1368,10 +1388,13 @@ where
         }
         let live = self.prepared.len() as i64;
         self.prepared.clear();
-        self.has_prepared_cursors = false;
+        self.cursor_ids.clear();
         self.prepared_memory_bytes = 0;
         crate::engine::status_counters::adjust_prepared_stmt_count(-live);
-        self.publish_prepared_memory();
+        if let Some(handle) = &self.handle {
+            handle.set_protocol_prepared_memory_bytes(0);
+            handle.clear_protocol_prepared();
+        }
     }
 
     fn allocate_statement_id(&mut self) -> Option<u32> {
@@ -1404,23 +1427,6 @@ where
             .prepared_memory_bytes
             .saturating_sub(old)
             .saturating_add(new);
-    }
-
-    fn publish_prepared_memory(&self) {
-        if let Some(handle) = &self.handle {
-            handle.set_protocol_prepared_memory_bytes(self.prepared_memory_bytes);
-            if !crate::engine::perf_setup::enabled() {
-                return;
-            }
-            let prepared = self
-                .prepared
-                .iter()
-                .map(|(&statement_id, prepared)| {
-                    self.prepared_statement_snapshot(statement_id, prepared)
-                })
-                .collect();
-            handle.publish_pfs_redacted_prepared(prepared);
-        }
     }
 
     fn prepared_statement_snapshot(
@@ -1475,53 +1481,9 @@ where
     }
 
     fn publish_pfs_variables(&mut self) {
-        if !self.context.pfs_variables_need_publish() {
-            return;
+        if let Some(handle) = &self.handle {
+            handle.publish_session_variables(&mut self.context);
         }
-        let Some(handle) = &self.handle else {
-            return;
-        };
-        if let Some(name) = self.context.pfs_incremental_variable() {
-            if let Ok(value) = crate::engine::sysvar::registry().read(
-                name,
-                crate::engine::sysvar::Scope::Session,
-                Some(&self.context),
-                None,
-            ) {
-                handle.publish_pfs_variable(name, value.to_display_string());
-                self.context.mark_pfs_variables_published();
-                return;
-            }
-            // The name came from the immutable registry, so a failed read is
-            // unexpected. Retain correctness by falling through to the full
-            // snapshot rather than leaving PFS stale.
-        }
-        let session_variables = match crate::engine::sysvar::snapshot(
-            crate::engine::sysvar::Scope::Session,
-            Some(&self.context),
-            None,
-        ) {
-            Ok(rows) => rows,
-            Err(error) => {
-                log_message(format_args!("session variable snapshot failed: {error}"));
-                return;
-            }
-        }
-        .into_iter()
-        .map(|row| (row.name.to_string(), row.value))
-        .collect();
-        let user_variables = self.context.user_variables.clone();
-        handle.publish_pfs_variables(
-            session_variables,
-            user_variables,
-            self.context.autocommit,
-            self.context
-                .effective_isolation()
-                .as_mysql_name()
-                .replace('-', " "),
-            self.context.last_insert_id.clone(),
-        );
-        self.context.mark_pfs_variables_published();
     }
 
     fn record_prepared_execute(
@@ -1766,6 +1728,7 @@ where
             audit_connected: false,
             admin_connection_limit: None,
             normal_close: false,
+            retired: false,
             context: Box::new(context),
             spare_context: None,
             parked_recovery: Arc::new(ParkedSessionRecovery::default()),
@@ -1775,13 +1738,15 @@ where
             text_shape_memos: TextShapeMemoCache::try_new(),
             closed_select: None,
             prepared: PreparedMap::default(),
-            has_prepared_cursors: false,
+            cursor_ids: Vec::new(),
             prepared_memory_bytes: 0,
+            #[cfg(test)]
+            fail_attrs_charge: false,
             connection_attrs_charge_bytes: 0,
             prepared_execute_failed: false,
             prepared_metadata_changed: false,
             next_statement_id: 1,
-            process_database: None,
+
             command_response_sequence: 1,
             routine_response_sequence: None,
             txn_admission: None,
@@ -1806,7 +1771,7 @@ where
 
     pub async fn run(&mut self) -> io::Result<()> {
         let engine = Arc::clone(&self.engine);
-        let mut run = std::pin::pin!(self.run_inner());
+        let mut run = std::pin::pin!(super::packet::connection_io(self.run_inner()));
         std::future::poll_fn(|cx| {
             // Restore TLS before Pending so another connection on this Tokio
             // worker never inherits our database. Covers packet growth and
@@ -1865,7 +1830,7 @@ where
             } else {
                 self.peer_addr.to_string()
             },
-            self.process_database.clone().unwrap_or_default(),
+            self.context.current_database.clone(),
             self.context
                 .status
                 .clone()
@@ -1892,6 +1857,7 @@ where
         handle.set_connection_attrs(self.context.connection_attrs.clone());
         self.kill_flag = Arc::clone(handle.kill_flag());
         self.context.set_cancel_handle(Some(handle.cancel_handle()));
+        self.context.sync_gtid_capture();
         self.stream.process = Some(Arc::downgrade(&handle));
         self.handle = Some(handle);
         self.publish_pfs_variables();
@@ -1900,8 +1866,20 @@ where
             "Connect",
             &format!("{} on {}", self.context.user, self.context.current_database),
         );
-        let result = match self.run_init_connect().await {
-            Ok(()) => self.command_loop_with_disconnect().await,
+        // Observe disconnects during initialization too. Keep the context until
+        // cooperative cancellation finishes, including blocking SQL workers.
+        let result = self.command_loop_with_disconnect().await;
+        self.finish_authenticated(result).await
+    }
+
+    async fn command_loop_with_disconnect(&mut self) -> io::Result<()> {
+        let _peer = super::peer_monitor::PeerDisconnectWatch::new(
+            self.stream.tcp_stream()?,
+            Arc::clone(self.handle.as_ref().unwrap()),
+        )?;
+        match self.run_init_connect().await {
+            _ if self.kill_flag.load(Ordering::Acquire) => Ok(()),
+            Ok(()) => self.command_loop().await,
             Err(err) => {
                 log_message(format_args!(
                     "connection {} init_connect command failed: {} ({})",
@@ -1909,6 +1887,10 @@ where
                     err.message(),
                     err.sql_state()
                 ));
+                // Release locks and unfinished transactions before waiting for the
+                // first command. Keep the authenticated account charged until EOF.
+                self.reset_resources().await.map_err(io::Error::other)?;
+                self.mark_idle();
                 // MySQL sends authentication OK first, then rejects the first
                 // command with ER_NEW_ABORTING_CONNECTION and closes. Read via
                 // the negotiated codec, respecting idle timeout, KILL and shutdown.
@@ -1943,7 +1925,10 @@ where
                     Err(err) => Err(err),
                 }
             }
-        };
+        }
+    }
+
+    async fn finish_authenticated(&mut self, result: io::Result<()>) -> io::Result<()> {
         if crate::mysql::shutdown::is_shutting_down() {
             self.normal_close = true;
         }
@@ -1952,12 +1937,6 @@ where
         }
         self.context.set_cancel_handle(None);
         // Retain visibility until rollback and resource cleanup finish.
-        // Discard any SQL-level cursors this session left open (e.g.
-        // client disconnected mid-`FETCH`). Prepared-statement cursors
-        // are cleaned up implicitly when `self.prepared` drops at the
-        // end of the session task — their RAII handles call
-        // `cursor_registry::unregister`.
-        crate::engine::cursor_registry::named_close_for_connection(self.connection_id);
         if self.authenticated {
             if let Err(err) = self.close_authenticated_session().await {
                 log_message(format_args!(
@@ -1968,27 +1947,14 @@ where
                 ));
             }
         }
-        self.handle = None;
-        self.registry.unregister(self.connection_id);
-        // Drop retries an incomplete cleanup; engine quota release is idempotent.
+        // Keep the connection ID reserved until Drop retries an incomplete
+        // cleanup. A late retry must never close resources of a reused ID.
+        if !self.authenticated {
+            self.handle = None;
+            self.registry.unregister(self.connection_id);
+            self.retired = true;
+        }
         result
-    }
-
-    async fn command_loop_with_disconnect(&mut self) -> io::Result<()> {
-        let _peer = self
-            .handle
-            .as_ref()
-            .map(|handle| {
-                super::peer_monitor::PeerDisconnectWatch::new(
-                    self.stream.tcp_stream()?,
-                    Arc::clone(handle),
-                )
-            })
-            .transpose()?;
-        // The independent observer sets the normal connection-cancel flag.
-        // Retain the executing context until cooperative cancellation returns;
-        // ordinary teardown then rolls back and releases its locks.
-        self.command_loop().await
     }
 
     async fn run_init_connect(&mut self) -> Result<(), QueryError> {
@@ -2006,6 +1972,7 @@ where
         {
             return Ok(());
         }
+        self.mark_busy("Init Connect", None);
         let engine = Arc::clone(&self.engine);
         let mut context = self.park_context();
         let (context, result) = crate::util::blocking_pool::spawn_affine_observed(
@@ -2022,16 +1989,10 @@ where
             query_join_error(err)
         })?;
         self.restore_context(context);
-        self.process_database = (!self.context.current_database.is_empty())
-            .then(|| self.context.current_database.clone());
-        if let Some(handle) = &self.handle {
-            handle.set_identity(
-                self.context.user.clone(),
-                self.process_database.clone().unwrap_or_default(),
-                self.context.authenticated_as.clone(),
-            );
+        if result.is_ok() {
+            self.publish_pfs_variables();
+            self.mark_idle();
         }
-        self.publish_pfs_variables();
         result
     }
 
@@ -2275,6 +2236,9 @@ where
                 self.context.login_user = handshake.username.clone();
                 self.context.host = client_host;
                 Self::apply_auth_outcome(&mut self.context, auth_outcome);
+                // LoginAccount::finish already charged this account. Adopt the
+                // cleanup obligation before any fallible work or await point.
+                self.authenticated = true;
                 if let Err(err) = self.charge_connection_attrs(&handshake.connection_attrs) {
                     self.write_error_packet(last_client_sequence_id.wrapping_add(1), &err)
                         .await?;
@@ -2282,7 +2246,6 @@ where
                 }
                 self.context.connection_attrs = handshake.connection_attrs.clone();
                 self.context.set_names(handshake_collation);
-                self.authenticated = true;
                 self.init_connection_timeouts();
                 if let Some(limit) = self.admin_connection_limit {
                     let required = Privilege::Dynamic("CONNECTION_ADMIN".to_string());
@@ -2326,7 +2289,6 @@ where
                             .await?;
                         return Err(io::Error::new(io::ErrorKind::InvalidData, err.message()));
                     }
-                    self.process_database = Some(self.context.current_database.clone());
                 }
                 if should_log_connection_success() {
                     log_message(format_args!(
@@ -2768,7 +2730,7 @@ where
             let known_safe = info.as_deref().and_then(|sql| {
                 crate::engine::perf_events::process_text_safe_generation(&self.context, sql)
             });
-            let database = self.process_database.as_deref().unwrap_or("");
+            let database = self.context.current_database.as_str();
             if let Some(generation) = known_safe {
                 handle.mark_busy_known_safe(command, info, database, generation);
             } else {
@@ -2782,7 +2744,7 @@ where
         self.context.statement_text_identity.borrow_mut().take();
         self.stream.clear_waits();
         if let Some(handle) = &self.handle {
-            handle.mark_idle(self.process_database.as_deref().unwrap_or(""));
+            handle.mark_idle(self.context.current_database.as_str());
         }
     }
 
@@ -2796,9 +2758,15 @@ where
             // idle). The value is the session's own copy, seeded at connect
             // from `wait_timeout` or `interactive_timeout` per the
             // CLIENT_INTERACTIVE capability.
+            super::packet::set_timeouts(
+                self.context.sysvars.net_read_timeout,
+                self.context.sysvars.net_write_timeout,
+            );
             self.codec
                 .set_packet_limit(self.context.sysvars.max_allowed_packet as usize);
             self.prepared_metadata_changed = false;
+            // Errors and legacy EOF packets have no session-track trailer.
+            self.context.discard_notifications();
             let idle_timeout = self.idle_command_timeout();
             let read_span = crate::util::lock_diagnostics::Span::enter(
                 crate::util::lock_diagnostics::READ_BEGIN,
@@ -2879,20 +2847,11 @@ where
                 continue;
             }
 
-            if self.has_prepared_cursors {
-                let check = crate::engine::cursor_registry::CursorIdleCheck::now();
-                self.has_prepared_cursors = false;
-                for entry in self.prepared.values_mut() {
-                    if let Some(cursor) = &entry.cursor {
-                        if cursor.registry_handle.expire_if_idle(&check) {
-                            entry.cursor = None;
-                        } else {
-                            self.has_prepared_cursors = true;
-                        }
-                    }
-                }
-            }
+            expire_prepared_cursors(&mut self.cursor_ids, &mut self.prepared);
             let command = packet.payload[0];
+            if !matches!(command, COM_QUERY | COM_STMT_EXECUTE) {
+                self.context.tracking.skip_gtid_snapshot();
+            }
             if command != COM_STMT_PREPARE {
                 self.closed_select = None;
             }
@@ -3165,7 +3124,7 @@ where
                     self.context.refresh_cancel_generations();
                     self.mark_busy("Fetch", None);
                     self.handle_stmt_fetch(&packet.payload[1..]).await?;
-                    self.publish_prepared_memory();
+                    // FETCH updates the shared counters directly.
                 }
                 COM_SET_OPTION => self.handle_set_option(&packet.payload[1..]).await?,
                 crate::mysql::protocol::COM_SHUTDOWN => {
@@ -3247,6 +3206,13 @@ where
     /// connection — matching MySQL.
     fn init_connection_timeouts(&mut self) {
         use crate::engine::sysvar::builtin::connection;
+        super::packet::set_timeouts(
+            self.context.sysvars.net_read_timeout,
+            self.context.sysvars.net_write_timeout,
+        );
+        self.context.collect_session_track = self.client_capabilities() & CLIENT_SESSION_TRACK != 0;
+        self.context.sync_gtid_capture();
+        self.context.tracking.skip_gtid_snapshot();
         let interactive = self.client_capabilities() & CLIENT_INTERACTIVE != 0;
         let global_interactive = connection::interactive_timeout_secs();
         self.context.sysvars.wait_timeout = connect_wait_timeout_secs(
@@ -3283,7 +3249,10 @@ where
             return self.codec.read_buffered_command(&mut self.stream).await;
         };
         let timed_out = {
-            let read = self.codec.read_buffered_command(&mut self.stream);
+            let started = AtomicBool::new(false);
+            let read = self
+                .codec
+                .read_command_progress(&mut self.stream, Some(&started));
             tokio::pin!(read);
             let first = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
@@ -3294,40 +3263,28 @@ where
             }
             let deadline = idle_timer.wait(idle_timeout);
             tokio::pin!(deadline);
-            // Cursor creation sets this flag before the next command read.
-            // Ordinary connections need no interval and no prepared-map scan
-            // on each poll of the socket.
             let mut cursor_sweep = None;
             loop {
-                let sweep_cursors = self.has_prepared_cursors
-                    || crate::engine::cursor_registry::named_may_need_sweep();
+                let sweep_cursors = !self.cursor_ids.is_empty();
                 if sweep_cursors && cursor_sweep.is_none() {
                     let millis = crate::engine::cursor_registry::max_idle_ms().clamp(1, 1000);
-                    cursor_sweep = Some(tokio::time::interval(std::time::Duration::from_millis(
-                        millis,
-                    )));
+                    let period = std::time::Duration::from_millis(millis);
+                    cursor_sweep = Some(tokio::time::interval_at(
+                        tokio::time::Instant::now() + period,
+                        period,
+                    ));
                 }
                 tokio::select! {
                     result = &mut read => return result,
                     _ = async { cursor_sweep.as_mut().unwrap().tick().await },
                         if sweep_cursors =>
                     {
-                        if crate::engine::cursor_registry::named_may_need_sweep() {
-                            crate::engine::cursor_registry::named_evict_idle();
-                        }
-                        let check = crate::engine::cursor_registry::CursorIdleCheck::now();
-                        self.has_prepared_cursors = false;
-                        for entry in self.prepared.values_mut() {
-                            if let Some(cursor) = &entry.cursor {
-                                if cursor.registry_handle.expire_if_idle(&check) {
-                                    entry.cursor = None;
-                                } else {
-                                    self.has_prepared_cursors = true;
-                                }
-                            }
-                        }
+                        expire_prepared_cursors(&mut self.cursor_ids,&mut self.prepared);
                     },
-                    _ = &mut deadline => break true,
+                    _ = &mut deadline, if !started.load(Ordering::Relaxed) => {
+                        // The read may have consumed the first byte in this poll.
+                        if !started.load(Ordering::Relaxed) {break true;}
+                    },
                     _ = shutdown.as_mut() => return Ok(None),
                     _ = handle.notified() => {
                         if self.kill_flag.load(Ordering::Acquire) { return Ok(None); }
@@ -3516,6 +3473,23 @@ where
         self.write_query_response(response).await
     }
 
+    async fn reset_resources(&mut self) -> Result<(), QueryError> {
+        let engine = Arc::clone(&self.engine);
+        let mut context = self.park_context();
+        let reset = crate::util::blocking_pool::spawn_affine_observed(
+            self.blocking_affinity.as_ref(),
+            self.handle.as_ref(),
+            move || {
+                let result = engine.reset_session(&mut context);
+                (context, result)
+            },
+        )
+        .await;
+        let (context, result) = reset.map_err(|err| self.recover_join_error(err))?;
+        self.restore_context(context);
+        result
+    }
+
     async fn handle_reset_connection(&mut self, payload: &[u8]) -> io::Result<()> {
         if !payload.is_empty() {
             let err = command_err_packet_for_spec(
@@ -3528,39 +3502,16 @@ where
             return Ok(());
         }
 
-        let engine = Arc::clone(&self.engine);
-        let mut context = self.park_context();
-        let reset = crate::util::blocking_pool::spawn_affine_observed(
-            self.blocking_affinity.as_ref(),
-            self.handle.as_ref(),
-            move || {
-                let result = engine.reset_session(&mut context);
-                (context, result)
-            },
-        )
-        .await;
-        let (old_context, result) = match reset {
-            Ok(pair) => pair,
-            Err(join_err) => {
-                let err = self.recover_join_error(join_err);
-                self.context.close_after_response = true;
-                self.write_error_packet(self.command_response_sequence, &err)
-                    .await?;
-                return Ok(());
-            }
-        };
-        if let Err(err) = result {
-            self.restore_context(old_context);
+        if let Err(err) = self.reset_resources().await {
             self.context.close_after_response = true;
             self.write_error_packet(self.command_response_sequence, &err)
                 .await?;
             return Ok(());
         }
 
-        let fresh = match self.engine.fresh_connection_context(&old_context) {
+        let fresh = match self.engine.fresh_connection_context(&self.context) {
             Ok(fresh) => fresh,
             Err(err) => {
-                self.restore_context(old_context);
                 self.context.close_after_response = true;
                 return self
                     .write_error_packet(self.command_response_sequence, &err)
@@ -3569,7 +3520,7 @@ where
         };
         let mut fresh = fresh;
         apply_client_ignore_space(self.capabilities, &mut fresh);
-        self.restore_context(old_context.with_inner(Box::new(fresh)));
+        *self.context = fresh;
         self.clear_prepared();
         self.parsed_statement_l0 = None;
         self.text_statement_l0 = None;
@@ -3578,12 +3529,12 @@ where
         self.registered_replica_guard = None;
         self.semi_sync_replica_requested = false;
         self.dump_server_id = None;
-        crate::engine::cursor_registry::named_close_for_connection(self.connection_id);
+        crate::engine::cbo::trace::clear_connection(self.connection_id);
         self.init_connection_timeouts();
         if let Some(handle) = &self.handle {
             handle.set_identity(
                 self.context.user.clone(),
-                self.process_database.clone().unwrap_or_default(),
+                self.context.current_database.clone(),
                 self.context.authenticated_as.clone(),
             );
             handle.set_connection_attrs(self.context.connection_attrs.clone());
@@ -3781,7 +3732,7 @@ where
             return Err(io::Error::other("COM_CHANGE_USER cleanup failed"));
         }
 
-        crate::engine::cursor_registry::named_close_for_connection(self.connection_id);
+        crate::engine::cbo::trace::clear_connection(self.connection_id);
         self.clear_prepared();
         self.parsed_statement_l0 = None;
         self.text_statement_l0 = None;
@@ -3792,14 +3743,11 @@ where
         self.dump_server_id = None;
         self.context = Box::new(context);
         self.init_connection_timeouts();
-        self.process_database = request
-            .database
-            .as_ref()
-            .map(|_| self.context.current_database.clone());
         if let Some(handle) = &self.handle {
-            handle.set_identity(
+            self.registry.change_identity(
+                handle,
                 self.context.user.clone(),
-                self.process_database.clone().unwrap_or_default(),
+                self.context.current_database.clone(),
                 self.context.authenticated_as.clone(),
             );
             handle.set_connection_attrs(self.context.connection_attrs.clone());
@@ -4371,6 +4319,10 @@ where
     /// Keep the compiled batch/cache and physical row coalescing route, but
     /// encode one OK from each logical statement's own metadata.
     async fn try_handle_text_dml_batch(&mut self, sql: String) -> io::Result<Option<String>> {
+        if self.context.collect_session_track && self.context.tracking.active() {
+            // Each statement must observe its own transaction boundary.
+            return Ok(Some(sql));
+        }
         // A reactor that owns only this connection may block in the batch's
         // row-lock waits without stalling any peer; new connections are still
         // admitted to another reactor. Otherwise use the independent pool so
@@ -5111,11 +5063,6 @@ where
         // 500KB body never gets cloned just to satisfy the `'static`
         // bound on `spawn_blocking`.
         let needs_password_check = self.context.auth_sandbox;
-        let selects_database = sql
-            .trim_start()
-            .split_ascii_whitespace()
-            .next()
-            .is_some_and(|keyword| keyword.eq_ignore_ascii_case("USE"));
         let changes_own_password =
             needs_password_check && is_password_change_statement(&sql, &self.context);
         if needs_txn_admission || looks_like_text_dml_candidate(sql.as_str(), lex_mode) {
@@ -5163,9 +5110,6 @@ where
             }
             None => self.execute_engine_on_worker(sql, http).await,
         };
-        if result.is_ok() && selects_database {
-            self.process_database = Some(self.context.current_database.clone());
-        }
         if result.is_ok() && needs_password_check && changes_own_password {
             self.context.auth_sandbox = false;
             self.context.password_expired = false;
@@ -6028,7 +5972,7 @@ where
             .prepared_memory_bytes
             .saturating_add(prepared.memory_bytes);
         self.prepared.insert(statement_id, prepared);
-        self.publish_prepared_memory();
+        self.publish_prepared_statement(statement_id);
         crate::engine::expr::warn_raw_quoted_literals(&effective_sql);
         crate::engine::executor::warn_successful_source_syntax_with_mode(&effective_sql, mode_bits);
         self.context
@@ -7319,7 +7263,7 @@ where
             sequence_id,
             client_capabilities,
             server_status,
-            self.context.warning_count(),
+            &mut self.context,
         )
         .await?;
         batch.finish().await?;
@@ -7498,7 +7442,7 @@ where
             sequence_id,
             client_capabilities,
             server_status,
-            self.context.warning_count(),
+            &mut self.context,
         )
         .await?;
         batch.finish().await
@@ -8385,7 +8329,9 @@ where
                     .unwrap_or_else(crate::engine::cancel::QueryCancelToken::noop),
                 registry_handle,
             });
-            self.has_prepared_cursors = true;
+            if !self.cursor_ids.contains(&statement_id) {
+                self.cursor_ids.push(statement_id);
+            }
         }
         self.write_result_set_metadata_only(&columns, status, self.command_response_sequence)
             .await?;
@@ -8422,7 +8368,7 @@ where
                 sequence_id,
                 client_capabilities,
                 server_status,
-                self.context.warning_count(),
+                &mut self.context,
             )
             .await?;
         }
@@ -8847,7 +8793,7 @@ where
             sequence_id,
             client_capabilities,
             server_status,
-            self.context.warning_count(),
+            &mut self.context,
         )
         .await?;
         batch.finish().await
@@ -8869,7 +8815,12 @@ where
                 if self.context.temp_tables.is_empty() {
                     self.closed_select = ClosedSelect::take_from(prepared, self.engine.as_ref());
                 }
-                self.publish_prepared_memory();
+                if let Some(handle) = &self.handle {
+                    handle.set_protocol_prepared_memory_bytes(self.prepared_memory_bytes);
+                    if crate::engine::perf_setup::enabled() {
+                        handle.remove_protocol_prepared(statement_id);
+                    }
+                }
             }
         }
         Ok(())
@@ -9002,7 +8953,6 @@ where
         let sql = format!("USE `{}`", db_name.replace('`', "``"));
         match self.execute_engine_blocking(sql).await {
             Ok(_) => {
-                self.process_database = Some(self.context.current_database.clone());
                 let ok = self.ok_packet();
                 self.codec
                     .write_packet(&mut self.stream, self.command_response_sequence, &ok)
@@ -11299,14 +11249,36 @@ async fn write_result_set_terminator_batched<W>(
     sequence_id: u8,
     client_capabilities: u32,
     server_status: u16,
-    warnings: u16,
+    context: &mut SessionContext,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
+    let warnings = context.warning_count();
     if client_capabilities & CLIENT_DEPRECATE_EOF != 0 {
+        if client_capabilities & CLIENT_SESSION_TRACK != 0 {
+            let (info, changed) = context.take_track_payload(true);
+            if changed {
+                let mut payload = Vec::new();
+                ok_packet_with_full_payload_capabilities_into(
+                    0,
+                    0,
+                    server_status | SERVER_SESSION_STATE_CHANGED,
+                    warnings,
+                    "",
+                    &info,
+                    client_capabilities,
+                    &mut payload,
+                );
+                payload[0] = 0xfe;
+                return batch.write_packet(sequence_id, &payload).await;
+            }
+        }
         let payload = eof_as_ok_packet_with_status_warnings(server_status, warnings);
         return batch.write_packet(sequence_id, &payload).await;
+    }
+    if client_capabilities & CLIENT_SESSION_TRACK != 0 && context.tracking.transaction_info != 0 {
+        context.finish_tracked_statement(true);
     }
     let payload = eof_packet_with_status_warnings(server_status, warnings);
     batch.write_packet(sequence_id, &payload).await
@@ -11341,7 +11313,7 @@ impl StreamCompletion {
             self.sequence_id,
             self.client_capabilities,
             self.server_status,
-            context.warning_count(),
+            context,
         )
         .await?;
         batch.finish().await?;

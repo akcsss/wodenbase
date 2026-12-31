@@ -1277,6 +1277,11 @@ pub(crate) fn spawn_memory_pressure_worker(
         move |shutdown| {
             while !shutdown.wait_timeout(std::time::Duration::from_millis(200)) {
                 crate::util::connection_dispatch::poll_reactor_reclaim();
+                // One maintenance pass for all frontends, including idle REST
+                // sessions. Cursor destruction runs outside the registry lock.
+                if crate::engine::cursor_registry::named_may_need_sweep() {
+                    crate::engine::cursor_registry::named_evict_idle();
+                }
                 // Hard admission remains active with idle reclaim disabled.
                 #[cfg(not(test))]
                 crate::engine::memory_reclaimer::refresh_pressure_if_due();

@@ -1764,3 +1764,39 @@ async fn phase4_memory_shrink_preserves_zero_charge_cleanup() {
     drop(held);
     assert!(state.memory(1 << 20).is_ok());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rest_session_releases_named_cursor_and_publishes_variables() {
+    let (_dir, engine) = engine();
+    let state = runtime::State::new(
+        RestConfig::from_startup().unwrap(),
+        engine.clone(),
+        engine.registry().clone(),
+    );
+    let s = create_session(state.clone(), identity(&engine), Some("test".into()))
+        .await
+        .unwrap();
+    let id = s.context.lock().as_ref().unwrap().connection_id;
+    for sql in [
+        "SET SESSION wait_timeout=77",
+        "DECLARE rest_cursor CURSOR FOR SELECT 1",
+    ] {
+        let (status, body) = query(state.clone(), s.clone(), json!({"sql":sql}), false).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    let named = || {
+        crate::engine::cursor_registry::named_snapshot()
+            .iter()
+            .any(|c| c.connection_id == id)
+    };
+    assert!(named());
+    let rows = engine
+        .registry()
+        .variable_snapshots(Some(id.into()), None, Some("wait_timeout"));
+    s.close().await.unwrap();
+    assert!(!named());
+    assert_eq!(
+        rows,
+        vec![(id, vec![("wait_timeout".to_string(), "77".to_string())])]
+    );
+}

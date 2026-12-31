@@ -238,6 +238,7 @@ pub(super) fn begin_transaction_with(
 
     if consistent_snapshot {
         if session.effective_isolation() == IsolationLevel::RepeatableRead {
+            session.track_snapshot();
             if effective_ro {
                 // Read-only consistent snapshot: pin the snapshot at BEGIN.
                 session.next_txn_read_only = None;
@@ -310,6 +311,7 @@ pub(super) fn finish_transaction_with_completion(
     if is_rollback {
         crate::engine::cancel::set_diagnostic_stage("rollback");
         rollback_session_txn(db, session)?;
+        session.tracking.skip_gtid_snapshot();
     } else {
         crate::engine::cancel::set_diagnostic_stage("commit");
         commit_session_txn(db, session)?;
