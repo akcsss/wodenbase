@@ -251,6 +251,7 @@ pub(crate) enum InternalErrorKind {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AdditionalErrorDetails {
+    memory: Option<crate::engine::executor::mem_budget::AdmissionFailure>,
     followup_errors: Vec<QueryError>,
     data_lock_retry: Option<std::sync::Arc<crate::storage::DataLockRetry>>,
 }
@@ -525,6 +526,35 @@ impl QueryError {
 
     pub(crate) const fn is_internal(&self, kind: InternalErrorKind) -> bool {
         matches!(self.internal_kind, Some(current) if current as u8 == kind as u8)
+    }
+
+    /// Stay attached to this error across worker handoffs. A process-wide
+    /// last-failure sample may already belong to a different statement.
+    pub(crate) fn with_memory_failure(
+        mut self,
+        failure: Option<crate::engine::executor::mem_budget::AdmissionFailure>,
+    ) -> Self {
+        if failure.is_some() {
+            std::sync::Arc::make_mut(
+                self.additional_details.get_or_insert_with(Default::default),
+            )
+            .memory = failure;
+        }
+        self
+    }
+
+    pub(crate) fn memory_failure(
+        &self,
+    ) -> Option<crate::engine::executor::mem_budget::AdmissionFailure> {
+        self.additional_details.as_ref()?.memory
+    }
+
+    pub(crate) fn at_memory_site(self, site: &'static std::panic::Location<'static>) -> Self {
+        let Some(mut failure) = self.memory_failure() else {
+            return self;
+        };
+        failure.site = Some(site);
+        self.with_memory_failure(Some(failure))
     }
 
     pub(crate) fn with_data_lock_retry(mut self, wait: crate::storage::DataLockRetry) -> Self {

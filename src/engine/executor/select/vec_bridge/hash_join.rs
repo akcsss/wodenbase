@@ -2778,6 +2778,17 @@ pub(super) fn try_build_vec_hash_join_input<'a>(
     txn: TxnView,
     plan: &'a PhysicalPlan,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
+    build_hash_join_input(db, txn, plan, None)
+}
+
+/// A late-fetch TopK may supply a narrow scan for one direct child.
+/// Keep all join keys, residuals, spill paths and output pruning here.
+pub(super) fn build_hash_join_input<'a>(
+    db: &'a Arc<Database>,
+    txn: TxnView,
+    plan: &'a PhysicalPlan,
+    mut narrow: Option<(&'a PhysicalPlan, VecBatchInput<'a>)>,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     use crate::parser::JoinType;
 
     if matches!(
@@ -2840,10 +2851,19 @@ pub(super) fn try_build_vec_hash_join_input<'a>(
         BuildSide::Left => (left.as_ref(), left_keys, right.as_ref(), right_keys, true),
     };
 
-    let Some(build_input) = try_native_vec_input_stream(db, txn, build_plan)? else {
+    let mut child = |input: &'a PhysicalPlan| {
+        if narrow
+            .as_ref()
+            .is_some_and(|(scan, _)| std::ptr::eq(*scan, input))
+        {
+            return Ok(narrow.take().map(|(_, stream)| stream));
+        }
+        try_native_vec_input_stream(db, txn, input)
+    };
+    let Some(build_input) = child(build_plan)? else {
         return Ok(None);
     };
-    let Some(probe_input) = try_native_vec_input_stream(db, txn, probe_plan)? else {
+    let Some(probe_input) = child(probe_plan)? else {
         return Ok(None);
     };
 

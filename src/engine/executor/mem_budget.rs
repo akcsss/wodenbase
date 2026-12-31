@@ -492,8 +492,9 @@ fn category_slot(category: ControlledMemoryCategory) -> usize {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionFailure {
+    pub site: Option<&'static std::panic::Location<'static>>,
     pub category: ControlledMemoryCategory,
     pub boundary: &'static str,
     pub requested: usize,
@@ -518,17 +519,20 @@ fn record_controlled_rejection(
     used: usize,
     limit: usize,
     critical: bool,
-) {
-    *LAST_FAILURE.lock() = Some(AdmissionFailure {
+) -> AdmissionFailure {
+    let failure = AdmissionFailure {
+        site: None,
         category,
         boundary,
         requested,
         used,
         limit,
         critical,
-    });
+    };
+    *LAST_FAILURE.lock() = Some(failure);
     CONTROLLED_REJECTIONS.fetch_add(1, Ordering::Relaxed);
     CONTROLLED_REJECTIONS_BY_CATEGORY[category_slot(category)].fetch_add(1, Ordering::Relaxed);
+    failure
 }
 
 #[cfg(test)]
@@ -570,7 +574,7 @@ fn charge_controlled_once(
     if is_buffer {
         let limit = controlled_buffer_limit_bytes();
         if try_atomic_add_bounded(&CONTROLLED_BUFFER_USED, bytes, limit).is_none() {
-            if record_rejection {
+            let failure = record_rejection.then(|| {
                 record_controlled_rejection(
                     category,
                     "buffer capacity",
@@ -578,8 +582,8 @@ fn charge_controlled_once(
                     controlled_buffer_used_bytes(),
                     limit,
                     critical,
-                );
-            }
+                )
+            });
             return Err(crate::storage::error(crate::error::catalog::ER_OUTOFMEMORY,
                 format!(
                     "controlled buffer memory target exceeded: tried to allocate {} bytes for {:?}, used {} / {}",
@@ -588,7 +592,7 @@ fn charge_controlled_once(
                     CONTROLLED_BUFFER_USED.load(Ordering::Acquire),
                     limit
                 ),
-            ));
+            ).with_memory_failure(failure));
         }
     }
     // Reserve against stable capacity first. The physical gate can then
@@ -602,7 +606,7 @@ fn charge_controlled_once(
         if is_buffer {
             saturating_atomic_sub(&CONTROLLED_BUFFER_USED, bytes);
         }
-        if record_rejection {
+        let failure = record_rejection.then(|| {
             record_controlled_rejection(
                 category,
                 "controlled memory",
@@ -610,8 +614,8 @@ fn charge_controlled_once(
                 controlled_bytes(),
                 limit,
                 critical,
-            );
-        }
+            )
+        });
         return Err(crate::storage::error(crate::error::catalog::ER_OUTOFMEMORY,
             format!(
                 "controlled memory target exceeded: tried to allocate {} bytes for {:?}, used {} / {}",
@@ -620,7 +624,7 @@ fn charge_controlled_once(
                 CONTROLLED_MEMORY_USED.load(Ordering::Acquire),
                 limit
             ),
-        ));
+        ).with_memory_failure(failure));
     };
     let category_counter = category_counter(category);
     let category_total = if category == ControlledMemoryCategory::PerformanceSchema {
@@ -631,7 +635,7 @@ fn charge_controlled_once(
             if is_buffer {
                 saturating_atomic_sub(&CONTROLLED_BUFFER_USED, bytes);
             }
-            if record_rejection {
+            let failure = record_rejection.then(|| {
                 record_controlled_rejection(
                     category,
                     "performance schema",
@@ -639,8 +643,8 @@ fn charge_controlled_once(
                     category_counter.load(Ordering::Relaxed),
                     category_limit,
                     critical,
-                );
-            }
+                )
+            });
             return Err(crate::storage::error(
                 crate::error::catalog::ER_OUTOFMEMORY,
                 format!(
@@ -649,7 +653,7 @@ fn charge_controlled_once(
                     category_counter.load(Ordering::Acquire),
                     category_limit
                 ),
-            ));
+            ).with_memory_failure(failure));
         };
         category_total
     } else {
@@ -701,10 +705,10 @@ fn charge_controlled_once(
         if is_buffer {
             saturating_atomic_sub(&CONTROLLED_BUFFER_USED, bytes);
         }
-        if record_rejection {
-            record_controlled_rejection(category, boundary, bytes, used, ceiling, critical);
-        }
-        return Err(error);
+        let failure = record_rejection.then(|| {
+            record_controlled_rejection(category, boundary, bytes, used, ceiling, critical)
+        });
+        return Err(error.with_memory_failure(failure));
     }
     record_category_bytes_in(category, bytes, category_total);
     // The peak only grows; skip the contended read-modify-write once the
@@ -2622,7 +2626,7 @@ impl MemBudget {
     pub fn force_charge(&self, bytes: usize) -> Result<(), QueryError> {
         let site = std::panic::Location::caller();
         self.force_charge_recoverable(bytes).map_err(|error| {
-            self.latch_terminal_oom(error.map_message(|message| {
+            self.latch_terminal_oom(error.at_memory_site(site).map_message(|message| {
                 format!(
                     "{message}; reservation site={}:{}",
                     site.file(),
@@ -2752,6 +2756,15 @@ fn memory_limit_error(want: usize, used: usize, limit: usize) -> QueryError {
             want, used, limit
         ),
     )
+    .with_memory_failure(Some(AdmissionFailure {
+        category: ControlledMemoryCategory::Executor,
+        boundary: "query memory",
+        requested: want,
+        used,
+        limit,
+        critical: false,
+        site: None,
+    }))
 }
 
 /// RAII guard that releases the charged bytes on drop. Used for
@@ -3172,7 +3185,7 @@ impl ScopedCharge {
         if let Some(budget) = &self.budget {
             let site = std::panic::Location::caller();
             budget.charge(extra).map_err(|error| {
-                error.map_message(|message| {
+                error.at_memory_site(site).map_message(|message| {
                     format!(
                         "{message}; reservation site={}:{}",
                         site.file(),
@@ -4679,6 +4692,7 @@ mod memory_review_1213 {
         assert!(after.attempts > before.attempts);
         assert_eq!(after.oom_after_retry - before.oom_after_retry, 1);
         let failure = last_admission_failure().expect("missing final refusal");
+        assert_eq!(error.memory_failure(), Some(failure));
         assert_eq!(failure.boundary, "controlled memory");
         assert_eq!(failure.requested, failure.limit + 1);
         assert!(!failure.critical);

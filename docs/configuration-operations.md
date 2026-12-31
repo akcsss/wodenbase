@@ -25,6 +25,19 @@ DDL/slow diagnostic lines share this gate. Client errors and statement/error
 counters remain available; explicitly enabled audit, general, and slow query
 logs keep their own settings and destinations.
 
+The error log separately records bounded `[memory-rejection]` summaries
+for statements that finish with a tracked memory admission error (1037).
+Each line includes the connection ID, the Performance Schema digest hash
+when available, the failed reservation's category, boundary and byte
+counts, and the source location when known. The controlled memory,
+ordinary SQL limit and host pressure fields describe the sample at logging
+time. A dash indicates an unavailable digest or source location.
+The summaries contain no SQL text, parameters or client error messages.
+They are independent of `WB_FAILED_SQL_LOG` and limited to eight per
+one-second window across the process. The first line in the next active
+window reports the suppressed count. Recovered spill attempts, user-defined
+conditions and errors without admission information do not produce a line.
+
 ## Backup Resource Budgets
 
 The following startup options also accept the corresponding `WB_` environment

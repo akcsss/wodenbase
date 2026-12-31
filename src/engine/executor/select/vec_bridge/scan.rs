@@ -2634,6 +2634,15 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
     txn: TxnView,
     plan: &'a PhysicalPlan,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
+    build_index_batch_scan(db, txn, plan, None)
+}
+
+pub(super) fn build_index_batch_scan<'a>(
+    db: &'a Arc<Database>,
+    txn: TxnView,
+    plan: &'a PhysicalPlan,
+    address_projection: Option<(&crate::planner::PlanTable, &[usize])>,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let (table, index, mut access, covering, filter, projected_columns, parallel_degree) =
         match plan {
             PhysicalPlan::IndexLookup {
@@ -2772,6 +2781,10 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
     if index.is_global() {
         return Ok(None);
     }
+    let (table, projection) = match address_projection {
+        Some((table, projection)) => (table, Some(projection)),
+        None => (table, projected_columns.as_deref().map(Vec::as_slice)),
+    };
     let txn = crate::engine::executor::temporal::txn_for_table(txn, table);
     if let vec_index_scan::IndexBatchAccess::Range { low, high, .. } = &mut access {
         crate::planner::boolean_range::refine_runtime(
@@ -2800,15 +2813,13 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
         }
         (_, predicate) => predicate.cloned(),
     };
-    let projection = projected_columns
-        .as_deref()
-        .map(|columns| columns.as_slice());
     let template = build_scan_template(table, projection);
     if template.is_empty() {
         return Ok(None);
     }
     let schema = template_to_batch_schema(&template);
-    let mut predicate_first = if !covering
+    let mut predicate_first = if address_projection.is_none()
+        && !covering
         && parallel_degree.is_none()
         && !table.schema.is_partitioned()
         && matches!(&access, vec_index_scan::IndexBatchAccess::Range { .. })

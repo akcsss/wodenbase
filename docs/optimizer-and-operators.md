@@ -395,6 +395,16 @@ same statement snapshot. This also works without a primary key.
 `deferred_sort_rows` on the `TopK` node. Dirty reads, sampling, historical
 table references and runtime filters use the ordinary scan path.
 
+A small vectorized ordered window over a hash join can also defer wide
+output columns from one noncovering index range scan. The window must
+contain at most 256 rows including the offset. Both join keys and sort
+keys must be direct columns, and the join must have no residual predicate.
+Scan predicates, join keys and ordering columns remain in the first pass.
+The join preserves matching duplicates and outer rows before the window
+is applied. Winning rows use the same statement snapshot for the heap
+fetch. The executor can return multiple batches to limit wide payloads.
+Ineligible plans retain their normal scan and join behavior.
+
 For a small unordered page over a materialized derived table followed by
 `LEFT JOIN`s, the optimizer can push a filter on the preserved side into
 the derived table, trim unused columns and cap its output at `offset + limit`.

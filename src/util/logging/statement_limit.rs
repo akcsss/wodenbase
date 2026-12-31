@@ -76,6 +76,67 @@ pub(crate) fn bounded_text(text: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{} [truncated]", &text[..end]))
 }
 
+/// A separate, process-wide limit for numeric memory admission events.
+/// Only an error returned by a completed statement can reach this gate.
+/// Neither SQL text nor the client error message is a diagnostic input.
+pub(crate) struct MemoryFailureLog {
+    connection: u32,
+    failure: crate::engine::executor::mem_budget::AdmissionFailure,
+    digest: Option<std::sync::Arc<str>>,
+    suppressed: u64,
+}
+
+impl MemoryFailureLog {
+    pub(crate) fn admit(connection: u32, error: &crate::types::QueryError) -> Option<Self> {
+        let failure = error.memory_failure()?;
+        static LIMIT: OnceLock<Mutex<FailureLimit>> = OnceLock::new();
+        let now = Instant::now();
+        let (admitted, suppressed) = LIMIT
+            .get_or_init(|| Mutex::new(FailureLimit::new(now)))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(now);
+        admitted.then(|| Self {
+            connection,
+            failure,
+            suppressed,
+            digest: None,
+        })
+    }
+
+    pub(crate) fn set_digest(&mut self, digest: &std::sync::Arc<str>) {
+        if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.digest = Some(digest.clone());
+        }
+    }
+}
+
+impl std::fmt::Display for MemoryFailureLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::engine::executor::mem_budget;
+        let (available, pending, _, critical) = crate::engine::memory_reclaimer::pressure_status();
+        let rejection = &self.failure;
+        write!(f, "[memory-rejection] errno=1037 conn={} digest={} category={:?} boundary={:?} requested_bytes={} used_bytes={} limit_bytes={} controlled_bytes={} sql_limit_bytes={} host_available_bytes={} pending_growth_bytes={} host_critical={} suppressed={} site=",
+            self.connection, self.digest.as_deref().unwrap_or("-"),
+            rejection.category, rejection.boundary, rejection.requested,
+            rejection.used, rejection.limit, mem_budget::controlled_bytes(),
+            mem_budget::operational_memory_limit_bytes(), available, pending,
+            critical, self.suppressed)?;
+        match rejection.site {
+            Some(site) => write!(f, "{}:{}", site.file(), site.line()),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+// Digest collection may be disabled. Even on those early returns, report
+// the admission failure once, without hashing SQL or allocating a new digest.
+impl Drop for MemoryFailureLog {
+    fn drop(&mut self) {
+        super::log_message(&*self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +160,28 @@ mod tests {
         let bounded = bounded_text(&long);
         assert!(bounded.len() <= MAX_TEXT_BYTES + 12);
         assert!(bounded.ends_with(" [truncated]"));
+    }
+
+    #[test]
+    fn memory_report_keeps_original_charge_and_never_includes_statement_text() {
+        use crate::engine::executor::mem_budget::{self, MemBudget, ScopedCharge};
+        use std::sync::Arc;
+        let error = mem_budget::with_query_budget(Arc::new(MemBudget::new(256)), || {
+            ScopedCharge::new(0).add(4096).unwrap_err()
+        });
+        let unrelated =
+            crate::types::QueryError::user_defined(1037, "HY001", "private payload").unwrap();
+        assert!(MemoryFailureLog::admit(42, &unrelated).is_none());
+        let error = error.clone().map_message(|_| "private payload".into());
+        let mut report = MemoryFailureLog::admit(42, &error).unwrap();
+        report.set_digest(&Arc::from("SELECT 'private payload'"));
+        let text = report.to_string();
+        assert!(text.contains("errno=1037 conn=42 digest=-"));
+        assert!(text.contains("requested_bytes=4096 used_bytes=0 limit_bytes=256"));
+        assert!(text.contains("statement_limit.rs:"));
+        assert!(!text.contains("private"));
+        let hash: Arc<str> = "a".repeat(64).into();
+        report.set_digest(&hash);
+        assert!(report.to_string().contains(&format!("digest={hash}")));
     }
 }

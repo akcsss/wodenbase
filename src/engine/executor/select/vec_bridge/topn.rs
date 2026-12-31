@@ -5203,6 +5203,13 @@ pub(super) fn try_build_vec_topn_input<'a>(
             return Ok(Some(late));
         }
     }
+    if matches!(input, PhysicalPlan::HashJoin { .. }) && parallel_workers == 1 {
+        if let Some(late) =
+            super::late_topk::build_join(db, txn, plan, input, &keys, k, output_offset)?
+        {
+            return Ok(Some(late));
+        }
+    }
     if let Some(fused) =
         try_build_hidden_first_value_topn_input(db, txn, input, &keys, k, output_offset)?
     {

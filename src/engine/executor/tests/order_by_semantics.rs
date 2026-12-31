@@ -714,3 +714,118 @@ fn sorted_inner_lookup_refills_after_missing_and_null_keys() {
     .1;
     assert_eq!(sparse, full[full.len() - 2..]);
 }
+
+#[test]
+fn hash_join_topk_fetches_only_winning_payloads_and_preserves_duplicates() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE facts (id INT PRIMARY KEY, k INT, a MEDIUMBLOB, b BLOB)",
+        "CREATE TABLE dims (k INT, x INT)",
+        "INSERT INTO facts SELECT n,n % 3,REPEAT(CONCAT(n,'-'),128),IF(n%2=0,'even',NULL) FROM generate_series(1,1024) g(n)",
+        "INSERT INTO dims VALUES (1,7),(1,9),(2,8)",
+        "ANALYZE TABLE facts,dims",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    for kind in ["JOIN", "LEFT JOIN"] {
+        let query = format!("SELECT /*+ ORDERED HASH_JOIN(f,d) */ f.id,d.x,f.a,f.b FROM facts f FORCE INDEX(PRIMARY) {kind} dims d ON f.k=d.k WHERE f.id>990 ORDER BY f.id,d.x");
+        let plan = explain_analyze_tree(&engine, &format!("{query} LIMIT 5"));
+        assert!(plan.contains("deferred_sort_rows=5"), "{plan}");
+        let (names, full) =
+            columns_and_rows(engine.execute(&query).unwrap().materialize().unwrap());
+        assert_eq!(full.len(), if kind == "JOIN" { 35 } else { 46 });
+        assert_eq!(full[0][0], Value::Int(991));
+        assert_eq!(full[0][2], full[1][2]);
+        assert_ne!(full[0][2], full[2][2]);
+        assert_eq!(full[0][3], Value::Null);
+        assert_ne!(full[2][3], Value::Null);
+        let mut session = SessionContext::default();
+        engine
+            .execute_with_session(
+                &mut session,
+                &format!("PREPARE page FROM '{query} LIMIT ?,?'"),
+            )
+            .unwrap();
+        for (offset, limit) in [(0, 5), (1, 4), (2, 0), (32, 8), (60, 1)] {
+            engine
+                .execute_with_session(&mut session, &format!("SET @s={offset}, @n={limit}"))
+                .unwrap();
+            let (cols, page) = columns_and_rows(
+                engine
+                    .execute_with_session(&mut session, "EXECUTE page USING @s,@n")
+                    .unwrap()
+                    .materialize()
+                    .unwrap(),
+            );
+            assert_eq!(cols, names);
+            assert_eq!(
+                page,
+                full.iter()
+                    .skip(offset)
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    // All wide columns used by filters or ordering must stay available.
+    let sql = "SELECT /*+ ORDERED HASH_JOIN(f,d) */ f.id,f.a,f.b FROM facts f FORCE INDEX(PRIMARY) JOIN dims d ON f.k=d.k WHERE f.id>990 AND f.b IS NOT NULL ORDER BY f.a DESC,f.id";
+    let (_, all) = columns_and_rows(engine.execute(sql).unwrap().materialize().unwrap());
+    let (_, page) = columns_and_rows(
+        engine
+            .execute(&format!("{sql} LIMIT 3"))
+            .unwrap()
+            .materialize()
+            .unwrap(),
+    );
+    assert_eq!(page, all[..3]);
+}
+
+#[test]
+fn hash_join_topk_uses_original_read_view_for_late_blob() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE facts (id INT PRIMARY KEY, k INT, a MEDIUMBLOB)",
+        "CREATE TABLE dims (k INT, x INT)",
+        "INSERT INTO facts SELECT n,n % 3,REPEAT('z',500) FROM generate_series(1,1024) g(n)",
+        "INSERT INTO dims VALUES (1,7),(2,8)",
+        "ANALYZE TABLE facts,dims",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT /*+ ORDERED HASH_JOIN(f,d) */ f.a,d.x,f.id FROM facts f FORCE INDEX(PRIMARY) JOIN dims d ON f.k=d.k WHERE f.id>990 ORDER BY f.id DESC LIMIT 3";
+    let plan = explain_analyze_tree(&engine, sql);
+    assert!(plan.contains("deferred_sort_rows=3"), "{plan}");
+    let mut reader = SessionContext::default();
+    reader.connection_id = 102;
+    engine
+        .execute_with_session(
+            &mut reader,
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        )
+        .unwrap();
+    engine.execute_with_session(&mut reader, "BEGIN").unwrap();
+    let page = |session: &mut SessionContext| {
+        columns_and_rows(
+            engine
+                .execute_with_session(session, sql)
+                .unwrap()
+                .materialize()
+                .unwrap(),
+        )
+        .1
+    };
+    let original = page(&mut reader);
+    assert_eq!(original[0][2], Value::Int(1024));
+    engine
+        .execute("UPDATE facts SET a='new' WHERE id=1024")
+        .unwrap();
+    engine.execute("DELETE FROM facts WHERE id=1022").unwrap();
+    assert_eq!(page(&mut reader), original);
+    engine
+        .execute_with_session(&mut reader, "ROLLBACK")
+        .unwrap();
+    assert_ne!(page(&mut reader)[0][0], original[0][0]);
+}

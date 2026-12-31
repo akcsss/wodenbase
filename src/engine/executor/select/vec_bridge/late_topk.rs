@@ -129,6 +129,225 @@ pub(super) fn build<'a>(
         }))
     })?
     .expect("native scan");
+    order_and_fetch(
+        db,
+        txn,
+        plan,
+        keys,
+        k,
+        0,
+        scan,
+        sources,
+        table,
+        output,
+        Vec::new(),
+    )
+}
+
+/// Carry heap addresses in place of wide output-only slots. Keeping the
+/// slot count fixed preserves the planner's joined projection and sort keys.
+/// Eligibility is decided before opening either input of the join.
+pub(super) fn build_join<'a>(
+    db: &'a Arc<Database>,
+    txn: TxnView,
+    plan: &'a PhysicalPlan,
+    input: &'a PhysicalPlan,
+    keys: &TopNKeyPlan,
+    k: usize,
+    offset: usize,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        left_keys,
+        right_keys,
+        join_type,
+        residual: None,
+        output_projection,
+        ..
+    } = input
+    else {
+        return Ok(None);
+    };
+    if k == 0
+        || k > 256
+        || txn.dirty_read
+        || !matches!(
+            join_type,
+            crate::parser::JoinType::Inner
+                | crate::parser::JoinType::Left
+                | crate::parser::JoinType::Right
+                | crate::parser::JoinType::Full
+        )
+        || !keys
+            .sources
+            .iter()
+            .all(|s| matches!(s, TopNKeySource::Column(_)))
+        || !left_keys
+            .iter()
+            .chain(right_keys.iter())
+            .all(is_simple_column_ref)
+    {
+        return Ok(None);
+    }
+
+    for (scan, join_keys, is_left) in [
+        (left.as_ref(), left_keys, true),
+        (right.as_ref(), right_keys, false),
+    ] {
+        let PhysicalPlan::IndexRangeScan {
+            table,
+            index,
+            projected_columns,
+            filter,
+            covering: false,
+            ..
+        } = scan
+        else {
+            continue;
+        };
+        let schema = &table.schema;
+        if schema.system
+            || schema.id == 0
+            || schema.is_partitioned()
+            || index.is_global()
+            || table.system_time.is_some()
+            || table.sample.is_some()
+            || table.json_projection.is_some()
+            || schema.find_column_index("rowid").is_some()
+            || schema
+                .columns
+                .iter()
+                .any(|c| c.generated_expr.is_some() && !c.generated_stored)
+        {
+            continue;
+        }
+        let mut projection =
+            scan_projection_columns(table, projected_columns.as_deref().map(Vec::as_slice));
+        let start = if is_left {
+            0
+        } else {
+            plan_output_template(left).len()
+        };
+        let original_slot = |slot: usize| {
+            let joined = match output_projection {
+                Some(slots) => *slots.get(slot)?,
+                None => slot,
+            };
+            joined.checked_sub(start).filter(|&i| i < projection.len())
+        };
+        let mut needed = std::collections::BTreeSet::new();
+        if !join_keys
+            .iter()
+            .chain(filter.iter())
+            .all(|expr| super::super::plan::collect_table_column_refs(expr, schema, &mut needed))
+        {
+            continue;
+        }
+        for source in &keys.sources {
+            if let TopNKeySource::Column(slot) = source {
+                if let Some(i) = original_slot(*slot) {
+                    needed.insert(projection[i]);
+                }
+            }
+        }
+        let mut output = Vec::new();
+        let mut slots = Vec::new();
+        let mut deferred = Vec::new();
+        for (slot, field) in keys.template.iter().enumerate() {
+            let Some(i) = original_slot(slot) else {
+                continue;
+            };
+            let col = projection[i];
+            if !needed.contains(&col)
+                && (matches!(
+                    field.column_type,
+                    ColumnType::Blob | ColumnType::Json | ColumnType::Geometry | ColumnType::Vector
+                ) || (field.column_type == ColumnType::VarString
+                    && field.source.length.is_some_and(|n| n >= 4096)))
+            {
+                deferred.push(i);
+                output.push(col);
+                slots.push(slot);
+            }
+        }
+        if slots.is_empty() {
+            continue;
+        }
+        // Query-only ROWID uses the same MRR visibility and repair handling
+        // as ordinary projections. Never mutate the cached PlanTable.
+        let address_schema = Arc::new(crate::storage::rowid::query_schema(schema));
+        let Some(address) = crate::storage::rowid::query_column_index(&address_schema) else {
+            continue;
+        };
+        for i in deferred {
+            projection[i] = address;
+        }
+        let narrow =
+            crate::planner::PlanTable::new(table.table_id, address_schema, table.alias.clone());
+        let Some(source) = compile_with_analysis(scan, || {
+            Ok(
+                match super::scan::build_index_batch_scan(
+                    db,
+                    txn,
+                    scan,
+                    Some((&narrow, &projection)),
+                )? {
+                    Some(input) => NativeCompileOutcome::Native(input),
+                    None => NativeCompileOutcome::Fallback(
+                        analyze_stats::VectorFallbackReason::UnsupportedPlan,
+                    ),
+                },
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let Some(join) = compile_with_analysis(input, || {
+            Ok(
+                match super::hash_join::build_hash_join_input(db, txn, input, Some((scan, source)))?
+                {
+                    Some(input) => NativeCompileOutcome::Native(input),
+                    None => NativeCompileOutcome::Fallback(
+                        analyze_stats::VectorFallbackReason::UnsupportedPlan,
+                    ),
+                },
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        return order_and_fetch(
+            db,
+            txn,
+            plan,
+            keys,
+            k,
+            offset,
+            join,
+            keys.sources.clone(),
+            table,
+            output,
+            slots,
+        );
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn order_and_fetch<'a>(
+    db: &'a Arc<Database>,
+    txn: TxnView,
+    plan: &'a PhysicalPlan,
+    keys: &TopNKeyPlan,
+    k: usize,
+    offset: usize,
+    scan: VecBatchInput<'a>,
+    sources: Vec<TopNKeySource>,
+    table: &'a crate::planner::PlanTable,
+    output: Vec<usize>,
+    join_slots: Vec<usize>,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     // A lookup can reject arbitrary candidates. Keep the complete
     // ordered address stream (including spill runs) for a Sort driver.
     // Only a real TopK is allowed to discard the tail.
@@ -184,7 +403,7 @@ pub(super) fn build<'a>(
             collations: keys.collations.clone(),
             parallel_workers: 1,
             k,
-            offset: 0,
+            offset,
             output: None,
             reservation: None,
             exact_rand_index_top_one: None,
@@ -198,6 +417,7 @@ pub(super) fn build<'a>(
             plan,
             table,
             output,
+            join_slots,
             ordered,
             pending: None,
             batch_rows: k,
@@ -214,6 +434,7 @@ struct Fetch<'a> {
     plan: &'a PhysicalPlan,
     table: &'a crate::planner::PlanTable,
     output: Vec<usize>,
+    join_slots: Vec<usize>,
     ordered: Box<dyn BatchOperator + 'a>,
     pending: Option<(Batch, usize)>,
     batch_rows: usize,
@@ -241,31 +462,64 @@ impl BatchOperator for Fetch<'_> {
             },
         };
         let remaining = batch.visible_rows() - start;
-        let count = remaining.min(self.batch_rows);
-        let ids = batch.columns().last().expect("row address lane");
+        let target = remaining.min(self.batch_rows);
+        let address_slot = self
+            .join_slots
+            .first()
+            .copied()
+            .unwrap_or(batch.columns().len() - 1);
+        let ids = &batch.columns()[address_slot];
         let mut charge = mem_budget::ScopedCharge::new(0);
-        let mut output = ScanBatchBuilder::new(self.schema.clone(), count);
-        for row in batch.visible_indices().skip(start).take(count) {
+        let mut output = ScanBatchBuilder::new(self.schema.clone(), target);
+        let mut count = 0;
+        let byte_target = mem_budget::current_budget()
+            .map_or(4 << 20, |b| (b.limit() / 16).clamp(64 << 10, 4 << 20));
+        for row in batch.visible_indices().skip(start).take(target) {
             crate::engine::cancel::check_cancelled()?;
-            let Value::Int(address) = ids.try_value_at(row)? else {
-                return Err(
-                    crate::error::catalog::ER_INTERNAL_ERROR.error("invalid sort heap row address")
-                );
+            let address = match ids.try_value_at(row)? {
+                Value::Int(address) => Some(address as u64),
+                Value::UInt(address) => Some(address),
+                Value::Null if !self.join_slots.is_empty() => None,
+                _ => {
+                    return Err(crate::error::catalog::ER_INTERNAL_ERROR
+                        .error("invalid sort heap row address"))
+                }
             };
-            let (_, id) = crate::storage::rowid::decode(address as u64);
-            let schema = &self.table.schema;
-            let values = self
-                .db
-                .read_row_columns_at(schema.id, schema, id, self.txn, &self.output)?
-                .ok_or_else(|| {
-                    crate::error::catalog::ER_INTERNAL_ERROR
-                        .error("sorted row missing from statement snapshot")
-                })?;
+            let values = if let Some(address) = address {
+                let (_, id) = crate::storage::rowid::decode(address);
+                let schema = &self.table.schema;
+                self.db
+                    .read_row_columns_at(schema.id, schema, id, self.txn, &self.output)?
+                    .ok_or_else(|| {
+                        crate::error::catalog::ER_INTERNAL_ERROR
+                            .error("sorted row missing from statement snapshot")
+                    })?
+            } else {
+                // The join null-extended this side.
+                vec![Value::Null; self.output.len()]
+            };
             charge.add_force(mem_budget::estimate_row_bytes(&values))?;
-            for (column, value) in output.columns.iter_mut().zip(&values) {
-                column.push(value);
+            if self.join_slots.is_empty() {
+                for (column, value) in output.columns.iter_mut().zip(&values) {
+                    column.push(value);
+                }
+            } else {
+                let mut restored = self.join_slots.iter().copied().zip(&values).peekable();
+                for (slot, column) in output.columns.iter_mut().enumerate() {
+                    if let Some((_, value)) = restored.next_if(|(i, _)| *i == slot) {
+                        column.push(value);
+                    } else {
+                        let source = &batch.columns()[slot];
+                        charge.add_force(source.owned_value_bytes(row))?;
+                        column.push(&source.try_value_at(row)?);
+                    }
+                }
             }
             output.finish_row()?;
+            count += 1;
+            if charge.charged() >= byte_target {
+                break;
+            }
         }
         if count < remaining {
             self.pending = Some((batch, start + count));

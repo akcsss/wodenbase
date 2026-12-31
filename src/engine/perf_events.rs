@@ -1913,6 +1913,9 @@ pub(crate) fn record_statement(
     mut work: StatementWork,
     result: &Result<QueryResponse, QueryError>,
 ) {
+    let mut memory_log = result.as_ref().err().and_then(|error| {
+        crate::util::logging::statement_limit::MemoryFailureLog::admit(session.connection_id, error)
+    });
     if ROWS_EXAMINED_STATE.with(|state| !matches!(*state.borrow(), RowsExaminedState::Inactive)) {
         work.merge(&take_statement_work());
         clear_statement_rows_examined();
@@ -2017,6 +2020,9 @@ pub(crate) fn record_statement(
     };
     if want_digest {
         if let Some((digest_text, digest_hash)) = texts.digest.as_ref() {
+            if let Some(log) = memory_log.as_mut() {
+                log.set_digest(digest_hash);
+            }
             crate::engine::perf_digest::record(
                 &session.current_database,
                 trimmed,
