@@ -2620,3 +2620,64 @@ fn exact_index_residuals_preserve_null_prefix_and_lossy_casts() {
         );
     }
 }
+
+#[test]
+fn covering_multi_lookup_proves_visibility_and_rechecks_new_writers() {
+    let (_dir, engine) = open_engine();
+    engine.execute("CREATE TABLE t(id INT PRIMARY KEY,k VARCHAR(40) COLLATE utf8mb4_0900_ai_ci, KEY by_k(k))").unwrap();
+    let values = (1..=2048)
+        .map(|id| format!("({id},'Key{id:04}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!(
+            "INSERT INTO t VALUES {values},(2049,'KEY0001'),(2050,NULL)"
+        ))
+        .unwrap();
+    let keys = (1usize..2049)
+        .step_by(17)
+        .rev()
+        .map(|id| format!("'key{id:04}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT k FROM t FORCE INDEX(by_k) WHERE k IN ({keys},'key0001','miss')");
+    let read = || {
+        let QueryResponse::ResultSet(rs) = engine.execute(&sql).unwrap() else {
+            panic!("expected rows")
+        };
+        let mut result = rs
+            .rows
+            .into_iter()
+            .map(|r| r[0].to_display_string())
+            .collect::<Vec<_>>();
+        result.sort();
+        result
+    };
+    engine.db_for_tests().gc_committed_txn_slots();
+    let mut expected = (1usize..2049)
+        .step_by(17)
+        .map(|id| format!("Key{id:04}"))
+        .collect::<Vec<_>>();
+    expected.insert(0, "KEY0001".into());
+    let before = engine.db_for_tests().storage_status();
+    assert_eq!(read(), expected);
+    let after = engine.db_for_tests().storage_status();
+    assert!(after.index_page_max_trx_shortcut_hits > before.index_page_max_trx_shortcut_hits);
+    let mut writer = SessionContext::default();
+    engine.execute_with_session(&mut writer, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut writer, "INSERT INTO t VALUES(2051,'Key2041')")
+        .unwrap();
+    assert_eq!(read(), expected);
+    engine
+        .execute_with_session(&mut writer, "UPDATE t SET k='miss' WHERE id=1")
+        .unwrap();
+    engine
+        .execute_with_session(&mut writer, "DELETE FROM t WHERE id=18")
+        .unwrap();
+    assert_eq!(read(), expected);
+    engine
+        .execute_with_session(&mut writer, "ROLLBACK")
+        .unwrap();
+    assert_eq!(read(), expected);
+}

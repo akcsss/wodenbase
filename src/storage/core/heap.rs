@@ -2288,66 +2288,61 @@ impl HeapFile {
             .unwrap_or(CachedMvccHeaderRead::MissingPage))
     }
 
-    /// Batch form of [`Self::read_mvcc_header_cached`] for index visibility
-    /// probes that touch several slots on the same heap page. It performs one
-    /// buffer-pool lookup/pin and then decodes only MVCC headers for every
-    /// requested slot, preserving the input order.
-    pub(super) fn read_mvcc_headers_cached_same_page_into(
+    /// Decode one page run in input order. Return true if we needed a
+    /// demand pin so the caller can release the heap guard between misses.
+    pub(super) fn read_mvcc_headers_same_page_into(
         &self,
         row_ids: &[RowId],
         out: &mut Vec<CachedMvccHeaderRead>,
-    ) -> Result<(), QueryError> {
+    ) -> Result<bool, QueryError> {
         #[cfg(test)]
         HEAP_BATCH_HEADER_SLOTS_READ.with(|count| count.set(count.get() + row_ids.len()));
         out.clear();
-        if row_ids.is_empty() {
-            return Ok(());
-        }
-        let page_id = row_ids[0].page_id;
+        let Some(first) = row_ids.first() else {
+            return Ok(false);
+        };
+        let page_id = first.page_id;
         debug_assert!(row_ids.iter().all(|row_id| row_id.page_id == page_id));
+        out.reserve(row_ids.len());
         if (page_id as u64) >= self.page_count()? {
-            out.reserve(row_ids.len());
-            for _ in row_ids {
-                out.push(CachedMvccHeaderRead::NotFound);
-            }
-            return Ok(());
+            out.resize(row_ids.len(), CachedMvccHeaderRead::NotFound);
+            return Ok(false);
         }
-        let cached = self.buffer_pool.with_cached_heap_view_ref(
-            self.page_key_ref(page_id as u64),
-            self.verified_direct_checksums.as_ref(),
-            |page| {
-                out.reserve(row_ids.len());
-                let Some(page) = page else {
-                    for _ in row_ids {
-                        out.push(CachedMvccHeaderRead::NotFound);
-                    }
-                    return Ok(());
+        let mut decode = |page: Option<HeapPageView<'_>>| {
+            let Some(page) = page else {
+                out.resize(row_ids.len(), CachedMvccHeaderRead::NotFound);
+                return Ok(());
+            };
+            for row_id in row_ids {
+                let Some(payload) = page.payload(row_id.slot_id as usize)? else {
+                    out.push(CachedMvccHeaderRead::NotFound);
+                    continue;
                 };
-                for row_id in row_ids {
-                    let Some(payload) = page.payload(row_id.slot_id as usize)? else {
-                        out.push(CachedMvccHeaderRead::NotFound);
-                        continue;
-                    };
-                    match decode_heap_payload_header(payload)? {
-                        HeapPayloadHeader::Row(header) => {
-                            out.push(CachedMvccHeaderRead::Hit(header));
-                        }
-                        HeapPayloadHeader::Forward | HeapPayloadHeader::RowPiece => {
-                            out.push(CachedMvccHeaderRead::MissingPage);
-                        }
+                out.push(match decode_heap_payload_header(payload)? {
+                    HeapPayloadHeader::Row(header) => CachedMvccHeaderRead::Hit(header),
+                    HeapPayloadHeader::Forward | HeapPayloadHeader::RowPiece => {
+                        CachedMvccHeaderRead::MissingPage
                     }
-                }
-                Ok(())
-            },
-        )?;
-        if cached.is_none() {
-            out.clear();
-            out.reserve(row_ids.len());
-            for _ in row_ids {
-                out.push(CachedMvccHeaderRead::MissingPage);
+                });
             }
+            Ok(())
+        };
+        let key = self.page_key_ref(page_id as u64);
+        let checksums = self.verified_direct_checksums.as_ref();
+        if self
+            .buffer_pool
+            .with_cached_heap_view_ref(key, checksums, &mut decode)?
+            .is_some()
+        {
+            return Ok(false);
         }
-        Ok(())
+        // Join an in-flight prefetch or fetch the page on demand. Decode
+        // under this pin so eviction cannot force a full row/LOB read.
+        let pinned = self
+            .buffer_pool
+            .pin_page_with_intent_ref(key, AccessIntent::Normal)?;
+        pinned.with_heap_raw_bytes_cached(checksums, decode)?;
+        Ok(true)
     }
 
     // Decode a short run of inline DML candidates under a single cached page
@@ -6046,13 +6041,15 @@ impl HeapFile {
             .prefetch_range(&self.file_key, from, end, Some(progress));
     }
 
-    /// Queue a single heap page for asynchronous prefetch. Used by
-    /// covering-scan visibility checks to stream upcoming MVCC headers
-    /// from disk while the caller is still serving cache hits — same
-    /// principle as `prefetch_after` but driven by an arbitrary list
-    /// of page IDs rather than a contiguous range.
-    pub(crate) fn prefetch_page(&self, page_id: u64) {
-        self.buffer_pool.prefetch_page(self.page_key(page_id));
+    /// Admit a visibility window under one queue lock and wake the I/O
+    /// workers once. A page group can straddle two consecutive windows.
+    pub(crate) fn prefetch_visibility_pages(&self, rows: &[RowId], previous: &mut Option<u32>) {
+        self.buffer_pool.prefetch_pages(rows.iter().filter_map(|row| {
+            if previous.replace(row.page_id) == Some(row.page_id) {
+                return None;
+            }
+            Some(self.page_key(u64::from(row.page_id)))
+        }));
     }
 
     pub(crate) fn prefetch_probe_pages(&self, page_ids: &[u64]) {
@@ -6102,7 +6099,6 @@ impl HeapFile {
         self.buffer_pool
             .prefetch_base_pages()
             .saturating_mul(self.buffer_pool.thread_count())
-            .max(1)
     }
 
     fn page_key_ref(&self, page_id: u64) -> PageKeyRef<'_> {

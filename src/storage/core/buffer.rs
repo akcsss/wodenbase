@@ -913,20 +913,26 @@ impl BufferPool {
                         break;
                     }
                     let timeout = pool.io_worker_timeout(next_clean);
-                    let _ = pool.worker_cv.wait_timeout(guard, timeout);
+                    if !timeout.is_zero() {
+                        let _ = pool.worker_cv.wait_timeout(guard, timeout);
+                    }
                 }
             })
     }
 
     fn io_worker_timeout(&self, next_clean: Instant) -> Duration {
-        // Keep the 25 ms writeback budget and prefetch cadence while busy.
-        if self.dirty_pages.load(Ordering::Relaxed) == 0
-            && self.prefetch_queue.try_lock().is_ok_and(|q| q.is_empty())
-        {
-            Duration::from_millis(200)
-        } else {
-            next_clean.saturating_duration_since(Instant::now())
+        // Notifications sent while this worker was draining a previous
+        // window are not retained. Check the queue under the worker gate
+        // before parking, without advancing the periodic cleaner deadline.
+        if let Ok(queue) = self.prefetch_queue.try_lock() {
+            if !queue.is_empty() {
+                return Duration::ZERO;
+            }
+            if self.dirty_pages.load(Ordering::Relaxed) == 0 {
+                return Duration::from_millis(200);
+            }
         }
+        next_clean.saturating_duration_since(Instant::now())
     }
 
     pub(crate) fn reclaim_for_memory_target(
@@ -9847,6 +9853,51 @@ mod oldest_dirty_tests {
         assert!(frame.heap_header_present.load(Ordering::Relaxed));
     }
 
+    fn loading_test_frame(dir: &std::path::Path, page_id: u64) -> Arc<Frame> {
+        Arc::new(Frame::new_loading(
+            PageKey {
+                file: Arc::new(BufferPool::index_file_key(dir.join("wait.idx"))),
+                page_id,
+            },
+            0,
+            AccessIntent::Normal,
+            RawPageLease {
+                bytes: vec![0; PAGE_SIZE].into(),
+                charge: controlled_raw_page_charge().unwrap(),
+                scan_file_hash: None,
+            },
+        ))
+    }
+
+    #[test]
+    fn loading_page_completion_cannot_skip_a_registering_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        for state in [FrameIoState::Ready, FrameIoState::Discarded] {
+            let frame = loading_test_frame(dir.path(), 1);
+            // Pause a reader between its final Loading check and waiter
+            // registration. The loader publishes its state in this gap.
+            let guard = frame.io_wait_lock.lock().unwrap();
+            assert_eq!(frame.state.load(Ordering::Acquire), FrameIoState::Loading as u8);
+            crate::util::thread_spawn::scope(|scope| {
+                let loader = Arc::clone(&frame);
+                scope.spawn(move || loader.publish_io_state(state));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while frame.state.load(Ordering::Acquire) == FrameIoState::Loading as u8 {
+                    assert!(Instant::now() < deadline, "loader did not publish");
+                    std::thread::yield_now();
+                }
+                assert_eq!(frame.state.load(Ordering::Acquire), state as u8);
+                frame.io_waiters.fetch_add(1, Ordering::Relaxed);
+                let (_guard, result) = frame
+                    .io_wait_cv
+                    .wait_timeout(guard, Duration::from_secs(2))
+                    .unwrap();
+                frame.io_waiters.fetch_sub(1, Ordering::Relaxed);
+                assert!(!result.timed_out(), "missed page completion notification");
+            });
+        }
+    }
+
     #[test]
     fn loading_page_completion_wakes_only_its_own_waiters() {
         let dir = tempfile::tempdir().unwrap();
@@ -9861,24 +9912,8 @@ mod oldest_dirty_tests {
             1,
             0,
         );
-        let file = Arc::new(BufferPool::index_file_key(dir.path().join("wait.idx")));
-        let frame = |page_id| {
-            Arc::new(Frame::new_loading(
-                PageKey {
-                    file: Arc::clone(&file),
-                    page_id,
-                },
-                0,
-                AccessIntent::Normal,
-                RawPageLease {
-                    bytes: vec![0; PAGE_SIZE].into(),
-                    charge: controlled_raw_page_charge().unwrap(),
-                    scan_file_hash: None,
-                },
-            ))
-        };
-        let first = frame(1);
-        let second = frame(2);
+        let first = loading_test_frame(dir.path(), 1);
+        let second = loading_test_frame(dir.path(), 2);
         let (tx, rx) = std::sync::mpsc::channel();
 
         crate::util::thread_spawn::scope(|scope| {
@@ -13097,26 +13132,33 @@ impl Frame {
         // Discard is terminal for this Frame allocation. A late loader or
         // flusher must not resurrect it after file invalidation; weak access
         // hints may still refer to the old allocation while a reader drains.
-        if state == FrameIoState::Discarded {
-            self.state.store(state as u8, Ordering::Release);
-        } else if self
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current != FrameIoState::Discarded as u8).then_some(state as u8)
-            })
-            .is_err()
-        {
-            return;
-        }
+        let previous = if state == FrameIoState::Discarded {
+            self.state.swap(state as u8, Ordering::AcqRel)
+        } else {
+            let Ok(previous) = self.state.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |current| (current != FrameIoState::Discarded as u8).then_some(state as u8),
+            ) else {
+                return;
+            };
+            previous
+        };
         if matches!(state, FrameIoState::Discarded | FrameIoState::Evicting) {
             self.invalidate_root_routing();
         }
-        if self.io_waiters.load(Ordering::Acquire) == 0 {
+        // Only the first transition out of Loading has page-read waiters.
+        // A reader can still hold this lock after checking Loading but
+        // before incrementing io_waiters. Testing the count outside the
+        // lock can strand it until the next timed wakeup.
+        if previous != FrameIoState::Loading as u8 {
             return;
         }
-        // Synchronize with the waiter between its state recheck and atomic
-        // Condvar park, closing the standard lost-wakeup window.
-        if let Ok(_guard) = self.io_wait_lock.lock() {}
+        if let Ok(_guard) = self.io_wait_lock.lock() {
+            if self.io_waiters.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+        }
         self.io_wait_cv.notify_all();
     }
 
@@ -13480,6 +13522,12 @@ fn buffer_pool_long_wait_requires_no_dirty_pages_or_queued_prefetch() {
     assert_eq!(pool.io_worker_timeout(due), Duration::from_millis(200));
     pool.enqueue_prefetch_batch(vec![key.clone()], 4, None);
     assert_eq!(pool.io_worker_timeout(due), Duration::ZERO);
+    // An enqueue can overlap a previous drain, before the worker parks.
+    // A pending second window must not sleep until the next cleaner tick.
+    assert_eq!(
+        pool.io_worker_timeout(Instant::now() + Duration::from_millis(25)),
+        Duration::ZERO
+    );
     pool.cancel_all_queued_prefetch();
     assert_eq!(pool.io_worker_timeout(due), Duration::from_millis(200));
     pool.store_page(key, vec![0; PAGE_SIZE], 1).unwrap();

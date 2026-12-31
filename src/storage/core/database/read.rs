@@ -1469,7 +1469,7 @@ impl Database {
     /// the visible version's key via the index-entry variants above.
     /// Walks the batched buffered-header path with
     /// sliding-window prefetch, falling back to the full heap+undo
-    /// lookup only on cache miss or non-visible cached header.
+    /// lookup only when the header cannot establish visibility.
     pub(crate) fn filter_visible_row_ids_mask_with_handle(
         &self,
         heap: &HeapHandle,
@@ -1487,8 +1487,8 @@ impl Database {
         })
     }
 
-    /// Heap-side visibility batch: buffered header fast path + sliding
-    /// prefetch, with per-row disk fallback when the cached header
+    /// Heap-side visibility batch: sliding prefetch and header-only demand
+    /// reads, with per-row version fallback when the header
     /// doesn't resolve visibility. `row_ids` may be the full input in
     /// arbitrary key order. The caller's fallback distinguishes row presence
     /// from index-key visibility without cloning keys on the header fast path.
@@ -1518,105 +1518,56 @@ impl Database {
             r.prefetch_window_pages()
         };
         let mut prefetch_cursor = 0usize;
-        let mut last_prefetched_page: Option<u64> = None;
+        let mut last_prefetched_page = None;
         let initial_horizon = prefetch_window.saturating_mul(2).min(row_ids.len());
         if initial_horizon > 0 {
             let r = heap.read();
-            for rid in &row_ids[..initial_horizon] {
-                let page_id = rid.page_id as u64;
-                if last_prefetched_page != Some(page_id) {
-                    r.prefetch_page(page_id);
-                    last_prefetched_page = Some(page_id);
-                }
-            }
+            r.prefetch_visibility_pages(&row_ids[..initial_horizon], &mut last_prefetched_page);
             prefetch_cursor = initial_horizon;
         }
 
         let mut vis_cache = ScanVisibilityCache::new();
         let mut header_scratch = Vec::new();
+        // Reuse the shared guard across hits, but never carry it across
+        // consecutive demand reads or into a fallback that locks the heap.
+        let mut guard = None;
         let mut idx = 0;
         while idx < row_ids.len() {
-            let heap_read = heap.read();
-            let mut fallback_row: Option<(RowId, usize, bool)> = None;
-            while idx < row_ids.len() {
-                if prefetch_cursor < row_ids.len()
-                    && prefetch_cursor.saturating_sub(idx) < prefetch_window
-                {
-                    let new_to = prefetch_cursor
-                        .saturating_add(prefetch_window)
-                        .min(row_ids.len());
-                    for rid in &row_ids[prefetch_cursor..new_to] {
-                        let page_id = rid.page_id as u64;
-                        if last_prefetched_page != Some(page_id) {
-                            heap_read.prefetch_page(page_id);
-                            last_prefetched_page = Some(page_id);
-                        }
-                    }
-                    prefetch_cursor = new_to;
-                }
-
-                let page_id = row_ids[idx].page_id;
-                let start = idx;
-                let mut end = idx + 1;
-                while end < row_ids.len() && row_ids[end].page_id == page_id {
-                    end += 1;
-                }
-
-                heap_read.read_mvcc_headers_cached_same_page_into(
-                    &row_ids[start..end],
-                    &mut header_scratch,
-                )?;
-                for (offset, header_read) in header_scratch.iter().copied().enumerate() {
-                    let row_id = row_ids[start + offset];
-                    match self.visible_from_cached_header(header_read, txn, &mut vis_cache)? {
-                        Some(v) => {
-                            visible.push(v);
-                            idx += 1;
-                        }
-                        None => {
-                            fallback_row = Some((
-                                row_id,
-                                offset,
-                                matches!(header_read, CachedMvccHeaderRead::MissingPage),
-                            ));
-                            break;
-                        }
-                    }
-                }
-                if fallback_row.is_some() {
-                    break;
-                }
+            let heap_read = guard.get_or_insert_with(|| heap.read());
+            if prefetch_cursor < row_ids.len()
+                && prefetch_cursor.saturating_sub(idx) < prefetch_window
+            {
+                let new_to = prefetch_cursor
+                    .saturating_add(prefetch_window)
+                    .min(row_ids.len());
+                heap_read.prefetch_visibility_pages(
+                    &row_ids[prefetch_cursor..new_to],
+                    &mut last_prefetched_page,
+                );
+                prefetch_cursor = new_to;
             }
-            if idx >= row_ids.len() {
-                break;
+
+            let page_id = row_ids[idx].page_id;
+            let mut end = idx + 1;
+            while end < row_ids.len() && row_ids[end].page_id == page_id {
+                end += 1;
             }
-            drop(heap_read);
-            let (row_id, offset, refill) =
-                fallback_row.expect("incomplete header batch needs a fallback");
-            visible.push(fallback(row_id, idx)?);
-            idx += 1;
-            let remaining_start = if refill {
-                // A cold-page fallback may have populated the buffer pool.
-                // Retry its suffix once, preserving that fast path without
-                // repeating this page scan after each forwarding/undo read.
-                let end = idx + header_scratch.len() - offset - 1;
-                heap.read().read_mvcc_headers_cached_same_page_into(
-                    &row_ids[idx..end],
-                    &mut header_scratch,
-                )?;
-                0
-            } else {
-                offset + 1
-            };
-            // The page batch is already decoded. Resolve its remaining rows
-            // after releasing the heap handle, rather than dropping those
-            // headers and rescanning the suffix after every fallback.
-            for header_read in header_scratch.drain(remaining_start..) {
-                let resolved =
-                    match self.visible_from_cached_header(header_read, txn, &mut vis_cache)? {
-                        Some(value) => value,
-                        None => fallback(row_ids[idx], idx)?,
-                    };
+
+            let demand_pin = heap_read.read_mvcc_headers_same_page_into(
+                &row_ids[idx..end],
+                &mut header_scratch,
+            )?;
+            if demand_pin {
+                guard = None;
+            }
+            for &header in &header_scratch {
+                let resolved = match self.visible_from_cached_header(header, txn, &mut vis_cache)? {
+                    Some(value) => value,
+                    None => {
+                        guard = None;
+                        fallback(row_ids[idx], idx)?
+                    }
+                };
                 visible.push(resolved);
                 idx += 1;
             }

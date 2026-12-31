@@ -836,7 +836,7 @@ fn batched_visibility_invisible_insert_needs_no_heap_fallback() {
 }
 
 #[test]
-fn batched_visibility_cold_page_refills_headers_once() {
+fn batched_visibility_cold_page_reads_headers_once_without_full_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_storage_config(DurabilityMode::Relaxed, false);
     config.buffer_pool_prefetch_pages = 0;
@@ -863,6 +863,8 @@ fn batched_visibility_cold_page_refills_headers_once() {
         heap.read().read_mvcc_header_cached(row_ids[0]).unwrap(),
         CachedMvccHeaderRead::MissingPage
     ));
+    let before = HEAP_BATCH_HEADER_SLOTS_READ.with(|count| count.get());
+    let reads = db.storage_status().buffer_pool_read_ios_by_kind[0];
     let calls = std::cell::Cell::new(0);
     let view = db.read_only_statement_view(IsolationLevel::ReadCommitted, None);
     let mask = db
@@ -874,9 +876,82 @@ fn batched_visibility_cold_page_refills_headers_once() {
     assert_eq!(mask, vec![true; 128]);
     assert_eq!(
         calls.get(),
-        1,
-        "the first disk read must restore the remaining header fast path"
+        0,
+        "a cold page alone must not require any full-row reads"
     );
+    assert_eq!(
+        db.storage_status().buffer_pool_read_ios_by_kind[0],
+        reads + 1
+    );
+    assert_eq!(
+        HEAP_BATCH_HEADER_SLOTS_READ.with(|count| count.get()) - before,
+        row_ids.len()
+    );
+}
+
+#[test]
+fn batched_visibility_cold_page_preserves_forwarding_undo_and_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_storage_config(DurabilityMode::Relaxed, true);
+    config.buffer_pool_prefetch_pages = 0;
+    config.heap_update_reserve_bytes = 0;
+    let db = Database::open_with_config(dir.path(), config).unwrap();
+    db.create_table(
+        "cold_versions",
+        vec![
+            primary_column("id", DataType::Int),
+            nullable_column("v", DataType::VarChar(Some(8000))),
+        ],
+        vec!["id".into()],
+        vec![],
+    )
+    .unwrap();
+    let setup = db.begin_txn().unwrap();
+    db.insert_rows(
+        setup,
+        "test.cold_versions",
+        (0..32)
+            .map(|id| vec![Value::Int(id), Value::String("x".repeat(1000))])
+            .collect(),
+    )
+    .unwrap();
+    db.commit_txn(setup.txn_id).unwrap();
+    let table = db.table("test.cold_versions").unwrap();
+    let index = &table.indexes[0];
+    let entries = db
+        .range_index_entries_chunk(&table, index, None, None, None, 64)
+        .unwrap();
+    let heap = db.heap_handle(table.id).unwrap();
+    let reader = db.begin_txn().unwrap();
+    let writer = db.begin_txn().unwrap();
+    db.update_row_by_id(writer, &table, entries[0].1, |row| {
+        Ok(vec![row[0].clone(), Value::String("y".repeat(3500))])
+    })
+    .unwrap();
+    assert!(heap.read().row_migration_count() > 0);
+    db.delete_row_by_id(writer, &table, entries[1].1).unwrap();
+    // Mix a forwarded anchor, an undo-dependent deletion and untouched rows
+    // in the same page run, then revisit the anchor after another page.
+    let probes = [2, 0, 1, 3, 31, 0, 1].map(|i| entries[i].clone());
+    for view in [reader, writer] {
+        let expected = db
+            .filter_visible_index_entries_mask_exact(&table, index, &probes, view)
+            .unwrap();
+        assert_eq!(expected[2], view.txn_id == reader.txn_id);
+        db.buffer_pool.flush_and_evict_all().unwrap();
+        let actual = db
+            .filter_visible_index_entries_mask_with_handle(&heap, &table, index, &probes, view)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+    db.rollback_txn(writer.txn_id).unwrap();
+    db.buffer_pool.flush_and_evict_all().unwrap();
+    assert_eq!(
+        db.filter_visible_index_entries_mask_with_handle(&heap, &table, index, &probes, reader)
+            .unwrap(),
+        vec![true; probes.len()]
+    );
+    db.rollback_txn(reader.txn_id).unwrap();
 }
 
 #[test]
