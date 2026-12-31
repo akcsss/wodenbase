@@ -1623,6 +1623,26 @@ impl PlanTable {
         }
     }
 
+    /// Local index streams are concatenated, so only a single physical leaf
+    /// can supply global key order. Never rely on the current bindings of a
+    /// reusable pruning program: later executions may visit more leaves.
+    fn local_index_has_single_stream(&self) -> bool {
+        let Some(partitioning) = &self.schema.partitioning else {
+            return true;
+        };
+        if self
+            .explicit_partition_storage_ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() == 1)
+        {
+            return true;
+        }
+        match &self.partition_pruning {
+            crate::storage::PartitionPruningPlan::Static(set) => set.len() == 1,
+            _ => matches!(partitioning.partitions.as_slice(), [p] if p.subpartitions.len() <= 1),
+        }
+    }
+
     pub(crate) fn in_scope_storage_ids(&self) -> Vec<u64> {
         let mut ids = crate::engine::executor::partition_router::in_scope_storage_ids(&self.schema);
         if let Some(planned) = self.resolved_partition_storage_ids(None) {
@@ -11089,17 +11109,12 @@ fn provided_order_prefix_len(plan: &PhysicalPlan, order_by: &[OrderBy]) -> usize
         // ROLLUP appends subtotal/grand-total NULL keys at transitions. That
         // output need not preserve the input's global NULL ordering.
         PhysicalPlan::StreamingRollupAggregate { .. } => 0,
-        // A partitioned index scan is executed one partition at a time
-        // and the results are concatenated (see the executor's
-        // per-partition fan-out), so per-partition index order is not
-        // the global order the query asked for. It therefore provides no
-        // usable ordering — keep the Sort.
         PhysicalPlan::IndexLookup {
             table,
             index,
             filter,
             ..
-        } if !table.schema.is_partitioned() || index.is_global() => {
+        } if index.is_global() || table.local_index_has_single_stream() => {
             index_order_prefix_len(table, index, filter.as_ref(), order_by, false)
         }
         PhysicalPlan::IndexRangeScan {
@@ -11115,7 +11130,8 @@ fn provided_order_prefix_len(plan: &PhysicalPlan, order_by: &[OrderBy]) -> usize
             filter,
             reverse,
             ..
-        } if !table.schema.is_partitioned() || (index.is_global() && !index.has_multi_valued_parts()) => {
+        } if !table.schema.is_partitioned()
+            || (!index.has_multi_valued_parts() && (index.is_global() || table.local_index_has_single_stream())) => {
             index_order_prefix_len(table, index, filter.as_ref(), order_by, *reverse)
         }
         _ => 0,
@@ -11131,6 +11147,50 @@ fn common_order_prefix(left: &[OrderBy], right: &[OrderBy]) -> usize {
                 && expr_order_key_eq(&l.expr, &r.expr)
         })
         .count()
+}
+
+/// A cached plan keeps TopK for dynamic pruning. At execution, an ordered
+/// local scan can serve the window directly if this binding selects one leaf.
+/// The caller must open the scan within the returned partition scope.
+pub(crate) fn ordered_index_leaf_for_bindings(
+    plan: &PhysicalPlan,
+    order_by: &[OrderBy],
+) -> Option<Vec<u64>> {
+    let (table, index, filter, reverse) = match plan {
+        PhysicalPlan::IndexRangeScan {
+            table,
+            index,
+            filter,
+            reverse,
+            ..
+        }
+        | PhysicalPlan::IndexFastScan {
+            table,
+            index,
+            filter,
+            reverse,
+            ..
+        } => (table, index, filter.as_ref(), *reverse),
+        PhysicalPlan::IndexLookup {
+            table,
+            index,
+            filter,
+            ..
+        } => (table, index, filter.as_ref(), false),
+        _ => return None,
+    };
+    if !matches!(
+        table.partition_pruning,
+        crate::storage::PartitionPruningPlan::Program
+    ) || index.is_global()
+        || index.has_multi_valued_parts()
+    {
+        return None;
+    }
+    let ids = table.resolved_partition_storage_ids(filter)?;
+    (ids.len() == 1
+        && index_order_prefix_len(table, index, filter, order_by, reverse) == order_by.len())
+    .then_some(ids)
 }
 
 fn index_order_prefix_len(
@@ -16426,12 +16486,7 @@ fn choose_orderby_index_scan(
     {
         return None;
     }
-    // A partitioned table keeps one index per partition; the executor
-    // fans an index scan out across partitions and concatenates the
-    // results, so per-partition index order is not the global order the
-    // ORDER BY demands. Don't offer an order-providing index scan (which
-    // would elide the Sort) — let a real Sort run over the fan-out.
-    if table.schema.is_partitioned() {
+    if !table.local_index_has_single_stream() {
         return None;
     }
     let all_asc = hints.order_by.iter().all(|item| item.asc);

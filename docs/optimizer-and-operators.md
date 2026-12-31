@@ -100,9 +100,14 @@ columns. Only a definite false result rejects a row at this stage. The
 full filter still runs for surviving rows, including those with an unknown
 result, so later expressions retain their SQL warning and NULL behavior.
 
-Covering access still respects heap MVCC visibility. A partition's local
-index order is not automatically a global order; cross-partition results can
-require a Sort.
+Covering access still respects heap MVCC visibility. When static pruning
+or an explicit `PARTITION` clause limits a scan to one physical partition or
+subpartition, a matching local index can satisfy `ORDER BY` in either direction.
+A streaming `LIMIT` can then stop after enough rows pass the filter, including
+any `OFFSET`. Concatenating several local indexes does not guarantee global
+order. A cached plan retains TopK when pruning depends on parameters. The
+vector executor can bypass it after verifying the index order and single
+leaf for the current bindings.
 
 ### Partial Index Eligibility
 

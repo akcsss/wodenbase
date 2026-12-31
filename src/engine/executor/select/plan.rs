@@ -5445,6 +5445,43 @@ fn execute_plan_stream_limited(
     plan: &PhysicalPlan,
     max_rows: usize,
 ) -> Result<Box<dyn PlanStream>, QueryError> {
+    // The bounded readers open a physical cursor directly. Bind the cursor
+    // and heap to the same leaf and carry the remaining budget across leaves.
+    if let PhysicalPlan::IndexRangeScan { table, index, .. }
+    | PhysicalPlan::IndexFastScan { table, index, .. } = plan
+    {
+        if table.schema.is_partitioned() && !index.is_global() {
+            let ids = table.in_scope_storage_ids();
+            let open = |id, budget| {
+                crate::engine::executor::partition_router::with_pruned_partitions(vec![id], || {
+                    execute_plan_stream_limited_inner(db, txn, plan, budget)
+                })
+            };
+            if let [id] = ids.as_slice() {
+                return open(*id, max_rows);
+            }
+            let mut rows = Vec::new();
+            for id in ids {
+                if rows.len() == max_rows {
+                    break;
+                }
+                let mut stream = open(id, max_rows - rows.len())?;
+                while let Some(row) = stream.next()? {
+                    rows.push(row);
+                }
+            }
+            return Ok(Box::new(MaterializedStream::new(rows)));
+        }
+    }
+    execute_plan_stream_limited_inner(db, txn, plan, max_rows)
+}
+
+fn execute_plan_stream_limited_inner(
+    db: &Arc<Database>,
+    txn: TxnView,
+    plan: &PhysicalPlan,
+    max_rows: usize,
+) -> Result<Box<dyn PlanStream>, QueryError> {
     match plan {
         PhysicalPlan::NestedLoopJoin { .. } if spatial_join_inputs(plan).is_some() => {
             open_spatial_join(db, txn, plan)
@@ -5917,11 +5954,8 @@ fn try_execute_index_ordered_limit_window(
             if db.has_pending_index_repairs_for(table.schema.id, &index.name) {
                 return Ok(None);
             }
-            // Partitioned tables scan one index per partition; this
-            // window path pushes the LIMIT into a single ordered index
-            // walk (the planner already elided the Sort). Per-partition
-            // index order is not global order, so let the ordinary
-            // Sort+Limit run instead of pushing the window down.
+            // The limited stream installs the partition scope before
+            // opening a local index cursor.
             if table.schema.is_partitioned() {
                 return Ok(None);
             }

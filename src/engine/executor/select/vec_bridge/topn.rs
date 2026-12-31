@@ -5138,6 +5138,21 @@ pub(super) fn try_build_vec_topn_input<'a>(
         }
         _ => return Ok(None),
     };
+    // Recheck each binding without changing the cached plan. The partitioned
+    // stream captures the selected leaf when its cursor is opened.
+    if parallel_workers == 1 {
+        if let Some(ids) = crate::planner::ordered_index_leaf_for_bindings(input, order_by) {
+            return crate::engine::executor::partition_router::with_pruned_partitions(ids, || {
+                build_vec_limit_stream(
+                    db,
+                    txn,
+                    input,
+                    output_offset,
+                    k.saturating_sub(output_offset),
+                )
+            });
+        }
+    }
     // Prefer a bounded prefix scan before choosing a full-input compact sort.
     if parallel_workers == 1 && k <= vec_topn::max_topn_k_for_budget() {
         if let Some(rows) = super::super::plan::try_mixed_index_topk(db, txn, input, order_by, k)? {
