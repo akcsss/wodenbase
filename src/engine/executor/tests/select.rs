@@ -6647,6 +6647,75 @@ fn stream_worker_consumes_index_in_subquery_without_nested_stream() {
 }
 
 #[test]
+fn cold_covering_in_lookup_skips_unprojected_overflow_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            StorageConfig {
+                durability: crate::storage::DurabilityMode::Strict,
+                buffer_pool_prefetch_pages: 0,
+                ..memory_test_storage_config()
+            },
+        )
+        .unwrap()
+    };
+    {
+        let engine = open();
+        engine
+            .execute("CREATE TABLE cold_lob (id INT PRIMARY KEY, k VARCHAR(32), body TEXT NOT NULL, INDEX by_k (k))")
+            .unwrap();
+        engine
+            .execute(
+                "INSERT INTO cold_lob VALUES (1,'a',REPEAT('a',54000)), \
+                 (2,'a',REPEAT('b',54000)), (3,NULL,REPEAT('c',54000)), \
+                 (4,'b',REPEAT('d',54000)), (5,'c',REPEAT('e',54000))",
+            )
+            .unwrap();
+        engine.checkpoint().unwrap();
+    }
+    // Reopen without prefetch so the first probe must demand-load the heap.
+    let engine = open();
+    // Opening the files validates heap and LOB allocation metadata (page 0).
+    // Measure data pages only, leaving the row and its TEXT chain cold.
+    let db = engine.db_for_tests();
+    let table = db.table("test.cold_lob").unwrap();
+    let _heap = db.cached_heap_handle(table.id).unwrap();
+    let reads = || db.storage_status().buffer_pool_read_ios_by_kind;
+    let sql = "SELECT DISTINCT k FROM cold_lob FORCE INDEX (by_k) \
+               WHERE k IN ('b','a','a','missing',NULL) ORDER BY k";
+    let before = reads();
+    let rows = collect_select_response_rows(engine.execute(sql).unwrap());
+    let after = reads();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::String("a".into())],
+            vec![Value::String("b".into())]
+        ]
+    );
+    assert!(after[0] > before[0], "expected a cold heap page");
+    assert_eq!(after[2], before[2], "covering lookup read the TEXT chain");
+    let plan = collect_select_response_rows(engine.execute(&format!("EXPLAIN {sql}")).unwrap())
+        .iter()
+        .flatten()
+        .map(value_to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        plan.contains("Using index") && plan.contains("Using IN-list multi lookup"),
+        "{plan}"
+    );
+    let projected = collect_select_response_rows(
+        engine
+            .execute("SELECT body FROM cold_lob WHERE id = 1")
+            .unwrap(),
+    );
+    assert_eq!(projected, vec![vec![Value::String("a".repeat(54000))]]);
+    assert!(reads()[2] > after[2], "projecting TEXT must read its chain");
+}
+
+#[test]
 fn constant_in_list_can_drive_index_multi_lookup() {
     use crate::parser::{parse_statement, Statement};
     use crate::planner::{plan_select, PhysicalPlan};
