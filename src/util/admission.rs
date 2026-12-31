@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -19,16 +19,25 @@ pub struct Gate {
     per_key: usize,
     keys: Mutex<HashMap<String, usize>>,
     key_rejected: AtomicU64,
+    progress: AtomicBool,
 }
 
 // Diagnostics must not retain a server after shutdown. No registry lookup
 // is needed to acquire or return a permit.
 static GATES: Mutex<Vec<Weak<Gate>>> = Mutex::new(Vec::new());
 
-pub struct Permit(Arc<Gate>);
+pub struct Permit(Arc<Gate>, bool);
+impl Permit {
+    pub(crate) fn progress(&self) -> bool {
+        self.1
+    }
+}
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.used.fetch_sub(1, Ordering::AcqRel);
+        if self.1 {
+            self.0.progress.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -86,6 +95,7 @@ impl Gate {
             rejected: AtomicU64::new(0),
             keys: Mutex::new(HashMap::new()),
             key_rejected: AtomicU64::new(0),
+            progress: AtomicBool::new(false),
         });
         let mut gates = GATES.lock();
         gates.retain(|g| g.strong_count() != 0);
@@ -104,19 +114,31 @@ impl Gate {
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>) -> Result<Permit, ()> {
+        self.acquire(false)
+    }
+    pub(crate) fn acquire(self: &Arc<Self>, progress: bool) -> Result<Permit, ()> {
         debug_assert_ne!(self.kind, Limit::Sessions);
         // Keep the read guard through reservation so a completed shrink
         // cannot be followed by a successful stale reservation.
         let policy = admission::read();
         let limit = effective(self.kind, policy.get(self.kind, self.initial));
-        self.used
+        if self
+            .used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 (used < limit).then_some(used + 1)
             })
-            .map_err(|_| {
-                self.rejected.fetch_add(1, Ordering::Relaxed);
-            })?;
-        Ok(Permit(self.clone()))
+            .is_ok()
+        {
+            return Ok(Permit(self.clone(), false));
+        }
+        // One bounded completion slot survives online downsizing. It is
+        // never available to another statement or session initialization.
+        if progress && !self.progress.swap(true, Ordering::AcqRel) {
+            self.used.fetch_add(1, Ordering::AcqRel);
+            return Ok(Permit(self.clone(), true));
+        }
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        Err(())
     }
 
     pub(crate) fn try_session(self: &Arc<Self>, key: &str) -> Result<SessionPermit, SessionFull> {
@@ -270,6 +292,25 @@ mod tests {
         assert_eq!(gate.rejected.load(Ordering::Relaxed), 11);
         drop((extra, active));
         assert_eq!(gate.used(), 0);
+        set(Limit::Execution, 64);
+    }
+
+    #[test]
+    fn transaction_completion_has_one_slot_during_online_shrink() {
+        let gate = Gate::new(Limit::Execution, 3);
+        let active: Vec<_> = (0..3).map(|_| gate.try_acquire().unwrap()).collect();
+        set(Limit::Execution, 1);
+        let end = gate.acquire(true).unwrap();
+        assert!(end.progress());
+        assert_eq!(gate.used(), 4);
+        assert!(gate.acquire(true).is_err());
+        assert!(gate.try_acquire().is_err());
+        drop(end);
+        let retry = gate.acquire(true).unwrap();
+        drop(active);
+        assert_eq!(gate.used(), 1);
+        drop(retry);
+        assert!(!gate.try_acquire().unwrap().progress());
         set(Limit::Execution, 64);
     }
 

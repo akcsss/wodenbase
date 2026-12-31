@@ -91,6 +91,10 @@ outcome before retrying work whose result delivery failed.
 
 The [dynamic admission limits](configuration.md#online-admission-limits)
 apply to the shared REST and MCP listeners and SQL execution service.
+The shared and MCP execution limits each allow one additional
+[transaction completion slot](rest-api.md#persistent-sessions) for an
+active session's plain COMMIT or ROLLBACK during saturation. This reserve
+does not increase connection or session limits.
 The option file takes positive integer quotas. Omit
 `rest_max_sessions_per_key` to derive the quota from the total using
 integer division. In SQL, `'AUTO'` and `DEFAULT` restore that behavior.

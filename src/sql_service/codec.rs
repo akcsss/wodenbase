@@ -91,7 +91,21 @@ fn decode_param(
         Json::String(v) => Ok(Value::String(v)),
         Json::Number(n) => {
             if text.contains(['.', 'e', 'E']) {
-                return decimal(text);
+                let result = decimal(text)?;
+                if let Value::Decimal(exact) = &result {
+                    let (whole, fraction) = exact.split_once('.').unwrap_or((exact, ""));
+                    if fraction.bytes().all(|b| b == b'0')
+                        && !whole
+                            .parse::<i64>()
+                            .is_ok_and(|i| i.unsigned_abs() <= 9007199254740991)
+                    {
+                        return Err(invalid());
+                    }
+                }
+                return Ok(result);
+            }
+            if text == "-0" {
+                return Ok(Value::Int(0));
             }
             let value = n.as_i64().ok_or_else(invalid)?;
             if value.unsigned_abs() > 9007199254740991 {

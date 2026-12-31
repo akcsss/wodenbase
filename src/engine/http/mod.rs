@@ -1,6 +1,7 @@
 //! Bounded HTTP SQL effects, independent of AI model execution.
 pub(crate) mod config;
 mod json;
+#[cfg(test)]
 pub(crate) use json::parse_json as parse_strict_json;
 mod request;
 mod runtime;

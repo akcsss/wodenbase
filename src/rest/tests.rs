@@ -1800,3 +1800,319 @@ async fn rest_session_releases_named_cursor_and_publishes_variables() {
         vec![(id, vec![("wait_timeout".to_string(), "77".to_string())])]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_rest_frames_retain_session_through_eof() {
+    let (_dir, engine) = engine();
+    let state = runtime::State::new(
+        RestConfig::from_startup().unwrap(),
+        engine.clone(),
+        engine.registry().clone(),
+    );
+    let session = create_session(state.clone(), identity(&engine), None)
+        .await
+        .unwrap();
+    let response = execute(
+        state.clone(),
+        session.clone(),
+        vec![codec::SqlItem {
+            sql: "SELECT 1".into(),
+            params: vec![],
+        }],
+        false,
+        false,
+        5000,
+        "rest_network_frame_01".into(),
+        false,
+        state.memory(1024).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let frame = body.next().await.unwrap().unwrap();
+    assert!(body.next().await.is_none());
+    drop(body);
+    assert!(session.busy.load(Ordering::Acquire));
+    assert_eq!(state.inflight.used(), 1);
+    drop(frame);
+    assert!(!session.busy.load(Ordering::Acquire));
+    assert_eq!(state.inflight.used(), 0);
+    assert_eq!(
+        query(state, session.clone(), json!({"sql":"BEGIN"}), false)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_idle_deadline_enforced_without_sweep() {
+    let (_dir, engine) = engine();
+    let state = runtime::State::new(
+        RestConfig::from_startup().unwrap(),
+        engine.clone(),
+        engine.registry().clone(),
+    );
+    let who = identity(&engine);
+    let session = create_session(state.clone(), who.clone(), None)
+        .await
+        .unwrap();
+    query(
+        state.clone(),
+        session.clone(),
+        json!({"sql":"BEGIN"}),
+        false,
+    )
+    .await;
+    session.transaction_touched.store(1, Ordering::Release);
+    let result = execute(
+        state.clone(),
+        session.clone(),
+        vec![codec::SqlItem {
+            sql: "COMMIT".into(),
+            params: vec![],
+        }],
+        false,
+        false,
+        5000,
+        "rest_expired_txn_01".into(),
+        false,
+        state.memory(1024).unwrap(),
+        None,
+    )
+    .await;
+    assert!(matches!(result,Err(f) if f.status==StatusCode::NOT_FOUND));
+    assert!(state.session(&session.id, &who).is_err());
+    session.close().await.unwrap();
+}
+
+#[test]
+fn review_numeric_parameter_boundaries() {
+    let ctx = SessionContext::default();
+    for raw in [
+        "9007199254740992.0",
+        "-9007199254740992e0",
+        "90071992547409920e-1",
+    ] {
+        assert!(
+            codec::param(serde_json::from_str(raw).unwrap(), &ctx).is_err(),
+            "{raw}"
+        );
+    }
+    for raw in [
+        "-0",
+        "9007199254740991.0",
+        "9007199254740992.01",
+        r#"{"type":"decimal","value":"9007199254740992.0"}"#,
+    ] {
+        assert!(
+            codec::param(serde_json::from_str(raw).unwrap(), &ctx).is_ok(),
+            "{raw}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_unpolled_ndjson_expires_from_finalization() {
+    let (_dir, engine) = engine();
+    let state = runtime::State::new(
+        RestConfig::from_startup().unwrap(),
+        engine.clone(),
+        engine.registry().clone(),
+    );
+    let session = create_session(state.clone(), identity(&engine), None)
+        .await
+        .unwrap();
+    query(
+        state.clone(),
+        session.clone(),
+        json!({"sql":"BEGIN"}),
+        false,
+    )
+    .await;
+    let execution = runtime::start(
+        state.clone(),
+        session.clone(),
+        vec![codec::SqlItem {
+            sql: "SET @x=1".into(),
+            params: vec![],
+        }],
+        false,
+        false,
+        30000,
+        "unpolled_ndjson_01".into(),
+        OutputFormat::Ndjson,
+        state.memory(1024).unwrap(),
+    )
+    .await
+    .unwrap();
+    let abort = ConnectionAbort::default();
+    let body = RestBody::new(execution, Some(abort.clone()), Duration::from_millis(30));
+    tokio::time::timeout(Duration::from_secs(3), abort.closed())
+        .await
+        .unwrap();
+    assert!(session.closed.load(Ordering::Acquire));
+    drop(body);
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_transaction_end_under_saturation() {
+    let (_dir, engine) = engine();
+    let mut config = RestConfig::from_startup().unwrap();
+    config.max_inflight = 1;
+    let state = runtime::State::new(config, engine.clone(), engine.registry().clone());
+    let session = create_session(state.clone(), identity(&engine), None)
+        .await
+        .unwrap();
+    for end in ["COMMIT", "rollback;"] {
+        query(
+            state.clone(),
+            session.clone(),
+            json!({"sql":"BEGIN"}),
+            false,
+        )
+        .await;
+        let _full = state.inflight.try_acquire().unwrap();
+        for sql in [
+            "COMMIT AND CHAIN",
+            "SELECT 1",
+            "ROLLBACK TO SAVEPOINT s",
+            "COMMIT; SELECT 1",
+        ] {
+            let r = execute(
+                state.clone(),
+                session.clone(),
+                vec![codec::SqlItem {
+                    sql: sql.into(),
+                    params: vec![],
+                }],
+                false,
+                false,
+                5000,
+                "rejected_command_01".into(),
+                false,
+                state.memory(1024).unwrap(),
+                None,
+            )
+            .await;
+            assert!(matches!(r,Err(f) if f.status==StatusCode::SERVICE_UNAVAILABLE));
+        }
+        assert_eq!(
+            query(state.clone(), session.clone(), json!({"sql":end}), false)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert!(!session.transaction.load(Ordering::Acquire));
+        assert_eq!(state.inflight.used(), 1);
+    }
+    session.close().await.unwrap();
+}
+
+#[test]
+fn strict_json_checks_decoded_keys_depth_and_trailing_data() {
+    assert!(strict(br#"{"x":[{"k":1,"\u006b":2}]}"#, 1024).is_err());
+    assert!(strict(br#"{"x":0} []"#, 1024).is_err());
+    for depth in [32, 33] {
+        let input = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+        assert_eq!(strict(input.as_bytes(), 1024).is_ok(), depth == 32);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ndjson_flushes_first_union_row_before_next_branch() {
+    let (_dir, engine) = engine();
+    let state = runtime::State::new(
+        RestConfig::from_startup().unwrap(),
+        engine.clone(),
+        engine.registry().clone(),
+    );
+    let session = create_session(state.clone(), identity(&engine), None)
+        .await
+        .unwrap();
+    let (_, bytes) = query(
+        state,
+        session.clone(),
+        json!({"sql":"SELECT 1 AS n UNION ALL SELECT SLEEP(0.01)"}),
+        true,
+    )
+    .await;
+    let frames: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .filter(|v| v["type"] == "rows")
+        .map(|v| v["rows"].clone())
+        .collect();
+    assert_eq!(frames, vec![json!([["1"]]), json!([["0"]])]);
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http2_flow_control_holds_sql_session_until_data_drains() {
+    let (_dir, engine) = engine();
+    let key = test_key(&engine, "CREATE API KEY 'flow'");
+    let mut config = RestConfig::from_startup().unwrap();
+    config.enabled = true;
+    config.tls = false;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/sessions", listener.local_addr().unwrap());
+    let server = RestServer::new(config, engine.clone(), engine.registry().clone(), None);
+    let task = tokio::spawn(async move { server.run_with_listener(listener).await });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .http2_initial_stream_window_size(1024)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let session = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let url = format!("{}/{}/sql", url, session["id"].as_str().unwrap());
+    let post = |sql: &str| {
+        client
+            .post(&url)
+            .bearer_auth(&key)
+            .json(&json!({"sql":sql}))
+    };
+    let pending = post("SELECT REPEAT('x',220000)").send().await.unwrap();
+    assert_eq!(pending.version(), reqwest::Version::HTTP_2);
+    let busy = post("BEGIN").send().await.unwrap();
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        busy.json::<Value>().await.unwrap()["error"]["code"],
+        "SESSION_BUSY"
+    );
+    assert!(pending.bytes().await.unwrap().len() > 220000);
+    let result = post("BEGIN")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["transaction_state"], "active", "{result}");
+    assert_eq!(
+        post("ROLLBACK")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["transaction_state"],
+        "idle"
+    );
+    task.abort();
+    let _ = task.await;
+}

@@ -1433,6 +1433,7 @@ fn native_cursor_preserves_primary_oom_without_consumer_tls() {
             let observed = std::thread::spawn(move || {
                 assert!(mem_budget::current_budget().is_none());
                 let mut cursor = NativePlanBatchCursor {
+                    flush_first: false,
                     rx: Some(rx),
                     worker: None,
                     cancellation,
@@ -1472,6 +1473,7 @@ fn native_cursor_preserves_shared_oom_on_channel_error_or_close() {
             }
             drop(tx);
             let mut cursor = NativePlanBatchCursor {
+                flush_first: false,
                 rx: Some(rx),
                 worker: None,
                 cancellation: crate::engine::cancel::CancellationSnapshot::capture().fork_local(),
@@ -1508,6 +1510,7 @@ fn native_cursor_reports_producer_panic_instead_of_clean_eof() {
                 }
             });
             let mut cursor = NativePlanBatchCursor {
+                flush_first: false,
                 rx: Some(rx),
                 worker: Some(worker),
                 cancellation: crate::engine::cancel::CancellationSnapshot::capture().fork_local(),
@@ -1558,6 +1561,7 @@ fn native_result_cursor_holds_batch_reservation_until_consumed() {
         assert!(send_parallel_scan_message(&sender, &context, Ok(batch)));
         drop(sender);
         let mut cursor = NativePlanBatchCursor {
+            flush_first: false,
             rx: Some(receiver),
             worker: None,
             cancellation: context.cancellation().clone(),
@@ -3039,6 +3043,7 @@ fn native_cursor_chunks_preserve_partial_selection_and_reservation_ownership() {
         .unwrap();
         drop(tx);
         let mut cursor = NativePlanBatchCursor {
+            flush_first: false,
             rx: Some(rx),
             worker: None,
             cancellation: crate::engine::cancel::CancellationSnapshot::capture().fork_local(),
@@ -3359,6 +3364,7 @@ fn native_cursor_finish_rechecks_worker_cancellation_and_deadline() {
             drop(tx);
         });
         let mut cursor = NativePlanBatchCursor {
+            flush_first: false,
             rx: Some(rx),
             worker: Some(worker),
             cancellation,

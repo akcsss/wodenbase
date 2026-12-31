@@ -1,5 +1,6 @@
 //! HTTP SQL transport sharing the database engine and SQL session lifecycle.
 pub mod config;
+mod strict;
 use crate::engine::sysvar::builtin::tuning::{self, Key};
 use crate::engine::{
     api::{QueryEngine, SessionContext},
@@ -133,7 +134,7 @@ impl<E: QueryEngine> RestServer<E> {
         let router = self.router();
         // HTTP/2 admission must leave room for cancellation/status requests even
         // when SQL occupies every execution slot on the client's connection.
-        let control_streams = if self.mcp.is_some() { 8 } else { 0 };
+        let control_streams = if self.mcp.is_some() { 8 } else { 1 };
         let mut sweep = tokio::time::interval(Duration::from_millis(100));
         let mut sweeping: Option<tokio::task::JoinHandle<()>> = None;
         let result = {
@@ -469,7 +470,7 @@ async fn endpoint<E: QueryEngine>(
             return Ok(Json(session_info(&session, &state.config)).into_response());
         }
         if parts[4] == "touch" {
-            session.touch(&state.config);
+            session.touch(&state.config)?;
             return Ok(Json(session_info(&session, &state.config)).into_response());
         }
         return sql(state, request, identity, Some(session), body_limit).await;
@@ -510,7 +511,10 @@ pub(crate) fn session_info<E: QueryEngine>(
 pub(crate) fn strict(bytes: &[u8], max: usize) -> Result<()> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| Failure::bad("Request must contain UTF-8 JSON"))?;
-    crate::engine::http::parse_strict_json(text, max)
+    if bytes.len() > max {
+        return Err(Failure::bad("JSON exceeds byte limit"));
+    }
+    strict::validate(text)
         .map_err(|_| Failure::bad("Invalid JSON, duplicate fields or excessive nesting"))?;
     Ok(())
 }
@@ -690,44 +694,48 @@ async fn sql<E: QueryEngine>(
     } else {
         format!("rq_{}", crate::engine::access_keys::random_id()?)
     };
-    let connection = request.extensions().get::<ConnectionAbort>().cloned();
-    let (bytes, memory) = read_body(&state, request, body_limit).await?;
-    strict(&bytes, body_limit)?;
-    let parsed: codec::SqlRequest =
-        serde_json::from_slice(&bytes).map_err(|_| Failure::bad("Invalid SQL request fields"))?;
-    let (database, items, atomic, timeout) = parsed.items()?;
-    let timeout = state
-        .config
-        .sql_timeout(timeout)
-        .ok_or_else(|| Failure::bad("timeout_ms exceeds configured range"))?;
-    let temporary = session.is_none();
-    let session = if let Some(session) = session {
-        if database.is_some() {
-            return Err(Failure::bad(
-                "Persistent sessions select their database with USE",
-            ));
+    let response = async {
+        let connection = request.extensions().get::<ConnectionAbort>().cloned();
+        let (bytes, memory) = read_body(&state, request, body_limit).await?;
+        strict(&bytes, body_limit)?;
+        let parsed: codec::SqlRequest = serde_json::from_slice(&bytes)
+            .map_err(|_| Failure::bad("Invalid SQL request fields"))?;
+        let (database, items, atomic, timeout) = parsed.items()?;
+        let timeout = state
+            .config
+            .sql_timeout(timeout)
+            .ok_or_else(|| Failure::bad("timeout_ms exceeds configured range"))?;
+        let temporary = session.is_none();
+        let session = if let Some(session) = session {
+            if database.is_some() {
+                return Err(Failure::bad(
+                    "Persistent sessions select their database with USE",
+                ));
+            }
+            session
+        } else {
+            let session = runtime::create_session(state.clone(), identity, database).await?;
+            session
+        };
+        let response = execute(
+            state.clone(),
+            session.clone(),
+            items,
+            atomic,
+            temporary,
+            timeout,
+            id.clone(),
+            stream,
+            memory,
+            connection,
+        )
+        .await;
+        if temporary && response.is_err() {
+            let _ = session.close().await;
         }
-        session
-    } else {
-        let session = runtime::create_session(state.clone(), identity, database).await?;
-        session
-    };
-    let response = execute(
-        state.clone(),
-        session.clone(),
-        items,
-        atomic,
-        temporary,
-        timeout,
-        id.clone(),
-        stream,
-        memory,
-        connection,
-    )
-    .await;
-    if temporary && response.is_err() {
-        let _ = session.close().await;
+        response
     }
+    .await;
     response.map_err(|error| error.with_request_id(id))
 }
 
@@ -744,7 +752,7 @@ async fn execute<E: QueryEngine>(
     memory: runtime::Memory,
     connection: Option<ConnectionAbort>,
 ) -> Result<Response> {
-    let delivery_session = session.clone();
+    let metrics = state.rest_metrics.clone();
     let execution = runtime::start(
         state,
         session,
@@ -762,41 +770,13 @@ async fn execute<E: QueryEngine>(
     )
     .await?;
     let status = execution.status();
-    let delivery = Arc::new(RestDelivery {
-        deadline: parking_lot::Mutex::new(
-            std::time::Instant::now() + Duration::from_millis(timeout_ms) + Duration::from_secs(30),
-        ),
-    });
-    let weak = Arc::downgrade(&delivery);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            tick.tick().await;
-            let Some(delivery) = weak.upgrade() else {
-                break;
-            };
-            if std::time::Instant::now() >= *delivery.deadline.lock() {
-                if let Some(connection) = &connection {
-                    connection.close();
-                }
-                let _ = delivery_session.close().await;
-                break;
-            }
+    let chunks = RestBody::new(execution, connection, Duration::from_secs(30)).map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            metrics
+                .body_bytes
+                .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-    });
-    let chunks = execution.map(move |chunk| {
-        chunk.map(|chunk| {
-            if chunk.terminal {
-                *delivery.deadline.lock() = std::time::Instant::now() + Duration::from_secs(30);
-            }
-            match chunk.payload {
-                runtime::Payload::Encoded(bytes) => axum::body::Bytes::from_owner(RestBytes {
-                    bytes,
-                    _delivery: delivery.clone(),
-                }),
-                _ => unreachable!(),
-            }
-        })
+        chunk
     });
     let mut response = (status, Body::from_stream(chunks)).into_response();
     response.headers_mut().insert(
@@ -828,14 +808,116 @@ pub fn validate_credentials(
 #[cfg(test)]
 mod tests;
 
-struct RestDelivery {
-    deadline: parking_lot::Mutex<std::time::Instant>,
+// EOF can precede the release of HTTP/2 DATA frames. The body and every
+// outstanding frame share one execution owner, including its session permit.
+struct RestDelivery<E: QueryEngine> {
+    execution: parking_lot::Mutex<Option<runtime::ExecutionStream<E>>>,
+    _stop: tokio::sync::oneshot::Sender<()>,
 }
-struct RestBytes {
+
+impl<E: QueryEngine> RestDelivery<E> {
+    fn abort(&self) {
+        if let Some(execution) = self.execution.lock().take() {
+            execution.abandon();
+        }
+    }
+}
+
+struct RestBody<E: QueryEngine> {
+    delivery: Option<Arc<RestDelivery<E>>>,
+}
+impl<E: QueryEngine> RestBody<E> {
+    fn new(
+        mut execution: runtime::ExecutionStream<E>,
+        connection: Option<ConnectionAbort>,
+        timeout: Duration,
+    ) -> Self {
+        let ready = execution.ready.take().expect("REST response completion");
+        let fallback = execution.transport_deadline();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let delivery = Arc::new(RestDelivery {
+            execution: parking_lot::Mutex::new(Some(execution)),
+            _stop: stop,
+        });
+        let weak = Arc::downgrade(&delivery);
+        tokio::spawn(async move {
+            let deadline = async {
+                // Start the delivery clock at producer completion, independent
+                // of whether Hyper can poll the terminal event.
+                let at = tokio::time::timeout_at(fallback, ready)
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .unwrap_or(fallback);
+                tokio::time::sleep_until(at + timeout).await;
+            };
+            tokio::select! {
+                _=stopped=>{},
+                _=deadline=>if let Some(owner)=weak.upgrade(){
+                    owner.abort();
+                    if let Some(connection)=connection { connection.close(); }
+                }
+            }
+        });
+        Self {
+            delivery: Some(delivery),
+        }
+    }
+}
+impl<E: QueryEngine> Drop for RestBody<E> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.delivery.take() {
+            owner.abort();
+        }
+    }
+}
+impl<E: QueryEngine> tokio_stream::Stream for RestBody<E> {
+    type Item = io::Result<axum::body::Bytes>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let Some(owner) = &self.delivery else {
+            return Poll::Ready(None);
+        };
+        let next = {
+            let mut guard = owner.execution.lock();
+            match guard.as_mut() {
+                Some(stream) => std::pin::Pin::new(stream).poll_next(cx),
+                None => Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "REST delivery expired",
+                )))),
+            }
+        };
+        match next {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let runtime::Payload::Encoded(bytes) = chunk.payload else {
+                    unreachable!()
+                };
+                Poll::Ready(Some(Ok(axum::body::Bytes::from_owner(RestBytes {
+                    bytes,
+                    _delivery: owner.clone(),
+                }))))
+            }
+            Poll::Ready(None) => {
+                self.delivery.take();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.delivery.take().unwrap().abort();
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+struct RestBytes<E: QueryEngine> {
     bytes: axum::body::Bytes,
-    _delivery: Arc<RestDelivery>,
+    _delivery: Arc<RestDelivery<E>>,
 }
-impl AsRef<[u8]> for RestBytes {
+impl<E: QueryEngine> AsRef<[u8]> for RestBytes<E> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }

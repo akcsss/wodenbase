@@ -215,7 +215,7 @@ async fn audit_unpolled_delivery_expires_and_releases_transaction() {
         delivery: AtomicU8::new(DELIVERY_PENDING),
         delivery_frames: AtomicUsize::new(0),
         supervisor: Mutex::new(None),
-        ready_at: Mutex::new(Some(Instant::now())),
+        ready_at: tokio::sync::watch::Sender::new(Some(Instant::now())),
         persistent_created: AtomicBool::new(false),
         connection: None,
     });
@@ -893,7 +893,7 @@ async fn audit_completed_delivery_cannot_cancel_a_subsequent_transaction() {
         delivery: AtomicU8::new(DELIVERY_PENDING),
         delivery_frames: AtomicUsize::new(0),
         supervisor: Mutex::new(None),
-        ready_at: Mutex::new(Some(Instant::now())),
+        ready_at: tokio::sync::watch::Sender::new(Some(Instant::now())),
         persistent_created: AtomicBool::new(false),
         connection: None,
     });
@@ -991,7 +991,7 @@ async fn audit_eof_with_queued_network_frame_still_expires() {
         delivery: AtomicU8::new(DELIVERY_PENDING),
         delivery_frames: AtomicUsize::new(0),
         supervisor: Mutex::new(None),
-        ready_at: Mutex::new(Some(Instant::now())),
+        ready_at: tokio::sync::watch::Sender::new(Some(Instant::now())),
         persistent_created: AtomicBool::new(false),
         connection: None,
     });
@@ -1011,4 +1011,132 @@ async fn audit_eof_with_queued_network_frame_still_expires() {
         "EOF cancelled the deadline while the network still owned an unsent frame"
     );
     assert!(h.engine.registry().snapshot().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_delivery_failure_retains_commit_and_error() {
+    let mut rest = RestConfig::from_startup().unwrap();
+    rest.memory_limit = 1024 * 1024;
+    let h = Harness::with_rest_config(McpConfig::default(), rest);
+    h.sql("CREATE TABLE delivery_log(id INT PRIMARY KEY,v MEDIUMTEXT)")
+        .await;
+    let id = "review_delivery_history_01";
+    let response=h.call("execute_sql",json!({"database":"test","request_id":id,"sql":"INSERT INTO delivery_log VALUES(1,REPEAT('x',180000)),(2,REPEAT('x',180000)) RETURNING v"})).await;
+    assert_eq!(
+        response["structuredContent"]["error"]["code"],
+        "CAPACITY_EXCEEDED"
+    );
+    let lookup = h.call("get_request", json!({"request_id":id})).await;
+    assert_eq!(lookup["isError"], false);
+    let summary = &lookup["structuredContent"];
+    assert_eq!(summary["execution_outcome"], "succeeded");
+    assert_eq!(summary["error"]["code"], "CAPACITY_EXCEEDED");
+    assert_eq!(summary["results_omitted"], true);
+    assert_eq!(
+        h.sql("SELECT COUNT(*) FROM delivery_log").await["results"][0]["rows"],
+        json!([["2"]])
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_metadata_pages_sections_and_correlation() {
+    let h = Harness::new(McpConfig {
+        max_result_rows: 1,
+        ..Default::default()
+    });
+    for name in ["other", "page_b", "page_a"] {
+        h.sql(&format!("CREATE TABLE {name}(id INT PRIMARY KEY,v INT)"))
+            .await;
+    }
+    for (offset, expected, next) in [(0, "page_a", json!(1)), (1, "page_b", Value::Null)] {
+        let r = h
+            .call(
+                "list_tables",
+                json!({"database":"test","prefix":"page_","limit":1,"offset":offset}),
+            )
+            .await;
+        assert_eq!(r["isError"], false, "{r}");
+        let v = &r["structuredContent"];
+        assert_eq!(v["results"][0]["rows"][0][0], expected);
+        assert_eq!(v["next_offset"], next);
+    }
+    let unpaged = h.call("list_tables", json!({"database":"test"})).await;
+    assert_eq!(
+        unpaged["structuredContent"]["error"]["code"],
+        "RESULT_TOO_LARGE"
+    );
+    let one = h
+        .call(
+            "describe_table",
+            json!({"database":"test","table":"page_a","section":"definition"}),
+        )
+        .await;
+    assert_eq!(
+        one["structuredContent"]["results"][0]["rows"][0][0],
+        "page_a"
+    );
+    for bad in [
+        json!({"limit":0}),
+        json!({"limit":2}),
+        json!({"unexpected":1}),
+    ] {
+        assert_eq!(h.call("list_databases", bad).await["isError"], true);
+    }
+    let id = "review_preserve_id_01";
+    let bad = h
+        .call(
+            "execute_sql",
+            json!({"database":"test","session_id":"bad","sql":"SELECT 1","request_id":id}),
+        )
+        .await;
+    assert_eq!(bad["structuredContent"]["request_id"], id);
+    let metrics = h.sql.summary();
+    assert!(metrics["mcp"]["body_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(metrics["mcp"]["results_omitted"], 1);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_mcp_allows_only_transaction_completion_when_full() {
+    let h = Harness::new(McpConfig {
+        max_inflight: 1,
+        ..Default::default()
+    });
+    let session = open(&h).await;
+    assert_eq!(
+        h.call(
+            "execute_sql",
+            json!({"session_id":session.id,"sql":"BEGIN"})
+        )
+        .await["isError"],
+        false
+    );
+    let id = "review_mcp_gate_wait_01";
+    let running = tokio::spawn(h.app.clone().oneshot(h.request(
+        "tools/call",
+        json!({"name":"execute_sql","arguments":{"request_id":id,"sql":"SELECT SLEEP(5)"}}),
+    )));
+    wait_running(&h, id).await;
+    let refused = h
+        .call(
+            "execute_sql",
+            json!({"session_id":session.id,"sql":"SELECT 1"}),
+        )
+        .await;
+    assert_eq!(
+        refused["structuredContent"]["error"]["code"],
+        "CAPACITY_EXCEEDED"
+    );
+    let end = h
+        .call(
+            "execute_sql",
+            json!({"session_id":session.id,"sql":"ROLLBACK"}),
+        )
+        .await;
+    assert_eq!(end["isError"], false, "{end}");
+    h.call("cancel_request", json!({"request_id":id})).await;
+    let response = running.await.unwrap().unwrap();
+    let _ = Harness::response(response).await;
+    h.close().await;
 }
