@@ -1907,11 +1907,13 @@ impl ScalarInsertKeys {
         }
         // Large INSERTs keep the existing one-index-at-a-time working set.
         // This optional workset is bounded independently of row/index count.
-        const MAX_BYTES: usize = 64 * 1024;
+        // A single index has no parallel fan-out to displace. Retain
+        // moderately sized composite keys for both locking and insertion.
+        let max_bytes = if table.indexes.len() == 1 { 256 * 1024 } else { 64 * 1024 };
         let Some(count) = rows.len().checked_mul(table.indexes.len()) else {
             return Ok(None);
         };
-        if count > MAX_BYTES / std::mem::size_of::<IndexKey>() {
+        if count > max_bytes / std::mem::size_of::<IndexKey>() {
             return Ok(None);
         }
         use crate::engine::executor::mem_budget::{
@@ -1946,7 +1948,7 @@ impl ScalarInsertKeys {
             for index in &table.indexes {
                 let key = table.index_key(index, row)?;
                 retained = retained.saturating_add(index_key_heap_capacity(&key));
-                if retained > MAX_BYTES {
+                if retained > max_bytes {
                     return Ok(None);
                 }
                 let admitted = charge.as_ref().map_or(0, |charge| charge.bytes());

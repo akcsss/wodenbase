@@ -2802,11 +2802,13 @@ fn execute_batch_odku(
             low_yield_probes = 0;
         } else if remaining >= BATCH_ODKU_MIN_ROWS {
             let chunk_end = (cursor + window).min(total_rows);
+            let mut absent = None;
             let conflict = db.first_unique_conflict_ordinal(
                 table,
                 txn,
                 &prepared.rows[cursor..chunk_end],
                 deferred_id,
+                &mut absent,
             )?;
             let batch_len = conflict.unwrap_or(chunk_end - cursor);
             // Admission already paid for preparation. A shorter prefix can
@@ -2815,9 +2817,13 @@ fn execute_batch_odku(
             if batch_len >= BATCH_ODKU_MIN_ROWS / 2 {
                 let savepoint = db.statement_savepoint(txn.txn_id)?;
                 let batch_rows = prepared.rows[cursor..cursor + batch_len].to_vec();
-                if let Some(inserted) =
-                    db.insert_prepared_rows_detailed(txn, table_name, batch_rows, deferred_id)?
-                {
+                if let Some(inserted) = db.insert_prepared_rows_detailed(
+                    txn,
+                    table_name,
+                    batch_rows,
+                    deferred_id,
+                    absent.as_ref(),
+                )? {
                     if ids.first_generated == 0 {
                         ids.first_generated = inserted.first_insert_id;
                     }

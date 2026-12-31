@@ -1863,6 +1863,17 @@ fn issue509_batch_odku_exhausted_id_probes_the_allocated_key() {
 
 #[test]
 fn issue509_late_unique_conflict_does_not_reserve_the_batch() {
+    for n in [64, 500] {
+        late_unique_conflict(n, true);
+    }
+}
+
+#[test]
+fn issue509_round2_negative_probe_requires_identical_locked_keys() {
+    late_unique_conflict(500, false);
+}
+
+fn late_unique_conflict(n: i64, concurrent_insert: bool) {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     engine
@@ -1871,22 +1882,37 @@ fn issue509_late_unique_conflict_does_not_reserve_the_batch() {
     let db = engine.database();
     let table = db.table("test.t").unwrap();
     let txn = db.begin_txn().unwrap();
-    let input = (0..64)
+    if n == 500 {
+        // Force a real leaf probe before racing the consuming writer.
+        engine
+            .execute("INSERT INTO t(id,k,v) VALUES(-1,1000,0)")
+            .unwrap();
+    }
+    let mut absent = None;
+    let input = (0..n)
         .map(|n| vec![Value::Null, Value::Int(n), Value::Int(n)])
         .collect::<Vec<_>>();
-    let prepared = db
+    let mut prepared = db
         .prepare_insert_rows_for_batch(txn, "test.t", input, Some(0))
         .unwrap();
     assert_eq!(
-        db.first_unique_conflict_ordinal(&table, txn, &prepared.rows, Some(0))
+        db.first_unique_conflict_ordinal(&table, txn, &prepared.rows, Some(0), &mut absent)
             .unwrap(),
         None
     );
-    // Commit a competing business key after the optimistic probe.
-    engine.execute("INSERT INTO t(k,v) VALUES(40,-1)").unwrap();
+    if n == 500 {
+        assert!(absent.is_some());
+    }
+    if concurrent_insert {
+        // Commit a competing business key after the optimistic probe.
+        engine.execute("INSERT INTO t(k,v) VALUES(40,-1)").unwrap();
+    } else {
+        // Same tree, generation and cardinality, but a different key set.
+        prepared.rows[40][1] = Value::Int(1000);
+    }
     let savepoint = db.statement_savepoint(txn.txn_id).unwrap();
     assert!(db
-        .insert_prepared_rows_detailed(txn, "test.t", prepared.rows, Some(0))
+        .insert_prepared_rows_detailed(txn, "test.t", prepared.rows, Some(0), absent.as_ref())
         .unwrap()
         .is_none());
     db.rollback_to_statement_savepoint(txn.txn_id, savepoint)
@@ -1894,12 +1920,15 @@ fn issue509_late_unique_conflict_does_not_reserve_the_batch() {
     db.rollback_txn(txn.txn_id).unwrap();
     let mut session = SessionContext::default();
     engine
-        .execute_with_session(&mut session, "INSERT INTO t(k,v) VALUES(100,1)")
+        .execute_with_session(&mut session, "INSERT INTO t(k,v) VALUES(1001,1)")
         .unwrap();
-    assert_eq!(session.statement_insert_id, 2);
+    assert_eq!(
+        session.statement_insert_id,
+        if concurrent_insert { 2 } else { 1 }
+    );
     assert_eq!(
         rows(engine.execute("SELECT COUNT(*) FROM t").unwrap())[0][0],
-        Value::Int(2)
+        Value::Int(if n == 500 && concurrent_insert { 3 } else { 2 })
     );
 }
 
@@ -1929,4 +1958,40 @@ fn issue509_clean_batch_admission_and_next_id() {
             .unwrap();
         assert_eq!(session.statement_insert_id, n as u64 + 1);
     }
+}
+
+#[test]
+fn issue509_round2_composite_batch_reuses_keys_and_checks_collisions() {
+    use crate::storage::schema::INDEX_KEY_BUILD_COUNT;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE mirror(topic VARCHAR(12),k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci,v INT,PRIMARY KEY(topic,k))").unwrap();
+    engine
+        .execute("INSERT INTO mirror VALUES('x','zzzz',-1)")
+        .unwrap();
+    let values = (0..500)
+        .map(|i| format!("('x','café{i:04}',{i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("INSERT INTO mirror VALUES {values} ON DUPLICATE KEY UPDATE v=VALUES(v)");
+    INDEX_KEY_BUILD_COUNT.with(|count| count.set(0));
+    assert_eq!(affected(engine.execute(&sql).unwrap()), 500);
+    let builds = INDEX_KEY_BUILD_COUNT.with(|count| count.get());
+    assert!(
+        builds <= 1500,
+        "built {builds} keys for 500 rows on a single unique index"
+    );
+    let mixed = sql.replace("café", "CAFE").replace(",249)", ",9000)");
+    assert_eq!(affected(engine.execute(&mixed).unwrap()), 2);
+    assert_eq!(
+        rows(
+            engine
+                .execute("SELECT COUNT(*),SUM(v) FROM mirror")
+                .unwrap()
+        )[0]
+        .iter()
+        .map(Value::to_display_string)
+        .collect::<Vec<_>>(),
+        ["501", "133500"]
+    );
 }

@@ -477,3 +477,53 @@ fn issue509_covering_multi_lookup_keeps_stored_spelling_and_snapshot() {
     expected.remove(2);
     assert_eq!(read(&mut reader), expected);
 }
+
+#[test]
+fn issue509_round2_noncovering_composite_in_preserves_snapshot_and_residual() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE mirror(g INT,k VARCHAR(40) COLLATE utf8mb4_0900_ai_ci, v INT, PRIMARY KEY(g,k))").unwrap();
+    let tuples = (0..1800)
+        .map(|i| format!("({},'É{:05}',{})", i / 900, i % 900, i))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO mirror VALUES {tuples}"))
+        .unwrap();
+    let list = (0..500)
+        .rev()
+        .map(|i| format!("'e{i:05}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let query = format!(
+        "SELECT k,v FROM mirror WHERE g=1 AND k IN ({list},'É00004','missing') \
+         AND v%2=0 ORDER BY k"
+    );
+    let mut reader = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut reader,
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        )
+        .unwrap();
+    engine.execute_with_session(&mut reader, "BEGIN").unwrap();
+    let read = |s: &mut SessionContext| {
+        super::support::result_rows(engine.execute_with_session(s, &query).unwrap())
+    };
+    let mut expected = (0..500)
+        .step_by(2)
+        .map(|i| vec![Value::String(format!("É{i:05}")), Value::Int(900 + i)])
+        .collect::<Vec<_>>();
+    assert_eq!(read(&mut reader), expected);
+    engine
+        .execute("UPDATE mirror SET k='moved' WHERE g=1 AND k='e00004'")
+        .unwrap();
+    engine
+        .execute("DELETE FROM mirror WHERE g=1 AND k='e00008'")
+        .unwrap();
+    assert_eq!(read(&mut reader), expected);
+    engine.execute_with_session(&mut reader, "COMMIT").unwrap();
+    expected.remove(4);
+    expected.remove(2);
+    assert_eq!(read(&mut reader), expected);
+}

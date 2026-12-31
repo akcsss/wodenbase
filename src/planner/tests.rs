@@ -7785,3 +7785,40 @@ fn issue509_text_in_frequencies_match_scalar_estimates() {
     values.push(Value::Int(1));
     assert!(estimate::estimate_text_in_sum(&schema, "v", &values, 193.0).is_none());
 }
+
+#[test]
+fn issue509_round2_text_list_deduplicates_exact_literals_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE names (v VARCHAR(32) COLLATE utf8mb4_0900_ai_ci)")
+        .unwrap();
+    let rows = (0..64)
+        .map(|i| format!("('é{i}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO names VALUES {rows},(NULL)"))
+        .unwrap();
+    engine.execute("ANALYZE TABLE names").unwrap();
+    let schema = engine.db_for_tests().table("names").unwrap();
+    let estimate = |condition: &str| {
+        let Statement::Select(select) =
+            parse_statement(&format!("SELECT v FROM names WHERE v {condition}")).unwrap()
+        else {
+            unreachable!()
+        };
+        estimate::estimate_filter_rows(&schema, select.selection.as_ref().unwrap(), 65.0)
+    };
+    for n in [32, 132, 500] {
+        let list = (0..n)
+            .map(|i| ["'é1'", "'E1'", "'é2'", "'unseen'"][i % 4])
+            .collect::<Vec<_>>()
+            .join(",");
+        for op in ["IN", "NOT IN"] {
+            let short = estimate(&format!("{op} ('é1','E1','é2','unseen')"));
+            assert_eq!(estimate(&format!("{op} ({list})")), short);
+        }
+        assert_eq!(estimate(&format!("NOT IN ({list},NULL)")), 0.0);
+    }
+}

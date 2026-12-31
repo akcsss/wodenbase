@@ -2166,13 +2166,29 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
         keys.sort_unstable();
         keys.dedup();
+        self.lookup_sorted_index_entries_visible(index_handle, table, index, &keys, txn)
+    }
+
+    /// Already concrete, sorted and distinct. Borrow the caller's key
+    /// payloads across retries instead of cloning every string.
+    pub(crate) fn lookup_sorted_index_entries_visible(
+        &self,
+        index_handle: &IndexHandle,
+        table: &TableSchema,
+        index: &IndexSchema,
+        keys: &[IndexKey],
+        txn: TxnView,
+    ) -> Result<Vec<(IndexKey, RowId)>, QueryError> {
+        self.check_index_read_view(table, index, txn)?;
+        debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        debug_assert!(!keys.iter().any(IndexKey::contains_param));
         let exact = keys
             .first()
             .is_some_and(|key| key.0.len() >= index.columns.len());
         self.retry_if_rollback_overlapped(table, index, || {
             let mut entries = {
                 let index_file = index_handle.read();
-                index_file.lookup_entries_many_sorted(&keys, exact, !index.unique)?
+                index_file.lookup_entries_many_sorted(keys, exact, !index.unique)?
             };
             #[cfg(test)]
             after_index_probe();
@@ -2184,13 +2200,11 @@ impl Database {
                     txn,
                     &mut entries,
                     |candidate| {
-                        keys.iter().any(|key| {
-                            if exact {
-                                candidate == key
-                            } else {
-                                index_key_starts_with(candidate, key)
-                            }
-                        })
+                        if exact {
+                            keys.binary_search(candidate).is_ok()
+                        } else {
+                            keys.iter().any(|key| index_key_starts_with(candidate, key))
+                        }
                     },
                 )?;
             }
@@ -2447,7 +2461,7 @@ impl Database {
         max_entries: usize,
         map: impl Fn(IndexKey, RowId) -> T,
     ) -> Result<Option<(Vec<T>, u64)>, QueryError> {
-        self.prefetched_index_read(table, index, txn, |file| {
+        self.repair_checked_index_read(table, index, txn, |file| {
             file.lookup_prefix_entries_many_mapped(keys, max_entries, map)
         })
     }
@@ -2460,7 +2474,7 @@ impl Database {
         txn: TxnView,
         max_entries: usize,
     ) -> Result<Option<(Vec<([u64; N], RowId)>, u64)>, QueryError> {
-        self.prefetched_index_read(table, index, txn, |file| {
+        self.repair_checked_index_read(table, index, txn, |file| {
             file.lookup_prefix_unsigned_many(keys, max_entries)
         })
     }
@@ -2476,7 +2490,7 @@ impl Database {
         txn: TxnView,
         cap: usize,
     ) -> Result<Option<(Vec<(IndexKey, RowId)>, u64)>, QueryError> {
-        self.prefetched_index_read(table, index, txn, |file| {
+        self.repair_checked_index_read(table, index, txn, |file| {
             file.lookup_ranges_many(low, high, cap)
         })
     }
@@ -2490,7 +2504,7 @@ impl Database {
         txn: TxnView,
         cap: usize,
     ) -> Result<Option<(Vec<([u64; N], RowId)>, u64)>, QueryError> {
-        self.prefetched_index_read(table, index, txn, |file| {
+        self.repair_checked_index_read(table, index, txn, |file| {
             file.lookup_bounded_unsigned_many(low, Some(high), cap)
         })
     }
@@ -2506,18 +2520,39 @@ impl Database {
         if !index.unique || keys.iter().any(|key| key.0.len() != index.columns.len()) {
             return Ok(None);
         }
-        self.prefetched_index_read(table, index, txn, |file| {
+        self.repair_checked_index_read(table, index, txn, |file| {
             file.lookup_exact_rows_many_prefetched(keys, max_entries)
         })
     }
 
-    fn prefetched_index_read<T>(
+    /// Non-covering scans consume row IDs and then fetch the heap. Keep
+    /// their sparse index pages on demand instead of filling intervening
+    /// gaps with read-ahead pages which compete with those heap reads.
+    pub(crate) fn lookup_sorted_exact_rows_bounded(
+        &self,
+        table: &TableSchema,
+        index: &IndexSchema,
+        keys: &[IndexKey],
+        txn: TxnView,
+        max_entries: usize,
+    ) -> Result<Option<Vec<(u32, RowId)>>, QueryError> {
+        debug_assert!(index.unique);
+        debug_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        debug_assert!(keys.iter().all(|key| {
+            !key.contains_param() && key.0.len() == index.columns.len()
+        }));
+        self.repair_checked_index_read(table, index, txn, |file| {
+            file.lookup_entries_many_sorted_keyed_bounded(keys, true, false, max_entries)
+        })
+    }
+
+    fn repair_checked_index_read<T>(
         &self,
         table: &TableSchema,
         index: &IndexSchema,
         txn: TxnView,
-        lookup: impl FnOnce(&IndexFile) -> Result<Option<(Vec<T>, u64)>, QueryError>,
-    ) -> Result<Option<(Vec<T>, u64)>, QueryError> {
+        lookup: impl FnOnce(&IndexFile) -> Result<Option<T>, QueryError>,
+    ) -> Result<Option<T>, QueryError> {
         self.check_index_read_view(table, index, txn)?;
         let version = self.index_repair_version();
         if self.has_pending_index_repairs_for(table.id, &index.name) {
