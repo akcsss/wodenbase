@@ -3165,6 +3165,7 @@ pub(crate) fn execute_native_plan_values_capped(
 }
 
 struct NativePlanBatchCursor {
+    flush_first: bool,
     rx: Option<std::sync::mpsc::Receiver<Result<QueuedScanBatch, QueryError>>>,
     worker: Option<std::thread::JoinHandle<()>>,
     cancellation: crate::engine::cancel::CancellationSnapshot,
@@ -3213,6 +3214,10 @@ impl std::fmt::Debug for NativePlanBatchCursor {
 }
 
 impl crate::engine::api::ResultCursor for NativePlanBatchCursor {
+    fn flush_first_row(&self) -> bool {
+        self.flush_first
+    }
+
     fn next_chunk(&mut self) -> Result<Option<crate::engine::api::ResultChunk>, QueryError> {
         use crate::engine::api::{ResultBatch, ResultChunk};
         self.check_cancelled()?;
@@ -3474,6 +3479,16 @@ pub(in crate::engine::executor) fn try_stream_native_plan_with_group_filter(
         columns,
         found_rows: None,
         cursor: Box::new(NativePlanBatchCursor {
+            // Match ChainedCursor. The next batch can block on a different
+            // branch even when the first branch has already produced a row.
+            flush_first: matches!(
+                peel_projection(&plan),
+                PhysicalPlan::SetOp {
+                    op: crate::parser::SetOp::Union,
+                    all: true,
+                    ..
+                }
+            ),
             rx: Some(rx),
             worker: Some(worker),
             cancellation,

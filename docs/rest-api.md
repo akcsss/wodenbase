@@ -158,7 +158,11 @@ session; use `atomic=true` for a transaction confined to one request.
 
 Use `?` placeholders. Values are bound without SQL interpolation. Shorthand
 values support SQL NULL, booleans, strings, safe integers and exact decimals.
-Integers outside ±9007199254740991 require a typed representation.
+Integers outside ±9007199254740991 require a typed representation, including
+integral decimal and exponent forms. Negative zero is accepted as zero.
+For a typed bit parameter, `bits` validates the unsigned input range. Direct
+projection of that parameter returns an unsigned integer. A BIT column retains
+its declared width and uses Base64.
 
 | Type | Value representation |
 | --- | --- |
@@ -198,6 +202,12 @@ before execution. Persistent sessions must have autocommit enabled and no
 active transaction to use an atomic batch. Database rollback does not undo
 external HTTP or other external SQL effects.
 
+A non-atomic batch checks the request shape and context-independent parameter
+values before running the first item. Later SQL syntax, placeholder counts
+and temporal conversions are evaluated in statement order so they see earlier
+changes to SQL mode or time zone. A failure there can follow committed writes.
+Use an atomic batch for transactional all-or-nothing behavior.
+
 ## Persistent sessions
 
 Session deletion waits up to 500 ms for cleanup. If cleanup cannot complete, the
@@ -218,8 +228,17 @@ Sessions are independent of TCP connections. One session accepts one SQL
 execution/result transmission at a time; concurrent execution returns
 409 `SESSION_BUSY`. Different sessions execute concurrently.
 
+When normal SQL slots are full, each execution gate has one additional
+completion slot for a persistent active transaction ending with a single
+plain COMMIT or ROLLBACK. The slot excludes chained transactions, batches,
+atomic wrappers, savepoint operations and session creation. Usage may exceed
+the normal ceiling by one for completion. Existing connections can still be
+limited by their negotiated stream ceilings.
+
 Default session idle lifetime is 300 seconds. Idle transactions expire after
-60 seconds; touch cannot extend that transaction deadline. Disconnecting while
+60 seconds. Touch cannot extend the transaction deadline. Once an idle
+deadline is reached, lookup, touch and execution reject the handle even
+before the background cleanup runs. Disconnecting while
 execution or result transmission is incomplete cancels work and closes its
 session. SQL errors otherwise retain the engine's existing transaction rules.
 
@@ -273,6 +292,11 @@ finishes execution before reporting `RESULT_TOO_LARGE` with
 `succeeded` confirms execution, including the commit of an atomic batch.
 Later SQL errors in a batch still take precedence and may cause rollback.
 
+In NDJSON mode an oversized single row interrupts execution. An atomic
+request can then report confirmed rollback. An autocommit write with
+RETURNING may already have committed when the stream reports an unknown
+outcome. Never retry such a write based on the stream error alone.
+
 ## Status, cancellation, and retries
 
 Provide an optional `X-Request-ID` with 16 through 64 ASCII letters, digits,
@@ -299,6 +323,20 @@ HTTP sessions are closed and unfinished transactions are rolled back through
 the normal session lifecycle. Existing HTTP connections are also closed, and
 session admission rejects work racing with shutdown. A failed listener is not automatically rebound.
 Startup configuration, bind, and TLS failures still prevent startup.
+
+When a supplied request ID is valid, errors during SQL request decoding or
+admission can echo it even before a status record exists. A retained summary
+can include `results_omitted` and a separate `delivery_error` when the SQL
+also failed. Check `execution_outcome` independently of result delivery.
+
+The status endpoint includes `rest` and `mcp` counters. Each reports registered
+`sql_requests`, executed `statements`, execution-stage `sql_errors`,
+`results_omitted`, abandoned SQL deliveries (`delivery_aborts`) and cumulative
+`admission_us` through classification and initial transaction admission.
+`body_bytes` counts REST SQL or MCP SDK response bytes passed to the HTTP
+body consumer, including MCP discovery and control responses. It does not
+measure peer acknowledgments. Legacy top-level counters retain their previous
+scope, including REST SQL frames for `sent_bytes`.
 
 Finished request summaries remain for up to five minutes in a bounded cache.
 IDs are unique within the creating API key. Restart or eviction can remove them. A 404 does not establish that SQL did not
@@ -381,7 +419,8 @@ operating system limit. A saturated listener closes new sockets.
 
 `wb_rest_max_inflight` controls new SQL work even on existing HTTP
 connections. New HTTP/2 connections use the updated stream ceiling with
-eight extra control streams when MCP is enabled. Established connections
+eight extra control streams when MCP is enabled and one extra stream
+when only REST is enabled. Established connections
 retain their original transport ceiling. Reconnect to use a higher stream
 ceiling on an individual connection. SQL admission remains independent
 of the number of HTTP streams.

@@ -75,15 +75,23 @@ impl Memory {
         Ok(())
     }
 }
+pub struct MetadataPage {
+    pub prefix: String,
+    pub offset: usize,
+    pub limit: usize,
+}
+
 /// Ownership carried through classification and SQL even if the caller stops
 /// awaiting. An optional adapter admission lease also covers detached workers.
 pub struct ExecutionResources {
+    pub metadata_page: Option<MetadataPage>,
     _memory: Memory,
     _admission: Option<Arc<Permit>>,
 }
 impl From<Memory> for ExecutionResources {
     fn from(memory: Memory) -> Self {
         Self {
+            metadata_page: None,
             _memory: memory,
             _admission: None,
         }
@@ -92,12 +100,36 @@ impl From<Memory> for ExecutionResources {
 impl ExecutionResources {
     pub fn with_admission(memory: Memory, admission: Arc<Permit>) -> Self {
         Self {
+            metadata_page: None,
             _memory: memory,
             _admission: Some(admission),
         }
     }
 }
+#[derive(Default)]
+pub(crate) struct ProtocolMetrics {
+    pub calls: AtomicU64,
+    statements: AtomicU64,
+    pub sql_errors: AtomicU64,
+    pub omitted: AtomicU64,
+    pub aborted: AtomicU64,
+    pub body_bytes: AtomicU64,
+    pub admission_us: AtomicU64,
+}
+impl ProtocolMetrics {
+    fn summary(&self) -> J {
+        json!({"sql_requests":self.calls.load(Ordering::Relaxed),
+            "statements":self.statements.load(Ordering::Relaxed),
+            "sql_errors":self.sql_errors.load(Ordering::Relaxed),
+            "results_omitted":self.omitted.load(Ordering::Relaxed),
+            "delivery_aborts":self.aborted.load(Ordering::Relaxed),
+            "body_bytes":self.body_bytes.load(Ordering::Relaxed),
+            "admission_us":self.admission_us.load(Ordering::Relaxed)})
+    }
+}
 pub struct State<E: QueryEngine> {
+    pub(crate) rest_metrics: Arc<ProtocolMetrics>,
+    pub(crate) mcp_metrics: Arc<ProtocolMetrics>,
     #[cfg(test)]
     pub(crate) classification_delay_ms: AtomicU64,
     pub config: RestConfig,
@@ -124,6 +156,8 @@ impl<E: QueryEngine> State<E> {
         Arc::new(Self {
             #[cfg(test)]
             classification_delay_ms: AtomicU64::new(0),
+            rest_metrics: Default::default(),
+            mcp_metrics: Default::default(),
             connections: Gate::new(Limit::Connections, config.max_connections),
             inflight: Gate::new(Limit::Execution, config.max_inflight),
             slots: Gate::sessions(config.max_sessions, config.max_sessions_per_key),
@@ -283,16 +317,20 @@ impl<E: QueryEngine> State<E> {
         }
     }
     pub fn session(&self, id: &str, identity: &Identity) -> Result<Arc<Session<E>>> {
-        self.sessions
+        let session = self
+            .sessions
             .lock()
             .get(id)
             .filter(|s| {
-                s.key_id == identity.key_id
-                    && s.tls_established == identity.peer.tls_established()
-                    && !s.closed.load(Ordering::Acquire)
+                s.key_id == identity.key_id && s.tls_established == identity.peer.tls_established()
             })
             .cloned()
-            .ok_or_else(Failure::not_found)
+            .ok_or_else(Failure::not_found)?;
+        session.expire_idle();
+        if session.closed.load(Ordering::Acquire) {
+            return Err(Failure::not_found());
+        }
+        Ok(session)
     }
     pub fn request(&self, id: &str, key: &str) -> Result<Arc<RequestState<E>>> {
         self.requests
@@ -303,8 +341,10 @@ impl<E: QueryEngine> State<E> {
             .ok_or_else(Failure::not_found)
     }
     pub async fn sweep(self: &Arc<Self>) {
-        let sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
-        for s in sessions {
+        let mut sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
+        // Mark every expired session before waiting for any rollback. Keep
+        // the snapshot outside the registry lock and bound cleanup fan-out.
+        sessions.retain(|s| {
             if crate::mysql::shutdown::is_shutting_down()
                 || s.handle.kill_flag().load(Ordering::Acquire)
                 || !self.engine.api_key_is_valid(&s.key_id, &s.owner)
@@ -313,14 +353,19 @@ impl<E: QueryEngine> State<E> {
             } else {
                 s.expire_idle();
             }
-            if s.closed.load(Ordering::Acquire) {
-                s.cleanup_idle().await;
-                if s.slot.lock().is_none() {
-                    self.sessions.lock().remove(&s.id);
-                }
-            }
-        }
+            s.closed.load(Ordering::Acquire) && !s.busy.load(Ordering::Acquire)
+        });
         self.expire_requests();
+        const MAX_CLEANUPS: usize = 4;
+        let mut pending = tokio::task::JoinSet::new();
+        for session in sessions {
+            if pending.len() == MAX_CLEANUPS {
+                let _ = pending.join_next().await;
+            }
+            // finish_cleanup removes the registry entry only after success.
+            pending.spawn(async move { session.cleanup_idle().await });
+        }
+        while pending.join_next().await.is_some() {}
     }
     pub async fn close_all(self: &Arc<Self>) {
         let sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
@@ -333,7 +378,7 @@ impl<E: QueryEngine> State<E> {
         // Failed contexts remain owned until a later sweep can clean them.
     }
     pub fn summary(&self) -> J {
-        json!({"connections_limit":self.connections.limit(),"sessions":self.sessions.lock().len(),"inflight":self.inflight.used(),"requests":self.requests.lock().len(),"memory_bytes":self.used.load(Ordering::Acquire),"executed":self.executed.load(Ordering::Acquire),"failed":self.failed.load(Ordering::Acquire),"cancelled":self.cancelled.load(Ordering::Acquire),"received_bytes":self.received_bytes.load(Ordering::Relaxed),"sent_bytes":self.sent_bytes.load(Ordering::Relaxed),"request_elapsed_us":self.elapsed_us.load(Ordering::Relaxed)})
+        json!({"rest":self.rest_metrics.summary(),"mcp":self.mcp_metrics.summary(),"connections_limit":self.connections.limit(),"sessions":self.sessions.lock().len(),"inflight":self.inflight.used(),"requests":self.requests.lock().len(),"memory_bytes":self.used.load(Ordering::Acquire),"executed":self.executed.load(Ordering::Acquire),"failed":self.failed.load(Ordering::Acquire),"cancelled":self.cancelled.load(Ordering::Acquire),"received_bytes":self.received_bytes.load(Ordering::Relaxed),"sent_bytes":self.sent_bytes.load(Ordering::Relaxed),"request_elapsed_us":self.elapsed_us.load(Ordering::Relaxed)})
     }
 }
 #[derive(Clone)]
@@ -481,28 +526,40 @@ impl<E: QueryEngine> Session<E> {
         self.deadline(&self.idle.lock())
     }
 
-    pub(crate) fn touch(&self, config: &RestConfig) {
+    pub(crate) fn touch(&self, config: &RestConfig) -> Result<()> {
         let mut idle = self.idle.lock();
+        self.check_idle(&idle)?;
         idle.normal = Key::IdleSession.get(config.session_idle.as_millis() as u64);
         self.touched.store(now(), Ordering::Release);
+        Ok(())
     }
-
-    fn expire_idle(&self) {
-        let idle = self.idle.lock();
-        if now() <= self.deadline(&idle)
-            || self
-                .busy
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            return;
+    // All transitions from idle to busy and all deadline refreshes
+    // serialize on idle. A running command owns its clock until release.
+    fn check_idle(&self, idle: &IdlePeriods) -> Result<()> {
+        if !self.busy.load(Ordering::Acquire) && now() >= self.deadline(idle) {
+            self.begin_close();
         }
-        // Reserve the idle session before closing it. A racing execution
-        // either owns busy already or will observe the closed handle.
-        self.begin_close();
-        self.busy.store(false, Ordering::Release);
+        if self.closed.load(Ordering::Acquire) {
+            Err(Failure::not_found())
+        } else {
+            Ok(())
+        }
     }
-
+    fn expire_idle(&self) {
+        let _ = self.check_idle(&self.idle.lock());
+    }
+    fn reserve(&self) -> Result<()> {
+        let idle = self.idle.lock();
+        self.check_idle(&idle)?;
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "SESSION_BUSY",
+                "Session is executing or sending a result",
+            ));
+        }
+        Ok(())
+    }
     fn finish_cleanup(&self, connection_id: u32) {
         self.registry.unregister(connection_id);
         self.slot.lock().take();
@@ -791,6 +848,20 @@ impl<E: QueryEngine> RequestState<E> {
             queue.push_back(Arc::downgrade(self));
         }
     }
+    pub fn delivery_failed(&self, code: &str, status: StatusCode, metrics: &ProtocolMetrics) {
+        let mut summary = self.state.lock();
+        summary["state"] = json!("failed");
+        if summary["results_omitted"] != true {
+            metrics.omitted.fetch_add(1, Ordering::Relaxed);
+        }
+        summary["results_omitted"] = json!(true);
+        if summary["error"].is_null() {
+            summary["error"] = json!({"code":code});
+            summary["http_status"] = json!(status.as_u16());
+        } else {
+            summary["delivery_error"] = json!({"code":code});
+        }
+    }
     pub fn cancel(&self) -> bool {
         let mut status = self.state.lock();
         if self.completed.load(Ordering::Acquire) != 0 {
@@ -863,9 +934,16 @@ pub struct ExecutionStream<E: QueryEngine> {
     _permit: Option<Permit>,
     deadline: Pin<Box<tokio::time::Sleep>>,
     timed_out: bool,
+    pub ready: Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
+    pub record: Arc<RequestState<E>>,
+    pub(crate) metrics: Arc<ProtocolMetrics>,
 }
 impl<E: QueryEngine> ExecutionStream<E> {
+    pub fn transport_deadline(&self) -> tokio::time::Instant {
+        self.deadline.deadline()
+    }
     pub fn abandon(&self) {
+        self.metrics.aborted.fetch_add(1, Ordering::Relaxed);
         self.session.begin_close();
     }
     pub fn status(&self) -> StatusCode {
@@ -980,6 +1058,10 @@ pub struct Output<E: QueryEngine> {
     pub bytes: usize,
     results_omitted: bool,
     collection_error: Option<Failure>,
+    metrics: Arc<ProtocolMetrics>,
+    terminal_bytes: Option<usize>,
+    metadata_page: Option<MetadataPage>,
+    next_offset: Option<usize>,
     _memory: Memory,
     deadline: Instant,
     cancel: crate::engine::cancel::QueryCancelToken,
@@ -998,7 +1080,14 @@ impl<E: QueryEngine> Output<E> {
                 permit,
             });
         }
-        let required = codec::encoded_len(&value)? + usize::from(self.stream);
+        let required = if terminal && !self.stream {
+            match self.terminal_bytes.take() {
+                Some(size) => size,
+                None => codec::encoded_len(&value)?,
+            }
+        } else {
+            codec::encoded_len(&value)? + usize::from(self.stream)
+        };
         let mut bytes = Vec::with_capacity(required);
         serde_json::to_writer(&mut bytes, &value)
             .map_err(|_| Failure::internal("Result encoding failed"))?;
@@ -1124,13 +1213,18 @@ impl<E: QueryEngine> Output<E> {
         self.results.clear();
         self._memory = self.state.memory(0).expect("zero-byte protocol charge");
     }
-    fn push_result(&mut self, result: J, charged_row_bytes: usize) -> Result<()> {
+    fn push_result(&mut self, mut result: J, rows: Vec<J>) -> Result<()> {
         if self.stream || self.results_omitted {
             return Ok(());
         }
+        // Measure only the envelope. The empty array already accounts
+        // for both brackets. Each cell array was counted once in row().
         let overhead = codec::encoded_len(&result)?
-            .saturating_sub(charged_row_bytes)
-            .saturating_add(1);
+            .saturating_add(rows.len().saturating_sub(1))
+            .saturating_add(usize::from(!self.results.is_empty()));
+        if !rows.is_empty() {
+            result["rows"] = J::Array(rows);
+        }
         if self.bytes.saturating_add(overhead) > self.max_bytes {
             self.results_omitted = true;
             self.results.clear();
@@ -1242,6 +1336,7 @@ pub(crate) const EXPLAIN_PREFIX: &str = "EXPLAIN ";
 fn parse_item(
     item: &SqlItem,
     explain_only: bool,
+    classified: Option<crate::parser::Statement>,
     ctx: &mut SessionContext,
 ) -> Result<(crate::parser::Statement, Vec<crate::types::Value>)> {
     let _mode = crate::parser::ParserSqlModeGuard::activate(api::parse_temporal_sql_mode_bits(
@@ -1273,15 +1368,17 @@ fn parse_item(
             "Each SQL item must contain exactly one statement",
         ));
     }
-    let mut statement = crate::parser::parse_statement(sql).map_err(|parse_error| {
-        let error = parse_error.into_query_error();
-        ctx.set_warnings(vec![crate::error::SqlCondition::from_error(
-            crate::error::ConditionLevel::Error,
-            &error,
-        )]);
-        ctx.diagnostics_row_count = -1;
-        error
-    })?;
+    let mut statement = classified
+        .map_or_else(|| crate::parser::parse_statement(sql), Ok)
+        .map_err(|parse_error| {
+            let error = parse_error.into_query_error();
+            ctx.set_warnings(vec![crate::error::SqlCondition::from_error(
+                crate::error::ConditionLevel::Error,
+                &error,
+            )]);
+            ctx.diagnostics_row_count = -1;
+            error
+        })?;
     if matches!(statement, crate::parser::Statement::MultiStatement { .. }) {
         return Err(Failure::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1340,6 +1437,28 @@ fn temporary_forbidden(s: &crate::parser::Statement) -> bool {
             | S::XaRollback { .. }
     )
 }
+/// Only plain transaction endings can request the bounded completion slot.
+/// Restrict input before parsing on the reactor. Recheck the live session
+/// after taking exclusive ownership, including implicit AND CHAIN.
+pub(crate) fn transaction_end(items: &[SqlItem], atomic: bool) -> bool {
+    let [item] = items else { return false };
+    if atomic || !item.params.is_empty() || item.sql.len() > 128 {
+        return false;
+    }
+    let sql = item.sql.trim().trim_end_matches(';').trim_end();
+    (sql.eq_ignore_ascii_case("commit") || sql.eq_ignore_ascii_case("rollback"))
+        && matches!(
+            crate::parser::parse_statement(&item.sql),
+            Ok(crate::parser::Statement::Commit {
+                chain: None,
+                release: None
+            } | crate::parser::Statement::Rollback {
+                chain: None,
+                release: None
+            })
+        )
+}
+
 pub async fn start<E: QueryEngine>(
     state: Arc<State<E>>,
     session: Arc<Session<E>>,
@@ -1354,6 +1473,11 @@ pub async fn start<E: QueryEngine>(
     state.ensure_open()?;
     let request_memory = request_memory.into();
     let stream = format.streaming();
+    let metrics = if matches!(format, OutputFormat::Structured { .. }) {
+        state.mcp_metrics.clone()
+    } else {
+        state.rest_metrics.clone()
+    };
     // Freeze the byte ceiling through collection, commit and final encoding.
     let max_bytes = format.max_bytes(
         crate::engine::sysvar::builtin::limits::REST_JSON
@@ -1361,21 +1485,14 @@ pub async fn start<E: QueryEngine>(
     );
     let admitted_at = Instant::now();
     let absolute_deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let progress = !temporary
+        && session.transaction.load(Ordering::Acquire)
+        && transaction_end(&items, atomic);
     let permit = state
         .inflight
-        .try_acquire()
+        .acquire(progress)
         .map_err(|_| Failure::unavailable("REST execution limit exceeded"))?;
-    if session
-        .busy
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(Failure::new(
-            StatusCode::CONFLICT,
-            "SESSION_BUSY",
-            "Session is executing or sending a result",
-        ));
-    }
+    session.reserve()?;
     let mut guard = AdmissionGuard {
         session: session.clone(),
         armed: true,
@@ -1384,6 +1501,21 @@ pub async fn start<E: QueryEngine>(
         process_started: false,
         request: None,
     };
+    if permit.progress()
+        || request_memory
+            ._admission
+            .as_ref()
+            .is_some_and(|p| p.progress())
+    {
+        let context = session.context.lock();
+        if !progress
+            || !context
+                .as_ref()
+                .is_some_and(|ctx| ctx.in_transaction() && ctx.sysvars.completion_type != 1)
+        {
+            return Err(Failure::unavailable("SQL execution limit exceeded"));
+        }
+    }
     let memory = state.memory(4096)?;
     let request = Arc::new(RequestState {
         id: id.clone(),
@@ -1417,6 +1549,7 @@ pub async fn start<E: QueryEngine>(
         // RequestState::cancel so mark_busy cannot clear an accepted kill.
         let _publishing = request.state.lock();
         state.register_request(request.clone())?;
+        metrics.calls.fetch_add(1, Ordering::Relaxed);
         guard.request = Some(request.clone());
         if let Some(first) = items.first() {
             session.handle.mark_busy(
@@ -1438,7 +1571,8 @@ pub async fn start<E: QueryEngine>(
     };
     // Admission waits run on the reactor. Open transactions retain their
     // scheduling permit so COMMIT/ROLLBACK can always make progress.
-    let source: Vec<_> = items.iter().map(|item| item.sql.clone()).collect();
+    let items = Arc::new(items);
+    let source = items.clone();
     let classification_token = token.clone();
     #[cfg(test)]
     let classification_delay_ms = state.classification_delay_ms.load(Ordering::Relaxed);
@@ -1452,28 +1586,37 @@ pub async fn start<E: QueryEngine>(
                 .max(Duration::from_nanos(1)),
         );
         let _mode = crate::parser::ParserSqlModeGuard::activate(mode);
+        let mut first = None;
         let needs_admission = in_transaction
-            || source.iter().any(|sql| {
-                crate::parser::parse_statement(sql).is_ok_and(|statement| {
-                    if !crate::mysql::session::statement_is_lock_safe_read(&statement) {
-                        return !autocommit
-                            || source.len() != 1
-                            || !crate::mysql::session::nonlocking_worker_query(&statement);
-                    }
+            || source.iter().enumerate().any(|(index, item)| {
+                let Ok(statement) = crate::parser::parse_statement(&item.sql) else {
+                    return false;
+                };
+                let needs = if !crate::mysql::session::statement_is_lock_safe_read(&statement) {
+                    !autocommit
+                        || source.len() != 1
+                        || !crate::mysql::session::nonlocking_worker_query(&statement)
+                } else {
                     crate::parser::collect_statement_function_names(&statement)
                         .iter()
                         .any(|name| {
                             !crate::engine::cbo::function_cost::is_known_builtin_function(name)
                         })
-                })
+                };
+                // Only the first item has a stable SQL mode. explain_sql must
+                // parse the original unwrapped SQL for accurate diagnostics.
+                if index == 0 && matches!(statement, crate::parser::Statement::Select(_)) {
+                    first = Some(statement);
+                }
+                needs
             });
         // Transfer the input charge through classification, not merely through
         // its awaiting future. Dropping a BlockingHandle does not stop its job.
-        (needs_admission, request_memory, permit)
+        (needs_admission, first, request_memory, permit)
     };
     let classification =
         crate::util::blocking_pool::spawn_affine_observed(None, Some(&session.handle), classify);
-    let (needs_admission, request_memory, permit) = tokio::time::timeout_at(
+    let (needs_admission, first, request_memory, permit) = tokio::time::timeout_at(
         tokio::time::Instant::from_std(absolute_deadline),
         classification,
     )
@@ -1521,12 +1664,18 @@ pub async fn start<E: QueryEngine>(
         *session.txn_admission.lock() = permit;
     }
     let (tx, mut rx) = mpsc::channel(2);
+    metrics
+        .admission_us
+        .fetch_add(admitted_at.elapsed().as_micros() as u64, Ordering::Relaxed);
     let worker_state = state.clone();
     let worker_session = session.clone();
     let runtime = tokio::runtime::Handle::current();
     let supervision_request = request.clone();
+    let record = request.clone();
+    let (completed, ready) = tokio::sync::oneshot::channel();
+    let worker_metrics = metrics.clone();
     let execute = async move {
-        let _request_memory = request_memory;
+        let mut _request_memory = request_memory;
         let Some(ctx) = worker_session.context.lock().take() else {
             *request.state.lock() = json!({"request_id":request.id,"state":"cancelled","execution_outcome":"not_started","http_status":504});
             request.finish();
@@ -1556,6 +1705,10 @@ pub async fn start<E: QueryEngine>(
             bytes: 0,
             results_omitted: false,
             collection_error: None,
+            metadata_page: _request_memory.metadata_page.take(),
+            next_offset: None,
+            metrics: worker_metrics,
+            terminal_bytes: None,
             _memory: worker_state.memory(0).expect("zero-byte protocol charge"),
             deadline,
             cancel: owned
@@ -1568,13 +1721,13 @@ pub async fn start<E: QueryEngine>(
             status: StatusCode::OK,
             permit: Some(permit),
         };
-        let items = Arc::new(items);
         let batch = async_execution::run(
             worker_state.clone(),
             worker_session.clone(),
             owned,
             output,
             items.clone(),
+            first,
             atomic,
             temporary,
             request.clone(),
@@ -1629,6 +1782,7 @@ pub async fn start<E: QueryEngine>(
                 Err(e) => {
                     let status = e.status;
                     final_error = Some(e);
+                    output.metrics.sql_errors.fetch_add(1, Ordering::Relaxed);
                     worker_state.failed.fetch_add(1, Ordering::Relaxed);
                     status
                 }
@@ -1677,12 +1831,21 @@ pub async fn start<E: QueryEngine>(
                     json!({"type":"complete","request_id":request.id,"session":info})
                 }
             } else {
-                json!({"request_id":request.id,"session_id":if temporary{None}else{Some(&worker_session.id)},"results":std::mem::take(&mut output.results),"session":info,"error":error,"execution_outcome":execution,"transaction_state":transaction})
+                let mut response = json!({"request_id":request.id,"session_id":if temporary{None}else{Some(&worker_session.id)},"results":[],"session":info,"error":error,"execution_outcome":execution,"transaction_state":transaction});
+                if output.metadata_page.is_some() {
+                    response["next_offset"] = json!(output.next_offset);
+                }
+                output.terminal_bytes = codec::encoded_len(&response)
+                    .ok()
+                    .map(|n| n.saturating_add(output.bytes));
+                response["results"] = J::Array(std::mem::take(&mut output.results));
+                response
             };
             if !stream
                 && (output.results_omitted
-                    || codec::encoded_len(&terminal).unwrap_or(usize::MAX) > max_bytes)
+                    || output.terminal_bytes.unwrap_or(usize::MAX) > max_bytes)
             {
+                output.terminal_bytes = None;
                 let failure = output.collection_error.take().unwrap_or_else(|| {
                     Failure::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -1692,6 +1855,9 @@ pub async fn start<E: QueryEngine>(
                 });
                 terminal["results"] = json!([]);
                 terminal["results_omitted"] = json!(true);
+                if output.metadata_page.is_some() {
+                    terminal["next_offset"] = J::Null;
+                }
                 let mut detail = failure.value();
                 detail["execution_outcome"] = json!(execution);
                 detail["transaction_state"] = json!(transaction);
@@ -1715,8 +1881,13 @@ pub async fn start<E: QueryEngine>(
                     error.remove("details");
                 }
                 *record = json!({"request_id":request.id,"state":if final_error.is_none(){"completed"}else{"failed"},"http_status":status.as_u16(),"execution_outcome":execution,"transaction_state":transaction,"rollback_confirmed":rolled_back,"error":cached_error});
+                if terminal["results_omitted"] == true {
+                    output.metrics.omitted.fetch_add(1, Ordering::Relaxed);
+                    record["results_omitted"] = json!(true);
+                }
                 request.finish();
             }
+            let _ = completed.send(tokio::time::Instant::now());
             worker_state.elapsed_us.fetch_add(
                 admitted_at.elapsed().as_micros().min(u64::MAX as u128) as u64,
                 Ordering::Relaxed,
@@ -1750,12 +1921,7 @@ pub async fn start<E: QueryEngine>(
                     detail["transaction_state"] = json!(transaction);
                     detail["rollback_confirmed"] = json!(rolled_back);
                     let fallback = json!({"request_id":request.id,"session_id":if temporary{None}else{Some(&worker_session.id)},"results":[],"results_omitted":true,"session":{"closed":temporary||worker_session.closed.load(Ordering::Acquire)},"error":detail,"execution_outcome":execution,"transaction_state":transaction});
-                    {
-                        let mut summary = request.state.lock();
-                        summary["state"] = json!("failed");
-                        summary["http_status"] = json!(error.status.as_u16());
-                        summary["error"] = json!({"code":error.code});
-                    }
+                    request.delivery_failed(&error.code, error.status, &output.metrics);
                     if output
                         .send_control(&request, fallback, error.status)
                         .is_err()
@@ -1822,6 +1988,9 @@ pub async fn start<E: QueryEngine>(
         _permit: None,
         deadline: Box::pin(tokio::time::sleep_until(transport_deadline)),
         timed_out: false,
+        ready: Some(ready),
+        record,
+        metrics,
     };
     guard.armed = false;
     Ok(response_stream)

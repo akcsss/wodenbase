@@ -79,7 +79,7 @@ struct Lease<E: QueryEngine> {
     delivery: AtomicU8,
     delivery_frames: AtomicUsize,
     supervisor: Mutex<Option<oneshot::Sender<()>>>,
-    ready_at: Mutex<Option<Instant>>,
+    ready_at: tokio::sync::watch::Sender<Option<Instant>>,
     persistent_created: AtomicBool,
     connection: Option<crate::rest::ConnectionAbort>,
 }
@@ -194,19 +194,18 @@ impl<E: QueryEngine> Delivery<E> {
         let weak = Arc::downgrade(&lease);
         // This supervisor must run independently of body polling: HTTP/2 flow
         // control can retain a complete frame without polling Delivery again.
+        let mut ready = lease.ready_at.subscribe();
         tokio::spawn(async move {
-            tokio::pin!(stopped);
-            let mut tick = tokio::time::interval(Duration::from_millis(10));
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => break,
-                    _ = tick.tick() => {
-                        let Some(lease) = weak.upgrade() else { break; };
-                        let expired = lease.ready_at.lock().is_some_and(|ready| ready.elapsed() >= timeout);
-                        if expired { lease.abort_delivery(); break; }
-                    }
+            let expire = async {
+                let Ok(at) = ready.wait_for(Option::is_some).await.map(|t| t.unwrap()) else {
+                    return;
+                };
+                tokio::time::sleep_until(tokio::time::Instant::from_std(at + timeout)).await;
+                if let Some(lease) = weak.upgrade() {
+                    lease.abort_delivery();
                 }
-            }
+            };
+            tokio::select! {_=stopped=>{},_=expire=>{}}
         });
         Self {
             inner,
@@ -232,7 +231,7 @@ impl<E: QueryEngine> Stream for Delivery<E> {
         if self.ended {
             return Poll::Ready(None);
         }
-        let ready = *self.lease.ready_at.lock();
+        let ready = *self.lease.ready_at.borrow();
         if let Some(ready) = ready {
             let deadline = tokio::time::Instant::from_std(ready + self.timeout);
             self.deadline.as_mut().reset(deadline);
@@ -254,8 +253,15 @@ impl<E: QueryEngine> Stream for Delivery<E> {
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Ok(bytes))) => {
-                if bytes.windows(9).any(|w| w == b"\"jsonrpc\"") {
-                    self.lease.ready_at.lock().get_or_insert_with(Instant::now);
+                if ready.is_none() && bytes.windows(9).any(|w| w == b"\"jsonrpc\"") {
+                    self.lease.ready_at.send_if_modified(|v| {
+                        if v.is_none() {
+                            *v = Some(Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
                 self.lease.delivery_frames.fetch_add(1, Ordering::AcqRel);
                 Poll::Ready(Some(Ok(Bytes::from_owner(GovernedSdkBytes {
@@ -391,7 +397,9 @@ async fn admit<E: QueryEngine>(
         delivery: AtomicU8::new(DELIVERY_PENDING),
         delivery_frames: AtomicUsize::new(0),
         supervisor: Mutex::new(None),
-        ready_at: Mutex::new((envelope.method.as_deref() != Some("tools/call")).then(Instant::now)),
+        ready_at: tokio::sync::watch::Sender::new(
+            (envelope.method.as_deref() != Some("tools/call")).then(Instant::now),
+        ),
         persistent_created: AtomicBool::new(false),
         connection: head
             .extensions
@@ -402,11 +410,22 @@ async fn admit<E: QueryEngine>(
     request.extensions_mut().insert(lease.clone());
     let response = next.run(request).await;
     let (head, body) = response.into_parts();
-    let body = Body::from_stream(Delivery::new(
-        Box::pin(body.into_data_stream()),
-        lease,
-        Duration::from_secs(30),
-    ));
+    let metrics = state.sql.mcp_metrics.clone();
+    let body = Body::from_stream(
+        Delivery::new(
+            Box::pin(body.into_data_stream()),
+            lease,
+            Duration::from_secs(30),
+        )
+        .map(move |chunk| {
+            if let Ok(bytes) = &chunk {
+                metrics
+                    .body_bytes
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+            chunk
+        }),
+    );
     let mut response = Response::from_parts(head, body);
     response.headers_mut().insert(
         "x-accel-buffering",
@@ -532,12 +551,12 @@ impl<E: QueryEngine> ServerHandler for Handler<E> {
                 value["error"]["message"] = json!(message);
                 value["error"]["message_truncated"] = json!(true);
             }
-            if let Some(id) = value.get("request_id").and_then(Value::as_str) {
-                if let Ok(record) = self.state.sql.request(id, &lease.identity.key_id) {
-                    let mut record = record.state.lock();
-                    record["state"] = json!("failed");
-                    record["error"] = json!({"code":value["error"]["code"]});
-                }
+            if let Some(execution) = lease.execution.lock().as_ref() {
+                execution.record.delivery_failed(
+                    "RESULT_TOO_LARGE",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &execution.metrics,
+                );
             }
             tool = tool_result(
                 tool.structured_content
@@ -546,7 +565,7 @@ impl<E: QueryEngine> ServerHandler for Handler<E> {
                 true,
             );
         }
-        *lease.ready_at.lock() = Some(Instant::now());
+        lease.ready_at.send_replace(Some(Instant::now()));
         Ok(tool.into())
     }
 }
@@ -578,6 +597,7 @@ impl<E: QueryEngine> Handler<E> {
         limits: ResultLimits,
     ) -> Result<Value> {
         let raw = lease.arguments.as_deref();
+        let mut page = None;
         let args = match name {
             "execute_sql" => decode::<SqlArgs>(raw)?,
             "explain_sql" => {
@@ -593,11 +613,17 @@ impl<E: QueryEngine> Handler<E> {
                 }
             }
             "list_databases" => {
-                let _: EmptyArgs = decode(raw)?;
+                page = decode::<ListArgs>(raw)?.page(limits.rows)?;
                 SqlArgs::fixed(vec![statement("SHOW DATABASES".into())])
             }
             "list_tables" => {
                 let a: DatabaseArgs = decode(raw)?;
+                page = ListArgs {
+                    prefix: a.prefix,
+                    offset: a.offset,
+                    limit: a.limit,
+                }
+                .page(limits.rows)?;
                 SqlArgs::fixed(vec![statement(format!(
                     "SHOW FULL TABLES FROM {}",
                     identifier(&a.database)?
@@ -613,6 +639,13 @@ impl<E: QueryEngine> Handler<E> {
                 ];
                 statements.push(codec::SqlItem { sql:"SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?".into(),
                     params:vec![serde_json::value::to_raw_value(&a.database).unwrap(), serde_json::value::to_raw_value(&a.table).unwrap()] });
+                if let Some(section) = a.section {
+                    let index = ["columns", "indexes", "definition", "constraints"]
+                        .iter()
+                        .position(|&v| v == section)
+                        .ok_or_else(|| Failure::bad("Unknown table metadata section"))?;
+                    statements = vec![statements.remove(index)];
+                }
                 SqlArgs::fixed(statements)
             }
             "open_session" => {
@@ -658,7 +691,7 @@ impl<E: QueryEngine> Handler<E> {
             }
             _ => return Err(Failure::bad("Unknown MCP tool")),
         };
-        self.execute(args, lease, name == "explain_sql", limits)
+        self.execute(args, lease, name == "explain_sql", limits, page)
             .await
     }
     async fn execute(
@@ -667,9 +700,33 @@ impl<E: QueryEngine> Handler<E> {
         lease: Arc<Lease<E>>,
         explain_only: bool,
         limits: ResultLimits,
+        page: Option<sql::MetadataPage>,
     ) -> Result<Value> {
         let (session_id, id, request) = args.request();
         let id = tools::request_id(id)?;
+        let result = self
+            .execute_registered(
+                session_id,
+                request,
+                id.clone(),
+                lease,
+                explain_only,
+                limits,
+                page,
+            )
+            .await;
+        result.map_err(|failure| failure.with_request_id(id))
+    }
+    async fn execute_registered(
+        &self,
+        session_id: Option<String>,
+        request: codec::SqlRequest,
+        id: String,
+        lease: Arc<Lease<E>>,
+        explain_only: bool,
+        limits: ResultLimits,
+        page: Option<sql::MetadataPage>,
+    ) -> Result<Value> {
         let (database, items, atomic, timeout) = request.items()?;
         let timeout = self
             .state
@@ -677,10 +734,11 @@ impl<E: QueryEngine> Handler<E> {
             .config
             .sql_timeout(timeout)
             .ok_or_else(|| Failure::bad("timeout_ms exceeds configured range"))?;
+        let progress = session_id.is_some() && sql::transaction_end(&items, atomic);
         let admission = Arc::new(
             self.state
                 .inflight
-                .try_acquire()
+                .acquire(progress)
                 .map_err(|_| Failure::unavailable("MCP SQL execution limit exceeded"))?,
         );
         *lease.permit.lock() = Some(admission.clone());
@@ -703,6 +761,8 @@ impl<E: QueryEngine> Handler<E> {
             *lease.created.lock() = Some(session.clone());
             session
         };
+        let mut resources = sql::ExecutionResources::with_admission(input_memory, admission);
+        resources.metadata_page = page;
         let mut execution = sql::start(
             self.state.sql.clone(),
             session.clone(),
@@ -716,7 +776,7 @@ impl<E: QueryEngine> Handler<E> {
                 max_bytes: limits.bytes - 4096,
                 explain_only,
             },
-            sql::ExecutionResources::with_admission(input_memory, admission),
+            resources,
         )
         .await
         .map_err(|e| e.with_request_id(id.clone()))?;
@@ -737,6 +797,9 @@ impl<E: QueryEngine> Handler<E> {
         {
             Ok(memory) => lease.memory.lock().push(memory),
             Err(failure) => {
+                execution
+                    .record
+                    .delivery_failed(&failure.code, failure.status, &execution.metrics);
                 // Execution is terminal. Omit rows while retaining the commit
                 // outcome, transaction state and request handle for retries.
                 value["results"] = json!([]);

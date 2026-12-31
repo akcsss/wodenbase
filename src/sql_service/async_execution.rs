@@ -4,10 +4,34 @@ use super::*;
 use crate::parser::Statement;
 use crate::types::Value;
 
+impl MetadataPage {
+    // Only fixed SHOW listings opt in. Filter the engine's privilege-checked
+    // rows before charging the result ceiling.
+    fn apply(&self, response: &mut QueryResponse) -> Result<Option<usize>> {
+        let QueryResponse::ResultSet(list) = response else {
+            return Err(Failure::internal("Expected a SHOW listing"));
+        };
+        list.rows.retain(|row| {
+            row.first()
+                .and_then(crate::types::value_str)
+                .is_some_and(|v| v.starts_with(&self.prefix))
+        });
+        list.rows.sort_unstable_by(|a, b| {
+            crate::types::value_str(&a[0]).cmp(&crate::types::value_str(&b[0]))
+        });
+        let start = self.offset.min(list.rows.len());
+        let end = start.saturating_add(self.limit).min(list.rows.len());
+        let next = (end < list.rows.len()).then_some(end);
+        list.rows.truncate(end);
+        list.rows.drain(..start);
+        Ok(next)
+    }
+}
+
 pub(super) struct Batch<E: QueryEngine> {
     pub owned: ContextGuard<E>,
     pub output: Output<E>,
-    initial: Vec<(Statement, Vec<Value>)>,
+    initial: std::collections::VecDeque<(Statement, Vec<Value>)>,
     pub failed_at: usize,
     pub started: bool,
     pub owns_atomic_transaction: bool,
@@ -23,6 +47,7 @@ fn validate<E: QueryEngine>(
     temporary: bool,
     output: &Output<E>,
     failed_at: &mut usize,
+    mut first: Option<Statement>,
 ) -> Result<Vec<(Statement, Vec<Value>)>> {
     if session.closed.load(Ordering::Acquire)
         || !state
@@ -42,7 +67,8 @@ fn validate<E: QueryEngine>(
             "Atomic batch requires autocommit and no transaction",
         ));
     }
-    // Decode all parameter values before the first side effect.
+    // Prevalidate context-independent values. Later temporal conversions
+    // must observe preceding SET statements in a non-atomic batch.
     let mut prepared = Vec::new();
     for (index, item) in items.iter().enumerate() {
         *failed_at = index;
@@ -59,7 +85,7 @@ fn validate<E: QueryEngine>(
                 ..
             }
         );
-        let parsed = parse_item(item, explain_only, ctx)?;
+        let parsed = parse_item(item, explain_only, first.take(), ctx)?;
         if explain_only {
             use crate::parser::Statement as S;
             if !matches!(&parsed.0, S::Explain { analyze: false, target, .. }
@@ -116,6 +142,7 @@ pub(super) async fn run<E: QueryEngine>(
     owned: ContextGuard<E>,
     output: Output<E>,
     items: Arc<Vec<SqlItem>>,
+    first: Option<Statement>,
     atomic: bool,
     temporary: bool,
     request: Arc<RequestState<E>>,
@@ -123,7 +150,7 @@ pub(super) async fn run<E: QueryEngine>(
     let batch = Batch {
         owned,
         output,
-        initial: Vec::new(),
+        initial: Default::default(),
         failed_at: 0,
         started: false,
         owns_atomic_transaction: false,
@@ -142,7 +169,9 @@ pub(super) async fn run<E: QueryEngine>(
             temporary,
             &batch.output,
             &mut batch.failed_at,
-        )?;
+            first,
+        )?
+        .into();
         Ok(())
     })
     .await?;
@@ -150,8 +179,16 @@ pub(super) async fn run<E: QueryEngine>(
         batch.result = Err(error);
         return Ok(batch);
     }
-    if let Err(error) = batch.output.event_async(json!({"type":"request_start","request_id":request.id,"session_id":if temporary{None}else{Some(&session.id)}})).await {
-        batch.result = Err(error); return Ok(batch);
+    if batch.output.stream {
+        let event = json!({
+            "type": "request_start",
+            "request_id": request.id,
+            "session_id": if temporary { None } else { Some(&session.id) }
+        });
+        if let Err(error) = batch.output.event_async(event).await {
+            batch.result = Err(error);
+            return Ok(batch);
+        }
     }
     if atomic {
         let stage_state = state.clone();
@@ -201,9 +238,9 @@ pub(super) async fn run<E: QueryEngine>(
                     );
                 }
                 let (statement, params) = if index == 0 || atomic {
-                    batch.initial[index].clone()
+                    batch.initial.pop_front().expect("validated statement")
                 } else {
-                    parse_item(&stage_items[index], false, ctx)?
+                    parse_item(&stage_items[index], false, None, ctx)?
                 };
                 if temporary && temporary_forbidden(&statement) {
                     return Err(Failure::bad(
@@ -270,6 +307,11 @@ pub(super) async fn run<E: QueryEngine>(
                 .is_some_and(|prepared| !state.engine.prepared_execution_is_current(prepared))
             {
                 drop(permit);
+                if index == 0 || atomic {
+                    batch
+                        .initial
+                        .push_front((Arc::unwrap_or_clone(statement), params));
+                }
                 continue;
             }
             break (statement, params, (prepared, permit));
@@ -287,6 +329,7 @@ pub(super) async fn run<E: QueryEngine>(
             ctx.workload_external = prepared.is_some();
             ctx.workload = prepared;
             crate::mysql::connection_manager::record_statement();
+            batch.output.metrics.statements.fetch_add(1, Ordering::Relaxed);
             stage_state.executed.fetch_add(1, Ordering::Relaxed); batch.started = true;
             let sql = stage_items[index].sql.as_str();
             let response = stage_state.engine.execute_parsed_with_params(
@@ -296,7 +339,10 @@ pub(super) async fn run<E: QueryEngine>(
             drop(permit);
             ctx.workload_spare = ctx.workload.take();
             ctx.workload_external = false;
-            let response = response?;
+            let mut response = response?;
+            if let Some(page) = &batch.output.metadata_page {
+                batch.output.next_offset = page.apply(&mut response)?;
+            }
             let insert = api::take_statement_ok_insert_id().unwrap_or(ctx.statement_insert_id);
             let meta = json!({"last_insert_id":insert.to_string(),"matched_rows":api::take_statement_matched_rows().map(|v|v.to_string()),"info":api::take_statement_info()});
             Ok((response, meta))
@@ -390,17 +436,23 @@ async fn emit_async<E: QueryEngine>(
                         0
                     };
                     let result = json!({"statement_index":statement,"result_index":current,"kind":"ok","affected_rows":affected.to_string(),"matched_rows":meta["matched_rows"],"last_insert_id":meta["last_insert_id"],"info":meta["info"],"diagnostics":diagnostics(ctx)});
-                    output
-                        .event_async(json!({"type":"result_end","result":result}))
-                        .await?;
-                    output.push_result(result, 0)?;
+                    if output.stream {
+                        output
+                            .event_async(json!({"type":"result_end","result":result}))
+                            .await?;
+                    } else {
+                        output.push_result(result, Vec::new())?;
+                    }
                     continue;
                 }
                 QueryResponse::MultiResult(_) => unreachable!(),
             };
         let metadata: Vec<_> = columns.iter().map(codec::column).collect();
-        output.event_async(json!({"type":"result_start","statement_index":statement,"result_index":current,"columns":metadata})).await?;
+        if output.stream {
+            output.event_async(json!({"type":"result_start","statement_index":statement,"result_index":current,"columns":metadata})).await?;
+        }
         let mut rows = Vec::new();
+        let mut flush_first = output.stream && cursor.flush_first_row();
         let mut row_count = 0u64;
         let mut batch_bytes = 0;
         let mut batch_memory = output.state.memory(0)?;
@@ -437,50 +489,48 @@ async fn emit_async<E: QueryEngine>(
             let cancel = output.cancel.clone();
             let stream = output.stream;
             let discard = !stream && output.results_omitted;
-            let job = crate::util::blocking_pool::spawn_affine_observed(
-                None,
-                Some(&session.handle),
-                move || {
-                    let _runtime = runtime.enter();
-                    let _permit = permit;
-                    let _command = crate::engine::cancel::enter_cursor_command(
-                        cancel,
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .max(Duration::from_nanos(1)),
-                    );
-                    let mut chunk = Vec::new();
-                    let mut bytes = 0usize;
-                    let mut memory = state.memory(0)?;
-                    let mut pulled = 0u64;
-                    let mut omitted = discard;
-                    let mut collection_error = None;
-                    let mut exhausted = false;
-                    let mut error = None;
-                    while pulled < 128 && bytes < 32768 {
-                        match cursor.next_row() {
-                            Ok(Some(row)) => {
-                                pulled += 1;
-                                if omitted {
-                                    continue;
-                                }
-                                let size =
-                                    crate::engine::executor::mem_budget::estimate_row_bytes(&row);
-                                if let Err(error) = state.grow_memory(
-                                    &mut memory,
-                                    size.saturating_add(2 * std::mem::size_of::<Vec<Value>>()),
-                                ) {
-                                    if stream {
-                                        return Err(error);
-                                    }
-                                    collection_error = Some(error);
-                                    omitted = true;
-                                    chunk = Vec::new();
-                                    memory = state.memory(0)?;
-                                    continue;
-                                }
-                                bytes = bytes.saturating_add(size);
-                                chunk.push(row);
+            let http = cursor.external_http_io();
+            let external = cursor.external_io();
+            let row_limit = if flush_first {
+                1
+            } else if external {
+                cursor.external_batch_rows().clamp(1, 128)
+            } else {
+                128
+            };
+            let admission = if http {
+                Some(crate::engine::http::admit_coordinator()?)
+            } else if external {
+                Some(crate::engine::ai::runtime::admit_coordinator()?)
+            } else {
+                None
+            };
+            let work = move || {
+                let _admission = admission;
+                let _runtime = runtime.enter();
+                let _permit = permit;
+                let _command = crate::engine::cancel::enter_cursor_command(
+                    cancel,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_nanos(1)),
+                );
+                let mut chunk = Vec::new();
+                let mut bytes = 0usize;
+                let mut memory = state.memory(0)?;
+                let mut pulled = 0u64;
+                let mut omitted = discard;
+                let mut collection_error = None;
+                let mut exhausted = false;
+                let mut error = None;
+                while pulled < row_limit as u64 && bytes < 32768 {
+                    // A discarded columnar batch needs no row expansion.
+                    // Still pull to EOF to surface SQL errors and warnings.
+                    if omitted && !external {
+                        match cursor.next_chunk() {
+                            Ok(Some(rows)) => {
+                                pulled += rows.rows() as u64;
+                                continue;
                             }
                             Ok(None) => {
                                 exhausted = true;
@@ -492,17 +542,57 @@ async fn emit_async<E: QueryEngine>(
                             }
                         }
                     }
-                    Ok::<_, Failure>((
-                        cursor,
-                        chunk,
-                        memory,
-                        exhausted,
-                        error,
-                        pulled,
-                        collection_error,
-                    ))
-                },
-            );
+                    match cursor.next_row() {
+                        Ok(Some(row)) => {
+                            pulled += 1;
+                            if omitted {
+                                continue;
+                            }
+                            let size =
+                                crate::engine::executor::mem_budget::estimate_row_bytes(&row);
+                            if let Err(error) = state.grow_memory(
+                                &mut memory,
+                                size.saturating_add(2 * std::mem::size_of::<Vec<Value>>()),
+                            ) {
+                                if stream {
+                                    return Err(error);
+                                }
+                                collection_error = Some(error);
+                                omitted = true;
+                                chunk = Vec::new();
+                                memory = state.memory(0)?;
+                                continue;
+                            }
+                            bytes = bytes.saturating_add(size);
+                            chunk.push(row);
+                        }
+                        Ok(None) => {
+                            exhausted = true;
+                            break;
+                        }
+                        Err(failure) => {
+                            error = Some(failure);
+                            break;
+                        }
+                    }
+                }
+                Ok::<_, Failure>((
+                    cursor,
+                    chunk,
+                    memory,
+                    exhausted,
+                    error,
+                    pulled,
+                    collection_error,
+                ))
+            };
+            let job = if http {
+                crate::engine::http::spawn_coordinator(work)
+            } else if external {
+                crate::engine::ai::runtime::spawn_coordinator(work)
+            } else {
+                crate::util::blocking_pool::spawn_affine_observed(None, Some(&session.handle), work)
+            };
             let (returned, chunk, _chunk_memory, exhausted, error, pulled, collection_error) = job
                 .await
                 .map_err(|_| Failure::internal("Result cursor worker failed"))??;
@@ -528,7 +618,8 @@ async fn emit_async<E: QueryEngine>(
                 output.row(row, &mut rows, size)?;
                 batch_bytes += size;
                 row_count += 1;
-                if output.stream && batch_bytes >= 32768 {
+                if output.stream && (flush_first || batch_bytes >= 32768) {
+                    flush_first = false;
                     let count = rows.len() as u64;
                     output.event_async(json!({"type":"rows","statement_index":statement,"result_index":current,"rows":std::mem::take(&mut rows)})).await?;
                     if let Some(progress) = progress.as_mut() {
@@ -553,12 +644,15 @@ async fn emit_async<E: QueryEngine>(
                 progress.advance(count);
             }
         }
-        let end = json!({"statement_index":statement,"result_index":current,"row_count":row_count.to_string(),"diagnostics":diagnostics(ctx)});
-        output
-            .event_async(json!({"type":"result_end","result":end}))
-            .await?;
-        if !output.stream && !output.results_omitted {
-            output.push_result(json!({"statement_index":statement,"result_index":current,"kind":"result_set","columns":metadata,"rows":rows,"row_count":row_count.to_string(),"diagnostics":diagnostics(ctx)}),batch_bytes)?;
+        if output.stream {
+            let end = json!({"statement_index":statement,"result_index":current,"row_count":row_count.to_string(),"diagnostics":diagnostics(ctx)});
+            output
+                .event_async(json!({"type":"result_end","result":end}))
+                .await?;
+        } else if !output.results_omitted {
+            let mut result = json!({"statement_index":statement,"result_index":current,"kind":"result_set","rows":[],"row_count":row_count.to_string(),"diagnostics":diagnostics(ctx)});
+            result["columns"] = J::Array(metadata);
+            output.push_result(result, rows)?;
         }
     }
     Ok(())

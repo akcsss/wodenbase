@@ -79,9 +79,9 @@ other externally acting SQL functions retain their own permissions and limits.
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `list_databases` | `{}`; list visible databases |
-| `list_tables` | `database`; list visible tables and views |
-| `describe_table` | `database`, `table`; return columns, indexes, CREATE definition and constraints |
+| `list_databases` | List visible databases with optional `prefix`, `offset` and `limit` |
+| `list_tables` | `database`; list visible tables and views with optional `prefix`, `offset` and `limit` |
+| `describe_table` | `database`, `table`; return columns, indexes, CREATE definition and constraints or a single `section` |
 | `explain_sql` | `sql`, optional `params`, `database` or `session_id`, `timeout_ms`, `request_id`; ordinary EXPLAIN only |
 | `execute_sql` | SQL request described below |
 | `open_session` | Optional `database`; create a SQL session and return its `id` |
@@ -89,6 +89,17 @@ other externally acting SQL functions retain their own permissions and limits.
 | `close_session` | `session_id`; cancel active work, close and roll back unfinished transactions |
 | `get_request` | `request_id`; inspect a retained execution summary without result rows |
 | `cancel_request` | `request_id`; request cancellation, without promising rollback |
+
+For example, call `list_tables` with
+`{"database":"test","prefix":"order","limit":20,"offset":0}`.
+The prefix is a literal case-sensitive name prefix. Pass the returned
+`next_offset` as the next offset until it is null. Offset starts at zero
+and limit ranges from 1 to the current MCP row ceiling. Supplying any of
+these options pages the visible SHOW rows in name order. Each call reads
+the current catalog and privileges, so concurrent changes can shift pages.
+Without options the original complete listing and overflow behavior apply.
+For `describe_table`, choose `section` from `columns`, `indexes`, `definition`
+or `constraints` to request just one result set.
 
 `execute_sql` accepts:
 
@@ -175,7 +186,11 @@ server drains results and finishes SQL/COMMIT before reporting this output
 failure. `execution_outcome: "succeeded"` may therefore confirm a successful
 write despite `isError: true`. A later SQL error takes precedence and can
 roll back an atomic batch. Shrink the query to retrieve a bounded result;
-there is no result cursor or pagination tool in this release.
+arbitrary SQL has no server-side result cursor. Only metadata listings
+support paging. A capacity failure during SDK serialization can also omit
+results after a successful commit. Retained request summaries preserve that
+failure and the SQL outcome separately. Validation can echo a request ID
+before registration, so an ID alone does not confirm execution.
 
 Request IDs require 16 through 64 ASCII letters, digits, `_` or `-`. Duplicate
 retained IDs do not execute again. Summaries are retained for at most five
@@ -225,7 +240,9 @@ explicit capacity error; session inspection and cancellation do not consume
 MCP SQL execution slots. With MCP enabled, HTTP/2 connections allow eight
 additional streams beyond the shared SQL concurrency ceiling so cancellation
 and status calls can proceed while all SQL slots are occupied. SQL admission
-limits remain unchanged. SQL deadlines use the shared REST timeout settings.
+limits remain independent. Each SQL gate also reserves one bounded
+[transaction completion slot](rest-api.md#persistent-sessions) for a plain
+COMMIT or ROLLBACK on an active session when normal slots are full. SQL deadlines use the shared REST timeout settings.
 
 For a nonempty origin list in an option file, quote the complete JSON value
 so the option-file parser preserves its inner double quotes:
