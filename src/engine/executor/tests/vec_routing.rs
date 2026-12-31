@@ -1726,6 +1726,12 @@ fn stats_proven_count_topk_is_exact_for_string_and_integer_keys() {
         vec![Value::Int(700), Value::Int(500), Value::Int(300)]
     );
     assert!(after > before, "stats-proven COUNT Top-K did not run");
+    let filtered = "SELECT category, COUNT(*) AS c FROM string_topk IGNORE INDEX(PRIMARY) \
+                    WHERE id >= 700 GROUP BY category ORDER BY c DESC LIMIT 2";
+    assert_eq!(
+        with_vec_mode(VecMode::On, || query_rows(&engine, filtered)),
+        vector[1..]
+    );
 
     let distinct_sql = "SELECT /*+ PARALLEL(4) */ category, COUNT(DISTINCT id) AS c \
                         FROM string_topk GROUP BY category ORDER BY c DESC LIMIT 3";
@@ -3612,4 +3618,58 @@ fn unique_build_probe_aggregates_keep_typed_parallel_pipeline() {
     }
     let empty = "SELECT f.g,SUM(f.v),AVG(f.v),COUNT(*) FROM typed_fact f JOIN typed_dim d ON f.k=d.k WHERE d.k=999 GROUP BY f.g";
     assert!(query_rows(&engine, empty).is_empty());
+}
+
+#[test]
+fn integer_count_topk_preserves_filter_only_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine_with_buffer_pool_pages(dir.path(), 2048);
+    engine
+        .execute("CREATE TABLE filtered_counts (flag INT, g INT, id INT NOT NULL)")
+        .unwrap();
+    // The unfiltered winner is group 2. The filtered input is large enough
+    // for the integer discovery pass, with flag preceding g in table order.
+    insert_fixture_rows(
+        &engine,
+        "test.filtered_counts",
+        (0..100_000).map(|id| {
+            let flag = match id % 10 {
+                8 => Value::Null,
+                9 => Value::Int(1),
+                _ => Value::Int(0),
+            };
+            let group = match id % 10 {
+                0..=3 => Value::Int(1),
+                7 => Value::Null,
+                _ => Value::Int(2),
+            };
+            vec![flag, group, Value::Int(id)]
+        }),
+    );
+    engine.execute("ANALYZE TABLE filtered_counts").unwrap();
+    for (hint, order) in [
+        ("NO_PARALLEL", "COUNT(*)"),
+        ("PARALLEL(4)", "n"),
+        ("PARALLEL(4)", "2"),
+    ] {
+        let sql = format!(
+            "SELECT /*+ {hint} */ g, COUNT(*) AS n FROM filtered_counts f \
+             WHERE f.flag = 0 GROUP BY g ORDER BY {order} DESC LIMIT 2"
+        );
+        let actual = with_vec_mode(VecMode::On, || query_result(&engine, &sql).rows);
+        assert_eq!(
+            actual,
+            vec![
+                vec![Value::Int(1), Value::Int(40_000)],
+                vec![Value::Int(2), Value::Int(30_000)],
+            ],
+            "{sql}"
+        );
+    }
+    let sql = "SELECT g FROM filtered_counts WHERE flag = 0 OR flag IS NULL \
+               GROUP BY g ORDER BY COUNT(*) DESC LIMIT 1 OFFSET 2";
+    assert_eq!(
+        with_vec_mode(VecMode::On, || query_result(&engine, sql).rows),
+        vec![vec![Value::Null]]
+    );
 }
