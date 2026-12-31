@@ -359,7 +359,39 @@ pub(super) fn plan_filtered_vector(
     };
     let exact_fetch = heap_fetch(survivors);
     let exact_work = exact_fetch.total + survivors * distance;
-    let exact = scalar.total + exact_work;
+    let requested = select
+        .query_hints
+        .iter()
+        .filter_map(|hint| match hint {
+            crate::parser::QueryHint::Parallel { degree } => Some(*degree),
+            _ => None,
+        })
+        .last();
+    let suppressed = parallel_planner_config().disabled
+        || parallelism_force_disabled()
+        || select
+            .query_hints
+            .iter()
+            .any(|hint| matches!(hint, crate::parser::QueryHint::NoParallel));
+    let degree = if suppressed {
+        1
+    } else {
+        cpu_bound_parallel_degree(
+            requested
+                .filter(|degree| *degree > 0)
+                .unwrap_or_else(default_parallel_degree),
+        )
+        .max(1) as usize
+    };
+    // Compare the same parallel scoring cost that the resulting physical
+    // plan will report. Scalar access is paid once and remains serial.
+    let parallel_work = exact_work / degree as f64 + degree as f64 * consts.parallel_setup_cost();
+    let (exact_degree, exact) = if degree > 1 && (requested.is_some() || parallel_work < exact_work)
+    {
+        (degree, scalar.total + parallel_work)
+    } else {
+        (1, scalar.total + exact_work)
+    };
     let pool = index.map_or(k, |idx| {
         k.saturating_mul(crate::engine::vector::session::effective_rerank_mult(&cfg, idx) as usize)
             .max(32)
@@ -516,45 +548,12 @@ pub(super) fn plan_filtered_vector(
         } else {
             pool as f64 * 64.0
         };
-    let requested = select
-        .query_hints
-        .iter()
-        .filter_map(|hint| match hint {
-            crate::parser::QueryHint::Parallel { degree } => Some(*degree),
-            _ => None,
-        })
-        .last();
-    let suppressed = parallel_planner_config().disabled
-        || parallelism_force_disabled()
-        || select
-            .query_hints
-            .iter()
-            .any(|hint| matches!(hint, crate::parser::QueryHint::NoParallel));
-    let degree = if suppressed {
-        1
-    } else {
-        cpu_bound_parallel_degree(
-            requested
-                .filter(|degree| *degree > 0)
-                .unwrap_or_else(default_parallel_degree),
-        )
-        .max(1) as usize
-    };
-    let score_work = exact_work;
-    let parallel_degree = if strategy == FilteredVectorStrategy::Exact
-        && degree > 1
-        && (requested.is_some()
-            || score_work / degree as f64 + degree as f64 * consts.parallel_setup_cost()
-                < score_work)
-    {
-        degree
+    let parallel_degree = if strategy == FilteredVectorStrategy::Exact {
+        exact_degree
     } else {
         1
     };
     if parallel_degree > 1 {
-        cost.total = scalar.total
-            + score_work / parallel_degree as f64
-            + parallel_degree as f64 * consts.parallel_setup_cost();
         cost.mem_bytes += survivors * 8.0 + parallel_degree as f64 * k as f64 * 32.0;
     }
     cost.startup = cost.total;
@@ -572,7 +571,8 @@ pub(super) fn plan_filtered_vector(
         scalar_access: Box::new(scalar_access),
         strategy,
         parallel_degree,
-        exact_cost: exact,
+        // A vector-first pilot switches to the serial scalar source.
+        exact_cost: scalar.total + exact_work,
         predicate_cost: qual_cost_per_row(predicate),
         query_vector,
         query_vector_expr,

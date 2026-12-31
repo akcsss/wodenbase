@@ -290,8 +290,15 @@ cost model chooses among three strategies:
 | `prefilter_ann` | Build a statement-local row selection, pass it into HNSW or IVF, then re-rank retained candidates |
 | `iterative_ann` | Resume an ANN cursor, evaluate scalar conditions on candidate batches, and score retained visible rows |
 
-HNSW can navigate through excluded nodes; excluded rows never enter its result
-queue. IVF checks row membership before vector scoring. Cursors reuse prior
+HNSW can navigate through excluded nodes. Only matching rows enter the
+preselected result queue. On mapped SQ8 graphs, the cursor checks how many
+new direct neighbors pass the filter before using two-hop shortcuts. Sparse
+neighborhoods keep their direct edges, including paths through consecutive
+excluded nodes. When SQ8 navigation is unavailable, a compatible mapping
+can supply original FLOAT32 values for distance calculations. Using these
+values still leaves graph exploration approximate.
+
+IVF checks row membership before vector scoring. Cursors reuse prior
 navigation or list scans and release backend read guards between bounded work
 slices. Expensive deterministic filters may start with a
 bounded candidate pilot; observed survival and remaining cost determine whether
@@ -312,8 +319,11 @@ multipliers, non-default index multipliers, and disabled iterative scanning
 retain their configured pool behavior.
 
 A selective HNSW filter can require additional navigation to establish the
-candidate distance boundary. The optimizer includes that work when comparing
-ANN with exact scoring.
+candidate distance boundary. The optimizer compares that work with the cost
+of exact scoring, including available parallelism and worker setup costs.
+The scalar filter cost remains separate. Use `EXPLAIN` to check the selected
+strategy and `NO_VECTOR_INDEX` to measure the exact alternative on the same
+snapshot.
 
 Row selections and cursor workspace use the query memory budget. If an optional
 selection cannot fit, execution can complete through streaming exact scoring.

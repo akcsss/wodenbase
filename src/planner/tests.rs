@@ -7822,3 +7822,79 @@ fn issue509_round2_text_list_deduplicates_exact_literals_only() {
         assert_eq!(estimate(&format!("NOT IN ({list},NULL)")), 0.0);
     }
 }
+
+#[test]
+fn filtered_vector_compares_the_parallel_exact_alternative_before_routing() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE fcost(id INT PRIMARY KEY, tenant INT NOT NULL, v VECTOR(512) NOT NULL, KEY it(tenant))").unwrap();
+    engine
+        .execute("CREATE INDEX vx ON fcost(v) USING HNSW WITH(metric=l2,m=16)")
+        .unwrap();
+    let db = engine.db_for_tests();
+    let mut schema = db.table("fcost").unwrap();
+    let stats = &mut Arc::make_mut(&mut schema).stats;
+    stats.row_count = 100_000;
+    stats.heap_page_count = 15_000;
+    let table = PlanTable::new(schema.id, schema, None);
+    let index = table
+        .schema
+        .iter_queryable_indexes()
+        .find(|idx| idx.is_vector())
+        .unwrap();
+    let Statement::Select(select) = parse_statement("SELECT /*+ PARALLEL(4) */ id FROM fcost WHERE tenant<10 ORDER BY L2_DISTANCE(v,?) LIMIT 10").unwrap() else { unreachable!() };
+    let alternative = |survivors, vector, hint| {
+        let PhysicalPlan::FilteredVectorTopK {
+            strategy,
+            cost,
+            parallel_degree,
+            ..
+        } = filtered_vector::plan_filtered_vector(
+            db,
+            &table,
+            &select,
+            select.selection.clone(),
+            vec![],
+            "v",
+            crate::engine::vector::codec::from_f32(&[1.; 512]),
+            None,
+            crate::engine::vector::Metric::L2,
+            10,
+            0,
+            100_000.,
+            survivors,
+            vector,
+            hint,
+        )
+        .unwrap()
+        else {
+            unreachable!()
+        };
+        (strategy, cost.total, parallel_degree)
+    };
+    crate::util::env::with_vars(
+        &[
+            ("WB_PARALLEL_DEGREE", Some("4")),
+            ("WB_PARALLEL_DISABLE", Some("0")),
+            ("WB_PARALLEL_CPU_BOUND_WORKERS", Some("4")),
+        ],
+        || {
+            let mut compared = false;
+            for n in (2_000..=24_000).step_by(1_000) {
+                let exact = alternative(n as f64, None, None);
+                let ann = alternative(n as f64, Some(index), Some(64));
+                let auto = alternative(n as f64, Some(index), None);
+                assert_ne!(ann.0, FilteredVectorStrategy::Exact);
+                if exact.2 > 1 && exact.1 < ann.1 {
+                    compared = true;
+                    assert_eq!(
+                        auto.0,
+                        FilteredVectorStrategy::Exact,
+                        "n={n} exact={exact:?} ann={ann:?} auto={auto:?}"
+                    );
+                }
+            }
+            assert!(compared);
+        },
+    );
+}
