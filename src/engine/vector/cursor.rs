@@ -19,7 +19,7 @@ pub(crate) struct CursorWork {
     pub(crate) effective_ef: u64,
     pub(crate) connectors: u64,
 }
-/// Mapped SQ8 node addresses are immutable for the lifetime of a cursor.
+/// Mapped FLOAT32 node addresses are immutable for the lifetime of a cursor.
 struct MappedFrontier {
     nodes: BinaryHeap<Reverse<Scored<(u64, u64)>>>,
     deferred: usize,
@@ -218,10 +218,13 @@ impl HnswCursorState {
         Ok(Some(id))
     }
 
+    /// Only eligible rows still waiting for expansion can support navigation.
+    pub(super) fn mapped_frontier_matches(&self) -> usize {
+        self.mapped.as_ref().map_or(0, |mapped| mapped.deferred)
+    }
+
     pub(crate) fn pending_len(&self) -> usize {
-        self.pending.len()
-            + self.groups.len()
-            + self.mapped.as_ref().map_or(0, |mapped| mapped.deferred)
+        self.pending.len() + self.groups.len() + self.mapped_frontier_matches()
     }
 
     pub(crate) fn frontier_distance(&self) -> Option<f64> {

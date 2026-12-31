@@ -196,12 +196,13 @@ struct QueryNavArena {
     _charge: ControlledMemoryCharge,
 }
 
-/// Prepared SQ8 state for one graph generation. Compact images are pinned by
+/// Prepared navigation state for one graph generation. Compact images are pinned by
 /// Arc; mappings are borrowed only for each bounded work slice.
 pub(crate) struct PagedCursorNavigation {
     arena: Option<Arc<QueryNavArena>>,
     mapped: bool,
     mapping_revision: u64,
+    // Empty only for full-precision navigation on a validated FLOAT32 mapping.
     qcodes: Vec<i8>,
     qnorm: i32,
     biased_codes: Option<super::distance::BiasedSq8Dot>,
@@ -5199,6 +5200,25 @@ impl PagedHnsw {
                         });
                     }
                 }
+                // Mixed-code files and probes outside the quantizer range
+                // still have valid original vectors. Reuse the mapped frontier
+                // without changing the scoring domain or skipping any edges.
+                if cursor.paged_navigation.is_none() {
+                    if let Some(view) = mapping.filter(|view| {
+                        view.float32_cursor_geometry()
+                            == Some((cursor.decoded.len(), self.node_count()))
+                    }) {
+                        cursor.paged_navigation = Some(PagedCursorNavigation {
+                            arena: None,
+                            mapped: true,
+                            predicate_navigation: false,
+                            mapping_revision: view.source_revision(),
+                            biased_codes: None,
+                            qcodes: Vec::new(),
+                            qnorm: 0,
+                        });
+                    }
+                }
             }
             if let Some(view) = mapping.filter(|_| {
                 cursor
@@ -5266,6 +5286,15 @@ impl PagedHnsw {
             }
         }
         if effort >= self.node_count() as usize {
+            if cursor
+                .paged_navigation
+                .as_ref()
+                .is_some_and(|nav| nav.qcodes.is_empty())
+            {
+                // Deferred rows belong to the mapped frontier. Do not switch
+                // to a separate visited set mid-search, even in single-pass mode.
+                return Ok(false);
+            }
             if cursor.paged_navigation.is_some() {
                 // Exhaustive completion uses exact heap scores. Do not mix a
                 // partially emitted SQ8 ordering with exact index distances,
@@ -5321,6 +5350,16 @@ impl PagedHnsw {
         if let Some((view, nav)) =
             mapping.zip(cursor.paged_navigation.as_ref().filter(|nav| nav.mapped))
         {
+            let exact = nav
+                .qcodes
+                .is_empty()
+                .then(|| super::distance::PreparedF32Distance::new(&cursor.decoded, self.metric));
+            let pass_rate = if nav.predicate_navigation {
+                let rows = cursor.selection.as_ref().expect("preselection required");
+                rows.partition_len(cursor.sid) as f64 / self.node_count().max(1) as f64
+            } else {
+                0.
+            };
             let mut neighbors = Vec::new();
             let mut connector_edges =
                 Vec::with_capacity(if nav.predicate_navigation { self.m0 } else { 0 });
@@ -5342,66 +5381,74 @@ impl PagedHnsw {
                 cursor.hnsw.expanded += 1;
                 cursor.work.visited += 1;
                 view.neighbors(id, 0, &mut neighbors)?;
-                let candidates = if nav.predicate_navigation {
+                neighbors.retain(|&neighbor| cursor.hnsw.visit_mapped(neighbor));
+                let mut candidates = &neighbors;
+                if nav.predicate_navigation && !neighbors.is_empty() {
+                    // Require a quarter of a layer-zero neighborhood in fresh
+                    // matches. Credit at most one neighborhood of unexpanded
+                    // matches, discounted by the partition's pass rate.
+                    let queued = cursor.hnsw.mapped_frontier_matches().min(self.m0);
+                    let min_direct = self
+                        .m0
+                        .div_ceil(4)
+                        .saturating_sub((queued as f64 * pass_rate) as usize);
                     matching.clear();
                     let selection = cursor
                         .selection
                         .as_deref()
                         .expect("predicate cursor has a selection");
+                    let eligible = |id| -> Result<bool, QueryError> {
+                        Ok(!retired.0.contains(&id)
+                            && view
+                                .live_navigation_row(id)?
+                                .is_some_and(|row| selection.contains(cursor.sid, row)))
+                    };
                     let mut connectors = SmallVec::<[VecId; 4]>::new();
                     let connector_limit = self.m0.div_ceil(8).clamp(1, 4);
-                    let mut consider =
-                        |id, matching: &mut Vec<VecId>| -> Result<bool, QueryError> {
-                            if !cursor.hnsw.visit_mapped(id) {
-                                return Ok(false);
-                            }
-                            if !retired.0.contains(&id)
-                                && view
-                                    .live_navigation_row(id)?
-                                    .is_some_and(|row| selection.contains(cursor.sid, row))
-                            {
-                                matching.push(id);
-                                return Ok(false);
-                            }
-                            cursor.work.predicate_skips += 1;
-                            Ok(true)
-                        };
-                    for &id in &neighbors {
-                        if consider(id, &mut matching)? && connectors.len() < connector_limit {
+                    for (i, &id) in neighbors.iter().enumerate() {
+                        if matching.len() + neighbors.len() - i < min_direct {
+                            break;
+                        }
+                        if eligible(id)? {
+                            matching.push(id);
+                        } else if connectors.len() < connector_limit {
                             connectors.push(id);
                         }
                     }
-                    // Consume only a bounded number of nonmembers' layer-zero
-                    // edges. A connector is never assigned a distance or put
-                    // in traversal order, and its rejected neighbors stop here.
-                    for id in connectors {
-                        if matching.len() >= self.m0 {
-                            break;
+                    // Global selectivity cannot establish local connectivity.
+                    // Unless a direct neighborhood can sustain traversal, keep
+                    // every fresh edge, including consecutive excluded nodes.
+                    if matching.len() >= min_direct {
+                        cursor.work.predicate_skips += (neighbors.len() - matching.len()) as u64;
+                        for id in connectors {
+                            if matching.len() >= self.m0 {
+                                break;
+                            }
+                            view.neighbors(id, 0, &mut connector_edges)?;
+                            cursor.work.connectors += 1;
+                            for &neighbor in &connector_edges {
+                                // A rejected second-hop node may still be a
+                                // direct navigation bridge on another branch.
+                                if eligible(neighbor)? && cursor.hnsw.visit_mapped(neighbor) {
+                                    matching.push(neighbor);
+                                }
+                            }
                         }
-                        view.neighbors(id, 0, &mut connector_edges)?;
-                        cursor.work.connectors += 1;
-                        for &neighbor in &connector_edges {
-                            consider(neighbor, &mut matching)?;
-                        }
+                        candidates = &matching;
                     }
-                    &matching
-                } else {
-                    neighbors.retain(|&neighbor| cursor.hnsw.visit_mapped(neighbor));
-                    &neighbors
-                };
+                }
                 for block in candidates.chunks(8) {
                     for &id in block {
                         view.prefetch_navigation_node(id);
                     }
                     let mut admit = |id, node: Option<(RowId, bool, f64)>| {
                         if let Some((row, deleted, distance)) = node {
-                            let eligible = nav.predicate_navigation
-                                || (!deleted
-                                    && !retired.0.contains(&id)
-                                    && cursor
-                                        .selection
-                                        .as_ref()
-                                        .is_none_or(|s| s.contains(cursor.sid, row)));
+                            let eligible = !deleted
+                                && !retired.0.contains(&id)
+                                && cursor
+                                    .selection
+                                    .as_ref()
+                                    .is_none_or(|s| s.contains(cursor.sid, row));
                             cursor
                                 .hnsw
                                 .discover_mapped(id, distance, eligible.then_some(row))?;
@@ -5409,6 +5456,12 @@ impl PagedHnsw {
                         }
                         Ok::<_, QueryError>(())
                     };
+                    if let Some(query) = &exact {
+                        for &id in block {
+                            admit(id, view.exact_navigation_node(id, query)?)?;
+                        }
+                        continue;
+                    }
                     let mut batches = block.chunks_exact(4);
                     for batch in &mut batches {
                         let ids = [batch[0], batch[1], batch[2], batch[3]];
@@ -5479,6 +5532,11 @@ impl PagedHnsw {
         if let Some(nav) = &cursor.paged_navigation {
             if nav.mapped {
                 return mapping.map_or(Ok(None), |mapping| {
+                    if nav.qcodes.is_empty() {
+                        let query =
+                            super::distance::PreparedF32Distance::new(&cursor.decoded, self.metric);
+                        return mapping.exact_navigation_node(vid, &query);
+                    }
                     mapping.navigation_node(vid, &nav.qcodes, nav.qnorm, nav.biased_codes.as_ref())
                 });
             }
@@ -6407,6 +6465,82 @@ mod query_nav_allocation_tests {
 mod source_audit_tests {
     use super::*;
     #[test]
+    fn filtered_cursor_keeps_routes_through_sparse_neighborhoods() {
+        use super::super::{
+            cursor::VectorSearchCursor, graph::VectorGraph, selection::RowSelection,
+        };
+        let (_dir, file) = crate::storage::source_audit_vector_file();
+        let paged = PagedHnsw::new(file.clone());
+        paged.begin_bulk_build();
+        file.set_navigation_quantization(Some((0., 1., 1.)))
+            .unwrap();
+        let ids: Vec<_> = (0..32)
+            .map(|i| {
+                file.append_node(VEC_DDL_TXN, row(i), 0, &[i as f32, 1.])
+                    .unwrap()
+            })
+            .collect();
+        // One distant match is visible directly. The nearest match is behind
+        // two consecutive excluded vertices, beyond a one-connector shortcut.
+        file.set_entry(VEC_DDL_TXN, ids[0], 0).unwrap();
+        file.set_neighbors(VEC_DDL_TXN, ids[0], 0, &[ids[1], ids[12]])
+            .unwrap();
+        for i in 1..31 {
+            file.set_neighbors(VEC_DDL_TXN, ids[i], 0, &[ids[i + 1]])
+                .unwrap();
+        }
+        paged.finalize_bulk_build().unwrap();
+        paged.refresh_query_navigation().unwrap();
+        let graph = Arc::new(VectorGraph::Paged(paged));
+        let query = super::super::codec::from_f32(&[3., 1.]);
+        let mut selection = RowSelection::new().unwrap();
+        let mut matches: Vec<_> = (12..26).map(row).collect();
+        matches.push(row(3));
+        selection.append(7, &matches).unwrap();
+        selection.seal().unwrap();
+        let mut cursor =
+            VectorSearchCursor::new(graph, &query, 7, Some(Arc::new(selection))).unwrap();
+        cursor.allow_predicate_navigation = true;
+        let batch = cursor.next_batch(8, 3, false).unwrap().unwrap();
+        assert_eq!(batch[0].0, row(3));
+        assert!(batch.iter().all(|(id, _)| matches.contains(id)));
+    }
+
+    #[test]
+    fn filtered_cursor_exact_mapping_preserves_batches_and_revocation() {
+        use super::super::{cursor::VectorSearchCursor, graph::VectorGraph};
+        let (_dir, file) = crate::storage::source_audit_vector_file();
+        let paged = PagedHnsw::new(file.clone());
+        paged.begin_bulk_build();
+        for i in 0..128 {
+            paged
+                .insert_ddl(row(i), &[i as f32, (i % 7) as f32])
+                .unwrap();
+        }
+        paged.finalize_bulk_build().unwrap();
+        paged.refresh_query_navigation().unwrap();
+        let graph = Arc::new(VectorGraph::Paged(paged));
+        // Outside the SQ8 range: both cursors must score full-precision vectors.
+        let query = super::super::codec::from_f32(&[5000., -8000.]);
+        let mut reference = VectorSearchCursor::new(Arc::clone(&graph), &query, 7, None).unwrap();
+        reference.raw_navigation = true;
+        let mut cursor = VectorSearchCursor::new(graph, &query, 7, None).unwrap();
+        for effort in [16, 32] {
+            let expected = reference.next_batch(effort, 5, false).unwrap().unwrap();
+            assert_eq!(
+                cursor.next_batch(effort, 5, false).unwrap().unwrap(),
+                expected
+            );
+        }
+        assert!(cursor
+            .paged_navigation
+            .as_ref()
+            .is_some_and(|nav| nav.mapped));
+        file.disable_navigation_mapping();
+        assert!(cursor.next_batch(64, 5, false).unwrap().is_none());
+    }
+
+    #[test]
     fn filtered_cursor_reuses_mapping_and_completes_after_revocation() {
         use super::super::{cursor::VectorSearchCursor, graph::VectorGraph};
         let (_dir, file) = crate::storage::source_audit_vector_file();
@@ -6465,7 +6599,12 @@ mod source_audit_tests {
         assert!(candidates.iter().all(|(id, _)| selection.contains(7, *id)));
         assert!(filtered.work.predicate_skips > 0);
         assert!(filtered.work.connectors > 0);
-        assert!(filtered.work.distances < cursor.work.distances);
+        assert!(
+            filtered.work.distances < cursor.work.distances,
+            "filtered={} unfiltered={}",
+            filtered.work.distances,
+            cursor.work.distances
+        );
         // A recreated view is not necessarily the same source generation.
         // Low-level page writers revoke the mapping without changing this
         // PagedHnsw wrapper's epoch, so pin the view's source revision too.

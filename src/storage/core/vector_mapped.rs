@@ -634,6 +634,12 @@ impl MappedVectorNavigation {
         self.source_revision
     }
 
+    pub(crate) fn float32_cursor_geometry(&self) -> Option<(usize, u64)> {
+        native_geometry(self.meta.dim as usize)
+            .is_none()
+            .then_some((self.meta.dim as usize, self.meta.node_count))
+    }
+
     pub(crate) fn sq8_cursor_geometry(&self) -> Option<(usize, u64)> {
         (self.meta.nav_quant_valid
             && self.meta.nav_exact_nodes == 0
@@ -691,6 +697,27 @@ impl MappedVectorNavigation {
         let (page, offset) = self.record(id)?;
         let flags = page[offset] & (REC_FLAG_INITIALIZED | REC_FLAG_TOMBSTONE);
         Ok((flags == REC_FLAG_INITIALIZED).then(|| vec_unpack_row(read_u64(page, offset + 2))))
+    }
+
+    /// Read the same initialized slots and original FLOAT32 values as
+    /// read_vector_meta_distance, under the cursor's current mapping guard.
+    pub(crate) fn exact_navigation_node(
+        &self,
+        vid: VecId,
+        query: &crate::engine::vector::distance::PreparedF32Distance<'_>,
+    ) -> Result<Option<(RowId, bool, f64)>, QueryError> {
+        let (page, offset) = self.record(vid)?;
+        let flags = page[offset];
+        if flags & REC_FLAG_INITIALIZED == 0 {
+            return Ok(None);
+        }
+        let start = offset + 10;
+        let bytes = &page[start..start + self.meta.dim as usize * 4];
+        Ok(Some((
+            vec_unpack_row(read_u64(page, offset + 2)),
+            flags & REC_FLAG_TOMBSTONE != 0,
+            query.score_bytes(bytes),
+        )))
     }
 
     /// Called only while VectorIndexFile retains the mapping read guard.
