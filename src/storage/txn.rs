@@ -1523,13 +1523,16 @@ impl IndexRepairState {
         repair_key: &IndexRepairKey,
         mut include: impl FnMut(u64) -> bool,
     ) -> Vec<IndexRepairCandidate> {
-        shard
-            .get(repair_key)
-            .into_iter()
-            .flatten()
+        // Collation-equivalent lookup literals need not have the spelling
+        // of the retired index entry projected by a covering read.
+        let Some((stored, entries)) = shard.get_key_value(repair_key) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
             .filter(|entry| include(entry.txn_id))
             .map(|entry| IndexRepairCandidate {
-                key: repair_key.key.clone(),
+                key: stored.key.clone(),
                 row_id: entry.row_id,
                 writer: entry.txn_id,
                 creator: entry.creator,

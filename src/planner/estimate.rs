@@ -431,10 +431,13 @@ fn estimate_bound_filter_rows(table: &TableSchema, expr: &Expr, total_rows: f64)
                     return 0.0;
                 }
                 let non_null = non_null_rows(table, column, total_rows);
-                let sum: f64 = values
-                    .iter()
-                    .map(|value| estimate_eq_rows(table, column, value, total_rows))
-                    .sum::<f64>()
+                let sum = estimate_text_in_sum(table, column, &values, total_rows)
+                    .unwrap_or_else(|| {
+                        values
+                            .iter()
+                            .map(|value| estimate_eq_rows(table, column, value, total_rows))
+                            .sum()
+                    })
                     .min(non_null);
                 if *negated {
                     (non_null - sum).clamp(0.0, total_rows)
@@ -1012,6 +1015,66 @@ pub(super) fn estimate_column_predicate_rows(
     }
 }
 
+/// Index the small frequency table once per long text IN list. The
+/// comparison scope, physical-value deduplication, sketch error bounds
+/// and the order of floating point addition must match scalar estimates.
+pub(super) fn estimate_text_in_sum(
+    table: &TableSchema,
+    column: &str,
+    values: &[Value],
+    total_rows: f64,
+) -> Option<f64> {
+    use crate::storage::DataTypeKind;
+    if values.len() < 32 {
+        return None;
+    }
+    let normalized = normalize_expr_column(column);
+    let stats = table.stats.columns.get(&normalized)?;
+    if !(16..=1024).contains(&stats.top_values.len()) {
+        return None;
+    }
+    let schema = table
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(&normalized))?;
+    if !matches!(
+        schema.data_type,
+        DataTypeKind::VarChar { .. } | DataTypeKind::Char { .. } | DataTypeKind::Text { .. }
+    ) {
+        return None;
+    }
+    let id = schema
+        .collation
+        .as_deref()
+        .map(crate::charset::collation_id)
+        .unwrap_or_else(|| crate::charset::default_collation_info().id);
+    // Numeric comparison scopes require the general Value comparator.
+    crate::engine::expr::compare_borrowed_strings_with_collation("", "", Some(id))?;
+    let mut counts = HashMap::<Vec<u8>, (u64, usize)>::with_capacity(stats.top_values.len());
+    let mut budget = 64 * 1024usize;
+    for freq in &stats.top_values {
+        let text = crate::types::value_str(&freq.value)?;
+        budget = budget.checked_sub(text.len())?;
+        let key = crate::charset::collation_key_by_id(id, text);
+        let entry = counts.entry(key).or_default();
+        entry.0 += freq.count;
+        entry.1 += 1;
+    }
+    let scale = stats_scale(table, total_rows);
+    let mut sum = 0.0;
+    for value in values {
+        let text = crate::types::value_str(value)?;
+        if text.len() > 4096 {
+            return None;
+        }
+        let (count, matches) = crate::charset::with_collation_key_by_id(id, text, |key| {
+            counts.get(key).copied().unwrap_or_default()
+        });
+        sum += estimate_frequency_rows(table, stats, total_rows, scale, count, matches);
+    }
+    Some(sum)
+}
+
 pub(super) fn estimate_eq_rows(
     table: &TableSchema,
     column: &str,
@@ -1047,6 +1110,17 @@ pub(super) fn estimate_eq_rows(
                     (count + freq.count, matches + 1)
                 })
         });
+    estimate_frequency_rows(table, stats, total_rows, scale, matching_top_count, matches)
+}
+
+fn estimate_frequency_rows(
+    table: &TableSchema,
+    stats: &crate::storage::ColumnStats,
+    total_rows: f64,
+    scale: f64,
+    matching_top_count: u64,
+    matches: usize,
+) -> f64 {
     if matching_top_count > 0 {
         let non_null = (table.stats.row_count.saturating_sub(stats.null_count)) as f64 * scale;
         let uniform = if stats.distinct_count > 0 {

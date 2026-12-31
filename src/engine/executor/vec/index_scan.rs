@@ -1981,6 +1981,43 @@ impl IndexBatchStream {
                     ScanState::RowIds { values, offset: 0 }
                 }
             }
+            // A sorted leaf walk avoids one root descent and handle lookup
+            // per IN constant. Leave deferred parameters (including NULL and
+            // prefix coercion), local partitions and non-unique ranges on
+            // the scalar route. The normal covering projection still checks
+            // heap visibility after the rollback-safe repair merge.
+            IndexBatchAccess::MultiLookup { keys, exact: true }
+                if self.covering
+                    && self.index.unique
+                    && !self.index.expanded_unique()
+                    && !self.index.is_global()
+                    && !self.table.schema.is_partitioned()
+                    && keys.len() >= 16
+                    && keys.iter().all(|key| {
+                        key.0.len() == self.index.columns.len()
+                            && !key.contains_param()
+                            && !key.0.iter().any(|part| matches!(part, KeyPart::Null))
+                    }) =>
+            {
+                let handle = self
+                    .db
+                    .cached_index_handle(self.table.schema.id, &self.index.name)?;
+                let mut values = self.db.lookup_index_entries_many_visible_with_handle(
+                    &handle,
+                    &self.table.schema,
+                    &self.index,
+                    &keys,
+                    self.txn,
+                )?;
+                // Visibility repair can return row-id order instead of key order.
+                values.sort_unstable();
+                values.dedup();
+                ScanState::Entries {
+                    values,
+                    offset: 0,
+                    page_max_trx_id: None,
+                }
+            }
             IndexBatchAccess::MultiLookup { keys, exact } => {
                 let probe_capacity = keys.len();
                 let mut probes = keys
