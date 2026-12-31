@@ -3,8 +3,11 @@
 /// [`Database::insert_rows_autoinc_fast_detailed`] for the proof). The
 /// default value preserves the full insert pipeline used by general
 /// DML.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct InsertHints {
+#[derive(Debug, Default)]
+pub(crate) struct InsertHints<'a> {
+    /// Keep the actual candidate for a speculative single-row ODKU even
+    /// when a duplicate prevents returning an InsertRowsResult.
+    attempted_id: Option<&'a mut u64>,
     /// Rows were already coerced and had generated columns materialized by
     /// `prepare_insert_rows_for_batch`. Constraint/unique checks still run in
     /// the consuming insert; only duplicate CPU work is skipped.
@@ -15,6 +18,16 @@ pub(crate) struct InsertHints {
     /// this txn will UPDATE/DELETE them (autocommit single statement,
     /// no FK cascade).
     pub skip_row_lock: bool,
+}
+
+/// A speculative interval belongs only to the locked, conflict-free ODKU
+/// prefix. It is not an allocation until the final unique checks succeed.
+struct PendingAutoRange {
+    state: Arc<AutoIncrementState>,
+    version: u64,
+    base: u64,
+    first: u64,
+    last: u64,
 }
 
 #[cfg(test)]
@@ -1081,6 +1094,24 @@ impl Database {
         self.insert_rows_detailed_with_hints(txn, table_name, rows, InsertHints::default())
     }
 
+    pub(crate) fn insert_odku_row_detailed(
+        &self,
+        txn: TxnView,
+        table_name: &str,
+        values: &[Value],
+        attempted_id: &mut u64,
+    ) -> Result<InsertRowsResult, QueryError> {
+        self.insert_rows_detailed_with_hints(
+            txn,
+            table_name,
+            vec![values.to_vec()],
+            InsertHints {
+                attempted_id: Some(attempted_id),
+                ..InsertHints::default()
+            },
+        )
+    }
+
     /// Autocommit inserts can omit row locks for newly allocated, invisible
     /// rows. Unique-key locks and probes are still required: an explicit-key
     /// writer can target a reserved AUTO_INCREMENT value concurrently.
@@ -1097,20 +1128,21 @@ impl Database {
             InsertHints {
                 rows_prepared: false,
                 skip_row_lock: true,
+                attempted_id: None,
             },
         )
     }
 
     /// Prepare a full-width INSERT batch once so ODKU's conflict probe and
     /// eventual batch writer compare exactly the same coerced/generated values.
-    /// AUTO_INCREMENT values must be explicit and positive. Check that after
-    /// coercion as well as at executor admission so this API cannot allocate
-    /// IDs ahead of source-order conflict handling.
+    /// Only a validated omitted primary key can remain NULL during probing.
+    /// Explicit IDs must still be positive after coercion.
     pub(crate) fn prepare_insert_rows_for_batch(
         &self,
         txn: TxnView,
         table_name: &str,
         rows: Vec<Vec<Value>>,
+        deferred_id: Option<usize>,
     ) -> Result<PreparedInsertBatch, QueryError> {
         let table = self.table_by_key(table_name).ok_or_else(|| {
             error(
@@ -1131,7 +1163,13 @@ impl Database {
             if has_generated_columns {
                 materialize_generated_columns(&table, &mut values, None)?;
             }
-            if table.columns.iter().zip(&values).any(|(column, value)| {
+            if deferred_id.is_some() {
+                preflight_not_null_row_before_auto_increment(&table, &values)?;
+            }
+            if table.columns.iter().zip(&values).enumerate().any(|(i, (column, value))| {
+                if deferred_id == Some(i) {
+                    return !column.auto_increment || !matches!(value, Value::Null);
+                }
                 column.auto_increment
                     && !matches!(value, Value::Int(n) if *n > 0)
                     && !matches!(value, Value::UInt(n) if *n > 0)
@@ -1164,6 +1202,11 @@ impl Database {
         })
     }
 
+    fn record_odku_race(&self) {
+        self.dml_stats.record_upsert_batch_race_rollback();
+        crate::engine::api::record_statement_odku_race_rollback();
+    }
+
     /// Consume a conflict-free prefix produced by
     /// `prepare_insert_rows_for_batch` through the canonical heap/index/undo/WAL
     /// pipeline. Ordinary tables skip repeated preparation; partitioned tables
@@ -1177,8 +1220,9 @@ impl Database {
         txn: TxnView,
         table_name: &str,
         prepared: Vec<Vec<Value>>,
-    ) -> Result<InsertRowsResult, QueryError> {
-        self.insert_rows_detailed_with_hints(
+        deferred_id: Option<usize>,
+    ) -> Result<Option<InsertRowsResult>, QueryError> {
+        let result = self.try_insert_rows_detailed(
             txn,
             table_name,
             prepared,
@@ -1186,7 +1230,15 @@ impl Database {
                 rows_prepared: true,
                 ..InsertHints::default()
             },
-        )
+            deferred_id,
+        );
+        match result {
+            Err(err) if deferred_id.is_none() && err.is(crate::error::catalog::ER_DUP_ENTRY) => {
+                self.record_odku_race();
+                Ok(None)
+            }
+            other => other,
+        }
     }
 
     fn insert_rows_detailed_with_hints(
@@ -1194,8 +1246,58 @@ impl Database {
         txn: TxnView,
         table_name: &str,
         rows: Vec<Vec<Value>>,
-        hints: InsertHints,
+        hints: InsertHints<'_>,
     ) -> Result<InsertRowsResult, QueryError> {
+        self.try_insert_rows_detailed(txn, table_name, rows, hints, None)
+            .map(|result| result.expect("only a prepared ODKU prefix can request replay"))
+    }
+
+    /// Materialize candidate keys for locking without advancing the allocator.
+    /// Overflow and exhaustion need the ordinary row-at-a-time error order.
+    fn preview_odku_range(
+        &self,
+        table: &TableSchema,
+        rows: &mut [Vec<Value>],
+        idx: usize,
+    ) -> Result<Option<PendingAutoRange>, QueryError> {
+        let column = &table.columns[idx];
+        let max = auto_increment_type_max(&column.data_type, column.unsigned)?;
+        let state = self.auto_increment_state(table.id, self.auto_increment_initial_max(table)?)?;
+        let version = state.version.load(Ordering::Acquire);
+        let base = state.max_value.load(Ordering::Acquire);
+        let (step, offset) = crate::engine::expr::session_auto_increment();
+        let Ok(first) = next_auto_increment_after(base, step, offset) else {
+            return Ok(None);
+        };
+        let Some(last) = (rows.len() as u64 - 1)
+            .checked_mul(step)
+            .and_then(|span| first.checked_add(span))
+            .filter(|last| *last <= max)
+        else {
+            return Ok(None);
+        };
+        for (n, row) in rows.iter_mut().enumerate() {
+            debug_assert!(matches!(row[idx], Value::Null));
+            let value = first + n as u64 * step;
+            row[idx] = if column.unsigned {
+                Value::UInt(value)
+            } else {
+                Value::Int(value as i64)
+            };
+        }
+        Ok(Some(PendingAutoRange { state, version, base, first, last }))
+    }
+
+    /// None requests replay from the unallocated source, under the caller's
+    /// segment savepoint. Never retry a segment after publishing its interval.
+    fn try_insert_rows_detailed(
+        &self,
+        txn: TxnView,
+        table_name: &str,
+        rows: Vec<Vec<Value>>,
+        hints: InsertHints<'_>,
+        deferred_id: Option<usize>,
+    ) -> Result<Option<InsertRowsResult>, QueryError> {
         let table = self.table_by_key(table_name).ok_or_else(|| {
             error(
                 crate::error::catalog::ER_NO_SUCH_TABLE,
@@ -1206,11 +1308,14 @@ impl Database {
         self.check_dml_allowed_for_table(txn, table.id)?;
         let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 1, 1, 0);
         if table.is_partitioned() {
-            return self.insert_rows_partitioned_detailed(txn, &table, rows);
+            return self.insert_rows_partitioned_detailed_with_mode(
+                txn, &table, rows, false, BulkInsertMode::User, hints.attempted_id,
+            ).map(Some);
         }
         // M2.2 - Acquire IX table lock to prevent concurrent DDL.
         self.acquire_table_write_binding(txn.txn_id, &table)?;
-        let result = (|| {
+        let mut published = false;
+        let result: Result<Option<InsertRowsResult>, QueryError> = (|| {
             let mut rows = rows;
             // Generated values are strictly increasing within this batch.
             // Prove this from the source rows and every unique index; it only
@@ -1231,12 +1336,22 @@ impl Database {
                                         .eq_ignore_ascii_case(&table.columns[column].name)
                             })
                 });
-            let first_insert_id = self.assign_auto_increment_values(
-                txn.txn_id,
-                txn.connection_id,
-                &table,
-                &mut rows,
-            )?;
+            let pending = if let Some(idx) = deferred_id {
+                let Some(range) = self.preview_odku_range(&table, &mut rows, idx)? else {
+                    return Ok(None);
+                };
+                Some(range)
+            } else {
+                None
+            };
+            let first_insert_id = if let Some(range) = &pending {
+                range.first
+            } else {
+                self.assign_auto_increment_values(txn.txn_id, txn.connection_id, &table, &mut rows)?
+            };
+            if let Some(out) = hints.attempted_id {
+                *out = first_insert_id;
+            }
             // Lift table-level "does any X apply?" out of the per-row
             // loop. On a bulk INSERT these flags are constant; reading
             // them once amortises the cost of checking generated/unique
@@ -1427,6 +1542,21 @@ impl Database {
                     )?;
                 }
             }
+            if let Some(range) = pending {
+                // IX protects the table generation. A concurrent writer may
+                // nevertheless have allocated another range during probing.
+                crate::engine::cancel::check_cancelled()?;
+                if range.state.version.load(Ordering::Acquire) != range.version
+                    || range.state.max_value.compare_exchange(
+                        range.base, range.last, Ordering::AcqRel, Ordering::Acquire,
+                    ).is_err()
+                {
+                    self.record_odku_race();
+                    return Ok(None);
+                }
+                published = true;
+                self.persist_auto_increment_state(&range.state, range.version, range.last)?;
+            }
             let row_headers = vec![RowHeader::visible(txn.txn_id); prepared_rows.len()];
             let inserted = self.insert_mvcc_batch_near_retired_row(
                 txn.txn_id,
@@ -1527,14 +1657,20 @@ impl Database {
             crate::binlog::record_write_rows(txn.txn_id, &table, prepared_rows)?;
             _io.rows(row_ids.len() as u64);
             self.dml_stats.record_inserts(row_ids.len() as u64);
-            Ok(InsertRowsResult {
+            Ok(Some(InsertRowsResult {
                 storage_ids: Vec::new(),
                 row_ids,
                 first_insert_id,
                 last_copied_insert_id,
-            })
+            }))
         })();
-        result
+        match result {
+            Err(err) if deferred_id.is_some() && !published && err.is(crate::error::catalog::ER_DUP_ENTRY) => {
+                self.record_odku_race();
+                Ok(None)
+            }
+            other => other,
+        }
     }
 
     /// Partition-aware INSERT path. Routes each prepared row to the
@@ -1556,6 +1692,7 @@ impl Database {
             rows,
             false,
             BulkInsertMode::User,
+            None,
         )
     }
 
@@ -1566,6 +1703,7 @@ impl Database {
         rows: Vec<Vec<Value>>,
         skip_unique_check: bool,
         mode: BulkInsertMode,
+        attempted_id: Option<&mut u64>,
     ) -> Result<InsertRowsResult, QueryError> {
         self.acquire_table_write_binding(txn.txn_id, &table)?;
         let result = (|| {
@@ -1575,6 +1713,9 @@ impl Database {
             } else {
                 0
             };
+            if let Some(out) = attempted_id {
+                *out = first_insert_id;
+            }
             let mut batch_unique_keys = (!skip_unique_check).then(|| {
                 table
                     .indexes
@@ -1934,6 +2075,7 @@ impl Database {
                 rows,
                 skip_unique_check,
                 mode,
+                None,
             );
         }
         self.acquire_table_write_binding(txn.txn_id, &table)?;

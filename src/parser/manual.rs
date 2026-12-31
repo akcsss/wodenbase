@@ -382,12 +382,57 @@ impl<'a> InsertCursor<'a> {
         }
     }
 
-    /// Parse the replication-friendly ODKU subset
-    /// `ON DUPLICATE KEY UPDATE dst=VALUES(src), ...`.
-    ///
-    /// This is deliberately narrow: arbitrary expressions, qualifiers,
-    /// aliases, and DEFAULT continue through sqlparser. The emitted AST is the
-    /// same shape as `convert_assignment` + `convert_expr` for this subset.
+    /// Keep literal tuples on the bulk decoder for statement-time functions.
+    /// Pass only the bounded function expression to the normal converter so
+    /// SQL mode, precision and function binding stay canonical.
+    fn parse_odku_value(&mut self) -> Option<Expr> {
+        let start = self.i;
+        if self.eat_kw("now")
+            || self.eat_kw("current_timestamp")
+            || self.eat_kw("localtimestamp")
+            || self.eat_kw("localtime")
+            || self.eat_kw("utc_timestamp")
+        {
+            self.skip_ws();
+            if self.peek() != Some(b'(') {
+                return None;
+            }
+            self.i += 1;
+            self.skip_ws();
+            if matches!(self.peek(), Some(b'0'..=b'6')) {
+                self.i += 1;
+                self.skip_ws();
+            }
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.i += 1;
+            return parse_expr_fragment(&self.source[start..self.i]).ok();
+        }
+        let name = self.parse_ident()?;
+        if !name.eq_ignore_ascii_case("values") {
+            return None;
+        }
+        self.skip_ws();
+        if self.peek()? != b'(' {
+            return None;
+        }
+        self.i += 1;
+        self.skip_ws();
+        let source_column = self.parse_ident()?;
+        self.skip_ws();
+        if self.peek()? != b')' {
+            return None;
+        }
+        self.i += 1;
+        Some(Expr::Function {
+            name,
+            args: vec![Expr::Identifier(source_column)],
+            distinct: false,
+        })
+    }
+
+    /// Other expressions, qualifiers, aliases and DEFAULT fall back as a unit.
     fn parse_values_odku_assignments(&mut self) -> Option<Vec<Assignment>> {
         self.skip_ws();
         if !self.eat_kw("on") {
@@ -416,29 +461,9 @@ impl<'a> InsertCursor<'a> {
             }
             self.i += 1;
             self.skip_ws();
-            let function_name = self.parse_ident()?;
-            if !function_name.eq_ignore_ascii_case("values") {
-                return None;
-            }
-            self.skip_ws();
-            if self.peek()? != b'(' {
-                return None;
-            }
-            self.i += 1;
-            self.skip_ws();
-            let source_column = self.parse_ident()?;
-            self.skip_ws();
-            if self.peek()? != b')' {
-                return None;
-            }
-            self.i += 1;
             assignments.push(Assignment {
                 column,
-                value: Expr::Function {
-                    name: function_name,
-                    args: vec![Expr::Identifier(source_column)],
-                    distinct: false,
-                },
+                value: self.parse_odku_value()?,
                 table_qualifier: None,
             });
             self.skip_ws();
@@ -1236,7 +1261,7 @@ pub(super) fn literal_bulk_layout(sql: &str) -> Option<LiteralBulkLayout> {
             Some(b',') => offset += 1,
             Some(b'o' | b'O') => {
                 // Charge the tail before allocating any assignments. The
-                // decoder only accepts a complete list of col=VALUES(col).
+                // decoder accepts only a complete list of supported assignments.
                 let mut tail = SqlTokenCursor::new(&sql[offset..], mode, MYSQL_VERSION_ID);
                 for keyword in ["ON", "DUPLICATE", "KEY", "UPDATE"] {
                     let token = tail.next().ok()??;
