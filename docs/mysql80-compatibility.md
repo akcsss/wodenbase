@@ -596,6 +596,14 @@ access paths; index use is not guaranteed for every correlated comparison.
 TIMESTAMP comparisons against local wall times retain scan evaluation in named/system
 time zones, where daylight-saving transitions can break a single UTC index bound.
 
+For a single-table UPDATE with a positive `WHERE pk IN (SELECT ...)`, an
+outer integer column compared with an exact integer string (including a bound
+parameter) can be checked separately from the inner key lookup. Eligible
+queries materialize the independent keys once and recheck the original outer
+condition on the locked row. Direct integer comparisons preserve BIGINT
+precision even when the subquery must run per row. Text requiring truncation
+retains the normal conversion and diagnostic path.
+
 Eligible single-table LATERAL bodies reuse a parameterized compiled plan within
 one statement, rebinding correlated integer columns for each outer row. Direct
 comparisons between identical declared integer domains can retain deferred index
