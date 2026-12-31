@@ -82,7 +82,12 @@ def instance(binary, root, plugin, secret):
         require(code == 0, f"server exited with {code}")
 
 
-def check_prepared(port, password, text_rows):
+def status(admin, *fields):
+    values = dict(query(admin, "SHOW WB AUTH STATUS"))
+    return tuple(int(values[field]) for field in fields)
+
+
+def check_prepared(port, password, text_rows, admin):
     with mysql.connector.connect(host="127.0.0.1", port=port, user="reader",
                                  password=password, use_pure=True, ssl_disabled=False,
                                  autocommit=True, connection_timeout=15) as conn:
@@ -95,6 +100,27 @@ def check_prepared(port, password, text_rows):
             require(cursor.fetchall() == [(17,)], "prepared role query")
             cursor.execute("SELECT id FROM test.t WHERE id=%s", (42,))
             require(cursor.fetchall() == [], "prepared rebind")
+            fields = ("catalog_epoch", "catalog_publications", "column_bindings")
+            before = status(admin, *fields)
+            for statement in [
+                "CREATE USER IF NOT EXISTS reader",
+                "ALTER USER IF EXISTS absent ACCOUNT LOCK",
+                "DROP USER IF EXISTS absent",
+                "GRANT report_r TO reader",
+                "SET DEFAULT ROLE ALL TO reader",
+            ]:
+                query(admin, statement)
+                cursor.execute("SELECT id FROM test.t WHERE id=%s", (17,))
+                require(cursor.fetchall() == [(17,)], "prepared read after " + statement)
+                require(status(admin, *fields) == before, "unexpected invalidation by " + statement)
+            query(admin, "REVOKE SELECT(id) ON test.t FROM base_r")
+            try:
+                cursor.execute("SELECT id FROM test.t WHERE id=%s", (17,))
+            except mysql.connector.Error as exc:
+                require(exc.errno in (1142, 1143), "unexpected error after revoke")
+            else:
+                raise AssertionError("prepared read retained revoked privileges")
+            query(admin, "GRANT SELECT(id) ON test.t TO base_r")
 
 
 def check(binary, root):
@@ -124,7 +150,10 @@ def check(binary, root):
                          "DEFAULT ROLE report_r, report_r REQUIRE SSL")
             require(query(admin, "SELECT plugin FROM mysql.user WHERE User='reader'") == ((plugin,),),
                     "new account default")
+            matches, = status(admin, "account_matches")
             with connect(port, "reader", reader) as client:
+                if plugin == default:
+                    require(status(admin, "account_matches") == (matches + 1,), "hot login rematched")
                 require(query(client, "SELECT id FROM test.t") == ((17,),), "default role login")
                 query(client, "ALTER USER CURRENT_USER() DEFAULT ROLE report_r")
                 query(client, "SET ROLE DEFAULT")
@@ -132,7 +161,13 @@ def check(binary, root):
                 require(any("base_r" in row[2] and "SELECT" in row[3] for row in sources),
                         "inherited role path")
                 if plugin == default:
-                    check_prepared(port, reader, sources)
+                    check_prepared(port, reader, sources, admin)
+            if plugin == default:
+                query(admin, "FLUSH PRIVILEGES")
+                matches, = status(admin, "account_matches")
+                with connect(port, "reader", reader) as client:
+                    require(query(client, "SELECT id FROM test.t") == ((17,),), "cold login")
+                require(status(admin, "account_matches") == (matches + 2,), "full login matches")
             for suffix in ["NONE", "ALL", "report_r"]:
                 query(admin, "ALTER USER IF EXISTS absent DEFAULT ROLE " + suffix)
                 warnings = query(admin, "SHOW WARNINGS")

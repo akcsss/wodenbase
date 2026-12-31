@@ -2154,12 +2154,12 @@ where
                 // fallback plugin but defer credentials until AuthSwitchRequest.
                 // Do not verify that empty response or charge a failed login.
                 let deferred_auth = auth_response.is_empty() && client_plugin != advertised_plugin;
-                let account_plugin = {
+                let selection = {
                     let _catalog = self.catalog_read_permit().await.map_err(io::Error::other)?;
                     self.engine
-                        .auth_plugin_for_user(&handshake.username, &client_host)
+                        .select_login(&handshake.username, &client_host, false)
                 };
-                match account_plugin {
+                match selection.as_ref().map(|s| s.plugin.as_deref()) {
                     Ok(Some(account_plugin))
                         if account_plugin != client_plugin || deferred_auth =>
                     {
@@ -2184,16 +2184,16 @@ where
                         }
                         auth_response = self
                             .switch_auth_plugin(
-                                &account_plugin,
+                                account_plugin,
                                 &mut last_client_sequence_id,
                                 "client disconnected during authentication plugin switch",
                             )
                             .await?;
-                        auth_plugin_name = Some(account_plugin);
+                        auth_plugin_name = Some(account_plugin.to_owned());
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        self.write_error_packet(response.sequence_id.wrapping_add(1), &err)
+                        self.write_error_packet(response.sequence_id.wrapping_add(1), err)
                             .await?;
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
@@ -2207,6 +2207,7 @@ where
                     && !matches!(auth_response.as_slice(), [] | [0]);
                 let (auth_outcome, took_full_auth) = match self
                     .authenticate_exchange(
+                        selection.as_ref().ok(),
                         &handshake.username,
                         &client_host,
                         &auth_response,
@@ -2404,10 +2405,11 @@ where
         }
     }
 
-    /// Both entry points verify the scramble first and use full authentication
-    /// only for an access-denied result. Callers own their disconnect policy.
+    /// Network round trips never hold the catalog permit. The engine
+    /// rechecks the selected publication before reusing a match.
     async fn authenticate_exchange(
         &mut self,
+        selection: Option<&crate::engine::auth::LoginSelection>,
         username: &str,
         host: &str,
         response: &[u8],
@@ -2417,29 +2419,25 @@ where
     ) -> Result<(crate::engine::auth::AuthOutcome, bool), QueryError> {
         let result = {
             let _catalog = self.catalog_read_permit().await?;
-            self.engine
-                .authenticate_request(self.auth_request(username, host, response, plugin))
+            self.engine.login_step(
+                self.auth_request(username, host, response, plugin),
+                selection,
+            )?
         };
+        use crate::engine::auth::LoginStep;
         match result {
-            Ok(outcome) => Ok((outcome, false)),
-            Err(err)
-                if err.is(crate::mysql::errors::ER_ACCESS_DENIED_ERROR)
-                    && caching_sha2_exchange
-                    && !self.engine.is_in_auth_cache(username, host) =>
-            {
-                self.try_caching_sha2_full_auth(last_sequence, username, host)
-                    .await
-                    .map(|outcome| (outcome, true))
+            LoginStep::Authenticated(outcome) => Ok((outcome, false)),
+            LoginStep::FullAuthentication if caching_sha2_exchange => self
+                .try_caching_sha2_full_auth(last_sequence, username, host)
+                .await
+                .map(|o| (o, true)),
+            LoginStep::FullAuthentication if plugin == Some("sha256_password") => self
+                .try_sha256_full_auth(last_sequence, username, host, response)
+                .await
+                .map(|o| (o, true)),
+            LoginStep::FullAuthentication => {
+                Err(crate::engine::auth::access_denied(username, host))
             }
-            Err(err)
-                if err.is(crate::mysql::errors::ER_ACCESS_DENIED_ERROR)
-                    && plugin == Some("sha256_password") =>
-            {
-                self.try_sha256_full_auth(last_sequence, username, host, response)
-                    .await
-                    .map(|outcome| (outcome, true))
-            }
-            Err(err) => Err(err),
         }
     }
 
@@ -3600,20 +3598,16 @@ where
         let mut last_client_sequence_id = self.command_response_sequence.wrapping_sub(1);
         let advertised_plugin = self.advertised_plugin.clone();
         let client_plugin = auth_plugin_name.as_deref().unwrap_or(&advertised_plugin);
-        let (account_plugin, has_password) = {
+        let selection = {
             let _catalog = match self.catalog_read_permit().await {
                 Ok(permit) => permit,
                 Err(err) => return self.write_query_response(Err(err)).await,
             };
-            (
-                self.engine
-                    .auth_plugin_for_user(&request.username, &client_host),
-                self.engine
-                    .auth_account_has_password(&request.username, &client_host)
-                    .unwrap_or(true),
-            )
+            self.engine
+                .select_login(&request.username, &client_host, true)
         };
-        match account_plugin {
+        let has_password = selection.as_ref().is_ok_and(|s| s.has_password);
+        match selection.as_ref().map(|s| s.plugin.as_deref()) {
             Ok(Some(account_plugin))
                 if account_plugin != client_plugin
                     || (self.client_capabilities() & CLIENT_PLUGIN_AUTH != 0
@@ -3634,16 +3628,16 @@ where
                 }
                 auth_response = self
                     .switch_auth_plugin(
-                        &account_plugin,
+                        account_plugin,
                         &mut last_client_sequence_id,
                         "client disconnected during COM_CHANGE_USER authentication plugin switch",
                     )
                     .await?;
-                auth_plugin_name = Some(account_plugin);
+                auth_plugin_name = Some(account_plugin.to_owned());
             }
             Ok(_) => {}
             Err(err) => {
-                self.write_error_packet(self.command_response_sequence, &err)
+                self.write_error_packet(self.command_response_sequence, err)
                     .await?;
                 return Ok(());
             }
@@ -3655,6 +3649,7 @@ where
             && !matches!(auth_response.as_slice(), [] | [0]);
         let (auth_outcome, took_full_auth) = match self
             .authenticate_exchange(
+                selection.as_ref().ok(),
                 &request.username,
                 &client_host,
                 &auth_response,
@@ -13289,7 +13284,7 @@ enum DdlCacheScope {
     /// shared caches; prepared handles survive and lazily recompile.
     TableScoped,
     /// Catalog-wide event (views / routines / triggers / events /
-    /// databases / users / unknown second keyword): bump the global
+    /// databases / unknown second keyword): bump the global
     /// epoch, clearing every cached statement + plan.
     Global,
 }
@@ -13349,6 +13344,11 @@ fn ddl_cache_scope(sql: &str, mode: crate::sql_lex::SqlLexMode) -> DdlCacheScope
         .get(1)
         .map(|range| &sql.as_bytes()[range.clone()])
         .unwrap_or_default();
+    // Account DDL publishes its own authorization generation after commit.
+    // Its spelling alone does not change schema or compiled plan dependencies.
+    if kw2.eq_ignore_ascii_case(b"USER") || kw2.eq_ignore_ascii_case(b"ROLE") {
+        return DdlCacheScope::None;
+    }
     if kw.eq_ignore_ascii_case(b"ALTER") && kw2.eq_ignore_ascii_case(b"SYSTEM") {
         // ALTER SYSTEM CHECKPOINT / FLUSH … drive their own cache
         // maintenance in the executor.
@@ -16336,11 +16336,18 @@ SELECT 1 +";
             "DROP DATABASE d",
             "CREATE PROCEDURE p() BEGIN END",
             "DROP TRIGGER trg",
-            "CREATE USER u",
-            "DROP ROLE r",
             "ANALYZE TABLE t",
         ] {
             assert_eq!(ddl_cache_scope(sql, mode), Global, "{sql}");
+        }
+        for sql in [
+            "CREATE USER u",
+            "DROP ROLE r",
+            "ALTER USER IF EXISTS u ACCOUNT LOCK",
+            "CREATE ROLE r",
+            "DROP USER u",
+        ] {
+            assert_eq!(ddl_cache_scope(sql, mode), None, "{sql}");
         }
         // Session-only: nothing in the shared caches depends on the
         // session default database or on ALTER SYSTEM maintenance.

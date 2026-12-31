@@ -3621,29 +3621,28 @@ pub(crate) fn show_grants_result(
         }
     }
 
-    // Roles granted to the account (and to any of its USING-listed roles,
-    // so `SHOW GRANTS FOR x USING r` surfaces r's role chain too).
-    for edge in principals.iter().flat_map(|p| auth.role_edges_for(p)) {
-        let admin = if edge.admin_option {
-            " WITH ADMIN OPTION"
-        } else {
-            ""
-        };
-        rows.push(vec![Value::String(format!(
-            "GRANT {} TO {}{admin}",
-            edge.from_role.role_sql_name(),
-            account.role_sql_name()
-        ))]);
-    }
-
-    // Mandatory roles are implicit, so no role-edge row exists. MySQL shows
-    // them only for SHOW GRANTS without FOR; SHOW GRANTS FOR intentionally
-    // reports explicit assignments only.
+    // Object privileges expand through USING. Membership statements must
+    // describe only direct edges, grouped by their own delegation option.
+    let mut memberships: BTreeMap<_, _> = auth
+        .role_edges_for(&account)
+        .map(|e| (e.from_role.clone(), e.admin_option))
+        .collect();
     if include_mandatory {
         for role in auth.mandatory_role_keys() {
+            memberships.entry(role).or_insert(false);
+        }
+    }
+    for admin in [false, true] {
+        let roles = memberships
+            .iter()
+            .filter(|(_, option)| **option == admin)
+            .map(|(role, _)| role.role_sql_name())
+            .collect::<Vec<_>>();
+        if !roles.is_empty() {
+            let suffix = if admin { " WITH ADMIN OPTION" } else { "" };
             rows.push(vec![Value::String(format!(
-                "GRANT {} TO {}",
-                role.role_sql_name(),
+                "GRANT {} TO {}{suffix}",
+                roles.join(","),
                 account.role_sql_name()
             ))]);
         }
@@ -3808,59 +3807,44 @@ fn render_bucket(
             .collect();
     let bucket_set: std::collections::BTreeSet<String> = bucket.statics.keys().cloned().collect();
 
-    let (static_phrase, static_emitted_any) = if !matches!(scope, PrivilegeScope::Column { .. })
+    let mut parts = Vec::new();
+    let all = !matches!(scope, PrivilegeScope::Column { .. })
         && !bucket.statics.is_empty()
-        && bucket_set == all_set
+        && bucket_set == all_set;
+    if all {
+        parts.push("ALL PRIVILEGES".to_owned());
+    } else if bucket.statics.is_empty()
+        && (matches!(scope, PrivilegeScope::Global) || bucket.any_grant_option)
+        && bucket.columns.is_empty()
     {
-        ("ALL PRIVILEGES".to_string(), true)
-    } else if !bucket.statics.is_empty() {
-        // Render statics in canonical scope order (= MySQL print order).
-        let mut parts = Vec::new();
-        for privilege in crate::engine::auth::all_privileges_for_scope(scope) {
-            let name = privilege.sql_name();
-            if bucket.statics.contains_key(&name) {
-                parts.push(name);
-            }
+        parts.push("USAGE".to_owned());
+    }
+    // Interleave table and column grants in the same canonical order.
+    let mut append = |name: &str| {
+        if !all && bucket.statics.contains_key(name) {
+            parts.push(match scope {
+                PrivilegeScope::Column { column, .. } => {
+                    format!("{name} ({})", quoted_identifier(column))
+                }
+                _ => name.to_owned(),
+            });
         }
-        // Anything in bucket but not in all_set (shouldn't happen for
-        // canonical statics; defensive) — append at end.
-        for name in &bucket_set {
-            if !parts.contains(name) {
-                parts.push(name.clone());
-            }
-        }
-        (parts.join(", "), true)
-    } else {
-        (
-            "USAGE".to_string(),
-            matches!(scope, PrivilegeScope::Global) || bucket.any_grant_option,
-        )
-    };
-    let static_phrase = if let PrivilegeScope::Column { column, .. } = scope {
-        static_phrase
-            .split(", ")
-            .map(|p| format!("{p} (`{}`)", column.replace('`', "``")))
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        static_phrase
-    };
-
-    let mut parts = if static_emitted_any {
-        vec![static_phrase]
-    } else {
-        Vec::new()
-    };
-    for (privilege, columns) in &bucket.columns {
-        parts.push(format!(
-            "{} ({})",
-            privilege,
-            columns
+        if let Some(columns) = bucket.columns.get(name) {
+            let names = columns
                 .iter()
                 .map(|column| quoted_identifier(column))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+                .collect::<Vec<_>>();
+            parts.push(format!("{name} ({})", names.join(", ")));
+        }
+    };
+    for privilege in crate::engine::auth::all_privileges_for_scope(scope) {
+        append(&privilege.sql_name());
+    }
+    for name in bucket_set
+        .union(&bucket.columns.keys().cloned().collect())
+        .filter(|name| !all_set.contains(*name))
+    {
+        append(name);
     }
     let static_phrase = parts.join(", ");
     if !parts.is_empty() {

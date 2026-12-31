@@ -10,10 +10,10 @@ Modifies the authentication, password policy, SSL, resource, lock status, or def
 <alter-user> ::= 'ALTER USER' [ 'IF EXISTS' ]
                  <user-change> { ',' <user-change> }
                  [ <tls-option> ] [ <resource-options> ]
-                 [ <password-options> ]
+                 [ <password-options> ] [ 'ACCOUNT' ( 'LOCK' | 'UNLOCK' ) ]
+                 [ ( 'COMMENT' | 'ATTRIBUTE' ) <string-literal> ]
 <user-change> ::= <account>
                   [ 'IDENTIFIED' <authentication-clause> ]
-                  [ 'ACCOUNT' ( 'LOCK' | 'UNLOCK' ) ]
 <alter-default-role> ::= 'ALTER USER' [ 'IF EXISTS' ]
                          ( <account> | 'CURRENT_USER' [ '()' ] )
                          'DEFAULT ROLE' ( 'ALL' | 'NONE' | <role-list> )
@@ -21,6 +21,7 @@ Modifies the authentication, password policy, SSL, resource, lock status, or def
 
 ## Behavior and Limitations
 
+- Shared options such as ACCOUNT LOCK follow the last account. Use at most one COMMENT or ATTRIBUTE clause per statement. Repeated or combined metadata clauses fail with error 1064.
 - Multi-account changes are validated first and committed atomically. ATTRIBUTE applies a JSON merge patch recursively. A null member removes that key even under a newly created object. Arrays replace the previous value as a whole. COMMENT requires metadata to be an object and fails with error 3982 if an existing scalar or array would prevent the update. `IF EXISTS` produces a 3162 Note for each missing account, including the default-role form.
 - `DEFAULT ROLE` follows the [SET DEFAULT ROLE](set-default-role.md) privilege rules. `CURRENT_USER` and `CURRENT_USER()` resolve to the matched account including its host. The change applies on the next login or after `SET ROLE DEFAULT`.
 - Supports the current account-model fields such as PASSWORD REQUIRE CURRENT, FAILED_LOGIN_ATTEMPTS, PASSWORD_LOCK_TIME, and RETAIN CURRENT PASSWORD.

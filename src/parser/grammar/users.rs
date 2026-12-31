@@ -244,9 +244,15 @@ fn options(
             resource_options(cursor, &mut out.resource_options)?;
             mask |= RESOURCE;
         } else if cursor.keyword(b"ATTRIBUTE")? {
+            if mask & (COMMENT | ATTRIBUTE) != 0 {
+                return Err(cursor.expected("at most one COMMENT or ATTRIBUTE clause"));
+            }
             out.attribute_json = Some(cursor.account_text()?);
             mask |= ATTRIBUTE;
         } else if cursor.keyword(b"COMMENT")? {
+            if mask & (COMMENT | ATTRIBUTE) != 0 {
+                return Err(cursor.expected("at most one COMMENT or ATTRIBUTE clause"));
+            }
             out.comment = Some(cursor.account_text()?);
             mask |= COMMENT;
         } else if create && cursor.keyword(b"DEFAULT")? {

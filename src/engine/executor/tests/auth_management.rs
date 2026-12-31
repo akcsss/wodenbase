@@ -763,3 +763,378 @@ fn account_revision_create_document_and_role_retry_survive_restart() {
             [["fresh", "staff"]]);
     }
 }
+
+#[test]
+fn account_parity_revoke_diagnostics_and_atomicity() {
+    use crate::error::ConditionLevel::Warning;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let grant = "GRANT SELECT ON test.* TO ua";
+    let check = "SELECT User FROM mysql.db WHERE User='ua' AND Select_priv='Y'";
+    for sql in ["CREATE USER ua,ub", "CREATE ROLE rr", grant] {
+        run(&e, &mut s, sql);
+    }
+    let err = e
+        .execute_with_session(&mut s, "REVOKE IF EXISTS SELECT ON test.* FROM ua,missing")
+        .unwrap_err();
+    assert_eq!(err.code(), 1141);
+    assert_eq!(rows(&e, &mut s, check), [["ua"]]);
+    for (sql, expected) in [
+        ("REVOKE IF EXISTS SELECT ON test.* FROM ua,ub", vec![1141]),
+        (
+            "REVOKE IF EXISTS SELECT ON test.* FROM ua,ub,missing IGNORE UNKNOWN USER",
+            vec![1141, 3162],
+        ),
+    ] {
+        run(&e, &mut s, grant);
+        run(&e, &mut s, sql);
+        assert_eq!(
+            s.warnings
+                .iter()
+                .map(|w| (w.level(), w.code()))
+                .collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .map(|code| (Warning, code))
+                .collect::<Vec<_>>()
+        );
+        assert!(rows(&e, &mut s, check).is_empty());
+    }
+    run(&e, &mut s, "GRANT rr TO ua");
+    run(&e, &mut s, "SET DEFAULT ROLE rr TO ua");
+    assert_eq!(
+        e.execute_with_session(&mut s, "REVOKE rr FROM ua,missing")
+            .unwrap_err()
+            .code(),
+        3523
+    );
+    assert_eq!(e.db.auth_catalog().default_roles.len(), 1);
+    run(&e, &mut s, "REVOKE IF EXISTS rr FROM ua,ub");
+    assert!(s.warnings.is_empty());
+    assert!(e.db.auth_catalog().default_roles.is_empty());
+    assert!(e.db.auth_catalog().role_edges.is_empty());
+    run(&e, &mut s, "REVOKE IF EXISTS unknown_role FROM ub");
+    assert!(s
+        .warnings
+        .iter()
+        .any(|w| w.code() == 3523 && w.level() == Warning));
+    run(&e, &mut s, "CREATE TABLE test.a_scope(id INT,v INT)");
+    run(
+        &e,
+        &mut s,
+        "REVOKE IF EXISTS SELECT(id) ON test.a_scope FROM ua",
+    );
+    assert!(s
+        .warnings
+        .iter()
+        .any(|w| w.code() == 1147 && w.level() == Warning));
+    assert_eq!(
+        e.execute_with_session(
+            &mut s,
+            "REVOKE IF EXISTS SELECT ON test.a_scope FROM missing"
+        )
+        .unwrap_err()
+        .code(),
+        1147
+    );
+    run(&e, &mut s, "GRANT INSERT, SELECT(id) ON test.a_scope TO ua");
+    run(
+        &e,
+        &mut s,
+        "REVOKE IF EXISTS SELECT(v) ON test.a_scope FROM ua",
+    );
+    assert_eq!(s.warnings[0].code(), 1147);
+    let columns =
+        "SELECT Column_name FROM mysql.columns_priv WHERE User='ua' AND Table_name='a_scope'";
+    assert_eq!(rows(&e, &mut s, columns), [["id"]]);
+    run(&e, &mut s, "REVOKE SELECT ON test.a_scope FROM ua");
+    assert!(rows(&e, &mut s, columns).is_empty());
+    assert!(rows(&e, &mut s, "SHOW GRANTS FOR ua")
+        .iter()
+        .any(|r| r[0].contains("INSERT")));
+}
+
+#[test]
+fn account_parity_history_rotation_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let history="SELECT User, COUNT(*) FROM mysql.password_history WHERE User IN ('h_alter','h_set') GROUP BY User ORDER BY User";
+    for initial in [true, false] {
+        let e = open_relaxed_test_engine(dir.path());
+        let mut s = SessionContext::default();
+        if initial {
+            run(&e,&mut s,"CREATE USER h_alter IDENTIFIED BY 'first', h_set IDENTIFIED BY 'first' PASSWORD HISTORY 3 ACCOUNT LOCK");
+            assert_eq!(
+                rows(&e, &mut s, history),
+                [["h_alter", "1"], ["h_set", "1"]]
+            );
+            run(
+                &e,
+                &mut s,
+                "ALTER USER h_alter IDENTIFIED BY 'second' RETAIN CURRENT PASSWORD",
+            );
+            run(
+                &e,
+                &mut s,
+                "SET PASSWORD FOR h_set='second' RETAIN CURRENT PASSWORD",
+            );
+            assert_eq!(
+                rows(&e, &mut s, history),
+                [["h_alter", "2"], ["h_set", "2"]]
+            );
+            for name in ["h_alter", "h_set"] {
+                run(
+                    &e,
+                    &mut s,
+                    &format!("ALTER USER {name} DISCARD OLD PASSWORD"),
+                );
+                assert_eq!(
+                    e.execute_with_session(&mut s, &format!("SET PASSWORD FOR {name}='first'"))
+                        .unwrap_err()
+                        .code(),
+                    3638
+                );
+            }
+            e.db.checkpoint().unwrap();
+        }
+        assert_eq!(
+            rows(&e, &mut s, history),
+            [["h_alter", "2"], ["h_set", "2"]]
+        );
+        if initial {
+            continue;
+        }
+        run(&e, &mut s, "ALTER USER h_alter,h_set PASSWORD HISTORY 1");
+        run(
+            &e,
+            &mut s,
+            "ALTER USER h_alter IDENTIFIED BY 'third', h_set IDENTIFIED BY 'third'",
+        );
+        assert_eq!(
+            rows(&e, &mut s, history),
+            [["h_alter", "1"], ["h_set", "1"]]
+        );
+    }
+}
+
+#[test]
+fn account_parity_diamond_distinguishes_edges_and_active_seeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE ROLE bottom_r,left_r,right_r",
+        "GRANT bottom_r TO left_r WITH ADMIN OPTION",
+        "GRANT bottom_r TO right_r",
+        "CREATE USER reader_u DEFAULT ROLE left_r,right_r",
+        "CREATE TABLE test.rt(id INT, v INT)",
+        "GRANT INSERT, SELECT(id) ON test.rt TO bottom_r",
+    ] {
+        run(&e, &mut root, sql);
+    }
+    let mut s = session(&e, "reader_u", "%");
+    assert_eq!(rows(&e,&mut s,"SELECT GRANTEE,ROLE_NAME,IS_GRANTABLE FROM information_schema.APPLICABLE_ROLES ORDER BY GRANTEE,ROLE_NAME"),[["left_r","bottom_r","YES"],["reader_u","left_r","NO"],["reader_u","right_r","NO"],["right_r","bottom_r","NO"]]);
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT ROLE_NAME FROM information_schema.ENABLED_ROLES ORDER BY ROLE_NAME"
+        ),
+        [["left_r"], ["right_r"]]
+    );
+    for view in ["ROLE_TABLE_GRANTS", "ROLE_COLUMN_GRANTS"] {
+        assert_eq!(
+            rows(
+                &e,
+                &mut s,
+                &format!("SELECT GRANTEE FROM information_schema.{view} WHERE TABLE_NAME='rt'")
+            ),
+            [["bottom_r"]]
+        );
+    }
+    for sql in [
+        "SHOW GRANTS",
+        "SHOW GRANTS FOR CURRENT_USER()",
+        "SHOW GRANTS FOR reader_u USING left_r,right_r",
+    ] {
+        let lines = rows(&e, &mut s, sql);
+        assert!(
+            lines
+                .iter()
+                .any(|r| r[0].contains("INSERT") && r[0].contains("SELECT")),
+            "{sql}: {lines:?}"
+        );
+        assert!(!lines.iter().any(|r| r[0].contains("bottom_r")));
+    }
+    run(&e, &mut s, "SET ROLE NONE");
+    assert!(rows(
+        &e,
+        &mut s,
+        "SELECT ROLE_NAME FROM information_schema.ENABLED_ROLES"
+    )
+    .is_empty());
+    assert_eq!(
+        rows(
+            &e,
+            &mut s,
+            "SELECT ROLE_NAME FROM information_schema.APPLICABLE_ROLES"
+        )
+        .len(),
+        4
+    );
+}
+
+#[test]
+fn account_parity_attribute_syntax_and_noop_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    for q in [
+        "CREATE ROLE role1,role2",
+        "CREATE USER u1,u2 DEFAULT ROLE role1,role2",
+    ] {
+        run(&e, &mut s, q);
+    }
+    let epoch = e.db.auth_catalog().epoch;
+    for prefix in ["CREATE USER fresh", "ALTER USER u1"] {
+        for options in [
+            "COMMENT 'x' ATTRIBUTE '{}'",
+            "ATTRIBUTE '{}' COMMENT 'x'",
+            "COMMENT 'x' COMMENT 'y'",
+            "ATTRIBUTE '{}' ATTRIBUTE '{}'",
+        ] {
+            assert_eq!(
+                e.execute_with_session(&mut s, &format!("{prefix} {options}"))
+                    .unwrap_err()
+                    .code(),
+                1064
+            );
+        }
+    }
+    for q in [
+        "CREATE USER IF NOT EXISTS u1",
+        "ALTER USER IF EXISTS missing COMMENT 'x'",
+        "ALTER USER IF EXISTS missing DEFAULT ROLE NONE",
+        "DROP USER IF EXISTS missing",
+        "DROP ROLE IF EXISTS missing",
+        "GRANT role1,role2,role1 TO u1,u2,u1",
+        "SET DEFAULT ROLE ALL TO u1,u2",
+        "REVOKE role1 FROM role2",
+    ] {
+        run(&e, &mut s, q);
+        assert_eq!(e.db.auth_catalog().epoch, epoch, "{q}");
+    }
+    run(&e, &mut s, "GRANT role1 TO u1 WITH ADMIN OPTION");
+    assert!(e.db.auth_catalog().epoch > epoch);
+    assert_eq!(e.db.auth_catalog().role_edges.len(), 4);
+    assert_eq!(
+        e.db.auth_catalog()
+            .role_edges
+            .iter()
+            .filter(|edge| edge.admin_option)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn account_parity_login_cache_and_catalog_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    run(&e, &mut root, "CREATE ROLE dormant");
+    run(&e, &mut root, "CREATE USER blank");
+    run(
+        &e,
+        &mut root,
+        "CREATE USER native_u IDENTIFIED WITH mysql_native_password BY 'Test1234!'",
+    );
+    for name in ["dormant", "blank", "native_u"] {
+        assert!(!auth::auth_cache_contains(&AccountKey::new(name, "%")));
+    }
+    let key = AccountKey::new("dormant", "%");
+    run(
+        &e,
+        &mut root,
+        "ALTER USER dormant IDENTIFIED BY 'Test1234!' ACCOUNT UNLOCK",
+    );
+    assert!(auth::auth_cache_contains(&key));
+    let selection = e.select_login("dormant", "localhost", false).unwrap();
+    let catalog = e.db.auth_catalog();
+    assert_eq!(
+        selection
+            .account(&catalog, "dormant", "localhost")
+            .unwrap()
+            .key,
+        key
+    );
+    assert!(selection.account(&catalog, "blank", "localhost").is_none());
+    assert!(selection.account(&catalog, "dormant", "other").is_none());
+    run(&e, &mut root, "FLUSH PRIVILEGES");
+    assert!(selection
+        .account(&e.db.auth_catalog(), "dormant", "localhost")
+        .is_none());
+    let req = auth::AuthRequest::legacy(
+        "dormant",
+        "localhost",
+        &[1; 32],
+        Some("caching_sha2_password"),
+    );
+    assert!(matches!(
+        e.login_step(req, Some(&selection)).unwrap(),
+        auth::LoginStep::FullAuthentication
+    ));
+}
+
+#[test]
+fn account_parity_prepared_role_binding_rechecks_privileges() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE ROLE col_reader",
+        "CREATE USER col_user DEFAULT ROLE col_reader",
+        "CREATE TABLE test.ps_t(id INT PRIMARY KEY, val INT, pad INT)",
+        "INSERT INTO test.ps_t VALUES(1,42,0)",
+        "GRANT SELECT(id,val) ON test.ps_t TO col_reader",
+    ] {
+        run(&e, &mut root, sql);
+    }
+    let mut s = session(&e, "col_user", "%");
+    let sql = "SELECT val FROM test.ps_t WHERE id=?";
+    let parsed = e.prepare_cached(&mut s, sql, 1).unwrap();
+    let mut memo = crate::engine::api::PreparedSelectMemoState::default();
+    let mut execute = |s: &mut SessionContext| {
+        QueryEngine::execute_prepared_select(&e, s, &mut memo, &parsed, sql, &[Value::Int(1)])
+            .unwrap()
+    };
+    let bindings = || {
+        let mut n = None;
+        auth::stats::visit(|k, v| {
+            if k == "column_bindings" {
+                n = Some(v)
+            }
+        });
+        n.unwrap()
+    };
+    execute(&mut s).unwrap().materialize().unwrap();
+    let warm = bindings();
+    run(&e, &mut root, "CREATE USER IF NOT EXISTS col_user");
+    for _ in 0..5 {
+        let QueryResponse::ResultSet(rs) = execute(&mut s).unwrap().materialize().unwrap() else {
+            panic!("expected row")
+        };
+        assert_eq!(rs.rows[0][0].to_display_string(), "42");
+    }
+    assert_eq!(bindings(), warm);
+    run(&e, &mut s, "SET ROLE NONE");
+    assert!(execute(&mut s).is_err());
+    run(&e, &mut s, "SET ROLE DEFAULT");
+    execute(&mut s).unwrap().materialize().unwrap();
+    run(
+        &e,
+        &mut root,
+        "REVOKE SELECT(val) ON test.ps_t FROM col_reader",
+    );
+    assert!(execute(&mut s).is_err());
+}

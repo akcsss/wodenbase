@@ -2105,9 +2105,9 @@ impl Database {
         self.mutate_auth_catalog_if_changed(|auth| f(auth).map(|()| true))
     }
 
-    /// A fully skipped CREATE still has transactional and binlog semantics.
-    /// Only the caller that proves no account was created can opt out of
-    /// publishing a new authorization generation. FLUSH always publishes.
+    /// Unchanged assignments and skipped account DDL retain transaction and
+    /// binlog semantics. Return false only after proving the catalog unchanged.
+    /// FLUSH always publishes.
     pub(crate) fn mutate_auth_catalog_if_changed<F>(&self, f: F) -> Result<(), QueryError>
     where
         F: FnOnce(&mut crate::engine::auth::AuthCatalog) -> Result<bool, QueryError>,

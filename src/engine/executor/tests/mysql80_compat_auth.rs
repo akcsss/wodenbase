@@ -460,10 +460,17 @@ fn revoke_unknown_account_errors_unless_softened() {
         )
         .unwrap_err();
     assert_eq!(err.code(), 1141);
-    engine
+    let err = engine
         .execute_with_session(
             &mut root,
             "REVOKE IF EXISTS SELECT ON test.* FROM 'missing_revoke_user'@'%'",
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), 1141);
+    engine
+        .execute_with_session(
+            &mut root,
+            "REVOKE IF EXISTS SELECT ON test.* FROM 'missing_revoke_user'@'%' IGNORE UNKNOWN USER",
         )
         .unwrap();
     assert!(root.warnings.iter().any(|warning| warning.code() == 3162));
@@ -1216,7 +1223,13 @@ fn b3_create_user_comment_and_attribute_persist() {
     engine
         .execute_with_session(
             &mut root,
-            "CREATE USER 'bob'@'%' IDENTIFIED BY 'pw' COMMENT 'core engineer' ATTRIBUTE '{\"team\":\"eng\"}'",
+            "CREATE USER 'bob'@'%' IDENTIFIED BY 'pw' COMMENT 'core engineer'",
+        )
+        .unwrap();
+    engine
+        .execute_with_session(
+            &mut root,
+            "ALTER USER 'bob'@'%' ATTRIBUTE '{\"team\":\"eng\"}'",
         )
         .unwrap();
 

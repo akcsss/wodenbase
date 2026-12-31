@@ -261,6 +261,7 @@ pub(super) fn compile_uncached_prepared_select(
         required_privileges,
         mdl_requests,
         authorization_account: session.authenticated_as.clone(),
+        column_bindings: Default::default(),
         authorized_auth_epoch: std::sync::atomic::AtomicU64::new(0),
         _memory_charge: memory_charge,
     });
@@ -488,6 +489,7 @@ pub(super) fn compile_prepared_select_from_memo(
         structural_fingerprint,
         parameter_plan_signature: Arc::from(parameter_plan_signature),
         authorization_account: session.authenticated_as.clone(),
+        column_bindings: Default::default(),
         authorized_auth_epoch: std::sync::atomic::AtomicU64::new(0),
         alternates: parking_lot::Mutex::new(Vec::new()),
         selectivity_static: std::sync::OnceLock::new(),
@@ -616,6 +618,7 @@ impl PrepareShortcuts {
             structural_fingerprint: Arc::clone(&entry.fingerprint),
             parameter_plan_signature: Arc::clone(&entry.signature),
             authorization_account: session.authenticated_as.clone(),
+            column_bindings: Default::default(),
             authorized_auth_epoch: Default::default(),
             alternates: Default::default(),
             selectivity_static: Default::default(),
@@ -978,6 +981,7 @@ fn authorize_prepared_template(
         session,
         &Statement::Select((*template.select).clone()),
         &template.required_privileges,
+        Some(&template.column_bindings),
     )?;
     if super::dispatch::prepared_auth_cache_allowed(session)
         && template.authorization_account == session.authenticated_as
@@ -1008,8 +1012,8 @@ fn authorize_prepared_select(
     // Column grants must cover the original projection, including any
     // columns discarded while merging a derived input.
     let presentation;
-    let statement = if matches!(source, Statement::Select(s) if super::workload_execution::needs_derived_binding(s))
-    {
+    let derived = matches!(source, Statement::Select(s) if super::workload_execution::needs_derived_binding(s));
+    let statement = if derived {
         source
     } else {
         presentation = Statement::Select((*rp.presentation_select).clone());
@@ -1020,6 +1024,7 @@ fn authorize_prepared_select(
         session,
         statement,
         rp.compiled.required_privileges(),
+        (!derived).then_some(&rp.column_bindings),
     )?;
     if super::dispatch::prepared_auth_cache_allowed(session)
         && rp.authorization_account == session.authenticated_as

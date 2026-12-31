@@ -68,7 +68,7 @@ pub(super) fn authorize_view_references_and_collect_security(
     let auth = db.auth_catalog();
     let ctx = session.authorization_context();
     let mut overrides = Vec::new();
-    let recipe = StatementRecipe::new();
+    let recipe = StatementRecipe::default();
     for view in views {
         let required = crate::engine::auth::RequiredPrivilege {
             privilege: Privilege::Select,

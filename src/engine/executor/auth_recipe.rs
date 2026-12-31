@@ -20,12 +20,113 @@ struct Scope {
     aliases: BTreeSet<String>,
     order_aliases: bool,
 }
+#[derive(Debug)]
 pub(super) struct BoundAccessRecipe {
     reads: BTreeMap<Object, BTreeSet<String>>,
     available: BTreeMap<Object, BTreeSet<String>>,
     writes: BTreeMap<(Privilege, Object), BTreeSet<String>>,
     root_reads: Option<BTreeSet<usize>>,
 }
+/// A prepared artifact owns one immutable column binding, never a privilege
+/// decision. The artifact already owns the AST and validates dependencies.
+#[derive(Debug, Default)]
+pub(crate) struct PreparedBindings(arc_swap::ArcSwapOption<CachedBinding>);
+
+#[derive(Debug)]
+struct CachedBinding {
+    database: String,
+    epoch: std::sync::atomic::AtomicU64,
+    dependencies: Vec<crate::engine::cache::PlanDep>,
+    recipe: BoundAccessRecipe,
+    _charge: mem_budget::ControlledMemoryCharge,
+}
+
+#[derive(Default)]
+pub(super) struct StatementRecipe<'a> {
+    prepared: Option<&'a PreparedBindings>,
+    shared: std::cell::OnceCell<Arc<CachedBinding>>,
+    local: std::cell::OnceCell<Option<BoundAccessRecipe>>,
+}
+
+impl<'a> StatementRecipe<'a> {
+    pub(super) fn new(prepared: Option<&'a PreparedBindings>, session: &SessionContext) -> Self {
+        Self {
+            prepared: prepared.filter(|_| {
+                session.temp_tables.is_empty() && session.view_security_overrides.is_empty()
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn get(
+        &self,
+        db: &Database,
+        session: &SessionContext,
+        statement: &Statement,
+    ) -> Option<&BoundAccessRecipe> {
+        if let Some(entry) = self.shared.get() {
+            return Some(&entry.recipe);
+        }
+        if let Some(slot) = self.prepared.filter(|_| self.local.get().is_none()) {
+            let epoch = db.catalog_publication_epoch();
+            if let Some(entry) = slot.0.load_full() {
+                if entry.database == session.current_database {
+                    use std::sync::atomic::Ordering;
+                    if entry.epoch.load(Ordering::Acquire) == epoch {
+                        return Some(&self.shared.get_or_init(|| entry).recipe);
+                    }
+                    // A dictionary transaction may leave every referenced
+                    // table unchanged. Revalidate identities and versions
+                    // before carrying the binding across publications.
+                    if db.table_versions_match(&entry.dependencies) {
+                        entry.epoch.store(epoch, Ordering::Release);
+                        return Some(&self.shared.get_or_init(|| entry).recipe);
+                    }
+                }
+            }
+            let Some(recipe) = BoundAccessRecipe::build(db, session, statement) else {
+                let _ = self.local.set(None);
+                return None;
+            };
+            let Some(dependencies) = recipe.table_dependencies(db) else {
+                return self.local.get_or_init(|| Some(recipe)).as_ref();
+            };
+            let bytes = recipe
+                .retained_bytes()
+                .saturating_add(session.current_database.len())
+                .saturating_add(
+                    dependencies.capacity() * std::mem::size_of::<crate::engine::cache::PlanDep>(),
+                )
+                .saturating_add(
+                    dependencies
+                        .iter()
+                        .map(|(key, _, _)| key.len() + 16)
+                        .sum::<usize>(),
+                );
+            if db.catalog_publication_epoch() == epoch {
+                if let Some(charge) = mem_budget::ControlledMemoryCharge::try_new_optional(
+                    mem_budget::ControlledMemoryCategory::DerivedCache,
+                    bytes,
+                ) {
+                    let entry = Arc::new(CachedBinding {
+                        database: session.current_database.clone(),
+                        epoch: epoch.into(),
+                        dependencies,
+                        recipe,
+                        _charge: charge,
+                    });
+                    slot.0.store(Some(Arc::clone(&entry)));
+                    return Some(&self.shared.get_or_init(|| entry).recipe);
+                }
+            }
+            return self.local.get_or_init(|| Some(recipe)).as_ref();
+        }
+        self.local
+            .get_or_init(|| BoundAccessRecipe::build(db, session, statement))
+            .as_ref()
+    }
+}
+
 struct Binder<'a> {
     db: &'a Database,
     database: &'a str,
@@ -37,6 +138,49 @@ struct Binder<'a> {
     root_writes: BTreeMap<usize, BTreeSet<String>>,
 }
 impl BoundAccessRecipe {
+    fn table_dependencies(&self, db: &Database) -> Option<Vec<crate::engine::cache::PlanDep>> {
+        // Only cache complete bindings to physical tables. Views, system
+        // objects and unresolved write targets stay statement-local.
+        if self.available.is_empty()
+            || self
+                .reads
+                .keys()
+                .chain(self.writes.keys().map(|(_, obj)| obj))
+                .any(|obj| !self.available.contains_key(obj))
+        {
+            return None;
+        }
+        self.available
+            .keys()
+            .map(|(database, table)| {
+                let schema = db.table_in_database(database, table).ok()?;
+                let key = crate::storage::naming::table_key(database, table);
+                Some((Arc::from(key), schema.id, schema.schema_version))
+            })
+            .collect()
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let columns = |((db, table), names): (&Object, &BTreeSet<String>)| {
+            1024 + db.capacity()
+                + table.capacity()
+                + names.iter().map(|n| 128 + n.capacity()).sum::<usize>()
+        };
+        std::mem::size_of::<CachedBinding>()
+            + self.root_reads.as_ref().map_or(0, |ids| 128 * ids.len())
+            + self
+                .reads
+                .iter()
+                .chain(self.available.iter())
+                .map(columns)
+                .sum::<usize>()
+            + self
+                .writes
+                .iter()
+                .map(|((_, obj), names)| columns((obj, names)))
+                .sum::<usize>()
+    }
+
     pub(super) fn build(
         db: &Database,
         session: &SessionContext,
