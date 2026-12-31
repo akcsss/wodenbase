@@ -585,7 +585,7 @@ Closing the loop on MySQL 8.0 semantics:
 | `generate_series(start, stop [, step])` | ➕ wodenbase extension; integer/exact decimal/temporal families, scalar-subquery arguments, lateral INNER/CROSS/LEFT joins, and `WITH ORDINALITY`; see [boundaries](generate-series.md) |
 | Window functions + ROWS/RANGE frames | ✅/◑; including exact numeric and temporal INTERVAL bounds and prepared frame rebinding |
 | Window frame `GROUPS` / `EXCLUDE` | ➕ wodenbase extensions |
-| `FOR UPDATE` / `FOR SHARE [NOWAIT\|SKIP LOCKED]` | ✅; `OF` alias lists and multiple clauses support per-source lock modes and NOWAIT/SKIP LOCKED; supported NATURAL/USING and window queries retain base row identity. See [locking reads](mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) for lock scope and restrictions |
+| `FOR UPDATE` / `FOR SHARE [NOWAIT\|SKIP LOCKED]` | ✅; `OF` alias lists and multiple clauses support per-source lock modes and NOWAIT/SKIP LOCKED; supported NATURAL/USING and window queries retain base row identity. A joined nonlocking grouped derived table can supply values while the outer query locks matching physical rows. See [locking reads](mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) for lock scope and restrictions |
 | `SELECT ... INTO OUTFILE` / `INTO DUMPFILE` | ✅ |
 
 Correlated numeric and temporal values retain their declared types while remaining

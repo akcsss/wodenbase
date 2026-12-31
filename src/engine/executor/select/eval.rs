@@ -1,3 +1,4 @@
+mod exists_keys;
 use super::super::*;
 use super::*;
 use crate::engine::executor::memory_footprint::AllocatedBytes;
@@ -2271,6 +2272,8 @@ pub(super) struct EvalQueryContext {
     json_aggregates: Option<Box<JsonSubqueries>>,
     row_subqueries: SubqueryMemo<(Vec<Value>, Vec<Option<u16>>)>,
     exists_subqueries: SubqueryMemo<bool>,
+    // Keep synthesized expressions alive for the pointer-keyed IN memos.
+    exists_membership: HashMap<usize, Option<Arc<Vec<Expr>>>>,
     /// Per-statement plan cache for correlated/uncorrelated subqueries
     /// invoked from the row-eval path. Keyed by the source AST pointer
     /// (`subquery as *const Select as usize`); `None` means we attempted
@@ -3341,12 +3344,45 @@ fn eval_plan_expr_with_db_inner(
                     return Ok(Value::Int((if *negated { !exists } else { exists }) as i64));
                 }
             }
+            let mut sample = None;
+            if use_cache && !is_uncorrelated && !txn.dirty_read {
+                // Measure one miss. A low-selectivity secondary lookup can
+                // read as many rows as a scan, while point probes stay cheap.
+                let probes = match eval_ctx.exists_membership.get(&sub_ptr) {
+                    Some(probes) => probes.clone(),
+                    None => {
+                        if matches!(call, SubqueryCall::Cached { .. }) {
+                            sample = Some(crate::engine::perf_events::rows_examined());
+                        }
+                        None
+                    }
+                };
+                if let Some(probes) = probes {
+                    // IN may be UNKNOWN for NULL on either side. Only TRUE
+                    // constitutes an EXISTS match, before applying NOT.
+                    for probe in probes.iter() {
+                        if matches!(
+                            eval_plan_expr_with_db(db, txn, probe, row, eval_ctx)?,
+                            Value::Int(1)
+                        ) {
+                            return Ok(Value::Int(!*negated as i64));
+                        }
+                    }
+                    return Ok(Value::Int(*negated as i64));
+                }
+            }
             let QueryResponse::ResultSet(result) = execute_subquery_call(db, txn, call)? else {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
                     "EXISTS subquery must return rows",
                 ));
             };
+            if let Some(start) = sample {
+                let examined = crate::engine::perf_events::rows_examined().saturating_sub(start);
+                eval_ctx
+                    .exists_membership
+                    .insert(sub_ptr, exists_keys::build(db, subquery, row, examined));
+            }
             let exists = !result.rows.is_empty();
             if use_cache {
                 eval_ctx

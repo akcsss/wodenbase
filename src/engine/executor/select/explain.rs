@@ -309,11 +309,13 @@ impl crate::parser::visit::AstVisitor for ExplainLocks {
         } else {
             "matching_rows"
         };
-        for table in select
-            .from
-            .iter()
-            .chain(select.joins.iter().map(|j| &j.table))
-        {
+        for table in select.from.iter().chain(
+            select
+                .joins
+                .iter()
+                .filter(|j| !super::super::locking_join::grouped_derived(j))
+                .map(|j| &j.table),
+        ) {
             let (mode, wait) = if let Some(clause) = &select.lock_clause {
                 let Some(lock) = clause.for_reference(table) else {
                     continue;

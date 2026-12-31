@@ -172,3 +172,89 @@ fn explicit_view_column_names_preserve_internal_alias_bindings() {
     };
     assert_eq!(result.rows, vec![vec![Value::Int(0)]]);
 }
+
+#[test]
+fn exists_membership_preserves_outer_bindings_and_bounds_rescans() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut rows = |sql: &str| match exec(&engine, &mut session, sql).unwrap() {
+        QueryResponse::ResultSet(r) => r.rows,
+        _ => vec![],
+    };
+    for s in [
+        "CREATE TABLE items(id INT PRIMARY KEY, org VARCHAR(8),k BIGINT, alt BIGINT)",
+        "CREATE TABLE links(k BIGINT, ref_id INT, KEY(k))",
+        "CREATE TABLE labels(id INT PRIMARY KEY,org VARCHAR(8))",
+        "INSERT INTO items SELECT n,IF(n%2=0,'a','b'),IF(n=3,NULL,n),IF(n=3,8,NULL) FROM generate_series(1,96) g(n)",
+        "INSERT INTO links SELECT n,1 FROM generate_series(1,2048) g(n)",
+        "INSERT INTO links VALUES(NULL,1),(8,1)",
+        "INSERT INTO labels VALUES(1,'a'),(2,'b')",
+        "ANALYZE TABLE items,links,labels"
+    ] {rows(s);}
+    let query = "SELECT i.id FROM items i WHERE i.id=1 OR EXISTS
+        (SELECT 1 FROM links l JOIN labels t ON t.id=l.ref_id AND t.org=i.org
+         WHERE l.k=i.k) ORDER BY i.id";
+    let found = rows(query);
+    assert_eq!(
+        found,
+        (1..=96)
+            .filter(|v| *v == 1 || v % 2 == 0)
+            .map(|v| vec![Value::Int(v)])
+            .collect::<Vec<_>>()
+    );
+    let summary=rows("SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='test' AND DIGEST_TEXT LIKE 'SELECT%items%EXISTS%links%labels%'");
+    assert_eq!(summary.len(), 1, "{summary:?}");
+    let examined = summary[0][0].to_display_string().parse::<usize>().unwrap();
+    assert!((1..30000).contains(&examined), "examined {examined} rows");
+    rows("UPDATE items SET k=NULL WHERE id=5");
+    rows(
+        "PREPARE p FROM 'SELECT i.id FROM items i WHERE NOT EXISTS
+        (SELECT 1 FROM links l WHERE (l.k=i.k OR i.alt=l.k) AND l.ref_id=?) ORDER BY i.id'",
+    );
+    for (v, n) in [(1, 1), (2, 96), (1, 1)] {
+        rows(&format!("SET @v={v}"));
+        let out = rows("EXECUTE p USING @v");
+        assert_eq!(out.len(), n);
+        if n == 1 {
+            assert_eq!(out[0][0], Value::Int(5));
+        }
+    }
+}
+
+#[test]
+fn exists_reuses_keys_across_broad_secondary_lookups() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE versions(id BIGINT PRIMARY KEY, alt BIGINT)",
+        "CREATE TABLE edges(id BIGINT PRIMARY KEY, k BIGINT, tag VARCHAR(8), KEY by_tag(tag,k))",
+        "INSERT INTO versions SELECT n,n+1 FROM generate_series(1,96) g(n)",
+        "INSERT INTO edges SELECT n,n,IF(n%3=0,'x','z') FROM generate_series(1,4096) g(n)",
+        "ANALYZE TABLE versions,edges",
+    ] {
+        exec(&engine, &mut session, sql).unwrap();
+    }
+    let query = "SELECT v.id FROM versions v WHERE v.id=1 OR EXISTS
+      (SELECT 1 FROM edges e FORCE INDEX(by_tag)
+        WHERE (e.k=v.id OR e.k=v.alt) AND e.tag IN ('x')) ORDER BY v.id";
+    let found = super::support::result_rows(exec(&engine, &mut session, query).unwrap());
+    let expected = (1..=96)
+        .filter(|n| *n == 1 || n % 3 == 0 || (n + 1) % 3 == 0)
+        .map(|n| vec![Value::Int(n)])
+        .collect::<Vec<_>>();
+    assert_eq!(found, expected);
+    let counts = super::support::result_rows(
+        exec(
+            &engine,
+            &mut session,
+            "SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest
+        WHERE SCHEMA_NAME='test' AND DIGEST_TEXT LIKE 'SELECT%versions%EXISTS%edges%'",
+        )
+        .unwrap(),
+    );
+    assert_eq!(counts.len(), 1);
+    let work = counts[0][0].to_display_string().parse::<usize>().unwrap();
+    assert!((1..20000).contains(&work), "examined {work} rows");
+}

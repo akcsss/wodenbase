@@ -46,6 +46,17 @@ transaction end.
 
 - An ordinary RC or RR `SELECT` takes no row locks. It can follow undo past an uncommitted version. A `SERIALIZABLE` read can wait for a conflicting table lock.
 - `SELECT ... FOR UPDATE`, `FOR SHARE`, `UPDATE`, and `DELETE` are current reads. Candidate rows may first be found via snapshot/index, but after acquiring locks the current heap version must be re-read and WHERE re-evaluated, avoiding lost updates or modification of rows that no longer match after changes during the wait.
+- Under READ COMMITTED, an unordered UPDATE with LIMIT can check a
+  mandatory correlated EXISTS or NOT EXISTS against a committed candidate
+  before requesting its exclusive lock. This requires a simple read-only
+  integer equality probe on a different table. Signed and unsigned keys retain
+  their original comparison domains. A rejected candidate consumes no
+  LIMIT slot. A possible match still requires a lock and a complete check
+  of the current row. A conflicting writer can still cause a lock timeout.
+- A single matching inner join tuple in a multi-table UPDATE can wait on
+  its first physical target without repeating the join on every wakeup.
+  This applies when each input produced one candidate and all participants
+  are update targets. The executor rechecks current values after locking.
 - When a prepared range UPDATE checks an individual candidate under a new
   row lock and rejects it, the full-row fallback releases that lock just as
   the projected update path does. A matching row retains its lock even if
@@ -196,6 +207,20 @@ an integer primary key can use distinct point lookups when all keys are
 exact. The ordinary set-operation branch limit still applies. This form
 excludes grouped locking queries, branches that read tables, and ordering
 or paging inside the derived input.
+
+A locking join can read a non-lateral, nonlocking grouped derived table
+on the joined side. Its grouped rows are materialized once for the current
+execution. The outer clause locks matching physical rows in the other
+sources. It does not lock the backing rows of the grouped query. Naming the
+grouped alias in an explicit lock target list returns error 1235.
+
+```sql
+SELECT j.id, c.last_event
+FROM jobs AS j
+LEFT JOIN (SELECT job_id, MAX(event_time) AS last_event
+           FROM events GROUP BY job_id) AS c ON c.job_id = j.id
+WHERE j.id = 42 FOR UPDATE;
+```
 
 For single-table aggregates, grouping and DISTINCT, locking precedes result
 paging. For example, `SELECT SUM(amount) FROM invoice LIMIT 1 FOR UPDATE`

@@ -2118,3 +2118,178 @@ fn locking_union_keys_leave_unreferenced_lobs_on_disk() {
     assert_eq!(rows[0][2].to_display_string().len(), 24000);
     assert!(crate::storage::lob_full_materializations_for_test() > reads);
 }
+
+#[test]
+fn limited_update_does_not_wait_on_excluded_correlated_rows() {
+    let (_dir, db) = fixture();
+    let mut owner = client(11);
+    let mut worker = client(12);
+    run(&db, &mut owner, "UPDATE ta SET v=10 WHERE id=2");
+    run(&db, &mut owner, "UPDATE tb SET k=NULL WHERE id=2");
+    run(&db, &mut owner, "BEGIN");
+    run(&db, &mut owner, "SELECT * FROM ta WHERE id=1 FOR UPDATE");
+    run(&db, &mut worker, "BEGIN");
+    let update = "UPDATE ta SET v=v+1 WHERE v=10 AND NOT EXISTS
+        (SELECT 1 FROM tb b WHERE b.id=ta.id AND b.k IS NOT NULL)
+        AND IS_FREE_LOCK(CONCAT('pending-',id))=1 LIMIT 1";
+    run(&db, &mut worker, update);
+    assert_eq!(
+        run(&db, &mut worker, "SELECT id FROM ta WHERE v=11"),
+        vec![vec![Value::Int(2)]]
+    );
+    run(&db, &mut worker, "ROLLBACK");
+    // A genuine hit must still wait and cannot be silently skipped.
+    reject(
+        &db,
+        &mut worker,
+        "UPDATE ta SET v=99 WHERE v=10 AND EXISTS
+        (SELECT 1 FROM tb b WHERE b.id=ta.id AND b.k IS NOT NULL) LIMIT 1",
+        1205,
+    );
+    run(&db, &mut owner, "ROLLBACK");
+    run(&db, &mut worker, update);
+    assert_eq!(
+        run(&db, &mut worker, "SELECT id FROM ta WHERE v=11"),
+        vec![vec![Value::Int(2)]]
+    );
+}
+
+#[test]
+fn joined_update_waits_once_and_rechecks_the_current_pair() {
+    let (_dir, db) = fixture();
+    let mut owner = client(11);
+    run(&db, &mut owner, "BEGIN");
+    run(&db, &mut owner, "UPDATE ta SET v=20 WHERE id=1");
+    let worker = db.clone();
+    let waiter = std::thread::spawn(move || {
+        let mut b = client(12);
+        run(&worker, &mut b, "SET innodb_lock_wait_timeout=5");
+        run(
+            &worker,
+            &mut b,
+            "UPDATE ta a JOIN tb b ON a.id=b.id SET a.v=99,b.v=99 WHERE a.id=1 AND a.v=10",
+        );
+    });
+    let start = std::time::Instant::now();
+    while db.db.storage_status().active_lock_waits == 0 {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    run(&db, &mut owner, "COMMIT");
+    waiter.join().unwrap();
+    assert_eq!(
+        run(
+            &db,
+            &mut owner,
+            "SELECT a.v,b.v FROM ta a JOIN tb b ON a.id=b.id WHERE a.id=1"
+        ),
+        vec![vec![Value::Int(20), Value::Int(10)]]
+    );
+}
+
+#[test]
+fn locking_grouped_derived_join_locks_only_physical_targets() {
+    let (_dir, db) = fixture();
+    let mut a = client(11);
+    let mut b = client(12);
+    run(
+        &db,
+        &mut a,
+        "CREATE TABLE prefs (scope_id INT, name VARCHAR(16), doc JSON)",
+    );
+    run(
+        &db,
+        &mut a,
+        r#"INSERT INTO prefs VALUES (1,'cap','{"v":"10"}'),(1,'cap','{"v":"42"}'),(1,'used','{"v":"9"}')"#,
+    );
+    let query="SELECT x.id,IFNULL(d.cap,0),d.used,y.v FROM ta x
+        LEFT JOIN (SELECT scope_id,MAX(CASE WHEN name='cap' THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(doc,'$.v')) AS UNSIGNED) END) cap,
+        MAX(CASE WHEN name='used' THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(doc,'$.v')) AS UNSIGNED) END) used
+        FROM prefs WHERE name IN ('cap','used') GROUP BY scope_id) d ON d.scope_id=x.id
+        JOIN tb y ON y.id=x.id WHERE x.id<=2 ORDER BY x.id";
+    let expected = run(&db, &mut a, query);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0][1].to_display_string(), "42");
+    assert_eq!(expected[0][2].to_display_string(), "9");
+    assert_eq!(expected[1][2], Value::Null);
+    run(&db, &mut a, "BEGIN");
+    assert_eq!(run(&db, &mut a, &format!("{query} FOR UPDATE")), expected);
+    // A nonlocking derived query reads its own snapshot. Its aggregate is
+    // not a row identity, and the backing rows remain writable.
+    run(
+        &db,
+        &mut b,
+        "UPDATE prefs SET name='other' WHERE scope_id=1",
+    );
+    for table in ["ta", "tb"] {
+        reject(
+            &db,
+            &mut b,
+            &format!("SELECT * FROM {table} WHERE id=1 FOR UPDATE NOWAIT"),
+            3572,
+        );
+        run(
+            &db,
+            &mut b,
+            &format!("SELECT * FROM {table} WHERE id=3 FOR UPDATE NOWAIT"),
+        );
+    }
+    run(&db, &mut a, "ROLLBACK");
+    reject(&db, &mut a, &format!("{query} FOR UPDATE OF d"), 1235);
+    run(&db, &mut a, "BEGIN");
+    run(&db, &mut a, "SELECT id FROM tb WHERE id=1 FOR UPDATE");
+    let rows = run(&db, &mut b, &format!("{query} FOR UPDATE SKIP LOCKED"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], Value::Int(2));
+    run(&db, &mut a, "ROLLBACK");
+}
+
+#[test]
+fn limited_update_keeps_one_conversion_warning_per_candidate() {
+    let (_dir, db) = fixture();
+    let mut worker = client(12);
+    for stmt in [
+        "SET sql_mode=''",
+        "CREATE TABLE labels(k VARCHAR(20))",
+        "INSERT INTO labels VALUES('1abc')",
+        "UPDATE ta SET v=99 WHERE v=10 AND EXISTS
+         (SELECT 1 FROM labels l WHERE l.k=ta.id) LIMIT 1",
+    ] {
+        run(&db, &mut worker, stmt);
+    }
+    let warnings = run(&db, &mut worker, "SHOW WARNINGS");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0][1].to_display_string(), "1292");
+    assert_eq!(
+        run(&db, &mut worker, "SELECT id FROM ta WHERE v=99"),
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn limited_update_checks_mixed_signed_keys_without_wrapping() {
+    let (_dir, db) = fixture();
+    let mut owner = client(11);
+    let mut worker = client(12);
+    for s in [
+        "CREATE TABLE jobs(id BIGINT UNSIGNED PRIMARY KEY, state INT, ctx LONGTEXT, KEY(state))",
+        "CREATE TABLE leases(job BIGINT PRIMARY KEY,expiry DATETIME(3))",
+        r#"INSERT INTO jobs VALUES(1,1,'{"owner":"x"}'),(18446744073709551615,1,'{"owner":"y"}')"#,
+        "INSERT INTO leases VALUES(1,NOW(3)),(-1,NOW(3))",
+        "BEGIN",
+        "SELECT id FROM jobs WHERE id=1 FOR UPDATE",
+    ] {
+        run(&db, &mut owner, s);
+    }
+    run(
+        &db,
+        &mut worker,
+        "UPDATE jobs SET state=2 WHERE state=1
+        AND JSON_UNQUOTE(JSON_EXTRACT(ctx,'$.owner')) IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM leases l WHERE l.job=jobs.id AND l.expiry IS NOT NULL)
+        AND IS_FREE_LOCK(CONCAT('w-',id))=1 LIMIT 2",
+    );
+    let results = run(&db, &mut worker, "SELECT id FROM jobs WHERE state=2");
+    assert_eq!(results, vec![vec![Value::UInt(u64::MAX)]]);
+    run(&db, &mut owner, "ROLLBACK");
+}

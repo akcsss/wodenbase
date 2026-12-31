@@ -1675,8 +1675,29 @@ pub(super) fn execute_multi_update(
         .map(|((sid, rid), update)| (*sid, *rid, update.participant))
         .collect();
     lock_order.sort_unstable();
-    for (sid, rid, p_idx) in lock_order {
-        db.lock_row_for_update_at(txn, &ctx.participants[p_idx].schema, sid, rid)?;
+    // For a single inner tuple, park on the first physical target
+    // instead of rebuilding the join on every unrelated wakeup. No
+    // other target has been acquired by this pass. Later conflicts
+    // still use the statement retry path. Recheck all current images below.
+    let wait_first = input_row == 1
+        && txn.isolation == crate::storage::IsolationLevel::ReadCommitted
+        && join_types.iter().all(|kind| *kind == JoinType::Inner)
+        && targets.len() == ctx.participants.len()
+        && ctx.participants.iter().all(|p| p.rows.len() == 1);
+    for (index, (sid, rid, p_idx)) in lock_order.into_iter().enumerate() {
+        let schema = &ctx.participants[p_idx].schema;
+        if wait_first && index == 0 {
+            db.lock_rows_for_update(
+                txn,
+                schema,
+                &[crate::storage::DmlRowRef {
+                    storage_id: sid,
+                    row_id: rid,
+                }],
+            )?;
+        } else {
+            db.lock_row_for_update_at(txn, schema, sid, rid)?;
+        }
     }
     let mut current_cache = CurrentRows {
         rows: HashMap::new(),

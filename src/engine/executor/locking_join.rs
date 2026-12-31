@@ -623,6 +623,15 @@ pub(super) fn grouped_input(stmt: &Select) -> bool {
             .any(|o| expr_has_toplevel_aggregate(&o.expr))
 }
 
+// A grouped derived table has no one-to-one row provenance. Its
+// nonlocking SELECT is a separate query block, never an outer lock target.
+pub(super) fn grouped_derived(join: &crate::parser::Join) -> bool {
+    !join.lateral
+        && matches!(&join.derived, Some(SubQuery::Select(inner))
+        if !inner.group_by.is_empty() && !inner.for_update && inner.lock_clause.is_none()
+            && inner.rls_security_context.is_none() && inner.rls_expression_settings.is_none())
+}
+
 pub(super) fn resolve_sources<'a>(
     db: &Database,
     stmt: &'a Select,
@@ -757,7 +766,46 @@ pub(super) fn execute(
         }
         _ => None,
     };
-    let skip_locked = clauses
+    // As with a literal input, materialize once per execution. Keep
+    // source slots and lock clauses in the same compact order even when
+    // a grouped input sits between two addressable tables.
+    let mut grouped_stores = HashMap::new();
+    for (i, join) in stmt.joins.iter().enumerate() {
+        if !grouped_derived(join) {
+            continue;
+        }
+        if !clause.targets.is_empty() && clauses[i + 1].is_some() {
+            return Err(unsupported());
+        }
+        let input = join.derived.as_ref().expect("grouped derived query");
+        let response = super::dispatch::execute_subquery_response(db, txn, input, registry)?;
+        let mut result =
+            super::select::materialize_response_with_spill(response, db.data_dir().to_path_buf())?;
+        super::select::publish_derived_columns(
+            &join.table,
+            input,
+            &stmt.query_hints,
+            &mut result.columns,
+        )?;
+        grouped_stores.insert(i + 1, Arc::new(result));
+    }
+    let physical_clauses: std::borrow::Cow<'_, [_]> = if grouped_stores.is_empty() {
+        std::borrow::Cow::Borrowed(&clauses[usize::from(literal)..])
+    } else {
+        std::borrow::Cow::Owned(
+            clauses
+                .iter()
+                .enumerate()
+                .skip(usize::from(literal))
+                .filter(|(slot, _)| !grouped_stores.contains_key(slot))
+                .map(|(_, clause)| clause.clone())
+                .collect(),
+        )
+    };
+    if physical_clauses.iter().all(Option::is_none) {
+        return Err(unsupported());
+    }
+    let skip_locked = physical_clauses
         .iter()
         .flatten()
         .any(|clause| clause.wait == crate::parser::LockWaitMode::SkipLocked);
@@ -880,6 +928,15 @@ pub(super) fn execute(
         );
         for (index, (reference, derived)) in references.enumerate().skip(usize::from(literal)) {
             let alias = visible_name(reference);
+            if let Some(result) = grouped_stores.get(&index) {
+                let name = super::cte::next_inline_derived_name();
+                stores.insert(name.clone(), result.clone());
+                reference.alias = Some(alias);
+                reference.name = name;
+                reference.column_aliases.clear();
+                *derived = None;
+                continue;
+            }
             let token = bind_source(
                 db,
                 if clauses[index].is_some() {
@@ -905,7 +962,7 @@ pub(super) fn execute(
             });
         }
         query.table = Some(query.from[0].name.clone());
-        let clauses = &clauses[usize::from(literal)..];
+        let clauses = &physical_clauses;
         let aggregate_query = aggregate.then(|| {
             let mut final_query = query.clone();
             final_query.projection.truncate(visible_width);

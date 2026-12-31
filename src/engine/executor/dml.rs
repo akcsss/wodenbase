@@ -1274,6 +1274,7 @@ pub(super) fn execute_update(
             has_update_triggers,
             &changed_column_indexes,
             &user_changed_columns,
+            correlated.as_ref(),
             |values| match &stmt.selection {
                 Some(expr) => eval_selection(expr, values),
                 None => Ok(true),
@@ -1363,6 +1364,7 @@ pub(super) fn execute_update(
             has_update_triggers,
             &changed_column_indexes,
             &user_changed_columns,
+            None,
             |values| match &stmt.selection {
                 Some(expr) => eval_selection(expr, values),
                 None => Ok(true),
@@ -1427,13 +1429,14 @@ fn execute_update_candidates<E, A, V>(
     session: &mut SessionContext,
     txn: TxnView,
     stmt: &Update,
-    table: &TableSchema,
+    table: &Arc<TableSchema>,
     registry: &SessionRegistry,
     candidates: DmlCandidateSet,
     assignment_matches: &[Expr],
     has_triggers: bool,
     changed_columns: &[usize],
     compare_columns: &[usize],
+    correlated: Option<&CorrelatedWriteFilter>,
     selection: E,
     apply: A,
     validate: V,
@@ -1468,12 +1471,67 @@ where
     } else {
         Vec::new()
     };
+    // Under RC, a mandatory EXISTS can rule out a candidate before
+    // taking its X lock. Only probe a simple read-only relation. Never
+    // speculate on SET expressions or consume LIMIT for rejected rows.
+    let probe = correlated.and_then(|filter| {
+        let expr = stmt.selection.as_ref()?;
+        let (sub, negated) = write_exists_term(expr)?;
+        if txn.isolation != IsolationLevel::ReadCommitted
+            || txn.dirty_read
+            || !stmt.order_by.is_empty()
+            || has_triggers
+            || !fulltext.is_empty()
+            || filter.plan.get().is_some()
+            || !simple_write_probe(db, sub, table, stmt.primary_alias.as_deref())
+        {
+            return None;
+        }
+        Some((filter, expr, sub, negated))
+    });
     for (input_row, row_ref) in candidates.update_rows() {
         let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(input_row);
         if matched_rows as usize >= candidates.limit.unwrap_or(usize::MAX) {
             break;
         }
         crate::engine::cancel::check_cancelled()?;
+        if let Some((filter, expr, sub, negated)) = probe {
+            // A pending insert has no committed image. In that case use
+            // the normal wait path, never the writer's uncommitted values.
+            if let Some(row) = db.read_row_at(
+                table,
+                row_ref.storage_id,
+                row_ref.row_id,
+                TxnView {
+                    snapshot_scn: u64::MAX,
+                    ..txn
+                },
+            )? {
+                let outer = UpdateOuterRow {
+                    alias: stmt.primary_alias.as_deref(),
+                    table_name: &table.name,
+                    table,
+                    values: &row.values,
+                };
+                let exists =
+                    if let Some(plan) = filter.probe(db, expr, table, outer.alias, outer.values) {
+                        plan.exists(db, txn, outer.values)?
+                    } else {
+                        // Different integer domains cannot share a deferred
+                        // index bound. Use the normal typed binder, never cast
+                        // an unsigned key into a signed lookup slot.
+                        let mut bound = sub.clone();
+                        substitute_outer_in_select(db, &mut bound, &outer);
+                        execute_exists_subquery(db, txn, &bound)?
+                    };
+                // Retain evaluation order and diagnostics of terms preceding
+                // the failed conjunct. Do not run SET.
+                if exists == negated && !eval_bound_write_exists(db, expr, &outer, exists)? {
+                    continue;
+                }
+            }
+        }
+        // Re-evaluate the complete predicate on the locked current row.
         // Take the row lock before installing any score. A writer that
         // committed during the wait may have replaced or removed the term.
         let new_lock = !fulltext.is_empty()
@@ -2563,7 +2621,128 @@ struct CorrelatedWriteFilter {
     plan: std::cell::OnceCell<Option<select::eval::WriteExistsPlan>>,
 }
 
+fn write_exists_term(expr: &Expr) -> Option<(&Select, bool)> {
+    let mut probes = planner::expr_conjuncts(expr)
+        .into_iter()
+        .filter(|term| super::prepared_dml::expr_contains_subquery(term));
+    let Expr::Exists { subquery, negated } = probes.next()? else {
+        return None;
+    };
+    probes.next().is_none().then_some((subquery, *negated))
+}
+
+fn simple_write_probe(
+    db: &Database,
+    sub: &Select,
+    target: &TableSchema,
+    target_alias: Option<&str>,
+) -> bool {
+    let [source] = sub.from.as_slice() else {
+        return false;
+    };
+    let Some(filter) = sub.selection.as_ref() else {
+        return false;
+    };
+    let Ok(inner) = db.table(&source.name) else {
+        return false;
+    };
+    // A successful speculative comparison will run again after locking.
+    // Avoid converting strings or other domains (and warning twice).
+    let integer = |expr: &Expr| {
+        let (table, name) = match expr {
+            Expr::Identifier(name) => (inner.as_ref(), name),
+            Expr::CompoundIdentifier(parts) => {
+                let [alias, name] = parts.as_slice() else {
+                    return false;
+                };
+                if alias.eq_ignore_ascii_case(source.alias.as_deref().unwrap_or(&inner.name)) {
+                    (inner.as_ref(), name)
+                } else if alias.eq_ignore_ascii_case(target_alias.unwrap_or(&target.name)) {
+                    (target, name)
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        };
+        table
+            .live_column(name)
+            .is_some_and(|c| c.data_type.is_integer())
+    };
+    sub.joins.is_empty()
+        && sub.derived.is_none()
+        && sub.values.is_none()
+        && sub.json_table.is_none()
+        && !sub.for_update
+        && sub.lock_clause.is_none()
+        && !sub.sql_calc_found_rows
+        && sub.limit.is_none()
+        && sub.offset.is_none()
+        && sub.order_by.is_empty()
+        && sub.group_by.is_empty()
+        && sub.having.is_none()
+        && sub.named_windows.is_empty()
+        && sub.rls_security_context.is_none()
+        && sub.rls_expression_settings.is_none()
+        && !source.has_table_function()
+        && source.sample.is_none()
+        && source.system_time.is_none()
+        && !target.row_security.enabled
+        && !crate::storage::rowid::demanded()
+        && matches!(
+            sub.projection.as_slice(),
+            [SelectItem::Expr {
+                expr: Expr::Literal(_) | Expr::Placeholder(_) | Expr::BoundValue(_),
+                ..
+            }]
+        )
+        && source.column_aliases.is_empty()
+        && super::cte::lookup_cte(&source.name).is_none()
+        && inner.id != target.id
+        && !inner.system
+        && !inner.row_security.enabled
+        && simple_probe_predicate(filter, &integer)
+}
+
+fn simple_probe_predicate(expr: &Expr, integer: &impl Fn(&Expr) -> bool) -> bool {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => simple_probe_predicate(left, integer) && simple_probe_predicate(right, integer),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => integer(left) && integer(right),
+        Expr::IsNull(e) | Expr::IsNotNull(e) => {
+            matches!(
+                e.as_ref(),
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+            )
+        }
+        _ => false,
+    }
+}
+
 impl CorrelatedWriteFilter {
+    fn probe(
+        &self,
+        db: &Arc<Database>,
+        expr: &Expr,
+        table: &Arc<TableSchema>,
+        alias: Option<&str>,
+        values: &[Value],
+    ) -> Option<&select::eval::WriteExistsPlan> {
+        self.plan
+            .get_or_init(|| {
+                let (subquery, _) = write_exists_term(expr)?;
+                select::eval::WriteExistsPlan::compile(db, subquery, table, alias, values)
+            })
+            .as_ref()
+    }
+
     fn new(expr: &Expr, table: &TableSchema, alias: Option<&str>) -> Self {
         // A locking or effectful subquery must retain the original set of
         // invocations even when a leading local condition is selective.
@@ -2653,44 +2832,41 @@ fn eval_write_selection(
         table,
         values,
     };
-    let plan = filter.plan.get_or_init(|| {
-        let mut probes = planner::expr_conjuncts(expr)
-            .into_iter()
-            .filter(|term| super::prepared_dml::expr_contains_subquery(term));
-        let Expr::Exists { subquery, .. } = probes.next()? else {
-            return None;
-        };
-        if probes.next().is_some() {
-            return None;
-        }
-        select::eval::WriteExistsPlan::compile(db, subquery, table, outer_alias, values)
-    });
-    if let Some(plan) = plan {
-        // Substitute the same boolean literal as materialize_subqueries,
-        // keeping expression order, NULL semantics and any other functions.
-        fn bind_exists(expr: &mut Expr, exists: bool) {
-            match expr {
-                Expr::Binary {
-                    left,
-                    op: BinaryOp::And,
-                    right,
-                } => {
-                    bind_exists(left, exists);
-                    bind_exists(right, exists);
-                }
-                Expr::Exists { negated, .. } => {
-                    *expr = Expr::Literal(Literal::Int((exists != *negated) as i64))
-                }
-                _ => {}
-            }
-        }
-        let mut resolved = expr.clone();
-        bind_exists(&mut resolved, plan.exists(db, txn, values)?);
-        substitute_outer_in_expr(db, &mut resolved, &outer);
-        return eval_bool(&resolved, table, values);
+    if let Some(plan) = filter.probe(db, expr, table, outer_alias, values) {
+        return eval_bound_write_exists(db, expr, &outer, plan.exists(db, txn, values)?);
     }
     let (resolved, _literals) = resolve_correlated_expr(db, txn, expr, &outer)?;
     eval_bool(&resolved, table, values)
+}
+
+fn eval_bound_write_exists(
+    db: &Arc<Database>,
+    expr: &Expr,
+    outer: &UpdateOuterRow<'_>,
+    exists: bool,
+) -> Result<bool, QueryError> {
+    // Substitute the same boolean literal as materialize_subqueries,
+    // keeping expression order, NULL semantics and any other functions.
+    fn bind_exists(expr: &mut Expr, exists: bool) {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                bind_exists(left, exists);
+                bind_exists(right, exists);
+            }
+            Expr::Exists { negated, .. } => {
+                *expr = Expr::Literal(Literal::Int((exists != *negated) as i64))
+            }
+            _ => {}
+        }
+    }
+    let mut resolved = expr.clone();
+    bind_exists(&mut resolved, exists);
+    substitute_outer_in_expr(db, &mut resolved, outer);
+    eval_bool(&resolved, outer.table, outer.values)
 }
 
 pub(super) fn execute_delete_borrowed_simple(

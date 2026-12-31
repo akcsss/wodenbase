@@ -169,6 +169,20 @@ private aliases to conflicting inputs. The optimizer keeps the subquery boundary
 cannot prove the binding or when moving the predicate could change
 warnings, errors, or volatile evaluation. Use `EXPLAIN ANALYZE` to distinguish a join from `Apply`.
 
+An `Apply` that repeatedly scans an inner relation for correlated
+`EXISTS` or `NOT EXISTS` can reuse a set of distinct integer keys.
+The executor measures rows examined on the first cache miss, including
+work from broad secondary index lookups. When this work justifies building
+a set, subsequent bindings of eligible direct equalities, including
+two alternatives on the same inner key joined by `OR`, use the
+statement's membership cache. Other outer references still partition
+the cached results. Only a true equality counts as a match, including
+when one of the alternatives is NULL. The plan can still show `Apply`.
+Compare examined rows across executions to measure the change in work.
+The executor checks comparison types before removing an equality.
+Mixed text and numeric comparisons, locking subqueries, volatile expressions
+and queries with paging retain their original execution path.
+
 For a multi-table `NOT EXISTS`, an equality between an inner text column
 and `CAST(outer_integer AS CHAR)` can also participate in an anti join
 when the text comparison and the inner key set use the same collation.
