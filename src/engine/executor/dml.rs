@@ -744,6 +744,64 @@ pub(super) fn validate_assignment_qualifier(
     Ok(())
 }
 
+/// Match integer columns against whole decimal text without rounding through
+/// DOUBLE. Keep values immediately outside BIGINT's range exact as well.
+/// Fractional, malformed and excessively wide inputs retain normal diagnostics.
+fn write_integer_text(expr: &Expr) -> Option<Value> {
+    fn parse(text: &str) -> Option<Value> {
+        let (magnitude, scale) = crate::util::decimal::parse_exact_decimal_str(text)?;
+        let divisor = crate::util::decimal::pow10_i128(scale.into())?;
+        if magnitude % divisor != 0 {
+            return None;
+        }
+        let n = magnitude / divisor;
+        Some(if let Ok(n) = i64::try_from(n) {
+            Value::Int(n)
+        } else if let Ok(n) = u64::try_from(n) {
+            Value::UInt(n)
+        } else {
+            Value::Decimal128(n, 0)
+        })
+    }
+    match expr {
+        Expr::Literal(Literal::String(text)) => parse(text),
+        Expr::BoundValue(value) => parse(crate::types::value_str(value)?),
+        Expr::Placeholder(idx) => crate::engine::params::with_current_param(*idx, |value| {
+            parse(crate::types::value_str(value?)?)
+        }),
+        _ => None,
+    }
+}
+
+/// Bind direct comparisons on the execution copy. Preserve the column and
+/// comparison operator so the locked row is checked with the same predicate.
+fn bind_write_integer_text(expr: &mut Expr, is_integer: &impl Fn(&Expr) -> bool) {
+    if let Expr::Unary { expr, .. } = expr {
+        return bind_write_integer_text(expr, is_integer);
+    }
+    let Expr::Binary { left, op, right } = expr else {
+        return;
+    };
+    if matches!(op, BinaryOp::And | BinaryOp::Or) {
+        bind_write_integer_text(left, is_integer);
+        bind_write_integer_text(right, is_integer);
+    } else if crate::parser::boolean::is_comparison!(*op) {
+        let (column, operand) = if matches!(
+            left.as_ref(),
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_)
+        ) {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if let Some(value) = write_integer_text(operand) {
+            if is_integer(column) {
+                **operand = Expr::BoundValue(value);
+            }
+        }
+    }
+}
+
 /// A positive WHERE membership test can factor out a conjunct that depends
 /// only on the target row. Keep it on the write predicate so it is evaluated
 /// again on the locked current row. Never do this for NOT IN or nested
@@ -858,6 +916,16 @@ fn split_guarded_write_in(
             if !field.data_type.is_integer() {
                 return None;
             }
+            // Only a warning-free whole number can move out of the
+            // subquery. Resolve placeholders anew on every execution.
+            if let Some(integer) = write_integer_text(right) {
+                guards.push(Expr::Binary {
+                    left: left.clone(),
+                    op: BinaryOp::Eq,
+                    right: Box::new(Expr::BoundValue(integer)),
+                });
+                continue;
+            }
             (field, &mut guards)
         };
         match value {
@@ -966,6 +1034,10 @@ pub(super) fn execute_update(
     });
     if let Some(selection) = &mut stmt.selection {
         if !selection_is_correlated {
+            bind_write_integer_text(selection, &|column| {
+                crate::engine::expr::expr_column_index(column, &table)
+                    .is_some_and(|idx| table.columns[idx].data_type.is_integer())
+            });
             materialize_subqueries(db, txn, &mut literals, selection)?;
         } else if let Some((mut probe, guard)) =
             split_guarded_write_in(db, &table, outer_alias.as_deref(), selection)
@@ -4053,6 +4125,26 @@ struct UpdateOuterRow<'a> {
 }
 
 impl UpdateOuterRow<'_> {
+    fn column_name<'a>(
+        &self,
+        expr: &'a Expr,
+        inner_columns: Option<&std::collections::HashSet<String>>,
+    ) -> Option<&'a str> {
+        match expr {
+            Expr::Identifier(name)
+                if inner_columns.is_some_and(|cols| !cols.contains(&name.to_ascii_lowercase())) =>
+            {
+                Some(name)
+            }
+            Expr::CompoundIdentifier(parts)
+                if compound_qualifier_matches_outer(parts, self.alias, self.table_name) =>
+            {
+                parts.last().map(String::as_str)
+            }
+            _ => None,
+        }
+    }
+
     /// The current row's value for `column` as a bound expression, if it is
     /// an outer column. A string column keeps its collation (implicit
     /// derivation), so `t.s < 'ab'` on a `utf8mb4_bin` column stays binary.
@@ -4215,25 +4307,12 @@ fn substitute_outer_in_expr_scoped(
     outer: &UpdateOuterRow,
     inner_columns: Option<&std::collections::HashSet<String>>,
 ) {
-    if let Some(inner_columns) = inner_columns {
-        if let Expr::Identifier(column) = expr {
-            if !inner_columns.contains(&column.to_ascii_lowercase()) {
-                if let Some(value) = outer.column_value(column) {
-                    *expr = value;
-                    return;
-                }
-            }
-        }
-    }
-    // Substitute the node itself if it is an outer-qualified column ref.
-    if let Expr::CompoundIdentifier(parts) = expr {
-        if compound_qualifier_matches_outer(parts, outer.alias, outer.table_name) {
-            let column = parts[parts.len() - 1].clone();
-            if let Some(value) = outer.column_value(&column) {
-                *expr = value;
-                return;
-            }
-        }
+    if let Some(value) = outer
+        .column_name(expr, inner_columns)
+        .and_then(|name| outer.column_value(name))
+    {
+        *expr = value;
+        return;
     }
     // Recurse into child expressions and any nested subquery bodies.
     for_each_child_expr_mut(expr, &mut |child| {
@@ -4266,6 +4345,16 @@ fn substitute_outer_in_select(db: &Arc<Database>, sel: &mut Select, outer: &Upda
         table: outer.table,
         values: outer.values,
     };
+    // General correlated path: bind the text before substitution turns
+    // the column into a constant and loses integer-field comparison rules.
+    if let Some(predicate) = &mut sel.selection {
+        bind_write_integer_text(predicate, &|column| {
+            scoped_outer
+                .column_name(column, inner_columns.as_ref())
+                .and_then(|name| scoped_outer.table.column_index(name).ok())
+                .is_some_and(|idx| scoped_outer.table.columns[idx].data_type.is_integer())
+        });
+    }
     for_each_expr_in_select_mut(sel, &mut |e| {
         substitute_outer_in_expr_scoped(db, e, &scoped_outer, inner_columns.as_ref())
     });

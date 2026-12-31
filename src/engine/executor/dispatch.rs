@@ -803,26 +803,10 @@ fn execute_statement_inner(
     // Publish one connection-owned budget around the outermost data/query
     // statement. Nested SELECT/CTE paths inherit it, and streaming workers
     // keep the Arc alive until their final row is released.
-    if crate::engine::executor::mem_budget::current_budget().is_none()
-        && statement_uses_query_memory(&statement)
-    {
-        if let Some(handle) = session
-            .cancel_handle
-            .as_ref()
-            .map(|handle| handle.session_handle_arc())
-        {
-            let budget = crate::engine::executor::mem_budget::MemBudget::for_session_with_database(
-                handle, db,
-            );
-            return crate::engine::executor::mem_budget::with_query_budget(budget, || {
-                execute_statement_inner(db, session, statement, registry, inherit_view_security)
-                    .map_err(crate::engine::executor::mem_budget::terminal_oom)
-            });
-        }
-        let budget = crate::engine::executor::mem_budget::MemBudget::for_database(db);
-        return crate::engine::executor::mem_budget::with_query_budget(budget, || {
+    if let Some(budget) = statement_memory_budget(db, session, &statement) {
+        return mem_budget::with_query_budget(budget, || {
             execute_statement_inner(db, session, statement, registry, inherit_view_security)
-                .map_err(crate::engine::executor::mem_budget::terminal_oom)
+                .map_err(mem_budget::terminal_oom)
         });
     }
     if let Some(identity) = &session.rest_identity {
@@ -1107,6 +1091,22 @@ fn enforce_stored_function_table_restrictions(
         }
     }
     Ok(())
+}
+
+fn statement_memory_budget(
+    db: &Arc<Database>,
+    session: &SessionContext,
+    statement: &Statement,
+) -> Option<Arc<mem_budget::MemBudget>> {
+    if !statement_uses_query_memory(statement) || mem_budget::current_budget().is_some() {
+        return None;
+    }
+    Some(match &session.cancel_handle {
+        Some(handle) => {
+            mem_budget::MemBudget::for_session_with_database(handle.session_handle_arc(), db)
+        }
+        None => mem_budget::MemBudget::for_database(db),
+    })
 }
 
 fn statement_uses_query_memory(statement: &Statement) -> bool {
@@ -4088,14 +4088,26 @@ pub(super) fn execute_statement_with_qualification(
         let indexed_functions = select::fulltext_functions::statement_uses_functions(&statement);
         let _ft_scope = indexed_functions.then(select::fulltext_functions::enable);
         let _serial = indexed_functions.then(crate::planner::force_serial_scope);
-        execute_mdl_protected_statement(
-            db,
-            session,
-            statement,
-            registry,
-            &BTreeSet::new(),
-            &std::collections::BTreeMap::new(),
-        )
+        // Prepared statements with subqueries bypass both the cached DML
+        // plan and execute_statement_inner. Own their candidate rows and
+        // subquery materializations under the same session budget.
+        let budget = statement_memory_budget(db, session, &statement);
+        let execute = || {
+            execute_mdl_protected_statement(
+                db,
+                session,
+                statement,
+                registry,
+                &BTreeSet::new(),
+                &std::collections::BTreeMap::new(),
+            )
+        };
+        match budget {
+            Some(budget) => mem_budget::with_query_budget(budget, || {
+                execute().map_err(mem_budget::terminal_oom)
+            }),
+            None => execute(),
+        }
     } else {
         execute_statement(db, session, statement, registry)
     }
