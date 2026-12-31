@@ -7,16 +7,19 @@ Revokes direct object/administrative privileges, GRANT OPTION or roles from the 
 ## Syntax
 
 ```ebnf
-<revoke> ::= 'REVOKE'
+<revoke> ::= 'REVOKE' [ 'IF EXISTS' ]
              ( <privilege-list> 'ON' <grant-scope>
              | <role-list> )
              'FROM' <account> { ',' <account> }
-             | 'REVOKE ALL PRIVILEGES, GRANT OPTION FROM'
-               <account> { ',' <account> }
+             [ 'IGNORE UNKNOWN USER' ]
+             | 'REVOKE' [ 'IF EXISTS' ] 'ALL PRIVILEGES, GRANT OPTION FROM'
+               <account> { ',' <account> } [ 'IGNORE UNKNOWN USER' ]
 ```
 
 ## Behavior and Limitations
 
+- `IF EXISTS` turns a missing grant row or unknown role into a warning. An absent edge between existing accounts needs no action. A table-level privilege revocation also removes its column grants.
+- A missing recipient still fails the entire batch unless `IGNORE UNKNOWN USER` is present. That clause skips each missing recipient with warning 3162. Both modifiers can be used together.
 - Only the specified direct grants are revoked; privileges obtained through other roles are neither copied nor rewritten.
 - Role revocation updates the closure; the same role can still be inherited through other paths.
 - Targets, privileges, and grantor eligibility are fully validated before commit.

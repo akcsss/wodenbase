@@ -1829,16 +1829,17 @@ fn mysql_global_grants_rows(db: &Database) -> Vec<Vec<Value>> {
 }
 
 fn mysql_password_history_rows(db: &Database) -> Vec<Vec<Value>> {
+    let now = crate::engine::auth::current_time_ms();
     let auth = db.auth_catalog();
     let mut rows = auth
         .accounts
         .values()
         .flat_map(|account| {
-            account.password_history.iter().map(|entry| {
-                let secs = entry.changed_ms as i64 / 1000;
+            account.history_rows(now).map(|(changed_ms, credential)| {
+                let secs = changed_ms as i64 / 1000;
                 let offset = crate::engine::expr::session_time_offset_seconds_at(secs);
                 let timestamp = chrono::DateTime::from_timestamp_millis(
-                    (entry.changed_ms as i64).saturating_add(offset.saturating_mul(1000)),
+                    (changed_ms as i64).saturating_add(offset.saturating_mul(1000)),
                 )
                 .map(|value| value.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
                 .unwrap_or_else(|| "1970-01-01 00:00:00.000000".to_string());
@@ -1846,7 +1847,7 @@ fn mysql_password_history_rows(db: &Database) -> Vec<Vec<Value>> {
                     s(&account.key.host),
                     s(&account.key.user),
                     s(&timestamp),
-                    s(&entry.authentication_string),
+                    s(credential),
                 ]
             })
         })

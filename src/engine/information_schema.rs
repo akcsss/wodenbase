@@ -5807,29 +5807,43 @@ fn applicable_roles_rows(db: &Database, administrable_only: bool) -> Vec<Vec<Val
         return Vec::new();
     };
     let mandatory = auth.mandatory_role_keys();
-    let defaults = auth.active_default_roles(&ctx.authenticated_as);
-    auth.applicable_roles(&ctx.authenticated_as)
-        .into_iter()
-        .filter_map(|role| {
-            let admin = auth.account_can_administer_role(&ctx, &role);
-            if administrable_only && !admin {
-                return None;
+    // Visit each grantee once but emit each distinct membership edge.
+    // ADMIN OPTION belongs to that edge, not to the viewer's global rights.
+    let mut grantees = auth.role_closure(&auth.applicable_roles(&ctx.authenticated_as));
+    grantees.insert(ctx.authenticated_as.clone());
+    let mut rows = Vec::new();
+    for grantee in grantees {
+        let mut edges: std::collections::BTreeMap<_, _> = auth
+            .role_edges_for(&grantee)
+            .map(|e| (&e.from_role, e.admin_option))
+            .collect();
+        if grantee == ctx.authenticated_as {
+            for role in &mandatory {
+                edges.entry(role).or_insert(false);
             }
-            let is_default = defaults.contains(&role);
-            vec![
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        let defaults = auth.active_default_roles(&grantee);
+        for (role, admin) in edges {
+            if administrable_only && !admin {
+                continue;
+            }
+            rows.push(vec![
                 s(&ctx.authenticated_as.user),
                 s(&ctx.authenticated_as.host),
-                s(&ctx.authenticated_as.user),
-                s(&ctx.authenticated_as.host),
+                s(&grantee.user),
+                s(&grantee.host),
                 s(&role.user),
                 s(&role.host),
                 yes_no(admin),
-                yes_no(is_default),
-                yes_no(mandatory.contains(&role)),
-            ]
-            .into()
-        })
-        .collect()
+                yes_no(defaults.contains(role)),
+                yes_no(mandatory.contains(role)),
+            ]);
+        }
+    }
+    rows
 }
 
 fn enabled_roles_rows(db: &Database) -> Vec<Vec<Value>> {
@@ -5839,17 +5853,25 @@ fn enabled_roles_rows(db: &Database) -> Vec<Vec<Value>> {
     };
     let mandatory = auth.mandatory_role_keys();
     let defaults = auth.active_default_roles(&ctx.authenticated_as);
-    auth.role_closure(&ctx.active_roles)
-        .into_iter()
+    ctx.active_roles
+        .iter()
         .map(|role| {
             vec![
                 s(&role.user),
                 s(&role.host),
-                yes_no(defaults.contains(&role)),
-                yes_no(mandatory.contains(&role)),
+                yes_no(defaults.contains(role)),
+                yes_no(mandatory.contains(role)),
             ]
         })
         .collect()
+}
+
+fn role_object_privilege_name(privilege: &Privilege) -> String {
+    let mut name = privilege.sql_name();
+    if let Some(tail) = name.get_mut(1..) {
+        tail.make_ascii_lowercase();
+    }
+    name
 }
 
 fn role_table_grants_rows(db: &Database) -> Vec<Vec<Value>> {
@@ -5871,7 +5893,7 @@ fn role_table_grants_rows(db: &Database) -> Vec<Vec<Value>> {
                 s("def"),
                 s(database),
                 s(table),
-                s(&grant.privilege.sql_name()),
+                s(&role_object_privilege_name(&grant.privilege)),
                 yes_no(auth.metadata_grantable(grant)),
             ])
         })
@@ -5901,7 +5923,7 @@ fn role_column_grants_rows(db: &Database) -> Vec<Vec<Value>> {
                 s(database),
                 s(table),
                 s(column),
-                s(&grant.privilege.sql_name()),
+                s(&role_object_privilege_name(&grant.privilege)),
                 yes_no(auth.metadata_grantable(grant)),
             ])
         })
@@ -9218,9 +9240,7 @@ fn current_visible_roles(auth: &AuthCatalog) -> std::collections::BTreeSet<Accou
             .map(|account| account.key.clone())
             .collect();
     }
-    auth.applicable_roles(&ctx.authenticated_as)
-        .into_iter()
-        .collect()
+    auth.role_closure(&auth.applicable_roles(&ctx.authenticated_as))
 }
 
 pub(crate) fn column_key(table: &TableSchema, column: &str) -> String {

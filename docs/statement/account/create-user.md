@@ -12,6 +12,7 @@ Atomically creates one or more accounts, configuring the authentication plugin, 
                   [ 'DEFAULT ROLE' <role-list> ]
                   [ <tls-option> ] [ <resource-options> ]
                   [ <password-options> ] [ 'ACCOUNT' ( 'LOCK' | 'UNLOCK' ) ]
+                  [ ( 'COMMENT' | 'ATTRIBUTE' ) <string-literal> ]
 <user-spec> ::= <account>
                 [ 'IDENTIFIED' <authentication-clause> ]
 <authentication-clause> ::= 'BY' <string-literal>
@@ -57,7 +58,7 @@ Atomically creates one or more accounts, configuring the authentication plugin, 
 | ACCOUNT LOCK/UNLOCK | Explicit login lock, separate from temporary failed-login lockout |
 | PASSWORD EXPIRE/HISTORY/REUSE/REQUIRE CURRENT DEFAULT | Inherit the corresponding global policy; an explicit account override takes precedence |
 | FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME | Temporary failure threshold and lock duration in days; explicit ACCOUNT UNLOCK clears the failed-login lock |
-| COMMENT / ATTRIBUTE | CREATE stores the initial JSON object, omitting top-level null members and preserving nested nulls. COMMENT writes to metadata.comment and requires object metadata. See [ALTER USER](alter-user.md) for merge rules. |
+| COMMENT / ATTRIBUTE | Choose at most one metadata clause. Repeated or combined clauses fail with error 1064. CREATE stores the initial JSON object, omitting top-level null members and preserving nested nulls. COMMENT writes to metadata.comment and requires object metadata. See [ALTER USER](alter-user.md) for merge rules. |
 | DEFAULT ROLE | Roles to grant/activate by default, checked under role-delegation authority |
 
 These are real account-level quotas/policies and are separate from unsupported RESOURCE GROUP/VCPU scheduling. Policy numeric ranges are validated by their target field; unknown or unsupported options are errors. Plaintext password changes are checked by validate_password when that component is installed. AS authentication strings are validated in the selected plugin's format rather than re-hashed as plaintext.

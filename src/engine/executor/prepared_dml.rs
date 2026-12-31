@@ -454,6 +454,7 @@ fn compile_prepared_dml_in_context(
         point_write,
         range_update,
         authorization_account: session.authenticated_as.clone(),
+        column_bindings: Default::default(),
         authorized_auth_epoch: std::sync::atomic::AtomicU64::new(0),
         validated_catalog_epoch: std::sync::atomic::AtomicU64::new(0),
         locking_read_cover_memo: std::sync::atomic::AtomicU64::new(0),
@@ -1677,6 +1678,7 @@ fn authorize_prepared_dml(
         session,
         &dp.statement,
         &dp.required_privileges,
+        (!dp.rls_bound).then_some(&dp.column_bindings),
     )?;
     if super::dispatch::prepared_auth_cache_allowed(session)
         && dp.authorization_account == session.authenticated_as

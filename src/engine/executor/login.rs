@@ -24,8 +24,12 @@ impl<'a> LoginAccount<'a> {
         let account = auth
             .match_account(username, host)
             .ok_or_else(|| access_denied(username, host))?;
+        Ok(Self::from_account(auth, account))
+    }
+
+    pub(super) fn from_account(auth: &'a auth::AuthCatalog, account: &'a UserAccount) -> Self {
         let active_roles = auth::AuthCow::from(auth.login_active_roles(&account.key));
-        Ok(Self {
+        Self {
             epoch: auth.epoch,
             is_system_user: auth.account_is_system_user(&account.key),
             is_connection_admin: auth.account_has_privilege(
@@ -42,7 +46,7 @@ impl<'a> LoginAccount<'a> {
             ),
             active_roles,
             account,
-        })
+        }
     }
 
     /// Call only after credential verification: account policy must not reveal

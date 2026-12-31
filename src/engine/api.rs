@@ -2081,6 +2081,7 @@ pub struct PreparedSelectMemo {
     /// Physical DML plans may be shared across sessions.
     pub(crate) authorization_account: AccountKey,
     pub(crate) authorized_auth_epoch: AtomicU64,
+    pub(crate) column_bindings: super::executor::PreparedBindings,
     /// Other memos of the same handle, most recent first, built for different
     /// parameter tiers. Parameter values that alternate between tiers then
     /// switch memos instead of recompiling on every EXECUTE.
@@ -2115,6 +2116,7 @@ pub struct PreparedSelectTemplate {
     /// Physical DML plans may be shared across sessions.
     pub(crate) authorization_account: AccountKey,
     pub(crate) authorized_auth_epoch: AtomicU64,
+    pub(crate) column_bindings: super::executor::PreparedBindings,
     /// Optional-cache reservation follows the final Arc owner.  If this
     /// reservation cannot be obtained, template construction is skipped and
     /// the protocol falls back to the legacy uncached path.
@@ -2184,6 +2186,7 @@ pub struct PreparedDmlPlan {
     /// Physical DML plans may be shared across sessions.
     pub(crate) authorization_account: AccountKey,
     pub(crate) authorized_auth_epoch: AtomicU64,
+    pub(crate) column_bindings: super::executor::PreparedBindings,
     /// Last catalog publication against which this immutable binding was
     /// validated. Zero forces a check for a newly compiled plan.
     pub(crate) validated_catalog_epoch: AtomicU64,
@@ -2919,6 +2922,31 @@ pub trait QueryEngine: Send + Sync + 'static {
     /// a fresh challenge even when the account requires a password.
     fn auth_account_has_password(&self, _username: &str, _host: &str) -> Result<bool, QueryError> {
         Ok(false)
+    }
+
+    fn select_login(
+        &self,
+        username: &str,
+        host: &str,
+        changing_user: bool,
+    ) -> Result<super::auth::LoginSelection, QueryError> {
+        Ok(super::auth::LoginSelection {
+            plugin: self.auth_plugin_for_user(username, host)?,
+            has_password: changing_user
+                && self
+                    .auth_account_has_password(username, host)
+                    .unwrap_or(true),
+            matched: None,
+        })
+    }
+
+    fn login_step(
+        &self,
+        request: AuthRequest<'_>,
+        _selection: Option<&super::auth::LoginSelection>,
+    ) -> Result<super::auth::LoginStep, QueryError> {
+        self.authenticate_request(request)
+            .map(super::auth::LoginStep::Authenticated)
     }
 
     fn authenticate_request(&self, request: AuthRequest<'_>) -> Result<AuthOutcome, QueryError> {

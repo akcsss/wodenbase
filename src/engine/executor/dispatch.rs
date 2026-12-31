@@ -5131,7 +5131,8 @@ pub(super) fn authorize_prepared_statement(
     statement: &Statement,
     required_privileges: &[RequiredPrivilege],
 ) -> Result<(), QueryError> {
-    authorize_prepared_statement_with_epoch(db, session, statement, required_privileges).map(|_| ())
+    authorize_prepared_statement_with_epoch(db, session, statement, required_privileges, None)
+        .map(|_| ())
 }
 
 pub(super) fn allowed_during_fail_stop(statement: &Statement) -> bool {
@@ -5148,6 +5149,7 @@ pub(super) fn authorize_prepared_statement_with_epoch(
     session: &SessionContext,
     statement: &Statement,
     required_privileges: &[RequiredPrivilege],
+    prepared: Option<&super::PreparedBindings>,
 ) -> Result<u64, QueryError> {
     if let Err(fail_stop) = db.ensure_operational() {
         if !allowed_during_fail_stop(statement) {
@@ -5205,14 +5207,11 @@ pub(super) fn authorize_prepared_statement_with_epoch(
         _ => {}
     }
     let generation = crate::engine::auth::authorization_generation();
-    // Keep only the column binding for this statement, never the decision.
-    let recipe = StatementRecipe::new();
+    let recipe = StatementRecipe::new(prepared, session);
     let bound = if matches!(statement,Statement::Update(u) if !u.joins.is_empty())
         || matches!(statement,Statement::Delete(d) if !d.joins.is_empty())
     {
-        recipe
-            .get_or_init(|| super::auth_recipe::BoundAccessRecipe::build(db, session, statement))
-            .as_ref()
+        recipe.get(db, session, statement)
     } else {
         None
     };
@@ -5327,10 +5326,7 @@ pub(super) fn authorize_prepared_statement_with_epoch(
                 continue;
             }
             if let Some(column) = recipe
-                .get_or_init(|| {
-                    super::auth_recipe::BoundAccessRecipe::build(db, session, statement)
-                })
-                .as_ref()
+                .get(db, session, statement)
                 .and_then(|recipe| recipe.denied_column(auth, &ctx, required))
             {
                 return Err(error(
@@ -5492,7 +5488,7 @@ fn explain_dml_view_privileges(
     }]
 }
 
-type StatementRecipe = std::cell::OnceCell<Option<super::auth_recipe::BoundAccessRecipe>>;
+use super::auth_recipe::StatementRecipe;
 
 fn view_security_override_allows(
     db: &Database,
@@ -5500,7 +5496,7 @@ fn view_security_override_allows(
     session: &SessionContext,
     statement: &Statement,
     required: &crate::engine::auth::RequiredPrivilege,
-    recipe: &StatementRecipe,
+    recipe: &StatementRecipe<'_>,
 ) -> bool {
     if required.privilege != Privilege::Select {
         return false;
@@ -5547,7 +5543,7 @@ fn column_privilege_fallback(
     session: &SessionContext,
     statement: &Statement,
     required: &crate::engine::auth::RequiredPrivilege,
-    recipe: &StatementRecipe,
+    recipe: &StatementRecipe<'_>,
 ) -> bool {
     if let PrivilegeScope::Table { database, table } = &required.scope {
         if matches!(
@@ -5597,8 +5593,7 @@ fn column_privilege_fallback(
             | Statement::SelectIntoFile { .. }
     ) {
         return recipe
-            .get_or_init(|| super::auth_recipe::BoundAccessRecipe::build(db, session, statement))
-            .as_ref()
+            .get(db, session, statement)
             .is_some_and(|recipe| recipe.allows(auth, ctx, required));
     }
     if let Statement::Explain { target, .. } = statement {
@@ -5609,7 +5604,7 @@ fn column_privilege_fallback(
             session,
             target,
             required,
-            &StatementRecipe::new(),
+            &StatementRecipe::default(),
         );
     }
     let PrivilegeScope::Table { database, table } = &required.scope else {
@@ -6085,7 +6080,10 @@ fn execute_create_user(
             if spec.random_password {
                 generated_passwords.push((key.clone(), password.clone()));
             }
-            if plugin == "caching_sha2_password" && !spec.password_is_pre_hashed {
+            if plugin == "caching_sha2_password"
+                && !spec.password_is_pre_hashed
+                && !password.is_empty()
+            {
                 cache_seeds.push((key.clone(), password.clone(), auth_string));
             }
             for role in &default_roles {
@@ -6235,6 +6233,7 @@ pub(crate) fn recover_root_password(
 }
 
 struct AlterUserEffects {
+    applied: bool,
     target_key: AccountKey,
     clear_login_failures: bool,
     credential_cache_changed: bool,
@@ -6251,10 +6250,14 @@ fn execute_alter_users(
     // the catalog mutation commits, so a later error cannot leak a new password.
     let mut effects = Vec::with_capacity(statements.len());
     let mut result: Option<crate::engine::api::ResultSet> = None;
-    db.mutate_auth_catalog(|auth| {
+    db.mutate_auth_catalog_if_changed(|auth| {
         for stmt in statements {
             let (effect, generated) = apply_alter_user(auth, session, stmt)?;
-            effects.push(effect);
+            // A skipped IF EXISTS target can still return a generated
+            // result row, but has no cache or catalog effects.
+            if effect.applied {
+                effects.push(effect);
+            }
             if let Some(mut generated) = generated {
                 if let Some(rows) = result.as_mut() {
                     rows.rows.append(&mut generated.rows);
@@ -6263,9 +6266,10 @@ fn execute_alter_users(
                 }
             }
         }
-        Ok(())
+        Ok(!effects.is_empty())
     })?;
     for AlterUserEffects {
+        applied: _,
         target_key,
         clear_login_failures,
         credential_cache_changed,
@@ -6378,7 +6382,7 @@ fn apply_alter_user_with_password(
         stmt.plugin.is_some() && stmt.password.is_none() && !stmt.random_password;
     let mut cache_credential = None;
     let mut clear_login_failures = false;
-    (|| -> Result<(), QueryError> {
+    let applied = (|| -> Result<bool, QueryError> {
         let Some(account) = auth.accounts.get_mut(&account_id(&target_key)) else {
             if stmt.if_exists {
                 // L14: emit warning 3162 (`ER_USER_DOES_NOT_EXIST`) and
@@ -6388,7 +6392,7 @@ fn apply_alter_user_with_password(
                     crate::error::catalog::ER_USER_DOES_NOT_EXIST,
                     format!("Authorization ID {} does not exist.", target_key.display()),
                 );
-                return Ok(());
+                return Ok(false);
             }
             return Err(error(
                 crate::error::catalog::ER_CANNOT_USER,
@@ -6516,28 +6520,7 @@ fn apply_alter_user_with_password(
                 ));
             }
 
-            // L3: RETAIN CURRENT PASSWORD — preserve current auth string as
-            // secondary before we overwrite primary.
-            if stmt.retain_current_password {
-                if account.authentication_string.is_empty() {
-                    return Err(error(
-                        crate::error::catalog::ER_SECOND_PASSWORD_CANNOT_BE_EMPTY,
-                        "The current password is empty and cannot be retained",
-                    ));
-                }
-                account.secondary_authentication_string =
-                    Some(account.authentication_string.clone());
-            }
-            // L1: push the *outgoing* credential onto the history before
-            // overwriting. We skip the synthetic empty default when the
-            // account was just freshly minted with no password.
-            if !account.authentication_string.is_empty() {
-                let outgoing = account.authentication_string.clone();
-                account.push_password_history(&outgoing, current_time_ms());
-            }
-            account.authentication_string = new_auth;
-            account.password_last_changed_ms = Some(current_time_ms());
-            account.password_expired = false;
+            account.rotate_password(new_auth, stmt.retain_current_password)?;
         }
         if stmt.discard_old_password {
             account.secondary_authentication_string = None;
@@ -6609,10 +6592,13 @@ fn apply_alter_user_with_password(
                 false,
             )?);
         }
-        cache_credential = Some(account.authentication_string.clone());
-        Ok(())
+        if cache_password.is_some() {
+            cache_credential = Some(account.authentication_string.clone());
+        }
+        Ok(true)
     })()?;
     let effects = AlterUserEffects {
+        applied,
         target_key,
         clear_login_failures,
         credential_cache_changed,
@@ -7202,26 +7188,8 @@ fn execute_set_password(
                 ),
             ));
         }
-        // Either roll the old password into the history (default), or
-        // promote it to the dual-password slot (RETAIN CURRENT PASSWORD).
-        if !account.authentication_string.is_empty() {
-            let outgoing = account.authentication_string.clone();
-            if retain_current {
-                account.secondary_authentication_string = Some(outgoing);
-            } else {
-                account.push_password_history(&outgoing, current_time_ms());
-            }
-        }
-        if retain_current && account.authentication_string.is_empty() {
-            return Err(error(
-                crate::error::catalog::ER_SECOND_PASSWORD_CANNOT_BE_EMPTY,
-                "The current password is empty and cannot be retained",
-            ));
-        }
-        account.authentication_string = new_auth_string;
+        account.rotate_password(new_auth_string,retain_current)?;
         cache_credential = account.authentication_string.clone();
-        account.password_last_changed_ms = Some(current_time_ms());
-        account.password_expired = false;
         Ok(())
     })?;
     crate::engine::auth::auth_cache_forget(&key);
@@ -7259,7 +7227,8 @@ fn execute_drop_accounts(
     for account in &account_keys {
         validate_account_key(account)?;
     }
-    db.mutate_auth_catalog(|auth| {
+    let mut removed = BTreeSet::new();
+    db.mutate_auth_catalog_if_changed(|auth| {
         ensure_system_account_access(auth, session, account_keys.iter())?;
         if roles_only {
             let mandatory = auth.mandatory_role_keys();
@@ -7298,20 +7267,24 @@ fn execute_drop_accounts(
             }
             check_definer_account_change(&authority, session, &references, &key, "DROP USER")?;
             auth.accounts.remove(&account_id(&key));
-            auth.grants.retain(|g| {
-                g.grantee != key
-                    && !matches!(&g.scope, PrivilegeScope::Proxy { user, host }
-                        if user == &key.user && host.eq_ignore_ascii_case(&key.host))
-            });
-            auth.role_edges
-                .retain(|e| e.from_role != key && e.to_account != key);
-            auth.default_roles
-                .retain(|e| e.from_role != key && e.to_account != key);
-            auth.restrictions.retain(|r| r.grantee != key);
+            removed.insert(key);
         }
-        Ok(())
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        auth.grants.retain(|g| {
+            !removed.contains(&g.grantee)
+                && !matches!(&g.scope, PrivilegeScope::Proxy { user, host }
+                    if removed.contains(&AccountKey::new(user,host)))
+        });
+        auth.role_edges
+            .retain(|e| !removed.contains(&e.from_role) && !removed.contains(&e.to_account));
+        auth.default_roles
+            .retain(|e| !removed.contains(&e.from_role) && !removed.contains(&e.to_account));
+        auth.restrictions.retain(|r| !removed.contains(&r.grantee));
+        Ok(true)
     })?;
-    for key in &account_keys {
+    for key in &removed {
         crate::engine::auth::failed_login_clear(key);
         crate::engine::auth::clear_user_resources(key);
         crate::engine::auth::auth_cache_forget(key);
@@ -7389,7 +7362,7 @@ fn execute_grant(
         }
     }
     let grant_as = stmt.grant_as.clone();
-    db.mutate_auth_catalog(|auth| {
+    db.mutate_auth_catalog_if_changed(|auth| {
         let (grantor, grant_context) = resolve_grant_context(auth, session, grant_as.as_ref())?;
         let actor_is_system = session.internal_system_session
             || auth.account_has_privilege(&session.authorization_context(), &RequiredPrivilege { privilege:Privilege::Dynamic("SYSTEM_USER".into()), scope:PrivilegeScope::Global }, false);
@@ -7534,71 +7507,59 @@ fn execute_grant(
                 }
             }
             GrantKind::Roles(roles) => {
-                let mandatory=auth.mandatory_role_keys();
-                let seeds:BTreeSet<_>=roles.iter().map(account_key).collect();
-                let closure=auth.role_closure(&seeds);
-                let authority=auth.clone();
-                for target in stmt.targets {
-                    let to_account = account_key(&target);
-                    if to_account.user.is_empty() {
-                        return Err(error(
-                            crate::error::catalog::ER_CANNOT_GRANT_ROLES_TO_ANONYMOUS_USER,
-                            "Cannot grant roles to an anonymous user",
-                        ));
+                let targets = target_keys.into_iter().collect::<BTreeSet<_>>();
+                let roles = roles.iter().map(account_key).collect::<BTreeSet<_>>();
+                let mandatory = auth.mandatory_role_keys();
+                let closure = auth.role_closure(&roles);
+                let ctx = session.authorization_context();
+                for target in &targets {
+                    if target.user.is_empty() {
+                        return Err(error(crate::error::catalog::ER_CANNOT_GRANT_ROLES_TO_ANONYMOUS_USER,
+                            "Cannot grant roles to an anonymous user"));
                     }
-                    if !auth.accounts.contains_key(&account_id(&to_account)) {
+                    if !auth.accounts.contains_key(&account_id(target)) {
                         return Err(error(crate::error::catalog::ER_CANT_CREATE_USER_WITH_GRANT,
-                            "You are not allowed to create a user with GRANT",
-                        ));
+                            "You are not allowed to create a user with GRANT"));
                     }
-                    ensure_system_account_access(&authority,session,std::iter::once(&to_account))?;
-                    if mandatory.contains(&to_account) || closure.contains(&to_account) {
-                        return Err(error(crate::error::catalog::ER_ROLE_GRANTED_TO_ITSELF,format!("Granting roles to {} would create a role cycle",to_account.display())));
+                    if mandatory.contains(target) || closure.contains(target) {
+                        return Err(error(crate::error::catalog::ER_ROLE_GRANTED_TO_ITSELF,
+                            format!("Granting roles to {} would create a role cycle",target.display())));
                     }
+                }
+                for role in &roles {
+                    if !auth.accounts.contains_key(&account_id(role)) {
+                        return Err(error(crate::error::catalog::ER_ROLE_NOT_GRANTED,
+                            format!("Role {} does not exist", role.display())));
+                    }
+                    if !actor_is_system && auth.account_is_system_user(role) {
+                        return Err(system_user_access_denied());
+                    }
+                    if !session.internal_system_session && !auth.account_can_administer_role(&ctx, role) {
+                        return Err(error(crate::error::catalog::ER_UNKNOWN_AUTHID,
+                            format!("Access denied; you need (at least one of) the ROLE_ADMIN privilege(s) for this operation on role {}",role.display())));
+                    }
+                }
+                // Each pair occurs once. Keep the lookup on the original
+                // snapshot so appends never invalidate the target index.
+                let before = auth.role_edges.clone();
+                let existing: std::collections::HashMap<_,_> = auth.membership_positions(&targets,false)
+                    .into_iter().map(|i|((&before[i].to_account,&before[i].from_role),i)).collect();
+                let mut changed = false;
+                for target in &targets {
+                    crate::engine::cancel::check_cancelled()?;
                     for role in &roles {
-                        let role = account_key(role);
-                        if !auth
-                            .accounts
-                            .get(&account_id(&role))
-                            .is_some()
-                        {
-                            return Err(error(crate::error::catalog::ER_ROLE_NOT_GRANTED,
-                                format!("Role {} does not exist", role.display()),
-                            ));
-                        }
-                        if auth.account_is_system_user(&role) && !actor_is_system {
-                            return Err(system_user_access_denied());
-                        }
-                        // B1: granting a role requires ROLE_ADMIN or holding the
-                        // role WITH ADMIN OPTION. Bootstrap/system sessions are
-                        // exempt (they run without a real grantee).
-                        if !session.internal_system_session
-                            && !authority.account_can_administer_role(
-                                &session.authorization_context(),
-                                &role,
-                            )
-                        {
-                            return Err(error(crate::error::catalog::ER_UNKNOWN_AUTHID,
-                                format!(
-                                    "Access denied; you need (at least one of) the ROLE_ADMIN privilege(s) for this operation on role {}",
-                                    role.display()
-                                ),
-                            ));
-                        }
-                        let position = auth.role_edges.iter().position(|edge| {
-                            edge.from_role == role && edge.to_account == to_account
-                        });
-                        if let Some(i) = position {
-                            auth.role_edges[i].admin_option |= stmt.grant_option;
+                        if let Some(&i) = existing.get(&(target,role)) {
+                            if stmt.grant_option && !before[i].admin_option {
+                                auth.role_edges[i].admin_option = true;
+                                changed = true;
+                            }
                         } else {
-                            auth.role_edges.push(RoleEdge {
-                                from_role: role,
-                                to_account: to_account.clone(),
-                                admin_option: stmt.grant_option,
-                            });
+                            auth.role_edges.push(RoleEdge {from_role:role.clone(), to_account:target.clone(), admin_option:stmt.grant_option});
+                            changed = true;
                         }
                     }
                 }
+                return Ok(changed);
             }
             GrantKind::Proxy(_) => {
                 return Err(error(
@@ -7607,7 +7568,7 @@ fn execute_grant(
                 ));
             }
         }
-        Ok(())
+        Ok(true)
     })?;
     Ok(QueryResponse::Ok)
 }
@@ -7790,67 +7751,48 @@ fn execute_revoke(
         }
     }
 
-    let mut valid_targets = BTreeSet::new();
-    db.with_auth_catalog(|auth| {
+    db.mutate_auth_catalog_if_changed(|auth| {
+        let mut valid_targets = BTreeSet::new();
+        let mut skipped = Vec::new();
         for target in &stmt.targets {
             let target = account_key(target);
             if auth.accounts.contains_key(&account_id(&target)) {
                 valid_targets.insert(target);
-            } else if stmt.if_exists || stmt.ignore_unknown_user {
-                crate::engine::api::push_statement_warning(
-                    crate::error::ConditionLevel::Note,
-                    crate::error::catalog::ER_USER_DOES_NOT_EXIST,
-                    format!("Authorization ID {} does not exist.", target.display()),
-                );
+            } else if stmt.ignore_unknown_user {
+                skipped.push(target);
+            } else if stmt.revoke_all_from_target {
+                return Err(crate::error::catalog::ER_REVOKE_GRANTS.error("Can't revoke all privileges for one or more of the requested users"));
             } else {
-                return Err(error(
-                    crate::error::catalog::ER_NONEXISTING_GRANT,
-                    format!(
-                        "There is no such grant defined for user {}",
-                        target.display()
-                    ),
-                ));
+                let error = match &stmt.kind {
+                    GrantKind::Roles(_) => return Err(crate::error::catalog::ER_UNKNOWN_AUTHID.error(format!("Unknown authorization ID {}",target.role_sql_name()))),
+                    GrantKind::Privileges {scope: GrantScope::Table{..}, ..} => crate::error::catalog::ER_NONEXISTING_TABLE_GRANT,
+                    GrantKind::Privileges {scope: GrantScope::Routine{..}, ..} => crate::error::catalog::ER_NONEXISTING_PROC_GRANT,
+                    _ => crate::error::catalog::ER_NONEXISTING_GRANT,
+                };
+                return Err(error.error(format!("There is no such grant defined for user {}",target.display())));
             }
         }
-        Ok(())
-    })??;
-    if valid_targets.is_empty() {
-        return Ok(QueryResponse::Ok);
-    }
-    // P0-5: `REVOKE ALL PRIVILEGES [, GRANT OPTION] FROM <user>` (no ON scope)
-    // must purge every grant + restriction row for the target accounts.
-    // Requires the same authority MySQL requires: CREATE USER, or held with
-    // GRANT OPTION on the same scopes the target actually has.  We follow the
-    // simpler rule already used elsewhere: hold `CreateUser` globally to
-    // strip an account wholesale.
-    if stmt.revoke_all_from_target {
-        let ctx = session.authorization_context();
-        let has_create_user = db.with_auth_catalog(|auth| {
-            auth.account_has_privilege(
-                &ctx,
-                &crate::engine::auth::RequiredPrivilege {
-                    privilege: Privilege::CreateUser,
-                    scope: PrivilegeScope::Global,
-                },
-                false,
-            )
-        })?;
-        if !session.internal_system_session && !has_create_user {
-            return Err(privilege_denied(
-                &Privilege::CreateUser,
-                &PrivilegeScope::Global,
-            ));
+        let finish = |changed| {
+            for target in &skipped {
+                crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning,
+                    crate::error::catalog::ER_USER_DOES_NOT_EXIST,format!("Authorization ID {} does not exist.",target.display()));
+            }
+            Ok(changed)
+        };
+        if valid_targets.is_empty() {
+            return finish(false);
         }
-        db.mutate_auth_catalog(|auth| {
-            let targets = valid_targets.clone();
-            ensure_system_account_access(auth, session, targets.iter())?;
-            auth.grants.retain(|g| !targets.contains(&g.grantee));
-            auth.restrictions.retain(|r| !targets.contains(&r.grantee));
-            Ok(())
-        })?;
-        return Ok(QueryResponse::Ok);
-    }
-    db.mutate_auth_catalog(|auth| {
+        if stmt.revoke_all_from_target {
+            if !session.internal_system_session && !auth.account_has_privilege(
+                &session.authorization_context(),
+                &RequiredPrivilege { privilege:Privilege::CreateUser, scope:PrivilegeScope::Global },false) {
+                return Err(privilege_denied(&Privilege::CreateUser, &PrivilegeScope::Global));
+            }
+            ensure_system_account_access(auth, session, valid_targets.iter())?;
+            auth.grants.retain(|g| !valid_targets.contains(&g.grantee));
+            auth.restrictions.retain(|r| !valid_targets.contains(&r.grantee));
+            return finish(auth.grants.changed_slots().next().is_some() || auth.restrictions.changed_slots().next().is_some());
+        }
         let actor_is_system = session.internal_system_session
             || auth.account_has_privilege(&session.authorization_context(), &RequiredPrivilege { privilege:Privilege::Dynamic("SYSTEM_USER".into()), scope:PrivilegeScope::Global }, false);
         match stmt.kind {
@@ -7860,9 +7802,8 @@ fn execute_revoke(
                     if !auth.account_has_privilege(&session.authorization_context(),&RequiredPrivilege{privilege:Privilege::GrantOption,scope:scope.clone()},false) {
                         return Err(crate::engine::auth::access_denied(&session.user,&session.host));
                     }
-                    return Ok(());
+                    return finish(false);
                 }
-                let revoke_all = privileges.iter().any(|p| p.name.eq_ignore_ascii_case("ALL") || p.name.eq_ignore_ascii_case("ALL PRIVILEGES"));
                 let privileges: Vec<_> = privileges
                     .iter()
                     .filter(|p|!p.name.eq_ignore_ascii_case("USAGE"))
@@ -7900,24 +7841,30 @@ fn execute_revoke(
                 // normal retain pass — and the restriction is what keeps
                 // the schema denied via the global fallback.
                 let partial = crate::engine::auth::partial_revokes_enabled();
-                for grantee in &targets {
-                    for (privilege, scope) in &privileges {
-                        if matches!(scope, PrivilegeScope::Global) || revoke_all {
-                            continue;
-                        }
-                        let has_grant = auth.grants_for(grantee).any(|g| {
-                            if matches!(privilege, Privilege::GrantOption) || (stmt.grant_option_only && !matches!(privilege, Privilege::Dynamic(_))) {
-                                !matches!(g.privilege, Privilege::Dynamic(_))
-                                    && (g.grant_option || matches!(g.privilege, Privilege::GrantOption))
-                                    && crate::engine::auth::scope_equal(&crate::engine::auth::grant_option_level(&g.scope), &crate::engine::auth::grant_option_level(scope))
-                            } else {
-                                &g.privilege == privilege && crate::engine::auth::scope_equal(&g.scope, scope)
-                            }
+                // MySQL diagnoses absent grant rows at the object level,
+                // once per account, independently of unknown identities.
+                if !matches!(scope, PrivilegeScope::Global) {
+                    for grantee in &targets {
+                        let present = auth.grants_for(grantee).any(|g| {
+                            scope_equal(&grant_option_level(&g.scope), &scope)
+                                || (partial && !stmt.grant_option_only
+                                    && matches!(scope, PrivilegeScope::Database {..})
+                                    && matches!(g.scope,PrivilegeScope::Global)
+                                    && privileges.iter().any(|(p,_)| *p==g.privilege))
                         });
-                        let may_restrict = partial && !stmt.grant_option_only && matches!(scope, PrivilegeScope::Database { .. })
-                            && auth.grants_for(grantee).any(|g| &g.privilege == privilege && matches!(g.scope, PrivilegeScope::Global));
-                        if !has_grant && !may_restrict {
-                            return Err(error(crate::error::catalog::ER_NONEXISTING_GRANT, format!("There is no such grant defined for user {}", grantee.display())));
+                        let missing_column = privileges.iter().any(|(_, requested)| {
+                            matches!(requested, PrivilegeScope::Column { .. })
+                                && !auth.grants_for(grantee).any(|g| scope_equal(&g.scope, requested))
+                        });
+                        if !present || missing_column {
+                            let spec=match &scope {
+                                PrivilegeScope::Table{..} => crate::error::catalog::ER_NONEXISTING_TABLE_GRANT,
+                                PrivilegeScope::Routine{..} => crate::error::catalog::ER_NONEXISTING_PROC_GRANT,
+                                _ => crate::error::catalog::ER_NONEXISTING_GRANT,
+                            };
+                            let message=format!("There is no such grant defined for user {} on {}",grantee.display(),crate::engine::auth::scope_name(&scope));
+                            if !stmt.if_exists { return Err(spec.error(message)); }
+                            crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning,spec,message);
                         }
                     }
                 }
@@ -7962,7 +7909,10 @@ fn execute_revoke(
                     if revoke_scope_go {
                         if matches!(grant.privilege,Privilege::GrantOption) { auth.grants.swap_remove(i); }
                         else { auth.grants[i].grant_option=false; }
-                    } else if privileges.iter().any(|(p,scope)|p==&grant.privilege&&crate::engine::auth::scope_equal(scope,&grant.scope)) {
+                    } else if privileges.iter().any(|(p,scope)|p == &grant.privilege && (scope_equal(scope, &grant.scope)
+                            || (matches!(scope, PrivilegeScope::Table {..})
+                                && matches!(grant.scope, PrivilegeScope::Column {..})
+                                && scope_equal(scope, &grant_option_level(&grant.scope))))) {
                         if stmt.grant_option_only { auth.grants[i].grant_option=false; }
                         else { auth.grants.swap_remove(i); }
                     }
@@ -8018,16 +7968,24 @@ fn execute_revoke(
                     }
                 }
                 for role in &roles {
-                    for target in &targets {
-                        if !auth.role_edges.iter().any(|edge| &edge.from_role == role && &edge.to_account == target) {
-                            return Err(error(crate::error::catalog::ER_ROLE_NOT_GRANTED, format!("Role {} has not been granted to {}", role.display(), target.display())));
-                        }
+                    if !auth.accounts.contains_key(&account_id(role)) {
+                        let message=format!("Unknown authorization ID {}",role.role_sql_name());
+                        if !stmt.if_exists { return Err(crate::error::catalog::ER_UNKNOWN_AUTHID.error(message)); }
+                        crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning,
+                            crate::error::catalog::ER_UNKNOWN_AUTHID,message);
                     }
                 }
-                auth.role_edges
-                    .retain(|e| !(roles.contains(&e.from_role) && targets.contains(&e.to_account)));
-                auth.default_roles
-                    .retain(|e| !(roles.contains(&e.from_role) && targets.contains(&e.to_account)));
+                // Missing edges between existing principals are idempotent.
+                // Remove descending ordinals because the store swaps in its tail.
+                for defaults in [false,true] {
+                    let mut positions=auth.membership_positions(&targets,defaults);
+                    let edges=if defaults { &mut auth.default_roles } else { &mut auth.role_edges };
+                    positions.retain(|&i|roles.contains(&edges[i].from_role));
+                    positions.sort_unstable();
+                    for i in positions.into_iter().rev() {
+                        edges.swap_remove(i);
+                    }
+                }
             }
             GrantKind::Proxy(proxied) => {
                 let proxied = account_key(&proxied);
@@ -8060,7 +8018,10 @@ fn execute_revoke(
                 });
             }
         }
-        Ok(())
+        finish(auth.grants.changed_slots().next().is_some() ||
+            auth.restrictions.changed_slots().next().is_some() ||
+            auth.role_edges.changed_slots().next().is_some() ||
+            auth.default_roles.changed_slots().next().is_some())
     })?;
     Ok(QueryResponse::Ok)
 }
@@ -8241,7 +8202,7 @@ fn execute_set_default_role(
     stmt: SetDefaultRole,
 ) -> Result<QueryResponse, QueryError> {
     let targets = default_role_targets(&stmt, session);
-    db.mutate_auth_catalog(|auth| {
+    db.mutate_auth_catalog_if_changed(|auth| {
         ensure_system_account_access(auth, session, targets.iter())?;
         for target in &targets {
             if auth.accounts.contains_key(&account_id(target)) {
@@ -8254,7 +8215,7 @@ fn execute_set_default_role(
                         crate::error::catalog::ER_USER_DOES_NOT_EXIST,
                         format!("Authorization ID {} does not exist.", target.display()),
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err(error(
                     crate::error::catalog::ER_CANNOT_USER,
@@ -8290,28 +8251,35 @@ fn execute_set_default_role(
             }
             _ => None,
         };
-        auth.default_roles
-            .retain(|edge| !targets.contains(&edge.to_account));
-        if !matches!(stmt, SetDefaultRole::None { .. }) {
-            for target in targets {
-                let direct;
-                let roles = match &selected {
-                    Some(roles) => roles,
-                    None => {
-                        direct = auth.roles_granted_directly(&target);
-                        &direct
-                    }
-                };
-                for role in roles {
-                    auth.default_roles.push(RoleEdge {
-                        from_role: role.clone(),
-                        to_account: target.clone(),
-                        admin_option: false,
-                    });
-                }
+        let mut desired = std::collections::BTreeMap::new();
+        for target in targets {
+            let roles = match &selected {
+                Some(roles) => roles.clone(),
+                None if matches!(stmt, SetDefaultRole::None { .. }) => BTreeSet::new(),
+                None => auth.roles_granted_directly(&target),
+            };
+            if auth.active_default_roles(&target) != roles {
+                desired.insert(target, roles);
             }
         }
-        Ok(())
+        if desired.is_empty() {
+            return Ok(false);
+        }
+        let mut positions = auth.membership_positions(&desired.keys().cloned().collect(), true);
+        positions.sort_unstable();
+        for i in positions.into_iter().rev() {
+            auth.default_roles.swap_remove(i);
+        }
+        for (target, roles) in desired {
+            for role in roles {
+                auth.default_roles.push(RoleEdge {
+                    from_role: role,
+                    to_account: target.clone(),
+                    admin_option: false,
+                });
+            }
+        }
+        Ok(true)
     })?;
     Ok(QueryResponse::Ok)
 }
@@ -11704,6 +11672,15 @@ fn execute_qualified_command(
         }
         Statement::ShowWbAuth(kind) => crate::engine::show::auth_admin::execute(db, session, &kind),
         Statement::ShowGrants => show_grants_result(db, session, None, &[]),
+        Statement::ShowGrantsFor {
+            account,
+            using_roles,
+        } if account.user == "CURRENT_USER()"
+            && account.host.is_empty()
+            && using_roles.is_empty() =>
+        {
+            show_grants_result(db, session, None, &[])
+        }
         Statement::ShowGrantsFor {
             account,
             using_roles,

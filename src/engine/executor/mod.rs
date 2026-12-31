@@ -32,9 +32,8 @@ use super::api::{
     StreamingResultSet,
 };
 use super::auth::{
-    access_denied, current_time_ms, verify_auth_response, verify_cached_caching_sha2,
-    verify_plaintext_auth_string, AccountKey, AuthOutcome, AuthRequest, AuthorizationContext,
-    SslRequirement,
+    access_denied, current_time_ms, verify_auth_response, verify_plaintext_auth_string, AccountKey,
+    AuthOutcome, AuthRequest, AuthorizationContext, SslRequirement,
 };
 use super::expr::{
     compare_values, const_expr_type, eval_arithmetic, eval_bool, eval_expr, eval_function,
@@ -62,6 +61,7 @@ use super::system::{
 #[macro_use]
 mod row_decode_macros;
 mod auth_recipe;
+pub(crate) use auth_recipe::PreparedBindings;
 mod compiled_select;
 pub(crate) use compiled_select::PrepareShortcuts;
 pub(crate) mod cte;
@@ -5160,11 +5160,52 @@ impl QueryEngine for StorageQueryEngine {
     fn api_key_is_valid(&self, id: &str, owner: &AccountKey) -> bool {
         crate::engine::access_keys::is_valid(&self.db, id, owner)
     }
-    fn authenticate_request(&self, request: AuthRequest<'_>) -> Result<AuthOutcome, QueryError> {
+    fn select_login(
+        &self,
+        username: &str,
+        host: &str,
+        _changing_user: bool,
+    ) -> Result<crate::engine::auth::LoginSelection, QueryError> {
         let catalog = self.db.auth_catalog();
-        let login = login::LoginAccount::load(&catalog, request.username, request.host)?;
-        let account = login.account;
+        let account = catalog.match_account(username, host);
+        Ok(crate::engine::auth::LoginSelection {
+            plugin: account.map(|a| a.plugin.clone()),
+            has_password: account.is_some_and(|a| {
+                !a.authentication_string.is_empty()
+                    && a.secondary_authentication_string
+                        .as_ref()
+                        .is_none_or(|p| !p.is_empty())
+            }),
+            matched: account.map(|a| {
+                (
+                    Arc::downgrade(&catalog),
+                    username.to_owned(),
+                    host.to_owned(),
+                    crate::engine::auth::account_id(&a.key),
+                )
+            }),
+        })
+    }
 
+    fn authenticate_request(&self, request: AuthRequest<'_>) -> Result<AuthOutcome, QueryError> {
+        use crate::engine::auth::LoginStep;
+        match self.login_step(request.clone(), None)? {
+            LoginStep::Authenticated(outcome) => Ok(outcome),
+            LoginStep::FullAuthentication => Err(access_denied(request.username, request.host)),
+        }
+    }
+
+    fn login_step(
+        &self,
+        request: AuthRequest<'_>,
+        selection: Option<&crate::engine::auth::LoginSelection>,
+    ) -> Result<crate::engine::auth::LoginStep, QueryError> {
+        use crate::engine::auth::LoginStep;
+        let catalog = self.db.auth_catalog();
+        let account = selection
+            .and_then(|s| s.account(&catalog, request.username, request.host))
+            .or_else(|| catalog.match_account(request.username, request.host))
+            .ok_or_else(|| access_denied(request.username, request.host))?;
         let plugin = request.auth_plugin.unwrap_or(account.plugin.as_str());
         if plugin != account.plugin {
             return Err(access_denied(request.username, request.host));
@@ -5176,89 +5217,59 @@ impl QueryEngine for StorageQueryEngine {
         let sha256_negotiation = account.plugin == "sha256_password"
             && (request.auth_response == [1]
                 || (!request.tls_established && !matches!(request.auth_response, [] | [0])));
-        let fast_cache_complete = account.plugin != "caching_sha2_password"
-            || crate::engine::auth::auth_cache_complete_for_account(account);
-        let primary_ok = if sha256_negotiation {
-            false
-        } else if empty_caching_sha2 {
-            account.authentication_string.is_empty()
-                || verify_plaintext_auth_string(&account.plugin, &account.authentication_string, "")
-        } else if account.plugin == "caching_sha2_password" {
-            fast_cache_complete
-                && verify_cached_caching_sha2(
-                    &account.key,
-                    &account.authentication_string,
-                    request.auth_response,
-                    request.nonce,
-                )
+        if sha256_negotiation {
+            return Ok(LoginStep::FullAuthentication);
+        }
+        let verified = if account.plugin == "caching_sha2_password" && !empty_caching_sha2 {
+            let Some(ok) =
+                crate::engine::auth::cached_login(account, request.auth_response, request.nonce)
+            else {
+                return Ok(LoginStep::FullAuthentication);
+            };
+            ok
         } else {
-            verify_auth_response(
-                &account.plugin,
-                &account.authentication_string,
-                request.auth_response,
-                request.nonce,
-            )
-        };
-        // L3: fall through to the secondary (retained) authentication string
-        // if primary fails. Lets `ALTER USER ... IDENTIFIED BY 'new' RETAIN
-        // CURRENT PASSWORD` keep app traffic working during rolling password
-        // rotations.
-        let secondary_ok = !primary_ok
-            && !sha256_negotiation
-            && account
-                .secondary_authentication_string
-                .as_ref()
-                .is_some_and(|secondary| {
-                    if empty_caching_sha2 {
-                        secondary.is_empty()
-                            || verify_plaintext_auth_string(&account.plugin, secondary, "")
-                    } else if account.plugin == "caching_sha2_password" {
-                        fast_cache_complete
-                            && verify_cached_caching_sha2(
-                                &account.key,
-                                secondary,
-                                request.auth_response,
-                                request.nonce,
-                            )
-                    } else {
-                        verify_auth_response(
-                            &account.plugin,
-                            secondary,
-                            request.auth_response,
-                            request.nonce,
-                        )
-                    }
-                });
-        if !primary_ok && !secondary_ok {
-            // SHA2 negotiation / a caching fast miss is not a completed password attempt.
-            // The protocol follows it with TLS/RSA/plaintext full auth, which
-            // verifies the credential and charges a failure exactly once.
-            if !matches!(
-                account.plugin.as_str(),
-                "caching_sha2_password" | "sha256_password"
-            ) || empty_caching_sha2
-                || (account.plugin == "caching_sha2_password"
-                    && self.is_in_auth_cache(request.username, request.host))
-            {
-                crate::engine::auth::failed_login_record(
-                    &account.key,
-                    account.failed_login_attempts,
-                    account.password_lock_time_days,
-                    current_time_ms(),
-                );
-                if let Some(until) =
-                    crate::engine::auth::active_login_lock(account, current_time_ms())
-                {
-                    return Err(crate::engine::auth::temporary_login_lock_error(
-                        &account, until,
-                    ));
+            let verify = |hash: &str| {
+                if empty_caching_sha2 {
+                    hash.is_empty() || verify_plaintext_auth_string(&account.plugin, hash, "")
+                } else {
+                    verify_auth_response(
+                        &account.plugin,
+                        hash,
+                        request.auth_response,
+                        request.nonce,
+                    )
                 }
+            };
+            verify(&account.authentication_string)
+                || account
+                    .secondary_authentication_string
+                    .as_deref()
+                    .is_some_and(verify)
+        };
+        if !verified {
+            if account.plugin == "sha256_password" {
+                return Ok(LoginStep::FullAuthentication);
+            }
+            crate::engine::auth::failed_login_record(
+                &account.key,
+                account.failed_login_attempts,
+                account.password_lock_time_days,
+                current_time_ms(),
+            );
+            if let Some(until) = crate::engine::auth::active_login_lock(account, current_time_ms())
+            {
+                return Err(crate::engine::auth::temporary_login_lock_error(
+                    account, until,
+                ));
             }
             return Err(access_denied(request.username, request.host));
         }
         enforce_tls_requirement(&account.ssl_type, &request)?;
+        let login = login::LoginAccount::from_account(&catalog, account);
         let effective_expired = login.validate_verified(request.username, &request)?;
-        login.finish(effective_expired, request.replacing_account)
+        login
+            .finish(effective_expired, request.replacing_account)
+            .map(LoginStep::Authenticated)
     }
 
     fn kill_session(&self, session: &SessionContext, connection_id: u32) -> Result<(), QueryError> {

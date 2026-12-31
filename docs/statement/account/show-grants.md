@@ -15,7 +15,8 @@ Displays grants for the current authorization account or a specified account.
 ## Behavior and Limitations
 
 - `SHOW GRANTS` includes privileges inherited through the current account's active, applicable roles and lists mandatory roles.
-- `SHOW GRANTS FOR CURRENT_USER()` shows direct assignments. Add `USING` after `FOR` to expand the selected roles and their inherited grants without changing the active roles.
+- `SHOW GRANTS FOR CURRENT_USER()` also includes active role privileges. An explicit account name shows direct assignments. Add `USING` after `FOR` to expand selected roles without changing session state.
+- Inherited object privileges are combined. Membership lines preserve direct assignments and their ADMIN OPTION. A common ancestor of two roles does not become a direct membership.
 - To inspect default assignments, check `IS_DEFAULT` in `information_schema.APPLICABLE_ROLES` for the current account or read `mysql.default_roles` with appropriate privileges. The output omits `SET DEFAULT ROLE`.
 - Use [SHOW WB AUTH EXPORT](show-wb-auth.md#export-and-restore-assignments) for a replayable assignment graph. [SHOW WB AUTH SOURCES](show-wb-auth.md#inspect-the-current-role-graph) describes one inheritance path per source.
 

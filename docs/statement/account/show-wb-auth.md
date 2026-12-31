@@ -24,6 +24,8 @@ shortest path. When several paths are equally short the traversal uses account
 name and host order. A role reached through two parents contributes its grants
 once. A principal with no object grants can appear with `USAGE`.
 
+For the current account, `information_schema.APPLICABLE_ROLES` lists each applicable membership edge, including distinct parents of a shared role. `ENABLED_ROLES` reports session activation, which can outlive a membership change. The role grant views include inherited sources. Use `SOURCES` to inspect the currently effective paths.
+
 Each statement describes a stored grant or restriction at its source.
 An operation can depend on several sources, the scope of each grant, and
 additional checks such as row policies. Use [SHOW GRANTS](show-grants.md)

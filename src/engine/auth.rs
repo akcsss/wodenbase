@@ -819,6 +819,11 @@ pub fn auth_cache_remember_password(
     password: &str,
     authentication_string: &str,
 ) {
+    // Empty credentials use their own protocol path. Other plugins have
+    // no caching SHA-2 fast exchange. Centralize admission for all writers.
+    if password.is_empty() || !authentication_string.starts_with("$A$") {
+        return;
+    }
     let stage1 = Sha256::digest(password.as_bytes());
     let stage2 = Sha256::digest(stage1);
     let mut digest = [0u8; 32];
@@ -889,16 +894,47 @@ pub fn verify_cached_caching_sha2(
     }) else {
         return false;
     };
-    digests.into_iter().flatten().any(|stage2| {
-        let mut sha = Sha256::new();
-        sha.update(stage2);
-        sha.update(seed);
-        let mut stage1 = sha.finalize();
-        for (byte, challenge) in stage1.iter_mut().zip(token) {
-            *byte ^= challenge;
-        }
-        constant_time_eq(Sha256::digest(stage1).as_slice(), &stage2)
-    })
+    verify_cached_digests(digests, token, seed)
+}
+
+fn verify_cached_digests(digests: [Option<[u8; 32]>; 2], token: &[u8], seed: &[u8]) -> bool {
+    token.len() == 32
+        && digests.into_iter().flatten().any(|stage2| {
+            let mut sha = Sha256::new();
+            sha.update(stage2);
+            sha.update(seed);
+            let mut stage1 = sha.finalize();
+            for (byte, challenge) in stage1.iter_mut().zip(token) {
+                *byte ^= challenge;
+            }
+            constant_time_eq(Sha256::digest(stage1).as_slice(), &stage2)
+        })
+}
+
+/// None requests a full exchange. Snapshot both retained digests and
+/// completeness under one lock, then release it before token verification.
+pub(crate) fn cached_login(account: &UserAccount, token: &[u8], seed: &[u8]) -> Option<bool> {
+    let digests = {
+        let cache = auth_cache().lock().ok()?;
+        let entries = cache.get(&account.key)?;
+        let find = |hash: &str| {
+            entries
+                .iter()
+                .find(|e| e.authentication_string == hash)
+                .map(|e| e.digest)
+        };
+        let primary = if account.authentication_string.is_empty() {
+            None
+        } else {
+            Some(find(&account.authentication_string)?)
+        };
+        let secondary = match account.secondary_authentication_string.as_deref() {
+            None | Some("") => None,
+            Some(hash) => Some(find(hash)?),
+        };
+        [primary, secondary]
+    };
+    Some(verify_cached_digests(digests, token, seed))
 }
 
 /// Auth-cache lookup keyed by *connection identity* (username + peer host).
@@ -1056,10 +1092,8 @@ pub struct UserAccount {
     pub locked_until_ms: Option<u64>,
     #[serde(default)]
     pub user_attributes_json: Option<String>,
-    /// L1: stored as SHA-256 hex of past authentication strings, newest
-    /// first. Capped at the larger of `password_reuse_history` and 32. Each
-    /// entry records when the password was set so the time-window check can
-    /// reject reuse within `password_reuse_time_days`.
+    /// Prior plugin authentication strings, newest first. The current
+    /// credential and its timestamp are stored separately.
     #[serde(default)]
     pub password_history: Vec<PasswordHistoryEntry>,
 }
@@ -1126,16 +1160,33 @@ impl UserAccount {
         }
     }
 
-    /// Push the current authentication string onto the password history
-    /// (newest first), then clamp the history to the larger of
-    /// `password_reuse_history` and 32 (we keep up to 32 entries so the
-    /// per-account override is meaningful even if the global default is 0).
-    pub fn push_password_history(&mut self, hash: &str, now_ms: u64) {
-        let entry = PasswordHistoryEntry {
-            authentication_string: hash.to_string(),
-            changed_ms: now_ms,
-        };
-        self.password_history.insert(0, entry);
+    /// Both password-change statements rotate the same outgoing credential.
+    /// A retained secondary is also part of the history.
+    pub(crate) fn rotate_password(
+        &mut self,
+        new_auth: String,
+        retain: bool,
+    ) -> Result<(), QueryError> {
+        if retain && self.authentication_string.is_empty() {
+            return Err(crate::error::catalog::ER_SECOND_PASSWORD_CANNOT_BE_EMPTY
+                .error("The current password is empty and cannot be retained"));
+        }
+        let now_ms = current_time_ms();
+        let outgoing = std::mem::replace(&mut self.authentication_string, new_auth);
+        if retain {
+            self.secondary_authentication_string = Some(outgoing.clone());
+        }
+        if !outgoing.is_empty() {
+            self.password_history.insert(
+                0,
+                PasswordHistoryEntry {
+                    authentication_string: outgoing,
+                    changed_ms: self.password_last_changed_ms.unwrap_or(now_ms),
+                },
+            );
+        }
+        self.password_last_changed_ms = Some(now_ms);
+        self.password_expired = false;
         let count = self
             .password_reuse_history
             .unwrap_or_else(global_password_history) as usize;
@@ -1151,6 +1202,34 @@ impl UserAccount {
             })
             .map(|(_, entry)| entry)
             .collect();
+        Ok(())
+    }
+
+    /// MySQL's history projection counts the current credential in the
+    /// configured depth. Keep the on-disk prior-credential representation.
+    pub(crate) fn history_rows(&self, now: u64) -> impl Iterator<Item = (u64, &str)> {
+        let depth = usize::from(
+            self.password_reuse_history
+                .unwrap_or_else(global_password_history),
+        );
+        let days = self
+            .password_reuse_time_days
+            .unwrap_or_else(global_password_reuse_interval);
+        let window = u64::from(days) * 86_400_000;
+        self.password_last_changed_ms
+            .filter(|_| !self.authentication_string.is_empty())
+            .map(|ms| (ms, self.authentication_string.as_str()))
+            .into_iter()
+            .chain(
+                self.password_history
+                    .iter()
+                    .map(|h| (h.changed_ms, h.authentication_string.as_str())),
+            )
+            .enumerate()
+            .filter(move |(i, (ms, _))| {
+                *i < depth || (days > 0 && now.saturating_sub(*ms) <= window)
+            })
+            .map(|(_, row)| row)
     }
 
     /// L1: returns true when `candidate` reuses a recent password the
@@ -1472,6 +1551,33 @@ pub struct AuthorizationContext {
     pub authenticated_as: AccountKey,
     pub active_roles: AuthCow<BTreeSet<AccountKey>>,
     pub epoch: u64,
+}
+
+/// A protocol exchange may span network I/O. A weak catalog identity
+/// permits reuse of a match only for the original peer and publication.
+pub struct LoginSelection {
+    pub(crate) plugin: Option<String>,
+    pub(crate) has_password: bool,
+    pub(crate) matched: Option<(std::sync::Weak<AuthCatalog>, String, String, String)>,
+}
+impl LoginSelection {
+    pub(crate) fn account<'a>(
+        &self,
+        catalog: &'a Arc<AuthCatalog>,
+        user: &str,
+        host: &str,
+    ) -> Option<&'a UserAccount> {
+        let (root, login, peer, id) = self.matched.as_ref()?;
+        if root.as_ptr() != Arc::as_ptr(catalog) || login != user || peer != host {
+            return None;
+        }
+        catalog.accounts.get(id)
+    }
+}
+
+pub enum LoginStep {
+    Authenticated(AuthOutcome),
+    FullAuthentication,
 }
 
 #[derive(Debug, Clone)]
@@ -2347,6 +2453,40 @@ impl AuthCatalog {
         self.role_edges_for(account)
             .map(|e| e.from_role.clone())
             .collect()
+    }
+
+    /// Snapshot-local positions for a batch. Call before changing any
+    /// ordinals. Without an admitted index, scan once for the whole batch.
+    pub(crate) fn membership_positions(
+        &self,
+        targets: &BTreeSet<AccountKey>,
+        defaults: bool,
+    ) -> Vec<usize> {
+        let (rows, index, revision) = if defaults {
+            (
+                &self.default_roles,
+                &self.indexes.defaults_by_target,
+                self.indexes.default_revision,
+            )
+        } else {
+            (
+                &self.role_edges,
+                &self.indexes.roles_by_target,
+                self.indexes.role_revision,
+            )
+        };
+        if self.indexes.indexed && revision == rows.revision() {
+            targets
+                .iter()
+                .filter_map(|t| index.get(t))
+                .flat_map(|entries| entries.iter().map(|(i, _)| *i))
+                .collect()
+        } else {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(i, e)| targets.contains(&e.to_account).then_some(i))
+                .collect()
+        }
     }
 
     pub(crate) fn role_edges_for<'a>(
@@ -4709,6 +4849,9 @@ mod tests {
                     .collect::<BTreeSet<_>>()
             };
             assert_eq!(collect(&auth), collect(&scan));
+            let mut indexed = auth.membership_positions(&subset, false);
+            indexed.sort_unstable();
+            assert_eq!(indexed, scan.membership_positions(&subset, false));
             assert_eq!(
                 collect(&scan).len(),
                 scan.grants
