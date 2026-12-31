@@ -482,6 +482,7 @@ impl Database {
         table: &TableSchema,
         txn: TxnView,
         rows: &[Vec<Value>],
+        deferred_id: Option<usize>,
     ) -> Result<Option<usize>, QueryError> {
         if table.is_partitioned() || table.indexes.iter().any(IndexSchema::expanded_unique) {
             let mut seen = table
@@ -515,7 +516,9 @@ impl Database {
         for index in table
             .indexes
             .iter()
-            .filter(|index| index.enforces_uniqueness())
+            // A deferred ID is the entire primary key. Its final, concrete
+            // value is still locked and checked by the consuming writer.
+            .filter(|index| index.enforces_uniqueness() && !(deferred_id.is_some() && index.primary))
         {
             let mut key_ordinals =
                 crate::util::fast_hash::ah_hash_map_with_capacity::<IndexKey, usize>(rows.len());
@@ -526,6 +529,14 @@ impl Database {
                 let key = table.index_key(index, values)?;
                 if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
                     continue;
+                }
+                // A full replay often conflicts immediately. Avoid building
+                // and sorting a large key map just to discover ordinal zero.
+                if ordinal == 0 && rows.len() >= 256 {
+                    match self.check_unique_constraint(table, txn, None, index, key.clone()) {
+                        Err(err) if err.is(crate::error::catalog::ER_DUP_ENTRY) => return Ok(Some(0)),
+                        result => result?,
+                    }
                 }
                 match key_ordinals.entry(key) {
                     hashbrown::hash_map::Entry::Vacant(entry) => {

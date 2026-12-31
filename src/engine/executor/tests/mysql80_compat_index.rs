@@ -427,3 +427,53 @@ fn in_list_select_star_matches_single_point_lookups() {
     // No-match IN returns empty, not the whole table.
     assert!(rows("SELECT * FROM t WHERE a IN (-1, -2)").is_empty());
 }
+
+#[test]
+fn issue509_covering_multi_lookup_keeps_stored_spelling_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE wide(id INT PRIMARY KEY, k VARCHAR(30) COLLATE utf8mb4_0900_ai_ci UNIQUE, body TEXT)").unwrap();
+    let input = (0..400)
+        .map(|n| format!("({n},'É{n:03}','{}')", "body".repeat(128)))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO wide VALUES {input}"))
+        .unwrap();
+    let keys = (0..80)
+        .rev()
+        .map(|n| format!("'e{n:03}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let query = format!("SELECT k FROM wide WHERE k IN ({keys},'é001','missing',NULL) ORDER BY k");
+    let mut reader = SessionContext::default();
+    engine
+        .execute_with_session(
+            &mut reader,
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        )
+        .unwrap();
+    engine.execute_with_session(&mut reader, "BEGIN").unwrap();
+    let read = |s: &mut SessionContext| {
+        super::support::result_rows(engine.execute_with_session(s, &query).unwrap())
+            .into_iter()
+            .map(|r| r[0].to_display_string())
+            .collect::<Vec<_>>()
+    };
+    let mut expected = (0..80).map(|n| format!("É{n:03}")).collect::<Vec<_>>();
+    assert_eq!(read(&mut reader), expected);
+    engine
+        .execute("UPDATE wide SET k='gone' WHERE id=2")
+        .unwrap();
+    assert_eq!(read(&mut reader), expected);
+    let single = engine
+        .execute_with_session(&mut reader, "SELECT k FROM wide WHERE k='e002'")
+        .unwrap();
+    assert_eq!(
+        super::support::result_rows(single)[0][0].to_display_string(),
+        "É002"
+    );
+    engine.execute_with_session(&mut reader, "COMMIT").unwrap();
+    expected.remove(2);
+    assert_eq!(read(&mut reader), expected);
+}

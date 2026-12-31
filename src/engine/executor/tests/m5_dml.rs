@@ -1610,3 +1610,323 @@ fn partitioned_batch_odku_preserves_duplicate_source_order() {
         Value::Int(128)
     );
 }
+
+fn implicit_odku(keys: impl IntoIterator<Item = i32>, update: &str) -> String {
+    let values = keys
+        .into_iter()
+        .enumerate()
+        .map(|(n, k)| format!("({k},{n})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("INSERT INTO t(k,v) VALUES {values} ON DUPLICATE KEY UPDATE {update}")
+}
+
+#[test]
+fn issue509_batch_odku_generated_ids_preserve_first_success_and_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute(
+            "CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,k INT UNIQUE,v INT, INDEX iv(v))",
+        )
+        .unwrap();
+    engine.execute("INSERT INTO t(k,v) VALUES (0,-1)").unwrap();
+    let before = engine.database().dml_stats_snapshot();
+    let sql = implicit_odku(
+        (0..500).map(|k| if k == 250 { 249 } else { k }),
+        "v=VALUES(v)",
+    );
+    assert_eq!(
+        affected(engine.execute_with_session(&mut session, &sql).unwrap()),
+        502
+    );
+    assert_eq!(session.statement_insert_id, 3);
+    assert_eq!(
+        rows(
+            engine
+                .execute_with_session(&mut session, "SELECT LAST_INSERT_ID()")
+                .unwrap()
+        )[0][0]
+            .to_display_string(),
+        "3"
+    );
+    let result = rows(
+        engine
+            .execute("SELECT id,k,v FROM t WHERE k IN (0,1,249,251,499) ORDER BY k")
+            .unwrap(),
+    );
+    assert_eq!(
+        result,
+        [
+            [1, 0, 0],
+            [3, 1, 1],
+            [251, 249, 250],
+            [253, 251, 251],
+            [501, 499, 499]
+        ]
+        .map(|r| r.map(Value::Int).to_vec())
+        .to_vec()
+    );
+    engine
+        .execute_with_session(&mut session, "INSERT INTO t(k,v) VALUES(500,0)")
+        .unwrap();
+    assert_eq!(session.statement_insert_id, 502);
+    let after = engine.database().dml_stats_snapshot();
+    assert_eq!(after.upsert_batch_rows - before.upsert_batch_rows, 498);
+    assert_eq!(
+        after.upsert_batch_fallback_rows - before.upsert_batch_fallback_rows,
+        2
+    );
+}
+
+#[test]
+fn issue509_batch_odku_recovers_after_dense_head_and_short_runs() {
+    for spacing in [0, 50] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_test_engine(dir.path());
+        engine
+            .execute("CREATE TABLE t(id INT PRIMARY KEY,v INT)")
+            .unwrap();
+        let duplicate = |n: i64| {
+            if spacing == 0 {
+                n < 10
+            } else {
+                n % spacing == spacing - 1
+            }
+        };
+        engine
+            .execute(&batch_odku_sql(
+                (0..500).filter(|n| duplicate(*n)).map(|n| (n, -1)),
+            ))
+            .unwrap();
+        let before = engine.database().dml_stats_snapshot();
+        assert_eq!(
+            affected(
+                engine
+                    .execute(&batch_odku_sql((0..500).map(|n| (n, n))))
+                    .unwrap()
+            ),
+            510
+        );
+        let after = engine.database().dml_stats_snapshot();
+        assert!(after.upsert_batch_rows - before.upsert_batch_rows >= 400);
+        assert_eq!(
+            rows(engine.execute("SELECT COUNT(*) FROM t WHERE id=v").unwrap())[0][0],
+            Value::Int(500)
+        );
+    }
+}
+
+#[test]
+fn issue509_batch_odku_step_rollback_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open_strict_test_engine(dir.path());
+        let mut session = SessionContext::default();
+        for sql in [
+            "CREATE TABLE t(k INT UNIQUE,id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,v INT)",
+            "SET auto_increment_increment=3,auto_increment_offset=2",
+            "BEGIN",
+            "SAVEPOINT s",
+        ] {
+            engine.execute_with_session(&mut session, sql).unwrap();
+        }
+        let first = implicit_odku(0..64, "v=VALUES(v)");
+        engine.execute_with_session(&mut session, &first).unwrap();
+        assert_eq!(session.statement_insert_id, 2);
+        engine
+            .execute_with_session(&mut session, "ROLLBACK TO s")
+            .unwrap();
+        engine.execute_with_session(&mut session, &first).unwrap();
+        assert_eq!(session.statement_insert_id, 194);
+        engine.execute_with_session(&mut session, "COMMIT").unwrap();
+        assert_eq!(
+            engine.database().dml_stats_snapshot().upsert_batch_rows,
+            128
+        );
+    }
+    let engine = open_strict_test_engine(dir.path());
+    let result = rows(
+        engine
+            .execute("SELECT count(*),min(id),max(id) FROM t")
+            .unwrap(),
+    );
+    assert_eq!(
+        result[0]
+            .iter()
+            .map(Value::to_display_string)
+            .collect::<Vec<_>>(),
+        ["64", "194", "383"]
+    );
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(&mut session, "INSERT INTO t(k,v) VALUES(64,0)")
+        .unwrap();
+    assert_eq!(session.statement_insert_id, 384);
+}
+
+#[test]
+fn issue509_batch_odku_update_id_and_invalid_input_keep_source_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,k INT UNIQUE,v TINYINT)")
+        .unwrap();
+    engine.execute("INSERT INTO t(k,v) VALUES (0,-1)").unwrap();
+    let jump = implicit_odku(0..64, "id=9000");
+    engine.execute_with_session(&mut session, &jump).unwrap();
+    assert_eq!(session.statement_insert_id, 9001);
+    assert_eq!(
+        engine.database().dml_stats_snapshot().upsert_batch_attempts,
+        0
+    );
+    let bad = implicit_odku(100..230, "v=VALUES(v)");
+    let err = engine.execute_with_session(&mut session, &bad).unwrap_err();
+    assert_eq!(err.code(), 1264);
+    assert_eq!(
+        rows(engine.execute("SELECT COUNT(*) FROM t").unwrap())[0][0],
+        Value::Int(64)
+    );
+    engine
+        .execute_with_session(&mut session, "INSERT INTO t(k,v) VALUES(100,0)")
+        .unwrap();
+    assert_eq!(session.statement_insert_id, 9192);
+}
+
+#[test]
+fn issue509_batch_odku_proposed_ids_and_null_unique_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE t(id INT PRIMARY KEY AUTO_INCREMENT, k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci UNIQUE,v INT)").unwrap();
+    let input = (0..150)
+        .map(|n| match n {
+            0 => "('Café',0)".to_owned(),
+            1 | 2 => "(NULL,0)".to_owned(),
+            80 => "('CAFE',0)".to_owned(),
+            _ => format!("('x{n}',0)"),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("INSERT INTO t(k,v) VALUES {input} ON DUPLICATE KEY UPDATE v=VALUES(id)");
+    assert_eq!(affected(engine.execute(&sql).unwrap()), 151);
+    assert_eq!(
+        rows(engine.execute("SELECT v FROM t WHERE id=1").unwrap())[0][0],
+        Value::Int(81)
+    );
+    assert_eq!(
+        rows(
+            engine
+                .execute("SELECT count(*) FROM t WHERE k IS NULL")
+                .unwrap()
+        )[0][0],
+        Value::Int(2)
+    );
+    assert_eq!(
+        engine.database().dml_stats_snapshot().upsert_batch_rows,
+        149
+    );
+}
+
+#[test]
+fn issue509_batch_odku_exhausted_id_probes_the_allocated_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute(
+            "CREATE TABLE t(id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,k INT UNIQUE,v INT)",
+        )
+        .unwrap();
+    engine.execute("INSERT INTO t VALUES (255,999,-1)").unwrap();
+    for count in [1, 64] {
+        let sql = implicit_odku(0..count, "v=VALUES(v)");
+        assert_eq!(
+            affected(engine.execute(&sql).unwrap()),
+            2 * count as u64 - if count == 64 { 2 } else { 0 }
+        );
+        let result = rows(engine.execute("SELECT id,k,v FROM t").unwrap());
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0]
+                .iter()
+                .map(Value::to_display_string)
+                .collect::<Vec<_>>(),
+            [
+                "255".to_string(),
+                "999".to_string(),
+                (count - 1).to_string()
+            ]
+        );
+    }
+}
+
+#[test]
+fn issue509_late_unique_conflict_does_not_reserve_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE t(id INT PRIMARY KEY AUTO_INCREMENT,k INT UNIQUE,v INT)")
+        .unwrap();
+    let db = engine.database();
+    let table = db.table("test.t").unwrap();
+    let txn = db.begin_txn().unwrap();
+    let input = (0..64)
+        .map(|n| vec![Value::Null, Value::Int(n), Value::Int(n)])
+        .collect::<Vec<_>>();
+    let prepared = db
+        .prepare_insert_rows_for_batch(txn, "test.t", input, Some(0))
+        .unwrap();
+    assert_eq!(
+        db.first_unique_conflict_ordinal(&table, txn, &prepared.rows, Some(0))
+            .unwrap(),
+        None
+    );
+    // Commit a competing business key after the optimistic probe.
+    engine.execute("INSERT INTO t(k,v) VALUES(40,-1)").unwrap();
+    let savepoint = db.statement_savepoint(txn.txn_id).unwrap();
+    assert!(db
+        .insert_prepared_rows_detailed(txn, "test.t", prepared.rows, Some(0))
+        .unwrap()
+        .is_none());
+    db.rollback_to_statement_savepoint(txn.txn_id, savepoint)
+        .unwrap();
+    db.rollback_txn(txn.txn_id).unwrap();
+    let mut session = SessionContext::default();
+    engine
+        .execute_with_session(&mut session, "INSERT INTO t(k,v) VALUES(100,1)")
+        .unwrap();
+    assert_eq!(session.statement_insert_id, 2);
+    assert_eq!(
+        rows(engine.execute("SELECT COUNT(*) FROM t").unwrap())[0][0],
+        Value::Int(2)
+    );
+}
+
+#[test]
+fn issue509_clean_batch_admission_and_next_id() {
+    for n in [63, 64, 65, 500] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_test_engine(dir.path());
+        engine
+            .execute(
+                "CREATE TABLE t(id INT PRIMARY KEY AUTO_INCREMENT,k INT UNIQUE,v INT, KEY iv(v))",
+            )
+            .unwrap();
+        let mut session = SessionContext::default();
+        let sql = implicit_odku(0..n, "v=VALUES(v)");
+        assert_eq!(
+            affected(engine.execute_with_session(&mut session, &sql).unwrap()),
+            n as u64
+        );
+        assert_eq!(session.statement_insert_id, 1);
+        let stats = engine.database().dml_stats_snapshot();
+        assert_eq!(stats.upsert_batch_attempts, u64::from(n >= 64));
+        assert_eq!(stats.upsert_batch_rows, if n >= 64 { n as u64 } else { 0 });
+        assert_eq!(stats.upsert_batch_fallback_rows, 0);
+        engine
+            .execute_with_session(&mut session, "INSERT INTO t(k,v) VALUES(-1,0)")
+            .unwrap();
+        assert_eq!(session.statement_insert_id, n as u64 + 1);
+    }
+}

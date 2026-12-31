@@ -942,3 +942,17 @@ fn flat_bulk_upsert_accounts_rows_and_validates_the_complete_tail() {
         .to_string()
         .contains("parser node budget"));
 }
+
+#[test]
+fn issue509_bulk_odku_statement_clock_matches_canonical_parser() {
+    for rhs in [
+        "NOW()",
+        "now(6)",
+        "CURRENT_TIMESTAMP()",
+        "CURRENT_TIMESTAMP(3)",
+    ] {
+        let sql=format!("INSERT INTO t(k,v) VALUES (1,'one'),(2,'two') ON DUPLICATE KEY UPDATE v=VALUES(v),ts={rhs}");
+        let oracle = parse_statement_via_sqlparser_legacy(&sql).unwrap();
+        assert_eq!(try_parse_bulk_insert(&sql), Some(oracle), "{sql}");
+    }
+}

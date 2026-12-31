@@ -7744,3 +7744,44 @@ fn sip_keeps_composite_probes_for_broad_sources() {
         "a partial IN duplicates the unique probe"
     );
 }
+
+#[test]
+fn issue509_text_in_frequencies_match_scalar_estimates() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE freq_in (v VARCHAR(32) COLLATE utf8mb4_0900_ai_ci)")
+        .unwrap();
+    let rows = (0..64)
+        .map(|i| format!("('É{i:02}'),('e{i:02}'),('e{i:02}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO freq_in VALUES {rows},(NULL)"))
+        .unwrap();
+    engine.execute("ANALYZE TABLE freq_in").unwrap();
+    let mut schema = (*engine.db_for_tests().table("freq_in").unwrap()).clone();
+    let mut values = (0..90)
+        .map(|i| Value::String(format!("e{i:02}")))
+        .collect::<Vec<_>>();
+    for collation in ["utf8mb4_0900_ai_ci", "utf8mb4_bin", "utf8mb4_general_ci"] {
+        schema.columns[0].collation = Some(collation.into());
+        for source in [
+            crate::storage::FrequencySource::Exact,
+            crate::storage::FrequencySource::Sample,
+            crate::storage::FrequencySource::LowerBound,
+        ] {
+            schema.stats.columns.get_mut("v").unwrap().frequency.source = source;
+            let scalar = values
+                .iter()
+                .map(|v| estimate_eq_rows(&schema, "v", v, 193.0))
+                .sum::<f64>();
+            assert_eq!(
+                estimate::estimate_text_in_sum(&schema, "v", &values, 193.0),
+                Some(scalar)
+            );
+        }
+    }
+    values.push(Value::Int(1));
+    assert!(estimate::estimate_text_in_sum(&schema, "v", &values, 193.0).is_none());
+}

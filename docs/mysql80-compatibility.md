@@ -473,7 +473,23 @@ UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
 
 ### INSERT Family
 
-**✅ Multi-row INSERT, `IGNORE`, `REPLACE`, `ON DUPLICATE KEY UPDATE` + 8.0.19 row aliases, and the `PARTITION` clause.** ODKU with at least 64 rows and no partitioning/AUTO_INCREMENT/FK/triggers/RETURNING batches writes at the earliest conflict boundary by default; `WB_BATCH_ODKU=0` falls back to the row-by-row oracle; when the safety gate is not met, the old path is taken automatically.
+**✅ Multi-row INSERT, `IGNORE`, `REPLACE`, `ON DUPLICATE KEY UPDATE` + 8.0.19 row aliases, and the `PARTITION` clause.**
+
+For `INSERT … ON DUPLICATE KEY UPDATE` (ODKU) with at least 64 input
+rows, the engine can batch consecutive inserts up to the first unique-key
+conflict. It processes duplicates in source order and can resume batching
+after a run of updates. Set `WB_BATCH_ODKU=0` at startup to use row-by-row
+execution for comparison.
+
+Tables without auto-increment columns and batches with explicit positive
+IDs can use this optimization. An insert can also omit a single-column
+auto-increment primary key on an unpartitioned table when the update
+leaves that column unchanged and other unique keys are independent of it.
+The engine checks the generated keys under lock before advancing the
+counter. Duplicate updates still consume a candidate ID. Cases requiring
+triggers, child foreign-key checks, `IGNORE` or `RETURNING` use separate
+paths. Generated IDs with complex constraints, expression defaults or
+mixed explicit and generated inputs use row-by-row execution.
 
 AUTO_INCREMENT uses a MySQL 8.0-style persisted tiering: an atomic in-memory
 counter per table performs allocation, high-water changes are written as

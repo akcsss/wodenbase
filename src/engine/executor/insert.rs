@@ -2616,6 +2616,43 @@ fn batch_has_explicit_auto_ids(
         })
 }
 
+/// The probe may ignore the primary key only when the allocator supplies
+/// that entire key and every other unique key is independent of it.
+fn deferred_odku_id(
+    db: &Database,
+    table: &TableSchema,
+    columns: Option<&[String]>,
+    updates: &[crate::parser::Assignment],
+) -> Option<usize> {
+    let id = table.auto_increment_column_index()?;
+    let name = &table.columns[id].name;
+    if columns?.iter().any(|c| c.eq_ignore_ascii_case(name))
+        || table.is_partitioned()
+        || table.primary_key.len() != 1
+        || !table.primary_key[0].eq_ignore_ascii_case(name)
+        || table.pending_primary_key.is_some()
+        || !table.check_constraints.is_empty()
+        || crate::engine::rls::might_require_binding(db, table)
+        || table.columns.iter().any(|c| {
+            c.generated_expr.is_some()
+                || c.default_expr.is_some()
+                || c.state == crate::storage::ColumnState::Dropped
+        })
+        || table.indexes.iter().any(|index| {
+            index.predicate.is_some()
+                || index.has_expression_parts()
+                || index.expanded_unique()
+                || (index.enforces_uniqueness()
+                    && !index.primary
+                    && index.columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+        })
+        || odku_changed_columns(table, updates).ok()?.contains(&id)
+    {
+        return None;
+    }
+    Some(id)
+}
+
 fn can_use_batch_odku(
     table: &TableSchema,
     row_count: usize,
@@ -2641,6 +2678,7 @@ fn execute_batch_odku(
     table_name: &str,
     columns: Option<&[String]>,
     source_rows: Vec<Vec<Value>>,
+    deferred_id: Option<usize>,
     updates: &[crate::parser::Assignment],
     insert_alias: Option<&crate::parser::InsertAlias>,
     view_check_predicate: Option<&Expr>,
@@ -2649,47 +2687,97 @@ fn execute_batch_odku(
     let column_indexes = insert_column_indexes(table, columns)?;
     let missing_required = missing_required_columns(table, &column_indexes);
     let total_rows = source_rows.len();
-    let mut full_rows = Vec::with_capacity(source_rows.len());
-    let full_width_identity = table.visible_column_count() == table.columns.len()
-        && column_indexes.len() == table.columns.len()
-        && column_indexes
-            .iter()
-            .enumerate()
-            .all(|(expected, actual)| expected == *actual);
-    let row_defaults = row_default_plans(&table, &column_indexes)?;
-    for row in source_rows {
-        crate::engine::cancel::check_cancelled()?;
-        if row.len() != column_indexes.len() {
-            return Err(error(
-                crate::error::catalog::ER_WRONG_VALUE_COUNT_ON_ROW,
-                "column count does not match value count",
-            ));
+    let prepare = |rows: Vec<Vec<Value>>| {
+        let mut full_rows = Vec::with_capacity(rows.len());
+        let full_width_identity = table.visible_column_count() == table.columns.len()
+            && column_indexes.len() == table.columns.len()
+            && column_indexes
+                .iter()
+                .enumerate()
+                .all(|(expected, actual)| expected == *actual);
+        let row_defaults = row_default_plans(&table, &column_indexes)?;
+        for row in rows {
+            crate::engine::cancel::check_cancelled()?;
+            if row.len() != column_indexes.len() {
+                return Err(error(
+                    crate::error::catalog::ER_WRONG_VALUE_COUNT_ON_ROW,
+                    "column count does not match value count",
+                ));
+            }
+            if full_width_identity {
+                full_rows.push(row);
+                continue;
+            }
+            let mut values = table
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| {
+                    if column.default_expr.is_some() && column_indexes.contains(&index) {
+                        Value::Null
+                    } else {
+                        resolve_column_default(column)
+                    }
+                })
+                .collect::<Vec<_>>();
+            for (idx, value) in column_indexes.iter().copied().zip(row) {
+                values[idx] = value;
+            }
+            materialize_row_defaults(db, &table, &mut values, &row_defaults)?;
+            enforce_missing_required_columns(table, &mut values, &missing_required, false)?;
+            full_rows.push(values);
         }
-        if full_width_identity {
-            full_rows.push(row);
-            continue;
-        }
-        let mut values = table
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                if column.default_expr.is_some() && column_indexes.contains(&index) {
-                    Value::Null
-                } else {
-                    resolve_column_default(column)
-                }
-            })
-            .collect::<Vec<_>>();
-        for (idx, value) in column_indexes.iter().copied().zip(row) {
-            values[idx] = value;
-        }
-        materialize_row_defaults(db, &table, &mut values, &row_defaults)?;
-        enforce_missing_required_columns(table, &mut values, &missing_required, false)?;
-        full_rows.push(values);
-    }
 
-    let prepared = db.prepare_insert_rows_for_batch(txn, table_name, full_rows)?;
+        db.prepare_insert_rows_for_batch(txn, table_name, full_rows, deferred_id)
+    };
+    // Keep the original values until speculative coercion has succeeded.
+    // Warnings, invalid input or a tight budget require the original row
+    // order, including allocation for any successful rows before an error.
+    let mut workspace = super::mem_budget::ScopedCharge::new(0);
+    let mut prepared = if deferred_id.is_some() {
+        let bytes = source_rows.iter().fold(0usize, |total, row| {
+            let width = table
+                .columns
+                .len()
+                .saturating_mul(std::mem::size_of::<Value>());
+            total.saturating_add(
+                super::mem_budget::estimate_row_bytes(row)
+                    .saturating_add(width)
+                    .saturating_mul(2),
+            )
+        });
+        let probe = if missing_required.is_empty() && workspace.add(bytes).is_ok() {
+            crate::engine::api::try_silent_conversion(|| prepare(source_rows.clone()).ok())
+        } else {
+            None
+        };
+        let Some(prepared) = probe else {
+            drop(workspace);
+            db.dml_stats()
+                .record_upsert_batch_fallback_rows(total_rows as u64);
+            crate::engine::api::record_statement_odku_legacy_rows(total_rows as u64);
+            return execute_insert_with_conflict_legacy(
+                db,
+                txn,
+                table_name,
+                columns,
+                source_rows,
+                false,
+                false,
+                Some(updates),
+                insert_alias,
+                view_check_predicate,
+                None,
+                None,
+                target_alias,
+                false,
+            );
+        };
+        drop(source_rows);
+        prepared
+    } else {
+        prepare(source_rows)?
+    };
     debug_assert_eq!(prepared.table_id, table.id);
     db.dml_stats().record_upsert_batch_attempt();
     crate::engine::api::record_statement_odku_batch_attempt();
@@ -2699,104 +2787,75 @@ fn execute_batch_odku(
     let mut batch_inserted = 0u64;
     let mut cursor = 0usize;
     let mut low_yield_probes = 0usize;
+    let mut backoff = BATCH_ODKU_MIN_ROWS;
+    let mut window = BATCH_ODKU_MAX_ROWS;
     while cursor < total_rows {
         crate::engine::cancel::check_cancelled()?;
         let remaining = total_rows - cursor;
-        if remaining < BATCH_ODKU_MIN_ROWS || low_yield_probes >= BATCH_ODKU_MAX_LOW_YIELD_PROBES {
-            let fallback = prepared.rows[cursor..].to_vec();
-            db.dml_stats()
-                .record_upsert_batch_fallback_rows(fallback.len() as u64);
-            crate::engine::api::record_statement_odku_legacy_rows(fallback.len() as u64);
-            affected += legacy_odku_affected(execute_insert_rows_with_ids::<false>(
-                db,
-                None,
+        let mut end = total_rows;
+        if remaining >= BATCH_ODKU_MIN_ROWS && low_yield_probes >= BATCH_ODKU_MAX_LOW_YIELD_PROBES {
+            // Dense duplicate runs often end before the statement does.
+            // Resume probing after geometrically increasing legacy windows.
+            end = (cursor + backoff).min(total_rows);
+            backoff = (backoff * 2).min(BATCH_ODKU_MAX_ROWS);
+            window = BATCH_ODKU_MIN_ROWS;
+            low_yield_probes = 0;
+        } else if remaining >= BATCH_ODKU_MIN_ROWS {
+            let chunk_end = (cursor + window).min(total_rows);
+            let conflict = db.first_unique_conflict_ordinal(
+                table,
                 txn,
-                table_name,
-                columns,
-                fallback,
-                false,
-                false,
-                Some(updates),
-                insert_alias,
-                view_check_predicate,
-                None,
-                None,
-                target_alias,
-                true,
-                &mut ids,
-            )?)?;
-            break;
-        }
-
-        let chunk_end = (cursor + BATCH_ODKU_MAX_ROWS).min(total_rows);
-        let conflict =
-            db.first_unique_conflict_ordinal(table, txn, &prepared.rows[cursor..chunk_end])?;
-        let batch_len = conflict.unwrap_or(chunk_end - cursor);
-
-        if batch_len >= BATCH_ODKU_MIN_ROWS {
-            let savepoint = db.statement_savepoint(txn.txn_id)?;
-            let batch_rows = prepared.rows[cursor..cursor + batch_len].to_vec();
-            match db.insert_prepared_rows_detailed(txn, table_name, batch_rows) {
-                Ok(_) => {
-                    ids.last_copied = auto_increment_row_id(
-                        &prepared.rows[cursor + batch_len - 1],
-                        table.auto_increment_column_index(),
-                    );
+                &prepared.rows[cursor..chunk_end],
+                deferred_id,
+            )?;
+            let batch_len = conflict.unwrap_or(chunk_end - cursor);
+            // Admission already paid for preparation. A shorter prefix can
+            // still amortize an append. Bound re-probes after short runs.
+            let mut replaying_chunk = false;
+            if batch_len >= BATCH_ODKU_MIN_ROWS / 2 {
+                let savepoint = db.statement_savepoint(txn.txn_id)?;
+                let batch_rows = prepared.rows[cursor..cursor + batch_len].to_vec();
+                if let Some(inserted) =
+                    db.insert_prepared_rows_detailed(txn, table_name, batch_rows, deferred_id)?
+                {
+                    if ids.first_generated == 0 {
+                        ids.first_generated = inserted.first_insert_id;
+                    }
+                    ids.last_copied = inserted.last_copied_insert_id;
                     affected += batch_len as u64;
                     batch_inserted += batch_len as u64;
                     cursor += batch_len;
                     low_yield_probes = 0;
+                    backoff = BATCH_ODKU_MIN_ROWS;
                     db.dml_stats().record_upsert_batch_rows(batch_len as u64);
                     crate::engine::api::record_statement_odku_batched_rows(batch_len as u64);
-                }
-                Err(err) if err.is(crate::error::catalog::ER_DUP_ENTRY) => {
+                    if conflict.is_none() {
+                        window = (window * 2).min(BATCH_ODKU_MAX_ROWS);
+                        continue;
+                    }
+                    window = (batch_len * 2).clamp(BATCH_ODKU_MIN_ROWS, BATCH_ODKU_MAX_ROWS);
+                    end = cursor + 1;
+                } else {
+                    replaying_chunk = true;
                     db.rollback_to_statement_savepoint(txn.txn_id, savepoint)?;
-                    db.dml_stats().record_upsert_batch_race_rollback();
-                    crate::engine::api::record_statement_odku_race_rollback();
-                    let fallback = prepared.rows[cursor..].to_vec();
-                    db.dml_stats()
-                        .record_upsert_batch_fallback_rows(fallback.len() as u64);
-                    crate::engine::api::record_statement_odku_legacy_rows(fallback.len() as u64);
-                    affected += legacy_odku_affected(execute_insert_rows_with_ids::<false>(
-                        db,
-                        None,
-                        txn,
-                        table_name,
-                        columns,
-                        fallback,
-                        false,
-                        false,
-                        Some(updates),
-                        insert_alias,
-                        view_check_predicate,
-                        None,
-                        None,
-                        target_alias,
-                        true,
-                        &mut ids,
-                    )?)?;
-                    break;
                 }
-                Err(err) => return Err(err),
+            } else {
+                low_yield_probes += 1;
+                window = BATCH_ODKU_MIN_ROWS;
+                end = cursor + batch_len + 1;
             }
-        } else {
-            low_yield_probes += 1;
+            if conflict.is_some() && !replaying_chunk {
+                db.dml_stats().record_upsert_batch_conflict_row();
+                crate::engine::api::record_statement_odku_conflict_row();
+            }
         }
-
-        let Some(conflict_ordinal) = conflict else {
-            continue;
-        };
-        let rows_through_conflict = if batch_len >= BATCH_ODKU_MIN_ROWS {
-            1
-        } else {
-            conflict_ordinal + 1
-        };
-        let end = (cursor + rows_through_conflict).min(total_rows);
-        let fallback = prepared.rows[cursor..end].to_vec();
-        db.dml_stats().record_upsert_batch_conflict_row();
+        // Only the unallocated originals reach the duplicate-update oracle.
+        let fallback = prepared.rows[cursor..end]
+            .iter_mut()
+            .map(std::mem::take)
+            .collect::<Vec<_>>();
         db.dml_stats()
             .record_upsert_batch_fallback_rows(fallback.len() as u64);
-        crate::engine::api::record_statement_odku_conflict_row();
         crate::engine::api::record_statement_odku_legacy_rows(fallback.len() as u64);
         affected += legacy_odku_affected(execute_insert_rows_with_ids::<false>(
             db,
@@ -2814,6 +2873,7 @@ fn execute_batch_odku(
             None,
             target_alias,
             true,
+            Some(cursor),
             &mut ids,
         )?)?;
         cursor = end;
@@ -2876,20 +2936,28 @@ pub(super) fn execute_insert_with_conflict(
         replace,
         on_duplicate,
         returning_clause,
-    ) && batch_has_explicit_auto_ids(&table, columns, &source_rows)
-    {
-        return execute_batch_odku(
-            db,
-            txn,
-            &table,
-            table_name,
-            columns,
-            source_rows,
-            on_duplicate.expect("batch ODKU requires assignments"),
-            insert_alias,
-            view_check_predicate,
-            target_alias,
-        );
+    ) {
+        let updates = on_duplicate.expect("batch ODKU requires assignments");
+        let deferred_id = if txn.txn_id != 0 && view_check_predicate.is_none() {
+            deferred_odku_id(db, &table, columns, updates)
+        } else {
+            None
+        };
+        if deferred_id.is_some() || batch_has_explicit_auto_ids(&table, columns, &source_rows) {
+            return execute_batch_odku(
+                db,
+                txn,
+                &table,
+                table_name,
+                columns,
+                source_rows,
+                deferred_id,
+                updates,
+                insert_alias,
+                view_check_predicate,
+                target_alias,
+            );
+        }
     }
     if on_duplicate.is_some() && source_rows.len() >= BATCH_ODKU_MIN_ROWS {
         db.dml_stats()
@@ -2992,6 +3060,7 @@ pub(super) fn execute_insert_rows<const TRIGGERS: bool>(
         returning_clause,
         target_alias,
         rows_prepared,
+        None,
         &mut ids,
     )?;
     crate::engine::api::set_statement_insert_id(ids.first_generated);
@@ -3027,6 +3096,7 @@ fn execute_insert_rows_with_ids<const TRIGGERS: bool>(
     returning_clause: Option<&crate::parser::ReturningClause>,
     target_alias: Option<&str>,
     rows_prepared: bool,
+    batch_offset: Option<usize>,
     ids: &mut InsertStatementIds,
 ) -> Result<QueryResponse, QueryError> {
     let table = db.table(table_name)?.clone();
@@ -3061,7 +3131,9 @@ fn execute_insert_rows_with_ids<const TRIGGERS: bool>(
     let needs_image = TRIGGERS || returning_clause.is_some();
     let row_defaults = row_default_plans(&table, &column_indexes)?;
     'source: for (row_index, row) in source_rows.into_iter().enumerate() {
-        let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(row_index + 1);
+        let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(
+            batch_offset.unwrap_or(0) + row_index + 1,
+        );
         crate::engine::cancel::check_cancelled()?;
         let expected = if rows_prepared {
             table.columns.len()
@@ -3124,7 +3196,8 @@ fn execute_insert_rows_with_ids<const TRIGGERS: bool>(
         // LOAD general rows carry a full-width layout but can still contain
         // strings. Conflict probes must see the same typed keys as storage,
         // including when only DELETE triggers activated this path.
-        if on_duplicate.is_some() || replace {
+        // Only the prepared ODKU batch already performed both steps.
+        if batch_offset.is_none() && (on_duplicate.is_some() || replace) {
             db.coerce_row_for_load(&table, &mut values)?;
             db.materialize_generated_columns_for_insert(&table, &mut values)?;
         }
@@ -3175,7 +3248,7 @@ fn execute_insert_rows_with_ids<const TRIGGERS: bool>(
                 continue;
             }
         }
-        let candidate_id = if TRIGGERS
+        let mut candidate_id = if TRIGGERS
             && on_duplicate.is_some_and(|updates| {
                 table.auto_increment_column_index().is_some_and(|idx| {
                     duplicate_reads_auto_candidate(updates, &table, idx, alias_binding.as_ref())
@@ -3187,6 +3260,8 @@ fn execute_insert_rows_with_ids<const TRIGGERS: bool>(
         };
         let mut deleted = 0u64;
         let mut inserted = loop {
+            crate::engine::cancel::check_cancelled()?;
+            let mut attempted_id = 0;
             // Preserve the existing IGNORE boundary: BEFORE INSERT failures propagate.
             let row_savepoint = if (ignore || replace || on_duplicate.is_some()) && txn.txn_id != 0
             {
@@ -3209,6 +3284,8 @@ fn execute_insert_rows_with_ids<const TRIGGERS: bool>(
                     deleted = count;
                     inserted
                 })
+            } else if on_duplicate.is_some() && table.auto_increment_column_index().is_some() {
+                db.insert_odku_row_detailed(txn, table_name, &values, &mut attempted_id)
             } else {
                 db.insert_rows_detailed(txn, table_name, vec![values.clone()])
             };
@@ -3221,6 +3298,20 @@ fn execute_insert_rows_with_ids<const TRIGGERS: bool>(
                         db.rollback_to_statement_savepoint(txn.txn_id, savepoint)?;
                     }
                     if let Some(updates) = on_duplicate {
+                        // Probe the key storage actually tried. At the integer
+                        // limit the allocator may reuse the last value, so a
+                        // NULL probe would miss the same conflict forever.
+                        if attempted_id != 0 {
+                            let idx = table
+                                .auto_increment_column_index()
+                                .expect("generated ID column");
+                            values[idx] = if table.columns[idx].unsigned {
+                                Value::UInt(attempted_id)
+                            } else {
+                                Value::Int(attempted_id as i64)
+                            };
+                            candidate_id = attempted_id;
+                        }
                         let Some(row) =
                             find_insert_conflicts(db, txn, &table, &values, true)?.pop()
                         else {
