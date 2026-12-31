@@ -5856,8 +5856,9 @@ pub(super) fn execute_grace_hash_join(
     // Route and write. WS-P0-4: NULL keys are hash-scattered by row ordinal across the P partitions (semantics unchanged;
     // NULL keys never hit the bucket table, and the outer preserved side NULL-extends independently per partition); `WB_HASH_JOIN_PARALLEL_NULL_KEY_SCATTER=off`
     // falls back to the old "NULL → partition 0" behavior (differential testing).
+    let mut prefixes = vec![crate::engine::executor::select::grace::GraceHashPrefix::default(); p];
     for (idx, row) in build_rows.iter().enumerate() {
-        let pi = partition_for_grace_row(
+        let (pi, hash) = partition_for_grace_row(
             spec.build_keys,
             spec.null_safe,
             spec.build_key_plan.as_ref(),
@@ -5865,11 +5866,12 @@ pub(super) fn execute_grace_hash_join(
             p_u64,
             idx as u64,
             depth,
-        )? as usize;
+        )?;
+        prefixes[pi].observe(hash);
         build_writers.append_row(pi, row)?;
     }
     for (idx, row) in probe_rows.iter().enumerate() {
-        let pi = partition_for_grace_row(
+        let (pi, _) = partition_for_grace_row(
             spec.probe_keys,
             spec.null_safe,
             spec.probe_key_plan.as_ref(),
@@ -5877,7 +5879,7 @@ pub(super) fn execute_grace_hash_join(
             p_u64,
             idx as u64,
             depth,
-        )? as usize;
+        )?;
         probe_writers.append_row(pi, row)?;
     }
 
@@ -5893,7 +5895,7 @@ pub(super) fn execute_grace_hash_join(
 
     let mut out = Vec::new();
     let mut output_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
-    for i in 0..p {
+    for (i, prefix) in prefixes.into_iter().enumerate() {
         let mut input_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
         let build_part = read_join_partition(
             &tmp.path().join(format!("build-{i}")),
@@ -5908,28 +5910,36 @@ pub(super) fn execute_grace_hash_join(
         if build_part.is_empty() && probe_part.is_empty() {
             continue;
         }
-        // Per-partition recursion check: still over the threshold means another grace repartition.
+        // Repartition only when another radix can shrink the overflowing build.
         let still_too_big = build_part.len() as u64 > limits.max_build_rows
             || estimate_rows_bytes(&build_part) > limits.mem_limit_bytes;
-        let part_rows = if still_too_big {
-            HASH_JOIN_GRACE_REPARTITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            execute_grace_hash_join(
-                db,
-                spec,
-                limits,
-                build_part,
-                probe_part,
-                depth + 1,
-                Some(input_charge),
-            )?
-        } else {
-            let _scope = MaterializationChargeScope::enter();
-            let rows = with_strict_plan_row_output_accounting(true, || {
-                do_in_memory_hash_join(spec, build_part, probe_part, limits, false)
-            })?;
-            drop(input_charge);
-            rows
-        };
+        let part_rows =
+            if still_too_big && !limits.fallback_error && prefix.covers(build_part.len()) {
+                let rows =
+                    execute_chunked_hot_partition_hash_join(spec, limits, build_part, probe_part)?;
+                drop(input_charge);
+                rows
+            } else if still_too_big {
+                if depth + 1 < limits.grace_max_depth {
+                    HASH_JOIN_GRACE_REPARTITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                execute_grace_hash_join(
+                    db,
+                    spec,
+                    limits,
+                    build_part,
+                    probe_part,
+                    depth + 1,
+                    Some(input_charge),
+                )?
+            } else {
+                let _scope = MaterializationChargeScope::enter();
+                let rows = with_strict_plan_row_output_accounting(true, || {
+                    do_in_memory_hash_join(spec, build_part, probe_part, limits, false)
+                })?;
+                drop(input_charge);
+                rows
+            };
         for row in &part_rows {
             output_charge.add(materialized_plan_row_charge(row))?;
         }
@@ -6231,27 +6241,24 @@ pub(super) fn partition_for_grace_row(
     p: u64,
     row_idx: u64,
     depth: u32,
-) -> Result<u64, QueryError> {
+) -> Result<(usize, Option<u64>), QueryError> {
     let key = compute_join_key_with_plan(keys, null_safe, key_plan, row)?;
     match key {
-        // Recursive Grace repartitioning must not reuse the first-level
-        // partition function. Reusing `stable_hash_keys(key) % p` routes
-        // every row in a parent partition straight back into one child,
-        // so recursion never reduces the working set and eventually falls
-        // through to the quadratic NLJ fallback. A depth-specific stable
-        // seed keeps equal build/probe keys co-located while giving every
-        // recursion level an independent distribution.
-        Some(k) => Ok(crate::engine::executor::select::grace::partition_for_hash(
-            stable_hash_keys(k.as_slice()),
-            depth,
-            p,
-        )),
+        Some(key) => {
+            let hash = stable_hash_keys(key.as_slice());
+            let partition =
+                crate::engine::executor::select::grace::partition_for_hash(hash, depth, p);
+            Ok((partition as usize, Some(hash)))
+        }
         None => {
             if hash_join_parallel_null_key_scatter_enabled() {
                 record_hash_join_parallel_null_scattered();
-                Ok(grace_null_scatter_partition(row_idx, p, depth))
+                Ok((
+                    grace_null_scatter_partition(row_idx, p, depth) as usize,
+                    None,
+                ))
             } else {
-                Ok(0)
+                Ok((0, None))
             }
         }
     }

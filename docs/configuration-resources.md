@@ -855,7 +855,9 @@ Supported options include the following.
   represent the value as canonical decimal text or `AUTO`. Omit the
   startup option for automatic sizing;
 - `hash_join_grace_partitions`: `2..=256`;
-- `hash_join_grace_max_depth`: `1..=8`, default `4`;
+- `hash_join_grace_max_depth`: `1..=8`, default `4`. This is an upper bound.
+  If an overflowing build prefix has a single routing hash, another radix
+  cannot split it and Grace can switch directly to bounded chunks.
 - `hash_join_parallelism` accepts `1..=64` or SQL `'AUTO'` (the default parallel degree capped at eight). Both costing and execution use this policy.
 - `hash_join_work_area`: enabled by default, can be set explicitly to `OFF` as a
   compatibility escape switch;
@@ -872,9 +874,15 @@ Supported options include the following.
 `vec_hash_join_hits` counts the materialized vector path.
 Hash Join grant, peak charge, spill bytes read/written, Grace
 depth/repartitioning, hot partition chunking, and memory rejection sources can be
-inspected with `information_schema.WB_ENGINE_STATUS`. After a query completes, fails,
-or is canceled, operator charges should return to zero; temporary spill files are
-cleaned up by the query lifecycle.
+inspected with `information_schema.WB_ENGINE_STATUS`.
+`hash_join_grace_repartitions` counts recursive partitioning passes.
+A direct switch to chunked replay increments `hash_join_skew_chunks` for
+each attempted build chunk without counting a repartition. Vector partition
+writes split wide inputs into blocks. A single row may exceed the block
+target and remains subject to hard memory admission.
+
+After a query completes, fails, or is canceled, operator charges should return
+to zero. The query lifecycle cleans up temporary spill files.
 
 `temp_disk_reserve_pct` (`WB_TEMP_DISK_RESERVE_PCT`) defaults to `2` and
 accepts `0..=90`. Spill admission keeps that percentage of the filesystem's

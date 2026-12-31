@@ -1,6 +1,7 @@
 //! grace join execution and preparation.
 
 use super::*;
+use crate::engine::executor::select::grace::GraceHashPrefix;
 
 /// Aggregate recursive partition writes and every replay on behalf of the
 /// root join. Workers share only their parent's counters. Restore the caller
@@ -128,7 +129,7 @@ impl BatchOperator for VecJoinSpillBatchStream {
     fn next_batch(&mut self) -> Result<Option<Batch>, QueryError> {
         if let Some(reader) = self.columnar_reader.as_mut() {
             crate::engine::cancel::check_cancelled()?;
-            let Some(first) =
+            let Some(mut first) =
                 crate::engine::executor::vec::spill::read_owned_batch(reader, self.schema.clone())?
             else {
                 self.close_columnar_reader();
@@ -142,8 +143,13 @@ impl BatchOperator for VecJoinSpillBatchStream {
             // useful probe morsel. Coalesce bounded blocks before the join so
             // codec compression does not multiply hash-kernel/batch overhead.
             let mut rows = first.num_rows();
-            let mut charge = reader.memory_charge();
-            charge.add_force(first.resident_bytes())?;
+            let mut charge = if let Some(charge) = first.take_unique_query_charge() {
+                charge
+            } else {
+                let mut charge = reader.memory_charge();
+                charge.add_force(first.resident_bytes())?;
+                charge
+            };
             let (mut columns, owner) = first.into_columns()?.into_parts();
             drop(owner);
             let mut bytes = columns
@@ -300,25 +306,33 @@ pub(super) fn drain_vec_join_build_with_index_bytes(
         mem_budget::current_budget().map(|budget| budget.limit().max(replay_progress_bytes));
     let mut rows = 0u64;
     let mut bytes = 0u64;
-    while let Some(batch) = build.next_batch()? {
+    while let Some(mut batch) = build.next_batch()? {
         crate::engine::cancel::check_cancelled()?;
         let batch_rows = batch.visible_rows() as u64;
         rows = rows.saturating_add(batch_rows);
-        let batch_bytes =
-            (batch.memory_bytes() as u64).saturating_add(index_bytes_per_row.map_or_else(
-                || vec_hash_join::estimate_build_index_bytes(batch_rows),
-                |bytes| bytes.saturating_mul(batch_rows),
-            ));
+        let payload = batch.memory_bytes();
+        let batch_bytes = (payload as u64).saturating_add(index_bytes_per_row.map_or_else(
+            || vec_hash_join::estimate_build_index_bytes(batch_rows),
+            |bytes| bytes.saturating_mul(batch_rows),
+        ));
         bytes = bytes.saturating_add(batch_bytes);
         let resident_bytes = batch_bytes.min(usize::MAX as u64) as usize;
-        let memory_wants_spill = match memory_charge.add(resident_bytes) {
+        // Decoded spill blocks already paid for their columns. Move that
+        // reservation into the build lifetime, including after the collector
+        // consumes the input. Metadata must never offset the index allowance.
+        let mut additional = resident_bytes;
+        if let Some(mut owned) = batch.take_unique_query_charge() {
+            additional = additional.saturating_sub(owned.charged().min(payload));
+            memory_charge.absorb(&mut owned);
+        }
+        let memory_wants_spill = match memory_charge.add(additional) {
             Ok(()) => false,
             Err(_) => {
                 // The crossing batch already belongs to this operator. Keep
                 // it attributed while Grace writes it out, but force may only
                 // cross soft watermarks; the unified hard target can still
                 // terminate the SQL with 1037.
-                memory_charge.add_force(resident_bytes)?;
+                memory_charge.add_force(additional)?;
                 // A replay partition needs a bounded minimum work area even
                 // when its blocking ancestors occupy the shared soft quota.
                 // Repartitioning an already tiny input cannot release those
@@ -715,29 +729,74 @@ impl VecJoinSpillWriterPool {
         batch: &Batch,
         indices: &[usize],
     ) -> Result<(), QueryError> {
-        let mut payload = 0usize;
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let mut variable = smallvec::SmallVec::<[&ColumnVector; 8]>::new();
         let mut native = true;
         for column in batch.columns() {
             match column {
-                ColumnVector::Utf8 { offsets, .. }
-                | ColumnVector::Bytes { offsets, .. }
-                | ColumnVector::Json { offsets, .. }
-                | ColumnVector::Geometry { offsets, .. }
-                | ColumnVector::Vector { offsets, .. } => {
-                    for &row in indices {
-                        payload =
-                            payload.saturating_add((offsets[row + 1] - offsets[row]) as usize);
-                    }
-                }
-                ColumnVector::Generic { .. } | ColumnVector::DecimalWide { .. } => {
-                    native = false;
-                    for &row in indices {
-                        payload = payload.saturating_add(column.owned_value_bytes(row));
-                    }
-                }
-                _ => {}
+                ColumnVector::Generic { .. } | ColumnVector::DecimalWide { .. } => native = false,
+                ColumnVector::Utf8 { .. }
+                | ColumnVector::Bytes { .. }
+                | ColumnVector::Json { .. }
+                | ColumnVector::Geometry { .. }
+                | ColumnVector::Vector { .. } => {}
+                _ => continue,
             }
+            variable.push(column);
         }
+        // Limit the gather itself, including duplicate physical row ids. A
+        // single wider row still goes through hard admission to make progress.
+        let limit = self.block_limit();
+        let fixed = batch
+            .columns()
+            .len()
+            .saturating_mul(std::mem::size_of::<i128>() + 2)
+            .saturating_add(std::mem::size_of::<usize>());
+        if variable.is_empty() {
+            for block in indices.chunks((limit / fixed).max(1)) {
+                self.append_block(partition, batch, block, 0, true)?;
+            }
+            return Ok(());
+        }
+        let mut start = 0;
+        let mut payload = 0usize;
+        for (i, &row) in indices.iter().enumerate() {
+            let row_bytes = variable.iter().fold(0usize, |bytes, column| {
+                let owned = column.owned_value_bytes(row);
+                bytes.saturating_add(match column {
+                    ColumnVector::Generic { .. } | ColumnVector::DecimalWide { .. } => owned,
+                    _ => owned - std::mem::size_of::<Value>(),
+                })
+            });
+            let size = (i - start + 1)
+                .saturating_mul(fixed)
+                .saturating_add(payload)
+                .saturating_add(row_bytes);
+            if i > start && size > limit {
+                self.append_block(partition, batch, &indices[start..i], payload, native)?;
+                start = i;
+                payload = 0;
+            }
+            payload = payload.saturating_add(row_bytes);
+        }
+        self.append_block(partition, batch, &indices[start..], payload, native)
+    }
+
+    fn block_limit(&self) -> usize {
+        self.buffer_cap.clamp(16 * 1024, 1024 * 1024)
+    }
+
+    fn append_block(
+        &mut self,
+        partition: usize,
+        batch: &Batch,
+        indices: &[usize],
+        payload: usize,
+        native: bool,
+    ) -> Result<(), QueryError> {
+        crate::engine::cancel::check_cancelled()?;
         let metadata = batch
             .columns()
             .len()
@@ -745,10 +804,17 @@ impl VecJoinSpillWriterPool {
             .saturating_add(128);
         let target_rows = DEFAULT_BATCH_ROWS.min(1024);
         if !self.pending.is_empty() {
+            let incoming = indices
+                .len()
+                .saturating_mul(batch.columns().len())
+                .saturating_mul(std::mem::size_of::<i128>() + 2)
+                .saturating_add(payload);
             let compatible = native
+                && incoming <= self.block_limit()
                 && indices.len() < target_rows
                 && self.pending[partition].as_ref().is_none_or(|pending| {
-                    Arc::ptr_eq(pending.batch.schema(), batch.schema())
+                    pending.bytes.saturating_add(incoming) <= self.block_limit()
+                        && Arc::ptr_eq(pending.batch.schema(), batch.schema())
                         && pending.batch.columns().len() == batch.columns().len()
                         && pending.batch.columns().iter().zip(batch.columns()).all(
                             |(left, right)| {
@@ -803,7 +869,13 @@ impl VecJoinSpillWriterPool {
             }
         }
         // No optional coalescing workspace, or a lane requiring the full
-        // codec. Gather exactly one partition, including duplicate payloads.
+        // codec. A whole unfiltered block can be encoded in place.
+        if batch.selection().is_none()
+            && indices.len() == batch.num_rows()
+            && indices.iter().copied().eq(0..indices.len())
+        {
+            return self.write(partition, batch);
+        }
         let gather = indices
             .len()
             .saturating_mul(batch.columns().len())
@@ -838,7 +910,12 @@ impl VecJoinSpillWriterPool {
     }
 }
 
-pub(super) fn spill_vec_join_batch(
+enum SpillSide<'a> {
+    Build(&'a mut [GraceHashPrefix]),
+    Probe,
+}
+
+fn spill_vec_join_batch(
     batch: &Batch,
     keys: &[usize],
     null_safe: &[bool],
@@ -848,8 +925,9 @@ pub(super) fn spill_vec_join_batch(
     depth: u32,
     range: Option<&GraceRangePartitioning>,
     mut bloom: Option<&mut GraceProbeBloom>,
-    filter_probe: bool,
+    mut side: SpillSide<'_>,
 ) -> Result<u64, QueryError> {
+    let filter_probe = matches!(side, SpillSide::Probe);
     let partitions = writers.len();
     let _routing_charge = mem_budget::force_charge_scoped(
         batch
@@ -911,12 +989,13 @@ pub(super) fn spill_vec_join_batch(
                 filter.insert(batch, keys, row_idx, key.as_slice());
             }
         }
-        let partition = if usable {
+        let hash = usable.then(|| crate::engine::executor::vec::key_encode::fxhash(&key));
+        let partition = if let Some(hash) = hash {
             range
                 .and_then(|range| range.partition(&key))
                 .unwrap_or_else(|| {
                     crate::engine::executor::select::grace::partition_for_hash(
-                        crate::engine::executor::vec::key_encode::fxhash(&key),
+                        hash,
                         depth,
                         partitions as u64,
                     ) as usize
@@ -929,6 +1008,9 @@ pub(super) fn spill_vec_join_batch(
             *null_sequence = null_sequence.saturating_add(1);
             partition
         };
+        if let SpillSide::Build(prefixes) = &mut side {
+            prefixes[partition].observe(hash);
+        }
         offsets[partition] += 1;
         routed.push((partition, row_idx));
     }
@@ -1038,8 +1120,8 @@ pub(super) fn push_vec_grace_probe_bloom(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_vec_hot_build_chunk(
-    rows: &[Vec<Value>],
+fn run_vec_hot_build_chunk(
+    build_batches: Vec<Batch>,
     build_schema: Arc<BatchSchema>,
     probe_path: &std::path::Path,
     probe_schema: Arc<BatchSchema>,
@@ -1056,7 +1138,6 @@ pub(super) fn run_vec_hot_build_chunk(
     record: &mut dyn FnMut(usize, usize) -> Result<(), QueryError>,
     emit: &mut dyn FnMut(Batch) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
-    let build_batches = value_row_slice_to_batches(build_schema.clone(), rows);
     let mut build = MaterializedBatchOperator::new(build_schema, build_batches);
     let mut probe = VecJoinSpillBatchStream::open_columnar(probe_path, probe_schema, charger)?;
     if matches!(
@@ -1168,26 +1249,89 @@ pub(super) fn run_vec_hot_partition_chunked(
     } else {
         build_cap.max_rows.max(1)
     };
+    // Keep the decoded input and the kernel's independent hash payload
+    // bounded even when the operator has no explicit byte cap.
+    let target = mem_budget::current_budget()
+        .map_or(64 << 20, |b| (b.limit() / 8).clamp(64 << 10, 64 << 20)) as u64;
     let max_bytes = if build_cap.max_bytes == 0 {
-        u64::MAX
+        target
     } else {
-        build_cap.max_bytes.max(1)
+        build_cap.max_bytes.min(target)
     };
-    let mut pending = Vec::<Vec<Value>>::new();
+    let mut pending = Vec::<Batch>::new();
+    let mut pending_rows = 0usize;
     let mut pending_bytes = 0u64;
     let mut ledger_charge = mem_budget::ScopedCharge::new(0);
     let mut matched_probe_rows = HotMatches::default();
     let mut matched_build_rows = HotMatches::default();
 
-    let mut process = |pending: &mut Vec<Vec<Value>>,
+    let mut process = |pending: &mut Vec<Batch>,
+                       rows: usize,
                        matched_probe_rows: &mut HotMatches,
                        matched_build_rows: &mut HotMatches|
      -> Result<(), QueryError> {
         if pending.is_empty() {
             return Ok(());
         }
-        let mut ranges = vec![(0usize, pending.len())];
+        let mut ranges = vec![(0usize, rows)];
         while let Some((start, end)) = ranges.pop() {
+            crate::engine::cancel::check_cancelled()?;
+            if (end - start) as u64 > max_rows {
+                let split = start + max_rows as usize;
+                ranges.push((split, end));
+                ranges.push((start, split));
+                continue;
+            }
+            // Spill blocks are dense and own their reservations. Keep shared
+            // column views so retries never clone BLOBs through Value rows.
+            let mut inputs = Vec::new();
+            let mut base = 0;
+            let mut payload = 0usize;
+            for batch in pending.iter() {
+                debug_assert!(batch.selection().is_none());
+                let next = base + batch.num_rows();
+                if next > start {
+                    let offset = start.saturating_sub(base);
+                    let len = end.min(next) - base - offset;
+                    let bytes = batch.memory_bytes();
+                    let view = if len == batch.num_rows() {
+                        batch.clone()
+                    } else if build_cap.max_bytes > 0 && bytes as u64 > build_cap.max_bytes {
+                        // The kernel prorates a selection by row count. With
+                        // uneven BLOBs a partial block could hide an oversized
+                        // row. Materialize just this bounded slice for the cap.
+                        let charge = mem_budget::force_charge_scoped(
+                            bytes.saturating_add(len.saturating_mul(std::mem::size_of::<u32>())),
+                        )?;
+                        let ids = (offset..offset + len)
+                            .map(|row| row as u32)
+                            .collect::<Vec<_>>();
+                        let columns = batch
+                            .columns()
+                            .iter()
+                            .map(|c| c.take_indices_exact(&ids))
+                            .collect();
+                        drop(ids);
+                        Batch::with_row_count(batch.schema().clone(), columns, len)
+                            .with_memory_charge(charge)?
+                    } else {
+                        batch.clone().with_selection(Selection::Range {
+                            start: offset as u32,
+                            len: len as u32,
+                        })
+                    };
+                    payload = payload.saturating_add(view.memory_bytes());
+                    inputs.push(view);
+                }
+                if next >= end {
+                    break;
+                }
+                base = next;
+            }
+            // The collector materializes another set of columns and an index.
+            let _collector = mem_budget::force_charge_scoped(payload.saturating_add(
+                vec_hash_join::estimate_build_index_bytes((end - start) as u64) as usize,
+            ))?;
             crate::engine::executor::select::plan::HASH_JOIN_SKEW_CHUNKS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut record = |probe: usize, build: usize| {
@@ -1205,7 +1349,7 @@ pub(super) fn run_vec_hot_partition_chunked(
                 Ok(())
             };
             let matched = run_vec_hot_build_chunk(
-                &pending[start..end],
+                inputs,
                 build_schema.clone(),
                 probe_path,
                 probe_schema.clone(),
@@ -1225,7 +1369,7 @@ pub(super) fn run_vec_hot_partition_chunked(
             match matched {
                 Ok(()) => (),
                 Err(error) if vec_hash_join::is_vec_build_overflow(&error) && end - start > 1 => {
-                    // The serialized-row estimate cannot predict arbitrary
+                    // The block estimate cannot predict arbitrary
                     // encoded collation keys or a Generic-lane promotion.
                     // Bisect only this spilled build chunk and replay the
                     // probe; every successful child stays within the exact
@@ -1243,34 +1387,35 @@ pub(super) fn run_vec_hot_partition_chunked(
                 Err(error) => return Err(error),
             };
         }
-        build_base += pending.len();
+        build_base += rows;
         pending.clear();
         Ok(())
     };
 
     while let Some(batch) = build.next_batch()? {
-        for row_idx in batch.visible_indices() {
-            crate::engine::cancel::check_cancelled()?;
-            let row = batch.row(row_idx);
-            let row_bytes = crate::engine::executor::select::grace::estimate_value_row_bytes(&row)
-                .saturating_add(vec_hash_join::estimate_build_index_bytes(1));
-            if !pending.is_empty()
-                && (pending.len() as u64 >= max_rows
-                    || pending_bytes.saturating_add(row_bytes) > max_bytes)
-            {
-                process(
-                    &mut pending,
-                    &mut matched_probe_rows,
-                    &mut matched_build_rows,
-                )?;
-                pending_bytes = 0;
-            }
-            pending_bytes = pending_bytes.saturating_add(row_bytes);
-            pending.push(row);
+        let rows = batch.num_rows();
+        let bytes = (batch.memory_bytes() as u64)
+            .saturating_add(vec_hash_join::estimate_build_index_bytes(rows as u64));
+        if !pending.is_empty()
+            && (pending_rows.saturating_add(rows) as u64 > max_rows
+                || pending_bytes.saturating_add(bytes) > max_bytes)
+        {
+            process(
+                &mut pending,
+                pending_rows,
+                &mut matched_probe_rows,
+                &mut matched_build_rows,
+            )?;
+            pending_rows = 0;
+            pending_bytes = 0;
         }
+        pending_rows += rows;
+        pending_bytes = pending_bytes.saturating_add(bytes);
+        pending.push(batch);
     }
     process(
         &mut pending,
+        pending_rows,
         &mut matched_probe_rows,
         &mut matched_build_rows,
     )?;
@@ -1282,95 +1427,70 @@ pub(super) fn run_vec_hot_partition_chunked(
         crate::parser::JoinType::Semi | crate::parser::JoinType::Anti => semi_out_schema.clone(),
         _ => spec.expect("outer hot partition spec").out_schema.clone(),
     };
-    let mut final_rows = Vec::new();
+    // Emit each decoded block independently. In particular, 1024 unmatched
+    // wide rows must not be materialized as a single row-oriented buffer.
+    let mut finish_side = |mut stream: VecJoinSpillBatchStream,
+                           matches: &HotMatches,
+                           keep_matches: bool,
+                           nulls: usize,
+                           nulls_first: bool|
+     -> Result<(), QueryError> {
+        let mut ordinal = 0;
+        while let Some(batch) = stream.next_batch()? {
+            crate::engine::cancel::check_cancelled()?;
+            let mut ids = Vec::new();
+            for row in batch.visible_indices() {
+                if matches.contains(ordinal) == keep_matches {
+                    ids.push(row as u32);
+                }
+                ordinal += 1;
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            let len = ids.len();
+            let mut columns = Vec::with_capacity(final_schema.fields().len());
+            if nulls_first {
+                columns.resize_with(nulls, || ColumnVector::Null { len });
+            }
+            columns.extend(batch.columns().iter().map(|c| c.take_indices_exact(&ids)));
+            if !nulls_first {
+                columns.resize_with(columns.len() + nulls, || ColumnVector::Null { len });
+            }
+            emit(Batch::with_row_count(final_schema.clone(), columns, len))?;
+        }
+        Ok(())
+    };
     if preserve_probe
         || matches!(
             join_type,
             crate::parser::JoinType::Semi | crate::parser::JoinType::Anti
         )
     {
-        let mut ordinal = 0usize;
-        let mut probe = VecJoinSpillBatchStream::open_columnar(
-            probe_path,
-            probe_schema.clone(),
-            charger.clone(),
+        finish_side(
+            VecJoinSpillBatchStream::open_columnar(
+                probe_path,
+                probe_schema.clone(),
+                charger.clone(),
+            )?,
+            &matched_probe_rows,
+            join_type == crate::parser::JoinType::Semi,
+            if preserve_probe {
+                build_schema.fields().len()
+            } else {
+                0
+            },
+            build_cols_first,
         )?;
-        while let Some(batch) = probe.next_batch()? {
-            for row_idx in batch.visible_indices() {
-                crate::engine::cancel::check_cancelled()?;
-                let probe_row = batch.row(row_idx);
-                let matched = matched_probe_rows.contains(ordinal);
-                ordinal += 1;
-                match join_type {
-                    crate::parser::JoinType::Semi if matched => final_rows.push(probe_row),
-                    crate::parser::JoinType::Anti if !matched => final_rows.push(probe_row),
-                    crate::parser::JoinType::Left
-                    | crate::parser::JoinType::Right
-                    | crate::parser::JoinType::Full
-                        if preserve_probe && !matched =>
-                    {
-                        let join_spec = spec.expect("outer hot partition spec");
-                        let null_build = vec![Value::Null; build_schema.fields().len()];
-                        let mut row = Vec::with_capacity(
-                            build_schema.fields().len() + probe_schema.fields().len(),
-                        );
-                        if join_spec.build_cols_first {
-                            row.extend(null_build);
-                            row.extend(probe_row);
-                        } else {
-                            row.extend(probe_row);
-                            row.extend(null_build);
-                        }
-                        final_rows.push(row);
-                    }
-                    _ => {}
-                }
-                if final_rows.len() >= 1024 {
-                    for batch in
-                        value_rows_to_batches(final_schema.clone(), std::mem::take(&mut final_rows))
-                    {
-                        emit(batch)?;
-                    }
-                }
-            }
-        }
     }
     if preserve_build {
-        let mut ordinal = 0usize;
-        let join_spec = spec.expect("build-preserved hot partition spec");
-        let null_probe = vec![Value::Null; probe_schema.fields().len()];
-        let mut build =
-            VecJoinSpillBatchStream::open_columnar(build_path, build_schema.clone(), charger)?;
-        while let Some(batch) = build.next_batch()? {
-            for row_idx in batch.visible_indices() {
-                let build_row = batch.row(row_idx);
-                let matched = matched_build_rows.contains(ordinal);
-                ordinal += 1;
-                if matched {
-                    continue;
-                }
-                let mut row =
-                    Vec::with_capacity(build_schema.fields().len() + probe_schema.fields().len());
-                if join_spec.build_cols_first {
-                    row.extend(build_row);
-                    row.extend(null_probe.iter().cloned());
-                } else {
-                    row.extend(null_probe.iter().cloned());
-                    row.extend(build_row);
-                }
-                final_rows.push(row);
-                if final_rows.len() >= 1024 {
-                    for batch in
-                        value_rows_to_batches(final_schema.clone(), std::mem::take(&mut final_rows))
-                    {
-                        emit(batch)?;
-                    }
-                }
-            }
-        }
-    }
-    for batch in value_rows_to_batches(final_schema, final_rows) {
-        emit(batch)?;
+        finish_side(
+            VecJoinSpillBatchStream::open_columnar(build_path, build_schema, charger)?,
+            &matched_build_rows,
+            false,
+            probe_schema.fields().len(),
+            !build_cols_first,
+        )?;
     }
     Ok(())
 }
@@ -1507,7 +1627,16 @@ impl GraceJoinOutput {
                     batch = batch.with_selection(selection);
                 }
             }
-            let _charge = mem_budget::force_charge_scoped(batch.memory_bytes())?;
+            // A compact selection needs new buffers; dense owned output
+            // already carries its reservation through the write.
+            let bytes = if batch.selection().is_some() {
+                batch.memory_bytes()
+            } else {
+                batch
+                    .memory_bytes()
+                    .saturating_sub(batch.accounted_query_bytes())
+            };
+            let _charge = mem_budget::force_charge_scoped(bytes)?;
             if batch.selection().is_some() {
                 let indices = batch
                     .visible_indices()
@@ -1545,7 +1674,11 @@ impl GraceJoinOutput {
         let mut batches = Vec::new();
         let mut charge = mem_budget::ScopedCharge::new(0);
         while let Some(batch) = self.next_batch()? {
-            charge.add(batch.memory_bytes())?;
+            charge.add(
+                batch
+                    .memory_bytes()
+                    .saturating_sub(batch.accounted_query_bytes()),
+            )?;
             batches.push(batch);
         }
         crate::engine::executor::select::plan::commit_transient_materialization_charge(charge);
@@ -1597,6 +1730,7 @@ pub(super) fn run_vec_grace_partition(
     tmp_path: &std::path::Path,
     charger: crate::engine::executor::spill_quota::SpillCharger,
     partition: usize,
+    prefix: GraceHashPrefix,
     build_schema: Arc<BatchSchema>,
     probe_schema: Arc<BatchSchema>,
     build_keys: &[usize],
@@ -1635,10 +1769,11 @@ pub(super) fn run_vec_grace_partition(
             })
             .unwrap_or(0),
     )?;
+    // Both preflight and exact collector overflow can retry from disk.
+    let use_chunks =
+        depth >= max_depth || prefix.covers(build_prefix.iter().map(Batch::visible_rows).sum());
     if overflow {
-        crate::engine::executor::select::plan::HASH_JOIN_GRACE_REPARTITIONS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if depth >= max_depth {
+        if use_chunks {
             // The hot-partition fallback reopens both files from their start.
             // Release the failed preflight and its readers before replay.
             drop(build_prefix);
@@ -1670,6 +1805,8 @@ pub(super) fn run_vec_grace_partition(
                 output_columns,
             );
         }
+        crate::engine::executor::select::plan::HASH_JOIN_GRACE_REPARTITIONS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return run_vec_grace_hash_join_stream(
             db,
             txn,
@@ -1756,14 +1893,12 @@ pub(super) fn run_vec_grace_partition(
             // spill files are the replay source of truth, so reopen them and
             // handle this identically to a preflight overflow; the internal
             // sentinel must never escape to SQL clients.
-            crate::engine::executor::select::plan::HASH_JOIN_GRACE_REPARTITIONS
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Exact-key overflow restarts from disk. No failed build or
             // reservation may remain live throughout the recursive replay.
             drop(build);
             drop(build_memory_charge);
             drop(probe);
-            if depth >= max_depth {
+            if use_chunks {
                 return GraceJoinOutput::write_from(
                     db,
                     output_schema,
@@ -1789,6 +1924,8 @@ pub(super) fn run_vec_grace_partition(
                     output_columns,
                 );
             }
+            crate::engine::executor::select::plan::HASH_JOIN_GRACE_REPARTITIONS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut build =
                 VecJoinSpillBatchStream::open_columnar(&build_path, build_schema, charger.clone())?;
             let mut probe =
@@ -2112,6 +2249,7 @@ pub(super) fn run_vec_grace_hash_join_stream(
     if range.is_some() {
         VEC_HASH_JOIN_RANGE_PARTITION_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let mut prefixes = vec![GraceHashPrefix::default(); partitions];
     let mut build_null_sequence = 0u64;
     let mut build_rows = 0u64;
     let mut build_resident_bytes = 0u64;
@@ -2136,7 +2274,7 @@ pub(super) fn run_vec_grace_hash_join_stream(
             depth,
             range.as_ref(),
             grace_bloom.as_mut(),
-            false,
+            SpillSide::Build(&mut prefixes),
         )?;
         if let Some(progress) = &mut build_progress {
             progress.advance(rows);
@@ -2149,11 +2287,14 @@ pub(super) fn run_vec_grace_hash_join_stream(
     drop(build_prefix);
     drop(build_prefix_charge);
     while let Some(batch) = build_remaining.next_batch()? {
-        let batch_bytes = batch.memory_bytes().saturating_add(
+        let payload = batch.memory_bytes();
+        let batch_bytes = payload.saturating_add(
             vec_hash_join::estimate_build_index_bytes(batch.visible_rows() as u64)
                 .min(usize::MAX as u64) as usize,
         );
-        let _batch_charge = mem_budget::force_charge_scoped(batch_bytes)?;
+        // Routing retains no hash index. Count it for replay planning only.
+        let _batch_charge =
+            mem_budget::force_charge_scoped(payload.saturating_sub(batch.accounted_query_bytes()))?;
         build_resident_bytes = build_resident_bytes.saturating_add(batch_bytes as u64);
         let rows = batch.visible_rows() as u64;
         build_rows = build_rows.saturating_add(rows);
@@ -2167,7 +2308,7 @@ pub(super) fn run_vec_grace_hash_join_stream(
             depth,
             range.as_ref(),
             grace_bloom.as_mut(),
-            false,
+            SpillSide::Build(&mut prefixes),
         )?;
         if let Some(progress) = &mut build_progress {
             progress.advance(rows);
@@ -2210,7 +2351,7 @@ pub(super) fn run_vec_grace_hash_join_stream(
             depth,
             range.as_ref(),
             grace_bloom.as_mut(),
-            true,
+            SpillSide::Probe,
         )?);
         if let Some(progress) = &mut probe_progress {
             progress.advance(rows);
@@ -2299,14 +2440,16 @@ pub(super) fn run_vec_grace_hash_join_stream(
         "partitions",
         Some(partitions as u64),
     );
+    let prefixes = prefixes.as_slice();
     if workers == 1 {
-        for partition in 0..partitions {
+        for (partition, &prefix) in prefixes.iter().enumerate() {
             let batches = run_vec_grace_partition(
                 db,
                 txn,
                 tmp.path(),
                 tmp.charger(),
                 partition,
+                prefix,
                 build_schema.clone(),
                 probe_schema.clone(),
                 build_keys,
@@ -2369,6 +2512,7 @@ pub(super) fn run_vec_grace_hash_join_stream(
                                     &tmp_path,
                                     charger.clone(),
                                     partition,
+                                    prefixes[partition],
                                     build_schema.clone(),
                                     probe_schema.clone(),
                                     build_keys,
@@ -2454,6 +2598,179 @@ pub(crate) static VEC_HASH_JOIN_GRACE_PARALLEL_WORKERS: std::sync::atomic::Atomi
 mod columnar_partition_tests {
     use super::*;
 
+    fn single_column_schema(column_type: ColumnType) -> Arc<BatchSchema> {
+        Arc::new(BatchSchema::new(vec![BatchField {
+            table: "t".into(),
+            alias: None,
+            name: "k".into(),
+            column_type,
+            source: Default::default(),
+        }]))
+    }
+
+    #[test]
+    fn grace_preflight_counts_owned_payload_once_but_keeps_full_build_cap() {
+        let schema = single_column_schema(ColumnType::Blob);
+        let budget = Arc::new(mem_budget::MemBudget::new(512 * 1024));
+        mem_budget::with_query_budget(budget.clone(), || {
+            for cap in [512 * 1024, 128 * 1024] {
+                let batch = Batch::new(
+                    schema.clone(),
+                    vec![ColumnVector::from_values(vec![Value::Bytes(
+                        vec![7; 320 * 1024],
+                    )])],
+                )
+                .with_memory_charge(mem_budget::ScopedCharge::new(0))
+                .unwrap();
+                let owned = budget.used();
+                let mut stream = MaterializedBatchOperator::new(schema.clone(), vec![batch]);
+                let (prefix, overflow, guard) = drain_vec_join_build_to_cap_impl(
+                    &mut stream,
+                    vec_hash_join::BuildCap {
+                        max_rows: 0,
+                        max_bytes: cap,
+                    },
+                    None,
+                    64 * 1024,
+                )
+                .unwrap();
+                assert_eq!(overflow, cap < owned as u64);
+                assert!(
+                    budget.used() >= owned + vec_hash_join::estimate_build_index_bytes(1) as usize
+                );
+                assert!(budget.peak_used() < owned + 4096, "payload reserved twice");
+                drop((prefix, guard));
+                assert_eq!(budget.used(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn grace_wide_partition_bounds_copies_and_preserves_selected_order() {
+        let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let budget = Arc::new(mem_budget::MemBudget::new(4 << 20));
+        mem_budget::with_query_budget(budget.clone(), || {
+            let dir = crate::engine::executor::select::grace::SpillTmpDir::create_kind(
+                root.path(),
+                "wide-partition",
+            )
+            .unwrap();
+            let schema = single_column_schema(ColumnType::Blob);
+            let values = (0..18)
+                .map(|i| match i {
+                    3 => Value::Null,
+                    5 => Value::Bytes(vec![]),
+                    _ => Value::Bytes(vec![i; 256 * 1024]),
+                })
+                .collect::<Vec<_>>();
+            let batch = Batch::new(
+                schema.clone(),
+                vec![ColumnVector::from_values(values.clone())],
+            );
+            let indices = (0..18).rev().chain([3, 7, 7]).collect::<Vec<_>>();
+            let mut writers = VecJoinSpillWriterPool::new(dir.path(), "build", 1, dir.charger(), 1);
+            writers.append_selected(0, &batch, &indices).unwrap();
+            writers.finish().unwrap();
+            assert!(budget.peak_used() < 2 << 20, "one oversized gather");
+            let mut reader = crate::engine::executor::spill_quota::TrackedSpillReader::open(
+                &dir.path().join("build-0"),
+                dir.charger(),
+                4096,
+            )
+            .unwrap();
+            let mut seen = 0;
+            while let Some(block) =
+                crate::engine::executor::vec::spill::read_owned_batch(&mut reader, schema.clone())
+                    .unwrap()
+            {
+                assert!(block.memory_bytes() <= 1 << 20);
+                for row in block.visible_indices() {
+                    assert_eq!(block.columns()[0].value_at(row), values[indices[seen]]);
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, indices.len());
+        });
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.spill_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_single_key_skips_recursive_spill_and_preserves_full_join() {
+        use super::super::super::plan::{HASH_JOIN_GRACE_REPARTITIONS, HASH_JOIN_SKEW_CHUNKS};
+        use std::sync::atomic::Ordering::Relaxed;
+        let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let db = Arc::new(Database::open(root.path()).unwrap());
+        let schema = single_column_schema(ColumnType::LongLong);
+        let output = Arc::new(BatchSchema::new(vec![schema.fields()[0].clone(); 2]));
+        let input = |values| {
+            MaterializedBatchOperator::new(
+                schema.clone(),
+                vec![Batch::new(
+                    schema.clone(),
+                    vec![ColumnVector::from_values(values)],
+                )],
+            )
+        };
+        let spec = vec_hash_join::VecJoinSpec {
+            build_keys: &[0],
+            probe_keys: &[0],
+            key_collations: &[None],
+            null_safe: &[false],
+            build_cols_first: true,
+            out_schema: output.clone(),
+            residual: None,
+        };
+        let budget = Arc::new(mem_budget::MemBudget::new(8 << 20));
+        let before = HASH_JOIN_GRACE_REPARTITIONS.load(Relaxed);
+        let chunks = HASH_JOIN_SKEW_CHUNKS.load(Relaxed);
+        let result = mem_budget::with_query_budget(budget.clone(), || {
+            run_vec_grace_hash_join(
+                &db,
+                TxnView::read_only(0, crate::storage::IsolationLevel::ReadCommitted),
+                Vec::new(),
+                None,
+                &mut input(vec![Value::Int(7); 39]),
+                &mut input(vec![
+                    Value::Int(7),
+                    Value::Int(9),
+                    Value::Int(7),
+                    Value::Null,
+                ]),
+                &[0],
+                &[0],
+                &[false],
+                &[None],
+                crate::parser::JoinType::Full,
+                Some(&spec),
+                output,
+                None,
+                4,
+                vec_hash_join::BuildCap {
+                    max_rows: 6,
+                    max_bytes: 1 << 20,
+                },
+                4,
+                0,
+            )
+            .unwrap()
+        });
+        let rows = vec_hash_join::flatten_batches_to_rows(result);
+        assert_eq!(rows.len(), 80);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.as_slice() == [Value::Int(7), Value::Int(7)])
+                .count(),
+            78
+        );
+        assert!(rows.contains(&vec![Value::Null, Value::Int(9)]));
+        assert!(rows.contains(&vec![Value::Null, Value::Null]));
+        assert!(HASH_JOIN_SKEW_CHUNKS.load(Relaxed) > chunks);
+        assert_eq!(HASH_JOIN_GRACE_REPARTITIONS.load(Relaxed), before);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.spill_bytes(), 0);
+    }
+
     #[test]
     fn tiny_fixed_partition_blocks_coalesce_before_encoding_and_release_memory() {
         let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
@@ -2528,7 +2845,7 @@ mod columnar_partition_tests {
                     0,
                     None,
                     None,
-                    false,
+                    SpillSide::Build(&mut [GraceHashPrefix::default(); 1]),
                 )
                 .unwrap();
                 assert!(writers.buffer_charge.charged() <= writers.buffer_cap);
@@ -2820,7 +3137,7 @@ mod columnar_partition_tests {
                     0,
                     None,
                     None,
-                    false,
+                    SpillSide::Build(&mut [GraceHashPrefix::default(); 3]),
                 )
                 .unwrap();
                 expected.extend(

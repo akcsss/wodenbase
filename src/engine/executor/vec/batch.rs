@@ -2353,6 +2353,23 @@ impl Batch {
             .map_or(0, |owner| owner.0.charged_to(&budget))
     }
 
+    /// Move a private reservation into an operator that takes over the
+    /// columns. Shared views, cache leases and other queries keep their owner.
+    pub(crate) fn take_unique_query_charge(
+        &mut self,
+    ) -> Option<crate::engine::executor::mem_budget::ScopedCharge> {
+        let columns = Arc::get_mut(&mut self.columns)?;
+        let BatchCharge(charge, None, None, None) = Arc::get_mut(columns.charge.as_mut()?)? else {
+            return None;
+        };
+        let budget = crate::engine::executor::mem_budget::current_budget()?;
+        if charge.charged_to(&budget) == 0 {
+            return None;
+        }
+        let empty = charge.sibling();
+        Some(std::mem::replace(charge, empty))
+    }
+
     pub(crate) fn with_shared_charge(
         mut self,
         owner: Arc<BatchCharge>,

@@ -14,6 +14,53 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::plan::{ColMeta, PlanField, PlanRow};
 
+/// Track the initial run of identical routing hashes in stable spill order.
+/// If this run alone overflows, changing the radix seed cannot split it.
+/// A scattered ordinary NULL ends the run. Hash equality is only a routing
+/// hint; the chunked join still checks SQL equality and all residuals.
+#[derive(Clone, Copy, Default)]
+pub(super) struct GraceHashPrefix {
+    hash: u64,
+    rows: usize,
+    closed: bool,
+}
+
+impl GraceHashPrefix {
+    pub(super) fn observe(&mut self, hash: Option<u64>) {
+        if self.closed {
+            return;
+        }
+        match hash {
+            Some(hash) if self.rows == 0 || self.hash == hash => {
+                self.hash = hash;
+                self.rows += 1;
+            }
+            _ => self.closed = true,
+        }
+    }
+
+    pub(super) fn covers(&self, rows: usize) -> bool {
+        rows != 0 && rows <= self.rows
+    }
+}
+
+#[test]
+fn grace_hash_prefix_stops_at_scatter_or_a_different_key() {
+    for stop in [None, Some(42)] {
+        let mut prefix = GraceHashPrefix::default();
+        for hash in [Some(7), Some(7), stop, Some(7)] {
+            prefix.observe(hash);
+        }
+        assert!(prefix.covers(2));
+        assert!(!prefix.covers(3));
+        assert!(!prefix.covers(4));
+    }
+    let mut prefix = GraceHashPrefix::default();
+    prefix.observe(None);
+    prefix.observe(Some(0));
+    assert!(!prefix.covers(1));
+}
+
 /// Route a precomputed join-key hash at one Grace recursion level.
 ///
 /// A depth-specific XOR by itself is not enough when `partitions` is a power

@@ -240,3 +240,46 @@ fn row_hot_join_output_honors_budget_without_strict_materialization_mode() {
         },
     );
 }
+
+#[test]
+fn row_grace_single_key_preserves_left_join_without_repartition() {
+    use crate::engine::executor::select::plan::{
+        HASH_JOIN_GRACE_REPARTITIONS, HASH_JOIN_SKEW_CHUNKS,
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for table in ["hot_l", "hot_r"] {
+        engine
+            .execute(&format!("CREATE TABLE {table} (k INT, v INT)"))
+            .unwrap();
+        let values = (0..32)
+            .map(|i| format!("(1,{i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute(&format!("INSERT INTO {table} VALUES {values}"))
+            .unwrap();
+    }
+    crate::util::env::with_vars(
+        &[
+            ("WB_VEC_HASH_JOIN", Some("off")),
+            ("WB_HASH_JOIN_STREAM", Some("off")),
+            ("WB_HASH_JOIN_PARALLELISM", Some("1")),
+            ("WB_HASH_JOIN_MAX_BUILD_ROWS", Some("4")),
+            ("WB_HASH_JOIN_GRACE_MAX_DEPTH", Some("4")),
+        ],
+        || {
+            let before = HASH_JOIN_GRACE_REPARTITIONS.load(Relaxed);
+            let chunks = HASH_JOIN_SKEW_CHUNKS.load(Relaxed);
+            let result = rows_of(
+                &engine,
+                "SELECT l.v, r.v FROM hot_l l LEFT JOIN hot_r r ON l.k=r.k",
+            );
+            assert_eq!(result.len(), 32 * 32);
+            assert!(HASH_JOIN_SKEW_CHUNKS.load(Relaxed) > chunks);
+            assert_eq!(HASH_JOIN_GRACE_REPARTITIONS.load(Relaxed), before);
+        },
+    );
+}
