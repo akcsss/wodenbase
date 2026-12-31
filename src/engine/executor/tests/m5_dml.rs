@@ -1622,6 +1622,119 @@ fn implicit_odku(keys: impl IntoIterator<Item = i32>, update: &str) -> String {
 }
 
 #[test]
+fn batch_odku_generated_ids_with_supplied_and_statement_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute(
+            "CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,k INT UNIQUE,v INT, \
+                    stamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX by_stamp(stamp))",
+        )
+        .unwrap();
+    let values = (1..=80)
+        .map(|k| format!("({k},0,'2020-05-04 03:02:01')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let before = engine.database().dml_stats_snapshot();
+    let explicit = format!(
+        "INSERT INTO t(k,v,STAMP) VALUES {values} ON DUPLICATE KEY UPDATE stamp=VALUES(stamp)"
+    );
+    assert_eq!(
+        affected(
+            engine
+                .execute_with_session(&mut session, &explicit)
+                .unwrap()
+        ),
+        80
+    );
+    assert_eq!(session.statement_insert_id, 1);
+    let after = engine.database().dml_stats_snapshot();
+    assert_eq!(after.upsert_batch_rows - before.upsert_batch_rows, 80);
+    engine
+        .execute_with_session(&mut session, "SET time_zone='+00:00'")
+        .unwrap();
+    engine
+        .execute_with_session(&mut session, "SET timestamp=1609459200")
+        .unwrap();
+    let sql = implicit_odku(80..161, "v=VALUES(id), stamp=VALUES(stamp)");
+    assert_eq!(
+        affected(engine.execute_with_session(&mut session, &sql).unwrap()),
+        82
+    );
+    assert_eq!(session.statement_insert_id, 82);
+    // A leading conflict resets the probe window to 64. The remaining
+    // 16-row tail shares the statement clock with the duplicate and batch.
+    let mixed = engine.database().dml_stats_snapshot();
+    assert_eq!(mixed.upsert_batch_rows - after.upsert_batch_rows, 64);
+    assert_eq!(
+        mixed.upsert_batch_fallback_rows - after.upsert_batch_fallback_rows,
+        17
+    );
+    assert_eq!(
+        mixed.upsert_batch_conflict_rows - after.upsert_batch_conflict_rows,
+        1
+    );
+    assert_eq!(
+        rows(engine.execute("SELECT id,v FROM t WHERE k=80").unwrap()),
+        vec![vec![Value::Int(80), Value::Int(81)]]
+    );
+    for (stamp, n) in [("2020-05-04 03:02:01", 79), ("2021-01-01 00:00:00", 81)] {
+        assert_eq!(
+            rows(
+                engine
+                    .execute(&format!(
+                        "SELECT COUNT(*) FROM t FORCE INDEX (by_stamp) WHERE stamp='{stamp}'"
+                    ))
+                    .unwrap()
+            )[0][0],
+            Value::Int(n)
+        );
+    }
+}
+
+#[test]
+fn batch_odku_unresolved_defaults_stay_in_row_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,k INT UNIQUE,v INT, d INT DEFAULT (k+v))").unwrap();
+    let sql = implicit_odku(1..81, "v=VALUES(v)");
+    let before = engine.database().dml_stats_snapshot();
+    assert_eq!(affected(engine.execute(&sql).unwrap()), 80);
+    assert_eq!(
+        engine.database().dml_stats_snapshot().upsert_batch_attempts,
+        before.upsert_batch_attempts
+    );
+    assert_eq!(
+        rows(
+            engine
+                .execute("SELECT COUNT(*) FROM t WHERE d=k+v")
+                .unwrap()
+        )[0][0],
+        Value::Int(80)
+    );
+    let values = (81..161)
+        .map(|k| format!("({k},0,NULL)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let supplied =
+        format!("INSERT INTO t(k,v,d) VALUES {values} ON DUPLICATE KEY UPDATE d=VALUES(d)");
+    assert_eq!(affected(engine.execute(&supplied).unwrap()), 80);
+    assert_eq!(
+        rows(
+            engine
+                .execute("SELECT COUNT(*) FROM t WHERE d IS NULL")
+                .unwrap()
+        )[0][0],
+        Value::Int(80)
+    );
+    assert_eq!(
+        engine.database().dml_stats_snapshot().upsert_batch_rows - before.upsert_batch_rows,
+        80
+    );
+}
+
+#[test]
 fn issue509_batch_odku_generated_ids_preserve_first_success_and_gaps() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());

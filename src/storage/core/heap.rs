@@ -6041,13 +6041,15 @@ impl HeapFile {
             .prefetch_range(&self.file_key, from, end, Some(progress));
     }
 
-    /// Queue a single heap page for asynchronous prefetch. Used by
-    /// covering-scan visibility checks to stream upcoming MVCC headers
-    /// from disk while the caller is still serving cache hits — same
-    /// principle as `prefetch_after` but driven by an arbitrary list
-    /// of page IDs rather than a contiguous range.
-    pub(crate) fn prefetch_page(&self, page_id: u64) {
-        self.buffer_pool.prefetch_page(self.page_key(page_id));
+    /// Admit a visibility window under one queue lock and wake the I/O
+    /// workers once. A page group can straddle two consecutive windows.
+    pub(crate) fn prefetch_visibility_pages(&self, rows: &[RowId], previous: &mut Option<u32>) {
+        self.buffer_pool.prefetch_pages(rows.iter().filter_map(|row| {
+            if previous.replace(row.page_id) == Some(row.page_id) {
+                return None;
+            }
+            Some(self.page_key(u64::from(row.page_id)))
+        }));
     }
 
     pub(crate) fn prefetch_probe_pages(&self, page_ids: &[u64]) {
@@ -6097,7 +6099,6 @@ impl HeapFile {
         self.buffer_pool
             .prefetch_base_pages()
             .saturating_mul(self.buffer_pool.thread_count())
-            .max(1)
     }
 
     fn page_key_ref(&self, page_id: u64) -> PageKeyRef<'_> {

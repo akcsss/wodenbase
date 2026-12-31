@@ -488,8 +488,11 @@ leaves that column unchanged and other unique keys are independent of it.
 The engine checks the generated keys under lock before advancing the
 counter. Duplicate updates still consume a candidate ID. Cases requiring
 triggers, child foreign-key checks, `IGNORE` or `RETURNING` use separate
-paths. Generated IDs with complex constraints, expression defaults or
-mixed explicit and generated inputs use row-by-row execution.
+paths. A column with an expression default can participate when the
+statement supplies its value. An omitted column with the canonical
+`CURRENT_TIMESTAMP` default uses the same statement clock during batching
+and conflict handling. Other omitted expression defaults, complex
+constraints and mixed explicit and generated IDs retain row-by-row execution.
 
 AUTO_INCREMENT uses a MySQL 8.0-style persisted tiering: an atomic in-memory
 counter per table performs allocation, high-water changes are written as

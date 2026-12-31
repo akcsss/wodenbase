@@ -2626,7 +2626,8 @@ fn deferred_odku_id(
 ) -> Option<usize> {
     let id = table.auto_increment_column_index()?;
     let name = &table.columns[id].name;
-    if columns?.iter().any(|c| c.eq_ignore_ascii_case(name))
+    let columns = columns?;
+    if columns.iter().any(|c| c.eq_ignore_ascii_case(name))
         || table.is_partitioned()
         || table.primary_key.len() != 1
         || !table.primary_key[0].eq_ignore_ascii_case(name)
@@ -2635,8 +2636,14 @@ fn deferred_odku_id(
         || crate::engine::rls::might_require_binding(db, table)
         || table.columns.iter().any(|c| {
             c.generated_expr.is_some()
-                || c.default_expr.is_some()
                 || c.state == crate::storage::ColumnState::Dropped
+                // Supplied slots never evaluate the catalog default here.
+                // The canonical clock is frozen for the entire statement,
+                // including any replay after a conflicting unique probe.
+                || c.default_expr.as_deref().is_some_and(|sql| {
+                    !sql.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+                        && !columns.iter().any(|name| name.eq_ignore_ascii_case(&c.name))
+                })
         })
         || table.indexes.iter().any(|index| {
             index.predicate.is_some()

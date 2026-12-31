@@ -1781,10 +1781,17 @@ impl IndexBatchStream {
         if !matches!(self.state, ScanState::Uninitialized(_)) {
             return Ok(());
         }
-        let ScanState::Uninitialized(access) = std::mem::replace(&mut self.state, ScanState::Done)
+        let ScanState::Uninitialized(mut access) =
+            std::mem::replace(&mut self.state, ScanState::Done)
         else {
             unreachable!("index batch source initialization state changed")
         };
+        if let IndexBatchAccess::MultiLookup { keys, exact: true } = &mut access {
+            if let Some(state) = self.try_covering_multi_lookup(keys)? {
+                self.state = state;
+                return Ok(());
+            }
+        }
         self.state = match access {
             IndexBatchAccess::Range { low, high, reverse } => {
                 if !self.txn.historical {
@@ -2090,6 +2097,53 @@ impl IndexBatchStream {
             }
         };
         Ok(())
+    }
+
+    // Probe full ordinary keys as disjoint, full-width prefixes. The
+    // repair-checked reader returns the stored keys (including their original
+    // spelling) and the maximum writer across *all* leaves, continuations
+    // included. Publication races and large fan-outs use the normal reader.
+    fn try_covering_multi_lookup(
+        &self,
+        keys: &mut Vec<IndexKey>,
+    ) -> Result<Option<ScanState>, QueryError> {
+        let table = &self.table.schema;
+        let index = &self.index;
+        if !self.covering
+            || self.txn.historical
+            || self.txn.dirty_read
+            || table.is_partitioned()
+            || index.is_global()
+            || index.has_prefix_columns()
+            || index.has_expression_parts()
+            || index.has_multi_valued_parts()
+            || index.expanded_unique()
+            || !index.included_columns.is_empty()
+            || index.predicate.is_some()
+            || !(16..=DEFAULT_BATCH_ROWS).contains(&keys.len())
+            || keys.iter().any(|key| {
+                key.0.len() != index.columns.len() || key.contains_param() || key.contains_null()
+            })
+        {
+            return Ok(None);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let cap = keys.len().saturating_mul(2);
+        let Some((mut values, bound)) = self
+            .db
+            .lookup_prefixes_prefetched(table, index, keys, self.txn, cap)?
+        else {
+            return Ok(None);
+        };
+        // Continuations are read in page rounds, not key order.
+        values.sort_unstable();
+        values.dedup();
+        Ok(Some(ScanState::Entries {
+            values,
+            offset: 0,
+            page_max_trx_id: Some(bound),
+        }))
     }
 
     fn exact_multi_lookup_rows(&self, keys: Vec<IndexKey>) -> Result<ScanState, QueryError> {

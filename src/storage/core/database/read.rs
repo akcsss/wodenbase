@@ -1518,17 +1518,11 @@ impl Database {
             r.prefetch_window_pages()
         };
         let mut prefetch_cursor = 0usize;
-        let mut last_prefetched_page: Option<u64> = None;
+        let mut last_prefetched_page = None;
         let initial_horizon = prefetch_window.saturating_mul(2).min(row_ids.len());
         if initial_horizon > 0 {
             let r = heap.read();
-            for rid in &row_ids[..initial_horizon] {
-                let page_id = rid.page_id as u64;
-                if last_prefetched_page != Some(page_id) {
-                    r.prefetch_page(page_id);
-                    last_prefetched_page = Some(page_id);
-                }
-            }
+            r.prefetch_visibility_pages(&row_ids[..initial_horizon], &mut last_prefetched_page);
             prefetch_cursor = initial_horizon;
         }
 
@@ -1546,13 +1540,10 @@ impl Database {
                 let new_to = prefetch_cursor
                     .saturating_add(prefetch_window)
                     .min(row_ids.len());
-                for rid in &row_ids[prefetch_cursor..new_to] {
-                    let page_id = rid.page_id as u64;
-                    if last_prefetched_page != Some(page_id) {
-                        heap_read.prefetch_page(page_id);
-                        last_prefetched_page = Some(page_id);
-                    }
-                }
+                heap_read.prefetch_visibility_pages(
+                    &row_ids[prefetch_cursor..new_to],
+                    &mut last_prefetched_page,
+                );
                 prefetch_cursor = new_to;
             }
 

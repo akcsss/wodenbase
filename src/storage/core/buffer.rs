@@ -913,20 +913,26 @@ impl BufferPool {
                         break;
                     }
                     let timeout = pool.io_worker_timeout(next_clean);
-                    let _ = pool.worker_cv.wait_timeout(guard, timeout);
+                    if !timeout.is_zero() {
+                        let _ = pool.worker_cv.wait_timeout(guard, timeout);
+                    }
                 }
             })
     }
 
     fn io_worker_timeout(&self, next_clean: Instant) -> Duration {
-        // Keep the 25 ms writeback budget and prefetch cadence while busy.
-        if self.dirty_pages.load(Ordering::Relaxed) == 0
-            && self.prefetch_queue.try_lock().is_ok_and(|q| q.is_empty())
-        {
-            Duration::from_millis(200)
-        } else {
-            next_clean.saturating_duration_since(Instant::now())
+        // Notifications sent while this worker was draining a previous
+        // window are not retained. Check the queue under the worker gate
+        // before parking, without advancing the periodic cleaner deadline.
+        if let Ok(queue) = self.prefetch_queue.try_lock() {
+            if !queue.is_empty() {
+                return Duration::ZERO;
+            }
+            if self.dirty_pages.load(Ordering::Relaxed) == 0 {
+                return Duration::from_millis(200);
+            }
         }
+        next_clean.saturating_duration_since(Instant::now())
     }
 
     pub(crate) fn reclaim_for_memory_target(
@@ -13516,6 +13522,12 @@ fn buffer_pool_long_wait_requires_no_dirty_pages_or_queued_prefetch() {
     assert_eq!(pool.io_worker_timeout(due), Duration::from_millis(200));
     pool.enqueue_prefetch_batch(vec![key.clone()], 4, None);
     assert_eq!(pool.io_worker_timeout(due), Duration::ZERO);
+    // An enqueue can overlap a previous drain, before the worker parks.
+    // A pending second window must not sleep until the next cleaner tick.
+    assert_eq!(
+        pool.io_worker_timeout(Instant::now() + Duration::from_millis(25)),
+        Duration::ZERO
+    );
     pool.cancel_all_queued_prefetch();
     assert_eq!(pool.io_worker_timeout(due), Duration::from_millis(200));
     pool.store_page(key, vec![0; PAGE_SIZE], 1).unwrap();

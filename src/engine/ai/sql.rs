@@ -385,16 +385,47 @@ pub(crate) fn expr_has_ai(expr: &Expr) -> bool {
         |e| matches!(e,Expr::Function{name,..}if is_function(name)),
     )
 }
+// Skip runs of either letter in long literal payloads. The first I after
+// an A can only form a pair with its immediate predecessor. Nothing else
+// in that interval can begin an AI token, even inside malformed SQL.
+fn ai_offsets(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let mut cursor = 0;
+    std::iter::from_fn(move || loop {
+        let a = cursor + memchr::memchr2(b'A', b'a', &bytes[cursor..])?;
+        let i = a + 1 + memchr::memchr2(b'I', b'i', &bytes[a + 1..])?;
+        cursor = i + 1;
+        if bytes[i - 1].eq_ignore_ascii_case(&b'A') {
+            return Some(i - 1);
+        }
+    })
+}
+
+#[test]
+fn ai_offsets_match_all_adjacent_pairs() {
+    for text in [
+        "AaiAiAIaIaaaIAiA",
+        "Ai /*AI*/ 'aI' `AI`",
+        "你好aÍai🙂a",
+        "iaaA",
+        "",
+    ] {
+        let sql = format!("{}{}{}", "a".repeat(4096), text, "I".repeat(4096));
+        let expected = sql
+            .as_bytes()
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, pair)| pair.eq_ignore_ascii_case(b"ai").then_some(i))
+            .collect::<Vec<_>>();
+        assert_eq!(ai_offsets(sql.as_bytes()).collect::<Vec<_>>(), expected);
+    }
+}
+
 /// Conservative raw-text routing also protects malformed sensitive statements.
 fn ai_tokens_sensitive(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    for i in memchr::memchr2_iter(b'A', b'a', bytes) {
-        if bytes
-            .get(i + 1)
-            .is_none_or(|b| !b.eq_ignore_ascii_case(&b'I'))
-            || (i > 0 && word(bytes[i - 1]))
-        {
+    for i in ai_offsets(bytes) {
+        if i > 0 && word(bytes[i - 1]) {
             continue;
         }
         for name in [
