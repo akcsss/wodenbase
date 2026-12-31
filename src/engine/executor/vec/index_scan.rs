@@ -1981,41 +1981,46 @@ impl IndexBatchStream {
                     ScanState::RowIds { values, offset: 0 }
                 }
             }
-            // A sorted leaf walk avoids one root descent and handle lookup
-            // per IN constant. Leave deferred parameters (including NULL and
-            // prefix coercion), local partitions and non-unique ranges on
-            // the scalar route. The normal covering projection still checks
-            // heap visibility after the rollback-safe repair merge.
-            IndexBatchAccess::MultiLookup { keys, exact: true }
-                if self.covering
-                    && self.index.unique
-                    && !self.index.expanded_unique()
-                    && !self.index.is_global()
-                    && !self.table.schema.is_partitioned()
-                    && keys.len() >= 16
-                    && keys.iter().all(|key| {
-                        key.0.len() == self.index.columns.len()
-                            && !key.contains_param()
-                            && !key.0.iter().any(|part| matches!(part, KeyPart::Null))
-                    }) =>
+            // Sort concrete keys once. Keep prefix, partition and non-unique
+            // scans on the general route. Both projections still check heap
+            // visibility and the residual filter.
+            IndexBatchAccess::MultiLookup {
+                mut keys,
+                exact: true,
+            } if self.index.unique
+                && !self.index.expanded_unique()
+                && !self.index.is_global()
+                && !self.table.schema.is_partitioned()
+                && keys.len() >= 16
+                && keys.iter().all(|key| {
+                    key.0.len() == self.index.columns.len()
+                        && !key.contains_param()
+                        && !key.0.iter().any(|part| matches!(part, KeyPart::Null))
+                }) =>
             {
-                let handle = self
-                    .db
-                    .cached_index_handle(self.table.schema.id, &self.index.name)?;
-                let mut values = self.db.lookup_index_entries_many_visible_with_handle(
-                    &handle,
-                    &self.table.schema,
-                    &self.index,
-                    &keys,
-                    self.txn,
-                )?;
-                // Visibility repair can return row-id order instead of key order.
-                values.sort_unstable();
-                values.dedup();
-                ScanState::Entries {
-                    values,
-                    offset: 0,
-                    page_max_trx_id: None,
+                keys.sort_unstable();
+                keys.dedup();
+                if self.covering {
+                    let handle = self
+                        .db
+                        .cached_index_handle(self.table.schema.id, &self.index.name)?;
+                    let mut values = self.db.lookup_sorted_index_entries_visible(
+                        &handle,
+                        &self.table.schema,
+                        &self.index,
+                        &keys,
+                        self.txn,
+                    )?;
+                    // Visibility repair can return row-id order instead of key order.
+                    values.sort_unstable();
+                    values.dedup();
+                    ScanState::Entries {
+                        values,
+                        offset: 0,
+                        page_max_trx_id: None,
+                    }
+                } else {
+                    self.exact_multi_lookup_rows(keys)?
                 }
             }
             IndexBatchAccess::MultiLookup { keys, exact } => {
@@ -2085,6 +2090,37 @@ impl IndexBatchStream {
             }
         };
         Ok(())
+    }
+
+    fn exact_multi_lookup_rows(&self, keys: Vec<IndexKey>) -> Result<ScanState, QueryError> {
+        let table = &self.table.schema;
+        let index = &self.index;
+        // Only materialize a bounded number of physical RIDs. Older views,
+        // pending repairs and stale duplicate chains retain the point reader.
+        if !self.txn.historical
+            && !self.txn.dirty_read
+            && !index.has_prefix_columns()
+            && index.included_columns.is_empty()
+            && index.predicate.is_none()
+        {
+            if let Some(mut hits) = self.db.lookup_sorted_exact_rows_bounded(
+                table,
+                index,
+                &keys,
+                self.txn,
+                keys.len().saturating_mul(2),
+            )? {
+                // Leaf continuations may be delivered out of probe order.
+                hits.sort_unstable();
+                let values = hits.into_iter().map(|(_, id)| id).collect();
+                return Ok(ScanState::RowIds { values, offset: 0 });
+            }
+        }
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.extend(self.db.lookup_index_visible(table, index, key, self.txn)?);
+        }
+        Ok(ScanState::RowIds { values, offset: 0 })
     }
 
     fn next_covering_entries(

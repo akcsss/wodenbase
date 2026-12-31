@@ -1739,6 +1739,79 @@ fn statement_texts(trimmed: &str) -> StatementTexts {
     statement_texts_for(trimmed, Some(trimmed))
 }
 
+/// Compact unambiguous list literals for the instrumentation digest only.
+/// The full statement (including the tail) still goes through the canonical
+/// renderer. Reject comments, escaped quotes, introducers and operators
+/// outside this small lexical subset rather than guessing token boundaries.
+fn list_digest_shape(sql: &str) -> Option<String> {
+    const LIMIT: usize = 8192;
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(LIMIT.min(bytes.len()));
+    let mut start = 0;
+    let mut i = 0;
+    let mut literals = 0;
+    while i < bytes.len() {
+        if out.len() + (i - start) >= LIMIT {
+            return None;
+        }
+        let end = match bytes[i] {
+            b'\'' => {
+                let end = i + 1 + memchr::memchr2(b'\'', b'\\', &bytes[i + 1..])?;
+                if bytes[end] != b'\''
+                    || i == 0
+                    || !matches!(bytes[i - 1], b'(' | b',' | b' ' | b'=')
+                    || !matches!(bytes.get(end + 1), Some(b',' | b')' | b' '))
+                {
+                    return None;
+                }
+                end + 1
+            }
+            b'0'..=b'9' if i > 0 && matches!(bytes[i - 1], b'(' | b',') => {
+                let mut end = i + 1;
+                while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+                if !matches!(bytes.get(end), Some(b',' | b')')) {
+                    return None;
+                }
+                end
+            }
+            b'`' => {
+                i += 1;
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    i += 1;
+                }
+                if bytes.get(i) != Some(&b'`') {
+                    return None;
+                }
+                i += 1;
+                continue;
+            }
+            b if b.is_ascii_alphanumeric()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'_' | b'(' | b')' | b',' | b'=' | b'.' | b';') =>
+            {
+                i += 1;
+                continue;
+            }
+            _ => return None,
+        };
+        out.push_str(&sql[start..i]);
+        out.push('?');
+        literals += 1;
+        i = end;
+        start = end;
+    }
+    if literals < 16 || out.len() + (i - start) > LIMIT {
+        return None;
+    }
+    out.push_str(&sql[start..]);
+    Some(out)
+}
+
 /// The display sample may omit the middle of a statement. Cache only by
 /// the full, redaction-approved source or the parser-proven shape.
 fn statement_texts_for(trimmed: &str, source: Option<&str>) -> StatementTexts {
@@ -1771,6 +1844,28 @@ fn statement_texts_for(trimmed: &str, source: Option<&str>) -> StatementTexts {
         .filter(|sql| sql.len() > TEXT_STATEMENT_MEMO_MAX_LEN)
         .unwrap_or(trimmed);
     if source.len() > STATEMENT_TEXT_CACHE_MAX_KEY_LEN {
+        if let Some(shape) = list_digest_shape(source) {
+            // A bounded per-worker pair also handles alternating list
+            // queries without evicting small prepared statement shapes.
+            thread_local! {
+                static LIST_DIGESTS: RefCell<[Option<(String, StatementTexts)>; 2]> = const { RefCell::new([None, None]) };
+            }
+            let digest = LIST_DIGESTS.with(|slot| {
+                let mut cache = slot.borrow_mut();
+                if let Some((_, texts)) = cache.iter().flatten().find(|(key, _)| key == &shape) {
+                    return texts.digest.clone();
+                }
+                let normalized = compute_statement_texts("", &shape);
+                let digest = normalized.digest.clone();
+                cache.rotate_right(1);
+                cache[0] = Some((shape, normalized));
+                digest
+            });
+            return StatementTexts {
+                sql_text: Arc::from(char_prefix(trimmed, MAX_TEXT_LEN)),
+                digest,
+            };
+        }
         return compute_statement_texts(trimmed, source);
     }
     STATEMENT_TEXT_CACHE.with(|cache| {
@@ -3613,6 +3708,41 @@ mod tests {
         // untouched, so literal spellings never accumulate there.
         STATEMENT_SHAPE_DIGEST_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
         STATEMENT_TEXT_CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+    }
+
+    #[test]
+    fn issue509_round2_list_digest_preserves_tokens_sample_and_tail() {
+        for n in [128, 500] {
+            for tag in ["alpha", "bravo"] {
+                let tuples = (0..n)
+                    .map(|i| format!("('{tag}{}',{},'中文,()')", "a".repeat(48), i))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "INSERT INTO `t` VALUES {tuples} ON DUPLICATE KEY UPDATE x=VALUES(x),ts=NOW()"
+                );
+                let keys = vec![format!("'{tag}{}'", "b".repeat(48)); n].join(",");
+                let lookup = format!("SELECT k FROM t WHERE k IN ({keys})");
+                let shape = list_digest_shape(&sql).unwrap();
+                assert!(!shape.contains(tag));
+                for source in [
+                    sql.clone(),
+                    lookup.clone(),
+                    format!("{lookup} AND tenant=7"),
+                    format!("{lookup} AND tenant=8"),
+                    sql.replace("NOW()", "NOW(6)"),
+                    sql.replace("中文", "a''b"),
+                    sql.replace("中文", "a\\b"),
+                    sql.replace("VALUES (", "VALUES (N"),
+                    format!("/*prefix*/ {sql}"),
+                ] {
+                    let expected = compute_statement_texts(&source, &source);
+                    let actual = statement_texts(&source);
+                    assert_eq!(actual.digest, expected.digest);
+                    assert_eq!(actual.sql_text, expected.sql_text);
+                }
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,56 @@
 // table cardinality. Sparse batches must not scan the whole existing index.
 const UNIQUE_SCAN_ENTRIES_PER_KEY: usize = 4;
 
+/// A statement may retain one completely negative physical probe until
+/// the consuming INSERT has acquired its unique locks. Each opened B-tree
+/// owns a distinct structure lock. Holding its Arc prevents identity reuse
+/// across handle eviction, rebuild, truncate and reopen.
+#[derive(Debug)]
+pub(crate) struct AbsentUniqueKeys {
+    stamp: UniqueProbeStamp,
+    keys: Vec<IndexKey>,
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+#[derive(Debug)]
+struct UniqueProbeStamp {
+    tree: Arc<parking_lot::RwLock<()>>,
+    generation: u64,
+    repair_version: u64,
+}
+
+impl AbsentUniqueKeys {
+    fn retain(keys: Vec<IndexKey>, stamp: UniqueProbeStamp) -> Option<Self> {
+        use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+        let bytes = keys.iter().try_fold(
+            keys.capacity().checked_mul(std::mem::size_of::<IndexKey>())?,
+            |bytes, key| bytes.checked_add(index_key_heap_capacity(key)),
+        )?;
+        if bytes > 256 * 1024 {
+            return None;
+        }
+        let charge = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::StorageScratch, bytes,
+        )?;
+        Some(Self { stamp, keys, _charge: charge })
+    }
+
+    fn still_absent(
+        &self,
+        file: &IndexFile,
+        keys: &crate::util::fast_hash::AhHashSet<IndexKey>,
+    ) -> bool {
+        // The probes were distinct. Require the exact physical key set,
+        // even for collations that equate different stored spellings.
+        Arc::ptr_eq(&file.structure_lock, &self.stamp.tree)
+            && self.keys.len() == keys.len()
+            && self.keys.iter().all(|key| {
+                keys.get(key).is_some_and(|locked| locked.same_stored_value(key))
+            })
+            && file.stable_generation() == Some(self.stamp.generation)
+    }
+}
+
 fn duplicate_entry_error(table: &TableSchema, index: &IndexSchema, key: &IndexKey) -> QueryError {
     duplicate_entry_error_for_index(&index_diagnostic_name(table, index), key)
         .with_table(&table.database, &table.name)
@@ -382,6 +432,7 @@ impl Database {
         rows: &[Vec<Value>],
         batch_unique_keys: &BTreeMap<String, crate::util::fast_hash::AhHashSet<IndexKey>>,
         cached_keys: Option<&ScalarInsertKeys>,
+        absent: Option<&AbsentUniqueKeys>,
     ) -> Result<(), QueryError> {
         for (index_position, index) in table
             .indexes
@@ -425,7 +476,20 @@ impl Database {
             // partitioned batches keep the existing point/partition checks.
             const MERGE_JOIN_THRESHOLD: usize = 256;
             if !table.is_partitioned() && keys.len() >= MERGE_JOIN_THRESHOLD {
-                self.check_unique_constraint_via_merge(table, txn, index, rows)?;
+                if let Some(probe) = absent.filter(|probe| {
+                    probe.stamp.repair_version == self.index_repair_version()
+                        && !self.has_pending_index_repairs()
+                }) {
+                    if self.with_index_read(table.id, &index.name, |file| {
+                        Ok(probe.still_absent(file, keys))
+                    })? {
+                        for key in keys {
+                            self.check_unique_key_reservation(txn.txn_id, table.id, &index.name, key)?;
+                        }
+                        continue;
+                    }
+                }
+                self.check_unique_constraint_via_merge(table, txn, index, keys)?;
                 continue;
             }
             // Small batches of inline keys can also share leaf navigation.
@@ -440,7 +504,7 @@ impl Database {
                     keys.iter().cloned().collect();
                 sorted.sort_unstable();
                 if self
-                    .probe_unique_keys_routed(table, txn, index, &sorted)?
+                    .probe_unique_keys_routed(table, txn, index, &sorted, None)?
                     .is_some_and(|matches| matches.is_empty())
                 {
                     continue;
@@ -483,7 +547,9 @@ impl Database {
         txn: TxnView,
         rows: &[Vec<Value>],
         deferred_id: Option<usize>,
+        absent: &mut Option<AbsentUniqueKeys>,
     ) -> Result<Option<usize>, QueryError> {
+        *absent = None;
         if table.is_partitioned() || table.indexes.iter().any(IndexSchema::expanded_unique) {
             let mut seen = table
                 .indexes
@@ -582,7 +648,16 @@ impl Database {
             // unrelated interval and then descending from the root per key.
             let mut sorted_keys: Vec<_> = key_ordinals.keys().cloned().collect();
             sorted_keys.sort_unstable();
-            if let Some(matches) = self.probe_unique_keys_routed(table, txn, index, &sorted_keys)? {
+            let mut stamp = None;
+            if let Some(matches) = self.probe_unique_keys_routed(
+                table, txn, index, &sorted_keys, Some(&mut stamp),
+            )? {
+                if let Some(stamp) = stamp {
+                    if earliest.is_none() && absent.is_none() {
+                        *absent = AbsentUniqueKeys::retain(sorted_keys, stamp);
+                    }
+                    continue;
+                }
                 for (key_index, row_id) in matches {
                     let key = &sorted_keys[key_index as usize];
                     let ordinal = key_ordinals[key];
@@ -682,7 +757,9 @@ impl Database {
         txn: TxnView,
         index: &IndexSchema,
         keys: &[IndexKey],
+        stamp: Option<&mut Option<UniqueProbeStamp>>,
     ) -> Result<Option<Vec<(u32, RowId)>>, QueryError> {
+        let repair_version = self.index_repair_version();
         if table.is_partitioned() || self.has_pending_index_repairs() {
             return Ok(None);
         }
@@ -690,12 +767,25 @@ impl Database {
             self.check_unique_key_reservation(txn.txn_id, table.id, &index.name, key)?;
         }
         self.with_index_read(table.id, &index.name, |file| {
-            file.lookup_entries_many_sorted_keyed_bounded(
+            let before = stamp.as_ref().and_then(|_| file.stable_generation());
+            let result = file.lookup_entries_many_sorted_keyed_bounded(
                 keys,
                 true,
                 false,
                 keys.len().saturating_mul(UNIQUE_SCAN_ENTRIES_PER_KEY),
-            )
+            )?;
+            // A stale or invisible physical hit must be re-evaluated under
+            // lock, even if the heap visibility check would reject it now.
+            if let (Some(out), Some(generation), Some(entries)) = (stamp, before, &result) {
+                if entries.is_empty() && file.stable_generation() == Some(generation) {
+                    *out = Some(UniqueProbeStamp {
+                        tree: Arc::clone(&file.structure_lock),
+                        generation,
+                        repair_version,
+                    });
+                }
+            }
+            Ok(result)
         })
     }
 
@@ -752,24 +842,13 @@ impl Database {
         table: &TableSchema,
         txn: TxnView,
         index: &IndexSchema,
-        rows: &[Vec<Value>],
+        keys: &crate::util::fast_hash::AhHashSet<IndexKey>,
     ) -> Result<(), QueryError> {
-        let mut sorted_keys: Vec<IndexKey> = Vec::with_capacity(rows.len());
-        for values in rows {
-            if !table.index_contains_row(index, values)? { continue; }
-            let key = table.index_key(index, values)?;
-            if key.0.iter().any(|part| matches!(part, KeyPart::Null)) && !index.primary {
-                continue;
-            }
-            sorted_keys.push(key);
-        }
-        if sorted_keys.is_empty() {
-            return Ok(());
-        }
+        // The consuming writer already constructed and deduplicated the
+        // logical constraint keys, including predicate and NULL handling.
+        let mut sorted_keys: Vec<_> = keys.iter().cloned().collect();
         sorted_keys.sort_unstable();
-        sorted_keys.dedup();
-
-        if let Some(matches) = self.probe_unique_keys_routed(table, txn, index, &sorted_keys)? {
+        if let Some(matches) = self.probe_unique_keys_routed(table, txn, index, &sorted_keys, None)? {
             for (key_index, row_id) in matches {
                 self.check_unique_conflict_at_row(
                     table,

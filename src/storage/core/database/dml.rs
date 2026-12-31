@@ -8,6 +8,7 @@ pub(crate) struct InsertHints<'a> {
     /// Keep the actual candidate for a speculative single-row ODKU even
     /// when a duplicate prevents returning an InsertRowsResult.
     attempted_id: Option<&'a mut u64>,
+    absent: Option<&'a AbsentUniqueKeys>,
     /// Rows were already coerced and had generated columns materialized by
     /// `prepare_insert_rows_for_batch`. Constraint/unique checks still run in
     /// the consuming insert; only duplicate CPU work is skipped.
@@ -1129,6 +1130,7 @@ impl Database {
                 rows_prepared: false,
                 skip_row_lock: true,
                 attempted_id: None,
+                absent: None,
             },
         )
     }
@@ -1221,6 +1223,7 @@ impl Database {
         table_name: &str,
         prepared: Vec<Vec<Value>>,
         deferred_id: Option<usize>,
+        absent: Option<&AbsentUniqueKeys>,
     ) -> Result<Option<InsertRowsResult>, QueryError> {
         let result = self.try_insert_rows_detailed(
             txn,
@@ -1228,6 +1231,7 @@ impl Database {
             prepared,
             InsertHints {
                 rows_prepared: true,
+                absent,
                 ..InsertHints::default()
             },
             deferred_id,
@@ -1539,6 +1543,7 @@ impl Database {
                         &prepared_rows,
                         &batch_unique_keys,
                         scalar_keys.as_ref(),
+                        hints.absent,
                     )?;
                 }
             }
@@ -1835,6 +1840,7 @@ impl Database {
                     txn,
                     &snapshot_values,
                     batch_unique_keys,
+                    None,
                     None,
                 )?;
             }
@@ -2139,6 +2145,7 @@ impl Database {
                     txn,
                     &prepared_rows,
                     &batch_unique_keys,
+                    None,
                     None,
                 )?;
             } else {

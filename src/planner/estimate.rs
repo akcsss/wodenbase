@@ -409,8 +409,34 @@ fn estimate_bound_filter_rows(table: &TableSchema, expr: &Expr, total_rows: f64)
                 // implied by `Value` equality, and `==` keeps the result exact.
                 let mut buckets: HashMap<crate::engine::expr::ValueKey, Vec<usize>> =
                     HashMap::new();
+                // SQL-equal spellings can still be distinct physical literals.
+                // For homogeneous text compare their original bytes directly,
+                // avoiding both quadratic scans and a second collation key.
+                let text_list = list.len() >= 32
+                    && list.iter().all(|expr| {
+                        matches!(
+                            expr,
+                            Expr::Literal(crate::parser::Literal::String(_))
+                                | Expr::BoundValue(Value::String(_))
+                        )
+                    });
+                let mut text_seen = crate::util::fast_hash::ah_hash_set();
                 let hashed = list.len() > 256;
-                for value in list.iter().filter_map(expr_literal_value) {
+                for expr in list {
+                    if text_list {
+                        let (Expr::Literal(crate::parser::Literal::String(s))
+                        | Expr::BoundValue(Value::String(s))) = expr
+                        else {
+                            unreachable!()
+                        };
+                        if text_seen.insert(s.as_str()) {
+                            values.push(Value::String(s.clone()));
+                        }
+                        continue;
+                    }
+                    let Some(value) = expr_literal_value(expr) else {
+                        continue;
+                    };
                     if matches!(value, Value::Null) {
                         contains_null = true;
                     } else if hashed {
@@ -1062,6 +1088,7 @@ pub(super) fn estimate_text_in_sum(
     }
     let scale = stats_scale(table, total_rows);
     let mut sum = 0.0;
+    let mut residual = None;
     for value in values {
         let text = crate::types::value_str(value)?;
         if text.len() > 4096 {
@@ -1070,7 +1097,14 @@ pub(super) fn estimate_text_in_sum(
         let (count, matches) = crate::charset::with_collation_key_by_id(id, text, |key| {
             counts.get(key).copied().unwrap_or_default()
         });
-        sum += estimate_frequency_rows(table, stats, total_rows, scale, count, matches);
+        // Every missing frequency has the same residual mass. Compute it
+        // lazily once, preserving the original order of additions.
+        let estimate = || estimate_frequency_rows(table, stats, total_rows, scale, count, matches);
+        sum += if count == 0 {
+            *residual.get_or_insert_with(estimate)
+        } else {
+            estimate()
+        };
     }
     Some(sum)
 }
