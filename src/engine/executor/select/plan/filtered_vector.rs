@@ -56,6 +56,7 @@ pub(super) fn execute_filtered_vector_topk(
         filter,
         ef_hint,
         parallel_degree,
+        completion_degree,
         exact_cost,
         predicate_cost,
         order_by,
@@ -91,9 +92,9 @@ pub(super) fn execute_filtered_vector_topk(
     if k == 0 {
         return Ok(Vec::new());
     }
-    let parallel_degree = (*parallel_degree)
-        .min(crate::engine::executor::tuning::current_or_capture().scheduler_parallelism)
-        .max(1);
+    let share = adaptive::SearchShare::enter();
+    let workers = crate::engine::executor::tuning::current_or_capture().scheduler_parallelism;
+    let parallel_degree = (*parallel_degree).min(workers).max(1);
     let mut stats = super::super::analyze_stats::FilteredVectorStats::default();
     let mut charge = VectorQueryCharge::try_new(0)?;
     let mut best: BinaryHeap<Scored<(u64, RowId)>> = BinaryHeap::new();
@@ -152,6 +153,7 @@ pub(super) fn execute_filtered_vector_topk(
             null_score,
             k,
             parallel_degree,
+            &share,
             &mut best,
             &mut charge,
             &mut stats,
@@ -244,6 +246,8 @@ pub(super) fn execute_filtered_vector_topk(
                 null_score,
                 k,
                 effort,
+                ef_hint.is_none() && cfg.brute_threshold != 0,
+                &share,
                 filter,
                 &mut predicate,
                 *exact_cost,
@@ -291,6 +295,11 @@ pub(super) fn execute_filtered_vector_topk(
             )
         };
         if let Some(rows) = selection.as_ref() {
+            let parallel_degree = if stats.local_filter_fallbacks > 0 {
+                share.degree((*completion_degree).min(workers))
+            } else {
+                share.degree(parallel_degree)
+            };
             if parallel_degree > 1 && rows.len() > k {
                 super::super::analyze_stats::add_vector_runtime(
                     plan,
@@ -559,6 +568,8 @@ fn search_filtered_ann(
     null_score: f64,
     k: usize,
     base_effort: usize,
+    auto_exact: bool,
+    share: &adaptive::SearchShare,
     filter: &Option<Expr>,
     predicate: &mut FilteredPredicate,
     exact_cost: f64,
@@ -648,11 +659,12 @@ fn search_filtered_ann(
     }
     let mut partitions_left = partitions.len();
     for sid in partitions {
+        let available = selection.as_ref().map(|rows| rows.partition_len(sid));
         let mut budget = adaptive::CandidateBudget::new(
             k,
             multiplier,
             mode == IterativeScan::Off || explicit_pool,
-            selection.as_ref().map(|rows| rows.partition_len(sid)),
+            available,
         );
         if budget.done() {
             continue;
@@ -665,6 +677,10 @@ fn search_filtered_ann(
         }
         cursor.max_navigation = max_scan;
         cursor.allow_predicate_navigation = mode != IterativeScan::Off && selection.is_some();
+        let reprice = !is_ivf && auto_exact && cursor.allow_predicate_navigation;
+        if !is_ivf {
+            cursor.navigation_slice = share.slice();
+        }
         let mut effort = base_effort;
         loop {
             crate::engine::cancel::check_cancelled()?;
@@ -681,6 +697,15 @@ fn search_filtered_ann(
                 // No subsequent batch can consume a wider retained prefix.
                 cursor.max_navigation = batch_limit;
             }
+            if reprice {
+                cursor.filter_cost = Some(crate::engine::vector::cursor::FilteredNavigation {
+                    population: cursor.graph.node_count(),
+                    selected: available.expect("preselected HNSW partition"),
+                    exact_rows: selection.as_ref().unwrap().len(),
+                    accepted: budget.accepted(),
+                    target: budget.navigation_target(),
+                });
+            }
             let previous_probe = cursor.probe_position;
             let Some(batch) = db.vector_index_cursor_next(
                 &table.schema,
@@ -695,7 +720,11 @@ fn search_filtered_ann(
             else {
                 // Invalidation or a backend's request for heap completion is
                 // a safety fallback even when iterative widening is disabled.
-                stats.cursor_fallbacks += 1;
+                if cursor.local_filter_fallback {
+                    stats.local_filter_fallbacks += 1;
+                } else {
+                    stats.cursor_fallbacks += 1;
+                }
                 stats.ivf_tombstones += cursor.work.ivf_tombstones;
                 stats.navigation_visits += cursor.work.visited;
                 stats.navigation_distances += cursor.work.distances;

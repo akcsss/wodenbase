@@ -1,6 +1,50 @@
 //! Query-local candidate admission and bounded reranking validation rounds.
 //! Stability is an ANN work heuristic, never a proof of exact recall.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// Count each query once, including the time spent finding candidates.
+// Never wait for a permit while holding an index or heap lease.
+static ACTIVE_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) struct SearchShare;
+
+impl SearchShare {
+    pub(super) fn enter() -> Self {
+        ACTIVE_SEARCHES.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+
+    fn active(&self) -> usize {
+        ACTIVE_SEARCHES.load(Ordering::Relaxed).max(1)
+    }
+
+    pub(super) fn degree(&self, requested: usize) -> usize {
+        if requested <= 1 {
+            return 1;
+        }
+        static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cpus = *CPUS.get_or_init(|| {
+            crate::util::thread_spawn::available_parallelism().map_or(1, usize::from)
+        });
+        let capacity =
+            crate::planner::cpu_bound_parallel_degree(cpus.min(u32::MAX as usize) as u32) as usize;
+        requested.min((capacity / self.active()).max(1))
+    }
+
+    pub(super) fn slice(&self) -> usize {
+        // Give competing queries a chance to run between bounded graph
+        // leases. The cursor still finishes the same ef before deciding.
+        (1024 / self.active()).max(128)
+    }
+}
+
+impl Drop for SearchShare {
+    fn drop(&mut self) {
+        ACTIVE_SEARCHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(super) struct CandidateBudget {
     k: usize,
     fixed: Option<usize>,
@@ -49,6 +93,26 @@ impl CandidateBudget {
 
     pub(super) fn checks(&self) -> u64 {
         self.checks
+    }
+
+    /// Optimistic demand assuming that no further winner is replaced.
+    pub(super) fn navigation_target(&self) -> usize {
+        if let Some(fixed) = self.fixed {
+            return fixed;
+        }
+        let rounds = 2usize.saturating_sub(self.stable_rounds);
+        let need = self.k.saturating_sub(self.accepted).saturating_add(
+            self.guard
+                .saturating_mul(rounds)
+                .saturating_sub(self.round_rows),
+        );
+        self.available
+            .unwrap_or(usize::MAX)
+            .min(self.accepted.saturating_add(need))
+    }
+
+    pub(super) fn accepted(&self) -> usize {
+        self.accepted
     }
 
     pub(super) fn remaining_qualified(&self) -> usize {
@@ -101,6 +165,33 @@ impl CandidateBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtered_vector_navigation_target_tracks_validation_progress() {
+        let mut b = CandidateBudget::new(10, 4, false, Some(100));
+        assert_eq!(b.navigation_target(), 30);
+        b.observe(10, 10, 0);
+        b.observe(10, 10, 0);
+        assert_eq!(b.navigation_target(), 30);
+        b.observe(10, 10, 1);
+        assert_eq!(b.navigation_target(), 70);
+        assert_eq!(
+            CandidateBudget::new(10, 4, true, Some(38)).navigation_target(),
+            38
+        );
+    }
+
+    #[test]
+    fn filtered_vector_contention_limits_slices_and_workers_without_waiting() {
+        let share = SearchShare::enter();
+        let idle = share.slice();
+        let peers: Vec<_> = (0..16).map(|_| SearchShare::enter()).collect();
+        assert!(share.slice() < idle);
+        assert_eq!(share.degree(1), 1);
+        assert!(share.degree(4) <= 4);
+        drop(peers);
+        assert_eq!(share.slice(), idle);
+    }
 
     #[test]
     fn enough_rows_and_a_fixed_multiplier_do_not_hide_late_winners() {

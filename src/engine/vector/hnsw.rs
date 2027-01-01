@@ -4311,7 +4311,11 @@ impl HnswIndex {
             return Ok(epoch == self.mutation_epoch.load(Ordering::Acquire));
         }
         let mut neighbors = Vec::new();
-        let end = cursor.hnsw.expanded.saturating_add(1024).min(effort);
+        let end = cursor
+            .hnsw
+            .expanded
+            .saturating_add(cursor.navigation_slice)
+            .min(effort);
         while cursor.hnsw.expanded < end {
             crate::engine::cancel::check_cancelled()?;
             let Some(Reverse(candidate)) = cursor.hnsw.frontier.pop() else {

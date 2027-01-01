@@ -2,35 +2,6 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-static ACTIVE_SCORERS: AtomicUsize = AtomicUsize::new(0);
-
-/// Keep single-query parallel scoring while reducing worker fan-out when
-/// several exact pipelines are ready. Admission never waits or holds an
-/// additional storage lock, and session/planned degrees remain upper bounds.
-struct ScoringShare(usize);
-
-impl ScoringShare {
-    fn enter() -> Self {
-        Self(ACTIVE_SCORERS.fetch_add(1, Ordering::AcqRel) + 1)
-    }
-
-    fn degree(&self, requested: usize) -> usize {
-        static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let cpus = *CPUS.get_or_init(|| {
-            crate::util::thread_spawn::available_parallelism().map_or(1, usize::from)
-        });
-        let capacity =
-            crate::planner::cpu_bound_parallel_degree(cpus.min(u32::MAX as usize) as u32) as usize;
-        requested.min((capacity / self.0).max(1)).max(1)
-    }
-}
-
-impl Drop for ScoringShare {
-    fn drop(&mut self) {
-        ACTIVE_SCORERS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// These are unqualified source identities, deliberately not RowSelection.
 struct Candidates {
     partitions: Vec<(u64, Vec<RowId>)>,
@@ -235,6 +206,7 @@ pub(super) fn try_score(
     null_score: f64,
     k: usize,
     degree: usize,
+    share: &adaptive::SearchShare,
     best: &mut BinaryHeap<Scored<(u64, RowId)>>,
     charge: &mut VectorQueryCharge,
     stats: &mut super::super::super::analyze_stats::FilteredVectorStats,
@@ -280,7 +252,6 @@ pub(super) fn try_score(
         best.clear();
         return Ok(true);
     }
-    let share = ScoringShare::enter();
     let degree = share.degree(degree).min(jobs.len());
     let retained = k.saturating_mul(std::mem::size_of::<Scored<(u64, RowId)>>());
     let reservation = row_bound

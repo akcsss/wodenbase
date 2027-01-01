@@ -747,6 +747,8 @@ pub enum PhysicalPlan {
         scalar_access: Box<PhysicalPlan>,
         strategy: FilteredVectorStrategy,
         parallel_degree: usize,
+        /// Worker ceiling if a preselected HNSW search switches to scoring.
+        completion_degree: usize,
         exact_cost: f64,
         predicate_cost: f64,
         query_vector: crate::vector::VectorValue,

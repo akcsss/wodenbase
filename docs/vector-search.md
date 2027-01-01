@@ -325,6 +325,21 @@ The scalar filter cost remains separate. Use `EXPLAIN` to check the selected
 strategy and `NO_VECTOR_INDEX` to measure the exact alternative on the same
 snapshot.
 
+Two filters can select the same number of rows while matching very different
+fractions of a query's nearest neighbors. Before widening an automatic
+prefiltered HNSW search, the cursor compares local progress with the
+partition's selected fraction. If matches are scarce and the projected
+remaining distance work exceeds the cost of scoring all selected rows,
+the executor discards the partial ranking and scores the selection exactly.
+This can happen before the first candidate batch. The decision is local to
+the execution. An explicit `HNSW_EF` hint, `wb_hnsw_brute_threshold=0` or
+disabled iterative scanning suppresses this cost-based switch.
+
+Concurrent filtered searches share the worker budget for exact scoring.
+HNSW can also release its read guard more frequently under contention,
+without reducing the requested search effort. These scheduling decisions
+do not change the visibility checks or permit early return of a partial ranking.
+
 Row selections and cursor workspace use the query memory budget. If an optional
 selection cannot fit, execution can complete through streaming exact scoring.
 In the default iterative mode, an exhausted candidate budget or graph frontier

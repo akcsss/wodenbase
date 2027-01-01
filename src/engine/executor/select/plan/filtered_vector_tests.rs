@@ -1390,3 +1390,87 @@ fn filtered_vector_prefers_proven_partial_index_and_explains_both_accesses() {
         assert!(format!("{auto:?}").contains("strategy=exact"));
     }
 }
+
+#[test]
+fn filtered_vector_prices_a_distant_selection_before_first_batch() {
+    use crate::planner::FilteredVectorStrategy;
+    let (_dir, engine) = open();
+    engine.execute("CREATE TABLE regions(id INT PRIMARY KEY, side INT NOT NULL, v VECTOR(32) NOT NULL, KEY it(side))").unwrap();
+    let tail = "1,".repeat(30) + "1";
+    for start in (0..8192).step_by(128) {
+        let values = (start..start + 128)
+            .map(|i| format!("({i},{},'[{i},{tail}]')", usize::from(i >= 2048)))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute(&format!("INSERT INTO regions VALUES {values}"))
+            .unwrap();
+    }
+    engine
+        .execute("CREATE INDEX vx ON regions(v) USING HNSW WITH(metric=l2,m=16,ef_construction=64)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE regions").unwrap();
+    let db = engine.db_for_tests();
+    // Hold global selectivity and the access path fixed while moving the
+    // probe. Both probes lie outside the SQ8 range to avoid quantized ties.
+    for (far, pinned) in [(true, false), (false, false), (true, true)] {
+        let probe = if far { -10000 } else { 20000 };
+        let sql=format!("SELECT id FROM regions WHERE side=1 ORDER BY L2_DISTANCE(v,'[{probe},{tail}]') LIMIT 10");
+        let expected = rows(
+            &engine,
+            &sql.replace("ORDER BY L2_DISTANCE", "ORDER BY 0+L2_DISTANCE"),
+        );
+        let Statement::Select(select) = crate::parser::parse_statement(&sql).unwrap() else {
+            unreachable!()
+        };
+        let plan = crate::planner::plan_select(db, &select).unwrap().physical;
+        let mut leaf = None;
+        plan.walk(|p| {
+            if matches!(p, PhysicalPlan::FilteredVectorTopK { .. }) {
+                leaf = Some(p.clone())
+            }
+        });
+        let mut leaf = leaf.unwrap();
+        if let PhysicalPlan::FilteredVectorTopK {
+            strategy,
+            ef_hint,
+            projected_columns,
+            index,
+            ..
+        } = &mut leaf
+        {
+            assert!(index.is_some());
+            *strategy = FilteredVectorStrategy::PrefilterAnn;
+            *ef_hint = pinned.then_some(64);
+            *projected_columns = Some(Arc::new(vec![0]));
+        }
+        let txn = db.begin_read_only_txn().unwrap();
+        let (stats, result) = super::super::analyze_stats::with_collector(|| {
+            filtered_vector::execute_filtered_vector_topk(db, txn, &leaf)
+        });
+        let actual: Vec<_> = result
+            .unwrap()
+            .into_iter()
+            .map(|r| vec![r.fields[0].value.clone()])
+            .collect();
+        let work = stats.get_for_plan(&leaf).unwrap().filtered_vector;
+        assert_eq!(actual, expected, "far={far} pinned={pinned} {work:?}");
+        if pinned {
+            assert_eq!(work.local_filter_fallbacks, 0);
+            assert!(work.navigation_visits >= 1024, "{work:?}");
+            continue;
+        }
+        assert_eq!(work.local_filter_fallbacks, u64::from(far), "{work:?}");
+        if far {
+            assert_eq!(
+                work.ann_candidates, 0,
+                "distant pilot must stop before delivery"
+            );
+        }
+        assert!(
+            work.navigation_visits > 0 && work.navigation_visits < 1024,
+            "far={far} work={work:?}"
+        );
+        assert_eq!(work.fallbacks, u64::from(far), "{work:?}");
+    }
+}

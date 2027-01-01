@@ -276,15 +276,45 @@ impl HnswCursorState {
         // Deferred rows have their scores in the frontier and therefore
         // cannot be strictly closer than its minimum. Only promoted rows
         // can prove that this batch is ready.
-        self.pending.len() >= limit
-            && (next_distance.is_nan()
-                || self
-                    .pending
-                    .iter()
-                    .filter(|score| score.0.dist < next_distance)
-                    .take(limit)
-                    .count()
-                    == limit)
+        self.pending.len() >= limit && self.ready_before(next_distance, limit) == limit
+    }
+
+    fn ready_before(&self, next_distance: f64, limit: usize) -> usize {
+        if next_distance.is_nan() {
+            return self.pending.len().min(limit);
+        }
+        self.pending
+            .iter()
+            .filter(|score| score.0.dist < next_distance)
+            .take(limit)
+            .count()
+    }
+}
+
+/// Reprice only automatic, preselected HNSW searches. A decision here
+/// requests a full visible-heap ranking, never a shorter ANN result.
+pub(crate) struct FilteredNavigation {
+    pub(crate) population: usize,
+    pub(crate) selected: usize,
+    pub(crate) exact_rows: usize,
+    pub(crate) accepted: usize,
+    pub(crate) target: usize,
+}
+
+impl FilteredNavigation {
+    fn prefer_exact(&self, visits: u64, distances: u64, ready: usize) -> bool {
+        // Require a real sample, and at least four expected matches under
+        // the partition-wide selectivity estimate before judging locality.
+        let expected = visits as f64 * self.selected as f64 / self.population.max(1) as f64;
+        let matches = self.accepted.saturating_add(ready);
+        if visits < 64 || expected < 4.0 || (matches as f64 + 1.0) * 2.0 >= expected {
+            return false;
+        }
+        // Use actual graph distance work per local match, smoothing an
+        // empty prefix by one hit. Compare only future work with scoring
+        // the entire selection, including previously searched partitions.
+        let missing = self.target.saturating_sub(matches);
+        distances as f64 * missing as f64 > self.exact_rows as f64 * (matches as f64 + 1.0)
     }
 }
 
@@ -308,6 +338,9 @@ pub(crate) struct VectorSearchCursor {
     pub(crate) probe_offset: usize,
     pub(crate) resume_work: bool,
     pub(crate) max_navigation: usize,
+    pub(crate) navigation_slice: usize,
+    pub(crate) filter_cost: Option<FilteredNavigation>,
+    pub(crate) local_filter_fallback: bool,
     pub(crate) admitted_ef: usize,
     pub(crate) navigation_incomplete: bool,
     pub(crate) scan_position: usize,
@@ -366,6 +399,9 @@ impl VectorSearchCursor {
             probe_offset: 0,
             resume_work: false,
             max_navigation: usize::MAX,
+            navigation_slice: 1024,
+            filter_cost: None,
+            local_filter_fallback: false,
             admitted_ef: 0,
             navigation_incomplete: false,
             scan_position: 0,
@@ -447,6 +483,18 @@ impl VectorSearchCursor {
                 if navigation_effort >= self.max_navigation {
                     self.navigation_incomplete = true;
                     break true;
+                }
+                if self.filter_cost.as_ref().is_some_and(|cost| {
+                    // A discovered member behind the frontier is not a
+                    // sample from the explored neighborhood.
+                    let ready = self
+                        .hnsw
+                        .frontier_distance()
+                        .map_or(0, |next| self.hnsw.ready_before(next, limit));
+                    cost.prefer_exact(self.work.visited, self.work.distances, ready)
+                }) {
+                    self.local_filter_fallback = true;
+                    return Ok(None);
                 }
                 navigation_effort = if bounded_refinement {
                     // Recheck convergence after each short slice when the
@@ -570,6 +618,28 @@ mod tests {
         let mut cursor = VectorSearchCursor::new(graph, &query, 1, None).unwrap();
         assert!(cursor.next_batch(count, 4, false).unwrap().is_none());
         assert_eq!(cursor.work.visited, 0);
+    }
+
+    #[test]
+    fn filtered_navigation_uses_local_yield_and_remaining_work() {
+        let mut cost = FilteredNavigation {
+            population: 100_000,
+            selected: 10_000,
+            exact_rows: 10_000,
+            accepted: 0,
+            target: 30,
+        };
+        assert!(!cost.prefer_exact(16, 500, 0), "too few observations");
+        assert!(!cost.prefer_exact(256, 4096, 24), "productive region");
+        assert!(cost.prefer_exact(256, 4096, 1), "sparse local prefix");
+        cost.exact_rows = 1_000_000;
+        assert!(
+            !cost.prefer_exact(256, 4096, 1),
+            "completion includes other partitions"
+        );
+        cost.exact_rows = 10_000;
+        cost.accepted = 28;
+        assert!(!cost.prefer_exact(1024, 10000, 1), "one candidate left");
     }
 
     #[test]

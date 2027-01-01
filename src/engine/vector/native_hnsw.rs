@@ -3516,7 +3516,11 @@ impl NativeHnsw {
             Self::stage_members(&state, cursor, limit)?;
             return Ok(true);
         }
-        let end = cursor.hnsw.expanded.saturating_add(1024).min(effort);
+        let end = cursor
+            .hnsw
+            .expanded
+            .saturating_add(cursor.navigation_slice)
+            .min(effort);
         // Reuse one page-edge buffer for this slice. When CSR is absent
         // paged nodes have no in-memory links.
         let mut disk_edges = Vec::new();

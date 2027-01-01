@@ -94,6 +94,7 @@ pub(crate) struct FilteredVectorStats {
     pub cursor_fallbacks: u64,
     pub overlay_fallbacks: u64,
     pub completion_fallbacks: u64,
+    pub local_filter_fallbacks: u64,
 
     pub training_fallbacks: u64,
     /// Secondary ordering forced exact completion before/after candidate search.
@@ -138,6 +139,9 @@ impl FilteredVectorStats {
         self.overlay_fallbacks = self
             .overlay_fallbacks
             .saturating_add(other.overlay_fallbacks);
+        self.local_filter_fallbacks = self
+            .local_filter_fallbacks
+            .saturating_add(other.local_filter_fallbacks);
         self.completion_fallbacks = self
             .completion_fallbacks
             .saturating_add(other.completion_fallbacks);
@@ -2624,6 +2628,10 @@ pub(super) fn format_tree_suffix(stats: Option<NodeStats>) -> String {
                 (
                     "vector_overlay_fallbacks",
                     s.filtered_vector.overlay_fallbacks,
+                ),
+                (
+                    "vector_local_filter_fallbacks",
+                    s.filtered_vector.local_filter_fallbacks,
                 ),
                 (
                     "vector_completion_fallbacks",

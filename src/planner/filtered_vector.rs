@@ -571,6 +571,7 @@ pub(super) fn plan_filtered_vector(
         scalar_access: Box::new(scalar_access),
         strategy,
         parallel_degree,
+        completion_degree: exact_degree,
         // A vector-first pilot switches to the serial scalar source.
         exact_cost: scalar.total + exact_work,
         predicate_cost: qual_cost_per_row(predicate),
