@@ -179,7 +179,7 @@ fn pre_release_audit_hidden_rows_are_not_evaluated_by_odku_or_delete_order() {
 }
 
 #[test]
-fn pre_release_audit_reset_restores_default_roles() {
+fn pre_release_audit_reset_preserves_role_selection_and_rechecks_grants() {
     use crate::engine::api::QueryEngine;
     let (_dir, e) = fixture();
     let mut root = SessionContext::default();
@@ -196,17 +196,23 @@ fn pre_release_audit_reset_restores_default_roles() {
     let mut fresh = e.fresh_connection_context(&low).unwrap();
     assert_eq!(
         rows(&e, &mut fresh, "SELECT CURRENT_ROLE()"),
+        vec![vec!["`admin`@`%`"]]
+    );
+    run(&e, &mut root, "SET DEFAULT ROLE admin TO low");
+    run(&e, &mut low, "SET ROLE NONE");
+    let mut none = e.fresh_connection_context(&low).unwrap();
+    assert_eq!(
+        rows(&e, &mut none, "SELECT CURRENT_ROLE()"),
         vec![vec!["NONE"]]
     );
     assert!(e
-        .execute_with_session(&mut fresh, "CREATE DATABASE leaked")
+        .execute_with_session(&mut none, "CREATE DATABASE leaked")
         .is_err());
-    run(&e, &mut root, "SET DEFAULT ROLE admin TO low");
-    let mut fresh = e.fresh_connection_context(&low).unwrap();
-    assert_ne!(
-        rows(&e, &mut fresh, "SELECT CURRENT_ROLE()"),
-        vec![vec!["NONE"]]
-    );
+    run(&e, &mut root, "REVOKE admin FROM low");
+    let mut revoked = e.fresh_connection_context(&fresh).unwrap();
+    assert!(e
+        .execute_with_session(&mut revoked, "CREATE DATABASE leaked")
+        .is_err());
 }
 
 #[test]

@@ -295,7 +295,9 @@ pub(super) fn uncached_template_is_valid(
     template: &PreparedSelectTemplate,
     session: &SessionContext,
 ) -> bool {
-    template.semantics.matches_session(db, session)
+    template
+        .semantics
+        .matches_select(db, session, &template.deps, &template.object_deps)
         && plan_deps_match_catalog(db, &template.deps)
         && plan_object_deps_match_catalog(db, &template.object_deps)
 }
@@ -352,7 +354,12 @@ pub(super) fn compile_prepared_select_from_memo(
     let _objects = crate::engine::cache::PlanObjectDepsScope::enter();
     let previous = previous.filter(|memo| {
         memo_catalog_is_valid(db, memo, plan_cache.current_epoch())
-            && memo.semantics.matches_session(db, session)
+            && memo.semantics.matches_select(
+                db,
+                session,
+                &memo.compiled.deps,
+                &memo.compiled.object_deps,
+            )
             && memo.authorization_account == session.authenticated_as
     });
     let (normalized, structural_fingerprint) = if let Some(previous) = previous {
@@ -714,7 +721,12 @@ pub(super) fn memo_is_current(
     session: &SessionContext,
 ) -> bool {
     !memo.compiled.replan_partial_indexes
-        && memo.semantics.matches_session(db, session)
+        && memo.semantics.matches_select(
+            db,
+            session,
+            &memo.compiled.deps,
+            &memo.compiled.object_deps,
+        )
         && memo_catalog_is_valid(db, memo, current_epoch)
 }
 
@@ -959,13 +971,7 @@ fn run_checked_compiled_select(
 // Charge only after MDL/dependency validation: the protocol retries pending
 // locks and stale plans, and those pre-execution attempts must not charge twice.
 fn charge_prepared_select_question(session: &SessionContext) -> Result<(), QueryError> {
-    if session.internal_system_session {
-        return Ok(());
-    }
-    crate::engine::auth::charge_question(
-        &session.authenticated_as,
-        session.account_limits.max_questions,
-    )
+    crate::engine::auth::charge_session_statement(session, || false)
 }
 
 fn authorize_prepared_template(

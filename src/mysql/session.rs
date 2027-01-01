@@ -3676,6 +3676,19 @@ where
         context.login_user = request.username.clone();
         Self::apply_auth_outcome(&mut context, auth_outcome);
 
+        // Until installation, own only a newly reserved slot. The previous
+        // session still owns its slot on every initialization error.
+        struct PendingSlot(Option<crate::engine::auth::AccountKey>);
+        impl Drop for PendingSlot {
+            fn drop(&mut self) {
+                if let Some(key) = &self.0 {
+                    crate::engine::auth::release_connection(key);
+                }
+            }
+        }
+        let transfer =
+            self.authenticated && context.authenticated_as == self.context.authenticated_as;
+        let mut pending = PendingSlot((!transfer).then(|| context.authenticated_as.clone()));
         context.status = self.context.status.clone();
         if let Some(database) = request.database.as_deref() {
             let initialized = match self.catalog_read_permit().await {
@@ -3683,7 +3696,6 @@ where
                 Err(err) => Err(err),
             };
             if let Err(err) = initialized {
-                crate::engine::auth::release_connection(&context.authenticated_as);
                 self.write_error_packet(last_client_sequence_id.wrapping_add(1), &err)
                     .await?;
                 return Ok(());
@@ -3700,7 +3712,6 @@ where
                 .authorize_global_privilege(&context, required)
                 .is_err()
             {
-                crate::engine::auth::release_connection(&context.authenticated_as);
                 let mut seq = last_client_sequence_id.wrapping_add(1);
                 seq = self
                     .auth_result_sequence(seq, caching_sha2_exchange, took_full_auth)
@@ -3715,13 +3726,16 @@ where
         }
 
         if let Err(err) = self.charge_connection_attrs(&context.connection_attrs) {
-            crate::engine::auth::release_connection(&context.authenticated_as);
             self.write_error_packet(last_client_sequence_id.wrapping_add(1), &err)
                 .await?;
             return Ok(());
         }
+        if transfer {
+            // Move ownership before cleanup can yield to a blocking worker.
+            pending.0 = Some(context.authenticated_as.clone());
+            self.context.connection_quota_released = true;
+        }
         if let Err(err) = self.close_session_blocking().await {
-            crate::engine::auth::release_connection(&context.authenticated_as);
             self.write_error_packet(last_client_sequence_id.wrapping_add(1), &err)
                 .await?;
             return Err(io::Error::other("COM_CHANGE_USER cleanup failed"));
@@ -3736,6 +3750,7 @@ where
         self.registered_replica_guard = None;
         self.semi_sync_replica_requested = false;
         self.dump_server_id = None;
+        pending.0 = None;
         self.context = Box::new(context);
         self.init_connection_timeouts();
         if let Some(handle) = &self.handle {
@@ -9180,10 +9195,15 @@ where
                     })
                     .await?
             };
-            if !self.engine.prepared_execution_is_current(&prepared) {
+            const MAX_ATTEMPTS: usize = 8;
+            if !self.engine.prepared_execution_is_current(&prepared)
+                && !(reprepares + 1 == MAX_ATTEMPTS
+                    && Arc::get_mut(&mut prepared)
+                        .is_some_and(|execution| self.engine.rebind_after_auth_change(execution)))
+            {
                 drop(permit);
                 reprepares += 1;
-                if reprepares >= 8 {
+                if reprepares >= MAX_ATTEMPTS {
                     return Err(crate::error::catalog::ER_NEED_REPREPARE
                         .error("Statement dependencies changed repeatedly during admission"));
                 }

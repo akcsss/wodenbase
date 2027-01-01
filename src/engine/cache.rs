@@ -481,11 +481,39 @@ impl PreparedPlanSemantics {
     }
 
     pub(crate) fn matches_session(&self, db: &Database, session: &SessionContext) -> bool {
+        self.matches_settings(session) && self.identity.matches_session(db, session)
+    }
+
+    /// Only single-table SELECTs that reauthorize at execution may retain
+    /// their physical plan across grant publications. Views and configured
+    /// row policies retain the full identity check, including during admission.
+    pub(crate) fn can_reauthorize_select(
+        &self,
+        db: &Database,
+        deps: &[PlanDep],
+        objects: &[ObjectDep],
+    ) -> bool {
+        deps.len() == 1 && objects.is_empty() && self.identity.unprotected_catalog(db)
+    }
+
+    pub(crate) fn matches_select(
+        &self,
+        db: &Database,
+        session: &SessionContext,
+        deps: &[PlanDep],
+        objects: &[ObjectDep],
+    ) -> bool {
+        self.matches_settings(session)
+            && self.identity.matches_select(db, session, || {
+                self.can_reauthorize_select(db, deps, objects)
+            })
+    }
+
+    fn matches_settings(&self, session: &SessionContext) -> bool {
         self.planning_version == crate::engine::sysvar::builtin::tuning::planning().version
             && self.execution_parallelism == session.sysvars.wb_parallel_degree
             && self.div_precision_increment == session.expression_div_precision_increment()
             && self.prepared_numeric_parameter_types == session.prepared_numeric_parameter_types
-            && self.identity.matches_session(db, session)
             && self.optimizer_switch.as_ref() == session.sysvars.optimizer_switch
             && self.sql_select_limit == session.sysvars.sql_select_limit
             && self.use_invisible_indexes == session.sysvars.use_invisible_indexes

@@ -229,31 +229,16 @@ fn can_bypass_read_only(db: &Arc<Database>, session: &SessionContext) -> bool {
     .unwrap_or(false)
 }
 
-/// L8: per-account `max_questions` / `max_updates` charges. We tick the
-/// per-account counter on every statement and reject with 1226 when the
-/// hour window's budget is exhausted. The session's `account_limits` is
-/// the snapshot taken at login (MySQL semantics — `ALTER USER ... WITH
-/// MAX_QUERIES_PER_HOUR N` takes effect for new connections, current
-/// sessions keep the old budget).
+/// Metered logins share the current account window. Existing sessions
+/// admitted without resource limits stay unmetered through RESET.
 pub(in crate::engine::executor) fn enforce_account_resource_limits(
     session: &SessionContext,
     statement: &Statement,
 ) -> Result<(), QueryError> {
-    if session.internal_system_session {
-        return Ok(()); // bootstrap root is exempt, matches MySQL's `mysql.*` bypass
-    }
-    let limits = &session.account_limits;
-    let updates = if limits.max_updates != 0 {
+    crate::engine::auth::charge_session_statement(session, || {
         let effects = crate::statement_effects::statement_effects(statement);
-        if effects.writes_data || effects.changes_catalog {
-            limits.max_updates
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    crate::engine::auth::charge_statement(&session.authenticated_as, limits.max_questions, updates)
+        effects.writes_data || effects.changes_catalog
+    })
 }
 
 /// Apply the session's `sql_select_limit` to a SELECT that didn't

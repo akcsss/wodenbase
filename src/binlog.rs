@@ -5900,6 +5900,10 @@ pub fn stage_current_ddl_transaction(txn_id: u64) -> Result<bool, QueryError> {
     })
 }
 
+pub(crate) fn has_ddl_transaction_context() -> bool {
+    DDL_TXN_CONTEXT.with(|slot| slot.borrow().is_some())
+}
+
 pub fn current_ddl_transaction_staged() -> bool {
     DDL_TXN_CONTEXT.with(|slot| {
         slot.borrow()

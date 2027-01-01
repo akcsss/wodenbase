@@ -74,7 +74,7 @@ SHOW WB AUTH STATUS;
 
 The result contains aggregate values. Catalog counts and the epoch describe
 the current database. Runtime counters accumulate across the process until
-restart. Each metric is read independently during concurrent activity. A CREATE USER or CREATE ROLE statement that skips every target with IF NOT EXISTS retains its normal commit and logging behavior without publishing a new authorization generation. FLUSH PRIVILEGES explicitly advances the generation.
+restart. Each metric is read independently during concurrent activity. A CREATE USER or CREATE ROLE statement that skips every target with IF NOT EXISTS retains its normal commit and logging behavior without publishing a new authorization generation. A validated `GRANT USAGE` without a grant option also leaves the generation unchanged. Repeated object grants can update the grantor and timestamp. FLUSH PRIVILEGES explicitly advances the generation.
 
 | Names | Meaning |
 | --- | --- |
@@ -85,12 +85,13 @@ restart. Each metric is read independently during concurrent activity. A CREATE 
 | `role_cache_hits`, `role_cache_misses`, `column_bindings` | Role closure cache accesses and column binding work |
 | `credential_cache_evictions`, `index_admission_fallbacks` | Capacity evictions and catalog index builds that fell back to scans |
 | `catalog_publications` | Successful authorization catalog mutations published through the account writer |
+| `catalog_unchanged` | Validated changes with no catalog delta, including those that require a logging transaction |
 
-Each of `writer_wait`, `validation`, `dd_commit` and `publish` has a count,
+Each of `mdl_wait`, `writer_wait`, `writer_hold`, `validation`, `dd_commit` and `publish` has a count,
 total microseconds and estimated P50, P95 and P99 upper bounds in microseconds.
 For example, `dd_commit_p95_upper_us` covers the dictionary transaction
 including its logging work. `writer_wait` measures acquisition of the catalog
-writer mutex after metadata locks. The validation stage includes candidate
+writer mutex after metadata locks. `mdl_wait` measures metadata lock acquisition. `writer_hold` covers the time inside the mutex, including validation, any required commit and publication. The validation stage includes candidate
 construction, index work and admission. Timers include failed attempts that
 entered the stage. Bounds use power-of-two buckets starting at 1 microsecond.
 A zero bound indicates no samples.

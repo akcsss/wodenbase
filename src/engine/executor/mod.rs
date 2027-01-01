@@ -4523,6 +4523,13 @@ impl QueryEngine for StorageQueryEngine {
         execution.is_current(self)
     }
 
+    fn rebind_after_auth_change(
+        &self,
+        execution: &mut workload_execution::PreparedExecution,
+    ) -> bool {
+        execution.rebind_after_auth_change(self)
+    }
+
     fn catalog_admission(&self) -> Option<&crate::util::catalog_admission::CatalogAdmission> {
         Some(self.db.catalog_admission())
     }
@@ -5533,18 +5540,6 @@ impl QueryEngine for StorageQueryEngine {
         StorageQueryEngine::reset_session(self, session)
     }
 
-    fn fresh_connection_context(
-        &self,
-        session: &SessionContext,
-    ) -> Result<SessionContext, QueryError> {
-        let mut fresh = session.fresh_after_connection_reset();
-        fresh.active_roles = self
-            .db
-            .with_auth_catalog(|auth| auth.login_active_roles(&fresh.authenticated_as))?
-            .into();
-        Ok(fresh)
-    }
-
     fn protocol_temp_dir(&self) -> std::path::PathBuf {
         self.db.data_dir().to_path_buf()
     }
@@ -5890,19 +5885,9 @@ impl QueryEngine for StorageQueryEngine {
                     );
                 // The full dispatcher charges the account itself.
                 if !session.internal_system_session && !full_dispatch {
-                    let limits = &session.account_limits;
-                    let updates = if limits.max_updates != 0
-                        && crate::replication::is_replica_write_statement(&statement)
-                    {
-                        limits.max_updates
-                    } else {
-                        0
-                    };
-                    if let Err(err) = crate::engine::auth::charge_statement(
-                        &session.authenticated_as,
-                        limits.max_questions,
-                        updates,
-                    ) {
+                    if let Err(err) = crate::engine::auth::charge_session_statement(session, || {
+                        crate::replication::is_replica_write_statement(&statement)
+                    }) {
                         return Some(Err(err));
                     }
                 }
@@ -7620,8 +7605,7 @@ impl StorageQueryEngine {
         batch: &'a crate::engine::cache::PreparedDmlBatch,
     ) -> Option<&'a crate::engine::api::PreparedDmlPlan> {
         let first = batch.plans.first()?;
-        (session.account_limits.max_questions == 0
-            && session.account_limits.max_updates == 0
+        (!session.account_limits.is_metered()
             && batch.plans.iter().all(|plan| Arc::ptr_eq(first, plan)))
         .then_some(first.as_ref())
     }
