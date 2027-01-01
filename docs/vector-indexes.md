@@ -628,7 +628,11 @@ changes before and after deduplication within each partition search.
 `vector_memory_fallbacks`, `vector_visibility_fallbacks`,
 `vector_overlay_fallbacks`, `vector_cursor_fallbacks` and
 `vector_completion_fallbacks` identify memory, snapshot, pending-write,
-cursor and search-completion decisions. Several decisions can apply to
+cursor and search-completion decisions. `vector_local_filter_fallbacks`
+counts switches from prefiltered HNSW to exact scoring when the explored
+neighborhood yields too few matching rows for the remaining search work.
+In JSON this counter is `local_filter_fallbacks` under `filtered_vector_work`.
+It can be nonzero with zero delivered candidates. Several decisions can apply to
 one execution. `vector_retry_rows` counts discarded scoring work on
 retries. Rerank counts include repeated work across attempts.
 

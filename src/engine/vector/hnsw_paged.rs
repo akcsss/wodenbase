@@ -5346,7 +5346,11 @@ impl PagedHnsw {
             cursor.hnsw.expanded = self.node_count() as usize;
             return Ok(epoch == self.query_nav_epoch.load(Ordering::Acquire));
         }
-        let end = cursor.hnsw.expanded.saturating_add(1024).min(effort);
+        let end = cursor
+            .hnsw
+            .expanded
+            .saturating_add(cursor.navigation_slice)
+            .min(effort);
         if let Some((view, nav)) =
             mapping.zip(cursor.paged_navigation.as_ref().filter(|nav| nav.mapped))
         {
