@@ -34,6 +34,8 @@ Result:
 
 ## Notes
 
+- DATE, DATETIME and TIME inputs use the leading signed integer of their displayed value. For example, `2020-01-02` contributes 2020 and `12:34:56.20` contributes 12. The result is character data even for a hexadecimal literal.
+
 - Approximate numbers are read from their displayed numeric text. When the text uses scientific notation, conversion stops at the first character outside the input radix. For example, the decimal prefix of `1e-20` is `1`.
 
 - See [numeric domains and diagnostics](README.md#domains-and-diagnostics) for conversion, domain, and overflow rules.

@@ -35,6 +35,8 @@ fallback	value
 
 ## Notes
 
+- When the common type is a string, arithmetic reads the numeric prefix of that string. For example, `IFNULL(DATE '2024-05-06', '0') + 0` returns 2024.
+
 - Argument-count errors and invalid argument types are SQL errors; consult the function-specific rules above.
 
 ## Related Functions

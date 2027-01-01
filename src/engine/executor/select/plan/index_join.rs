@@ -6099,6 +6099,7 @@ pub(in crate::engine::executor::select) enum CompiledRowPredicate {
     /// matches MySQL `IN` semantics: if no match is found but the list
     /// contained NULL, the predicate is NULL (filtered out by WHERE).
     InListConst {
+        warning_context: Option<u64>,
         column_pos: usize,
         items: Vec<Value>,
         has_null: bool,
@@ -6214,12 +6215,14 @@ impl CompiledRowPredicate {
                 negated,
             } => eval_compiled_between(values.get(*column_pos), low, high, *negated),
             CompiledRowPredicate::InListConst {
+                warning_context,
                 column_pos,
                 items,
                 has_null,
                 negated,
                 collation_id,
             } => eval_compiled_in_list(
+                *warning_context,
                 values.get(*column_pos),
                 items,
                 *has_null,
@@ -6365,6 +6368,7 @@ pub(super) fn eval_compiled_like(
 }
 
 pub(super) fn eval_compiled_in_list(
+    warning_context: Option<u64>,
     value: Option<&Value>,
     items: &[Value],
     has_null: bool,
@@ -6377,54 +6381,23 @@ pub(super) fn eval_compiled_in_list(
     if matches!(value, Value::Null) {
         return Ok(false);
     }
-    let mut found = false;
-    let mut has_null = has_null;
-    let all_string = items.iter().all(|item| {
-        matches!(
-            item,
-            Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
-        )
-    });
-    let warning_context = if all_string {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        b"COMPILED_IN_LIST".hash(&mut hasher);
-        for item in items {
-            crate::engine::expr::ValueKey::from(item).hash(&mut hasher);
-        }
-        Some(hasher.finish())
-    } else {
-        None
-    };
-    crate::engine::expr::with_in_validate_all_constants(all_string, || {
-        crate::engine::expr::with_compare_collation(collation_id, || -> Result<(), QueryError> {
-            let mut compare_all = || -> Result<(), QueryError> {
-                for item in items {
-                    let comparison = crate::engine::expr::compare_nullable_values(value, item)?;
-                    has_null |= comparison.is_none();
-                    if comparison == Some(std::cmp::Ordering::Equal) {
-                        found = true;
-                        if !all_string {
-                            break;
-                        }
-                    }
-                }
-                Ok(())
-            };
-            if let Some(context) = warning_context {
-                crate::engine::expr::with_expression_warning_dedup(context, compare_all)
-            } else {
-                compare_all()
-            }
+    let compare = || {
+        crate::engine::expr::with_compare_collation(collation_id, || {
+            crate::engine::expr::eval_in_precomputed_values(value, items, false)
         })
-    })?;
-    // MySQL: `x IN (..., NULL)` returns NULL (not TRUE) when no match —
-    // `WHERE NULL` is falsy, so the row is filtered out. Same for NOT IN
-    // (`NULL` propagates). Returning false here matches that behaviour.
-    if !found && has_null {
-        return Ok(false);
-    }
-    Ok(if negated { !found } else { found })
+    };
+    let result = if let Some(context) = warning_context {
+        crate::engine::expr::with_in_validate_all_constants(true, || {
+            crate::engine::expr::with_expression_warning_dedup(context, compare)
+        })
+    } else {
+        compare()
+    }?;
+    Ok(match result {
+        Value::Int(1) => !negated,
+        Value::Int(0) => negated && !has_null,
+        _ => false,
+    })
 }
 
 pub(in crate::engine::executor::select) fn compile_projected_row_predicate(
@@ -6637,7 +6610,17 @@ pub(super) fn compile_projected_in_list(
             return Some(CompiledRowPredicate::ConstantSet(compiled));
         }
     }
+    let warning_context = items
+        .iter()
+        .all(|item| {
+            matches!(
+                item,
+                Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+            )
+        })
+        .then(|| crate::engine::expr::in_warning_context(expr, list));
     Some(CompiledRowPredicate::InListConst {
+        warning_context,
         column_pos,
         items,
         has_null,

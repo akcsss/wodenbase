@@ -73,7 +73,7 @@ impl<'a> LookupRead<'a> {
                 ..
             } => (Kind::FieldDouble, Cow::Borrowed(args.as_slice())),
             ExprNode::Function {
-                kernel: FunctionKernel::LegacyDeterministic("ELT"),
+                kernel: FunctionKernel::LegacyDeterministic("ELT") | FunctionKernel::BinaryElt,
                 args,
                 ..
             } => (Kind::Elt, Cow::Borrowed(args.as_slice())),

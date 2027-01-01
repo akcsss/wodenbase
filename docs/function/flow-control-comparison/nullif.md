@@ -35,6 +35,8 @@ NULL
 
 ## Notes
 
+- The comparison uses the original arguments before the outer expression converts the result. For example, `NULLIF(0x31, '1') + 0` is NULL, while `NULLIF(0x31, '49') + 0` is 49.
+
 String operands use their resolved comparison collation. For example,
 a column declared with `utf8mb4_bin` distinguishes `'A'` from `'a'`
 in `NULLIF(s,'a')` even with an accent-insensitive connection collation.

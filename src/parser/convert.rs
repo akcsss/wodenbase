@@ -4638,22 +4638,36 @@ fn numeric_literal_operand(expr: &mut Expr) {
             else_result,
             ..
         } => {
-            results.iter_mut().for_each(numeric_literal_operand);
+            results.iter_mut().for_each(real_literal_operand);
             if let Some(result) = else_result {
-                numeric_literal_operand(result);
+                real_literal_operand(result);
             }
             return;
         }
         Expr::Function { name, args, .. } => {
             if name.eq_ignore_ascii_case("IF") {
-                args.iter_mut().skip(1).for_each(numeric_literal_operand);
-            } else if name.eq_ignore_ascii_case("IFNULL") || name.eq_ignore_ascii_case("COALESCE") {
-                args.iter_mut().for_each(numeric_literal_operand);
-            } else if name.eq_ignore_ascii_case("NULLIF") {
-                if let Some(first) = args.first_mut() {
-                    numeric_literal_operand(first);
+                args.iter_mut().skip(1).for_each(real_literal_operand);
+            } else if name.eq_ignore_ascii_case("NULLIF") && args.len() == 2 {
+                // NULLIF compares the original operands even when its parent
+                // reads a number. Only its non-NULL result has numeric literal
+                // semantics. The literal is immutable; evaluate the comparison
+                // (and in particular the second argument) exactly once.
+                if let Expr::Literal(Literal::HexBytes(bytes) | Literal::BitBytes(bytes)) = &args[0]
+                {
+                    if bytes.len() <= 8 {
+                        let number = literal_bytes_to_u64(bytes) as f64;
+                        let original = std::mem::replace(expr, Expr::Literal(Literal::Null));
+                        *expr = Expr::Case {
+                            operand: None,
+                            conditions: Box::new([Expr::IsNull(Box::new(original))]),
+                            results: vec![Expr::Literal(Literal::Null)],
+                            else_result: Some(Box::new(Expr::Literal(Literal::Float(number)))),
+                        };
+                    }
                 }
             }
+            // IFNULL and COALESCE convert their common string result, not
+            // the encoded integer of the selected byte literal.
             return;
         }
         Expr::Subquery(_) => {

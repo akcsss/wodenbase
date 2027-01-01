@@ -1389,10 +1389,52 @@ impl ExprProgram {
                 ..
             } => true,
             ExprNode::Function {
-                kernel: FunctionKernel::LegacyDeterministic("ELT"),
+                kernel: FunctionKernel::LegacyDeterministic("ELT") | FunctionKernel::BinaryElt,
                 args,
                 ..
             } => args.len() >= 2,
+            // A directly consumed IF/CASE already carries its numeric conversion.
+            // With value leaves and a numeric constant, the ordered program
+            // retains branch laziness without rebuilding a legacy row schema.
+            ExprNode::Binary {
+                left,
+                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
+                right,
+                ..
+            } => {
+                let branch = |node: &ExprNode| {
+                    let ExprNode::Function {
+                        kernel: FunctionKernel::BranchNumber(true),
+                        args,
+                        ..
+                    } = node
+                    else {
+                        return false;
+                    };
+                    let leaf = |n: &ExprNode| matches!(n, ExprNode::Const(_) | ExprNode::Column(_));
+                    match args.as_slice() {
+                        [ExprNode::Function {
+                            kernel: FunctionKernel::If,
+                            args,
+                            ..
+                        }] => args.len() == 3 && args.iter().all(leaf),
+                        [ExprNode::Case {
+                            operand: None,
+                            conditions,
+                            results,
+                            else_result,
+                            ..
+                        }] => conditions
+                            .iter()
+                            .chain(results)
+                            .chain(else_result.as_deref())
+                            .all(leaf),
+                        _ => false,
+                    }
+                };
+                let number = |node: &ExprNode| matches!(node,ExprNode::Const(v) if crate::engine::expr::value_is_numeric(v));
+                (branch(left) && number(right)) || (number(left) && branch(right))
+            }
             _ => false,
         }
     }
@@ -1980,6 +2022,7 @@ impl ExprProgram {
             negated,
             integer_column: false,
             collation_id,
+            ..
         } = &self.root
         else {
             return None;
@@ -4182,11 +4225,14 @@ enum ExprNode {
         negated: bool,
         collation_id: Option<u16>,
         integer_column: bool,
+        warning_context: Option<u64>,
     },
     InConstSet {
         expr: Box<ExprNode>,
         values: Vec<Value>,
         keys: HashSet<ValueKey>,
+        warning_context: u64,
+        all_string: bool,
         hash_class: Option<InHashClass>,
         collation_id: Option<u16>,
         has_null: bool,
@@ -4517,9 +4563,10 @@ impl ExprNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InHashClass {
     /// Exact integral values share the canonical `ValueKey::Int` domain.
-    /// Keep floating point / DECIMAL outside this class: those families have
-    /// coercion and NaN corners that still require `compare_values`.
     Integer,
+    /// Exact decimals use normalized magnitude and scale. Keep this separate
+    /// from the integer-only column bitmap and all approximate comparisons.
+    Decimal,
     String,
     Bytes,
     Date,
@@ -5496,12 +5543,13 @@ pub(crate) fn in_hash_class(value: &Value) -> Option<InHashClass> {
         // key, so this subset is safe to hash. Other numeric families retain
         // the comparison fallback for MySQL coercion and NaN semantics.
         Value::Int(_) | Value::UInt(_) => Some(InHashClass::Integer),
-        Value::Float(_)
-        | Value::Double(_)
-        | Value::Decimal(_)
-        | Value::DecimalCompact(..)
-        | Value::Decimal128(..)
-        | Value::DecimalWide(..) => None,
+        Value::Float(_) | Value::Double(_) => None,
+        Value::Decimal(text) => {
+            crate::util::decimal::parse_exact_decimal_big(text).map(|_| InHashClass::Decimal)
+        }
+        Value::DecimalCompact(..) | Value::Decimal128(..) | Value::DecimalWide(..) => {
+            Some(InHashClass::Decimal)
+        }
         Value::String(_) | Value::SmallString(_) => Some(InHashClass::String),
         Value::Bytes(_) => Some(InHashClass::Bytes),
         Value::Date(_) => Some(InHashClass::Date),
@@ -5529,6 +5577,11 @@ fn common_in_hash_class(values: &[Value]) -> Option<InHashClass> {
         match class {
             None => class = Some(value_class),
             Some(prev) if prev == value_class => {}
+            Some(InHashClass::Integer | InHashClass::Decimal)
+                if matches!(value_class, InHashClass::Integer | InHashClass::Decimal) =>
+            {
+                class = Some(InHashClass::Decimal)
+            }
             Some(_) => return None,
         }
     }
@@ -5604,6 +5657,13 @@ fn try_compile_in_const_set(
     };
     Ok(Some(ExprNode::InConstSet {
         expr: Box::new(compile_comparison_value(expr, schema)?),
+        warning_context: crate::engine::expr::in_warning_context(expr, list),
+        all_string: values.iter().all(|item| {
+            matches!(
+                item,
+                Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+            )
+        }),
         values,
         keys,
         hash_class,
@@ -5651,10 +5711,98 @@ fn try_compile_substring_const(
     }))
 }
 
+/// Bind the consumer once. IF and CASE read the selected branch directly.
+/// IFNULL and COALESCE convert the common string after selection.
+fn numeric_input(
+    expr: &Expr,
+    mut node: ExprNode,
+    schema: &InputSchema,
+) -> Result<ExprNode, CompileError> {
+    if crate::engine::expr::branch_source(expr).is_none() {
+        return Ok(node);
+    }
+    let kind = input_expr_type(expr, schema).kind;
+    if let ExprNode::Function {
+        kernel: kernel @ FunctionKernel::LegacyDeterministic("GREATEST" | "LEAST"),
+        result_coercion,
+        ..
+    } = &mut node
+    {
+        *result_coercion = None;
+        *kernel = FunctionKernel::NumericExtremum(matches!(
+            kernel,
+            FunctionKernel::LegacyDeterministic("GREATEST")
+        ));
+        return Ok(node);
+    }
+    if matches!(
+        kind,
+        crate::engine::expr_type::ExprTypeKind::Temporal { .. }
+    ) {
+        if let ExprNode::Case {
+            result_coercion, ..
+        }
+        | ExprNode::Function {
+            kernel: FunctionKernel::If,
+            result_coercion,
+            ..
+        } = &mut node
+        {
+            *result_coercion = None;
+        }
+        return Ok(node);
+    }
+    if !matches!(kind, crate::engine::expr_type::ExprTypeKind::String { .. }) {
+        return Ok(node);
+    }
+    let direct = match &mut node {
+        ExprNode::Case {
+            result_coercion, ..
+        }
+        | ExprNode::Function {
+            kernel: FunctionKernel::If,
+            result_coercion,
+            ..
+        } => {
+            *result_coercion = None;
+            true
+        }
+        ExprNode::Function {
+            kernel: FunctionKernel::IfNull | FunctionKernel::Coalesce,
+            ..
+        } => false,
+        _ => return Err(CompileError::Unsupported),
+    };
+    Ok(ExprNode::Function {
+        kernel: FunctionKernel::BranchNumber(direct),
+        args: vec![node],
+        collation_id: None,
+        suppress_string_truncation: false,
+        result_coercion: None,
+    })
+}
+
 /// Retain bound decimal scale, temporal FSP and bit width at a string
 /// boundary while keeping the expression compiled.
 fn compile_string_node(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, CompileError> {
-    let node = compile_node(expr, schema)?;
+    let mut node = compile_node(expr, schema)?;
+    if matches!(
+        input_expr_result_type(expr, schema),
+        ColumnType::Decimal { .. } | ColumnType::Double | ColumnType::Float
+    ) {
+        if let ExprNode::Case {
+            result_coercion, ..
+        }
+        | ExprNode::Function {
+            kernel: FunctionKernel::If,
+            result_coercion,
+            ..
+        } = &mut node
+        {
+            *result_coercion = None;
+            return Ok(node);
+        }
+    }
     if matches!(&node, ExprNode::Column(index) if schema.stored_decimal_columns.contains(index)) {
         return Ok(node);
     }
@@ -6711,6 +6859,10 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             } else {
                 compile_node(right, schema)?
             };
+            if coerces_hexbit_to_numeric {
+                lnode = numeric_input(left, lnode, schema)?;
+                rnode = numeric_input(right, rnode, schema)?;
+            }
             // Conditional literal results need runtime provenance. Keep them
             // on the scalar oracle when the compiled child is not constant;
             // rewriting a general BLOB result into an integer would be wrong.
@@ -7033,6 +7185,15 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                 return Ok(node);
             }
             Ok(ExprNode::InList {
+                warning_context: list
+                    .iter()
+                    .all(|item| {
+                        matches!(
+                            item,
+                            Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_)
+                        )
+                    })
+                    .then(|| crate::engine::expr::in_warning_context(expr, list)),
                 expr: Box::new(compile_comparison_value(expr, schema)?),
                 list: list
                     .iter()
@@ -7771,6 +7932,23 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                     kernel = FunctionKernel::Math(function);
                 }
             }
+            if matches!(kernel, FunctionKernel::SubstringIndex)
+                && args.first().is_some_and(|arg| {
+                    crate::engine::expr::single_byte_collation(
+                        input_expr_type(arg, schema).collation_id,
+                    )
+                })
+            {
+                kernel = FunctionKernel::SingleByteSubstringIndex;
+            }
+            if matches!(kernel, FunctionKernel::LegacyDeterministic("ELT"))
+                && args
+                    .iter()
+                    .skip(1)
+                    .any(|arg| input_expr_type(arg, schema).column_type() == ColumnType::Blob)
+            {
+                kernel = FunctionKernel::BinaryElt;
+            }
             if matches!(kernel, FunctionKernel::Field(_)) {
                 if crate::engine::expr::field_comparison_domain(
                     args.iter().map(|arg| input_expr_type(arg, schema)),
@@ -7815,6 +7993,7 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                             kernel,
                             FunctionKernel::Field(
                                 crate::engine::expr::FieldComparisonDomain::Double
+                                    | crate::engine::expr::FieldComparisonDomain::Decimal
                                     | crate::engine::expr::FieldComparisonDomain::ExactNumeric
                             )
                         ) || matches!(kernel, FunctionKernel::Char) || crate::engine::expr::function_uses_numeric_hex_literals(name) || matches!(kernel, FunctionKernel::Math(function) if function.numeric_hex_literals()) {
@@ -7836,6 +8015,8 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                                 && matches!(input_expr_type(arg,schema).kind, crate::engine::expr_type::ExprTypeKind::Bit { .. }) {
                                 compile_node(arg,schema)
                             } else { compile_string_node(arg, schema) }
+                        } else if crate::engine::expr::branch_source(arg).is_some() && crate::engine::expr::function_uses_numeric_hex_literals(name) {
+                            numeric_input(arg,compile_node(arg,schema)?,schema)
                         } else {
                             compile_node(arg, schema)
                         }
@@ -8013,6 +8194,7 @@ fn fold_constants(node: ExprNode) -> ExprNode {
             negated,
             collation_id,
             integer_column,
+            warning_context,
         } => {
             let expr = Box::new(fold_constants(*expr));
             let list: Vec<ExprNode> = list.into_iter().map(fold_constants).collect();
@@ -8023,6 +8205,7 @@ fn fold_constants(node: ExprNode) -> ExprNode {
                 negated,
                 collation_id,
                 integer_column,
+                warning_context,
             };
             if all_const {
                 if let Some(v) = try_eval_const_node(&node) {
@@ -8036,6 +8219,8 @@ fn fold_constants(node: ExprNode) -> ExprNode {
             expr,
             values,
             keys,
+            warning_context,
+            all_string,
             hash_class,
             collation_id,
             has_null,
@@ -8047,6 +8232,8 @@ fn fold_constants(node: ExprNode) -> ExprNode {
                 expr,
                 values,
                 keys,
+                warning_context,
+                all_string,
                 hash_class,
                 collation_id,
                 has_null,
@@ -8283,14 +8470,6 @@ impl ValueRef<'_> {
     fn as_value(&self) -> &Value {
         match self {
             ValueRef::Borrowed(v) => v,
-            ValueRef::Owned(v) => v,
-        }
-    }
-
-    #[inline]
-    fn into_owned(self) -> Value {
-        match self {
-            ValueRef::Borrowed(v) => v.clone(),
             ValueRef::Owned(v) => v,
         }
     }
@@ -8591,7 +8770,9 @@ impl ExprNode {
                 negated,
                 collation_id,
                 integer_column,
+                warning_context,
             } => eval_in_list_node(
+                *warning_context,
                 expr,
                 list,
                 *negated,
@@ -8604,6 +8785,8 @@ impl ExprNode {
                 expr,
                 values,
                 keys,
+                warning_context,
+                all_string,
                 hash_class,
                 collation_id,
                 has_null,
@@ -8612,6 +8795,8 @@ impl ExprNode {
                 expr,
                 values,
                 keys,
+                *warning_context,
+                *all_string,
                 *hash_class,
                 *collation_id,
                 *has_null,
@@ -9005,6 +9190,7 @@ fn node_comparison_provenance(left: &ExprNode, right: &ExprNode) -> ComparisonPr
 }
 
 fn eval_in_list_node(
+    warning_context: Option<u64>,
     expr: &ExprNode,
     list: &[ExprNode],
     negated: bool,
@@ -9059,8 +9245,27 @@ fn eval_in_list_node(
             )
         })
     };
-    if list.iter().all(is_const_node) {
-        crate::engine::expr::with_expression_warning_dedup(list.as_ptr() as usize as u64, eval)
+    if let Some(context) = warning_context {
+        // The reusable program owns only the diagnostic identity. Bind
+        // parameter types anew on EXECUTE without evaluating expressions.
+        let strings = list.iter().all(|item| match item {
+            ExprNode::Const(value) => matches!(
+                value,
+                Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
+            ),
+            ExprNode::Placeholder(index) => {
+                crate::engine::params::with_current_param(*index, |v| {
+                    matches!(
+                        v,
+                        Some(Value::String(_) | Value::SmallString(_) | Value::Bytes(_))
+                    )
+                })
+            }
+            _ => false,
+        });
+        crate::engine::expr::with_in_validate_all_constants(strings, || {
+            crate::engine::expr::with_expression_warning_dedup(context, eval)
+        })
     } else {
         eval()
     }
@@ -9070,6 +9275,8 @@ fn eval_in_const_set_node(
     expr: &ExprNode,
     values: &[Value],
     keys: &HashSet<ValueKey>,
+    warning_context: u64,
+    all_string: bool,
     hash_class: Option<InHashClass>,
     collation_id: Option<u16>,
     has_null: bool,
@@ -9084,7 +9291,11 @@ fn eval_in_const_set_node(
     if value.is_null() {
         return Ok(Value::Null);
     }
-    if hash_class.is_some() && in_hash_class(value.as_value()) == hash_class {
+    if hash_class.is_some()
+        && (in_hash_class(value.as_value()) == hash_class
+            || (hash_class == Some(InHashClass::Decimal)
+                && matches!(value.as_value(), Value::Int(_) | Value::UInt(_))))
+    {
         let found = keys.contains(&ValueKey::from_with_collation(
             value.as_value(),
             collation_id,
@@ -9094,26 +9305,11 @@ fn eval_in_const_set_node(
         }
         return Ok(Value::Int((if negated { !found } else { found }) as i64));
     }
-    // InConstSet replaces the source Expr list, but conversion diagnostics
-    // still have statement/expression scope.  Install a stable context so
-    // all constants are validated after a match and cloned compiled
-    // programs do not duplicate the same warning.
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    b"IN_CONST_SET".hash(&mut hasher);
-    values.len().hash(&mut hasher);
-    for item in values {
-        ValueKey::from(item).hash(&mut hasher);
-    }
-    let all_string = values.iter().all(|item| {
-        matches!(
-            item,
-            Value::String(_) | Value::SmallString(_) | Value::Bytes(_)
-        )
-    });
+    // The warning domain and list type are bound once, outside the row loop.
     crate::engine::expr::with_in_validate_all_constants(all_string, || {
-        crate::engine::expr::with_expression_warning_dedup(hasher.finish(), || {
+        crate::engine::expr::with_expression_warning_dedup(warning_context, || {
             crate::engine::expr::with_compare_collation(collation_id, || {
-                eval_in_precomputed_values(value.into_owned(), values, negated)
+                eval_in_precomputed_values(value.as_value(), values, negated)
             })
         })
     })
@@ -9305,6 +9501,29 @@ impl FunctionKernel {
             }
             FunctionKernel::TemporalString(fsp) => {
                 crate::engine::expr::temporal_string_value(args[0].eval(row, scratch)?, fsp)
+            }
+            FunctionKernel::NumericExtremum(_)
+            | FunctionKernel::LegacyDeterministic("GREATEST" | "LEAST") => {
+                let greatest = matches!(
+                    self,
+                    FunctionKernel::NumericExtremum(true)
+                        | FunctionKernel::LegacyDeterministic("GREATEST")
+                );
+                let numeric = matches!(self, FunctionKernel::NumericExtremum(_));
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    let value = arg.eval(row, scratch)?;
+                    let stop = matches!(value, Value::Null);
+                    values.push(value);
+                    if stop {
+                        break;
+                    }
+                }
+                crate::engine::expr::eval_extrema_values(values, &[], greatest, numeric)
+            }
+            FunctionKernel::BranchNumber(direct) => {
+                let value = args[0].eval(row, scratch)?;
+                crate::engine::expr::selected_number(value, direct)
             }
             FunctionKernel::DecimalString(scale) => {
                 let value = args[0].eval(row, scratch)?;
@@ -9505,11 +9724,20 @@ impl FunctionKernel {
                 function.evaluate(&values)
             }
             FunctionKernel::Field(domain) => {
-                let values = args
-                    .iter()
-                    .map(|arg| arg.eval(row, scratch))
-                    .collect::<Result<Vec<_>, _>>()?;
-                crate::engine::expr::eval_field_values(&values, domain)
+                crate::engine::expr::eval_field_lazy(args.len(), domain, |i| {
+                    args[i].eval(row, scratch)
+                })
+            }
+            FunctionKernel::LegacyDeterministic("ELT") | FunctionKernel::BinaryElt => {
+                let index = args[0].eval_ref(row, scratch)?;
+                let Some(i) = crate::engine::expr::elt_index(index.as_value(), args.len())? else {
+                    return Ok(Value::Null);
+                };
+                let selected = args[i].eval_ref(row, scratch)?;
+                Ok(crate::engine::expr::elt_value(
+                    selected.as_value(),
+                    matches!(self, FunctionKernel::BinaryElt),
+                ))
             }
             FunctionKernel::If => {
                 expect_len("IF", args, 3)?;
@@ -10038,7 +10266,7 @@ impl FunctionKernel {
                 let value = args[0].eval_ref(row, scratch)?;
                 Ok(Value::Int(if value.is_null() { 1 } else { 0 }))
             }
-            FunctionKernel::SubstringIndex => {
+            FunctionKernel::SubstringIndex | FunctionKernel::SingleByteSubstringIndex => {
                 expect_len("SUBSTRING_INDEX", args, 3)?;
                 let s = args[0].eval(row, scratch)?;
                 if matches!(s, Value::Null) {
@@ -10063,7 +10291,10 @@ impl FunctionKernel {
                 let s = crate::engine::expr::string_value_for_connection(&s)?;
                 let delim = crate::engine::expr::string_value_for_connection(&delim)?;
                 Ok(Value::String(crate::engine::expr::substring_index(
-                    &s, &delim, count,
+                    &s,
+                    &delim,
+                    count,
+                    matches!(self, FunctionKernel::SingleByteSubstringIndex),
                 )))
             }
             FunctionKernel::Datediff => {

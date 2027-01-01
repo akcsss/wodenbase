@@ -35,6 +35,8 @@ Result:
 
 ## Notes
 
+- FIELD stops at the first match. A NULL search value returns 0 without evaluating the candidates. All arguments participate in comparison type resolution.
+
 - Integer-only comparisons use the 64-bit representation. For example, `FIELD(-1,18446744073709551615)` returns 1. A decimal candidate changes the comparison domain.
 
 - Argument-count errors and invalid argument types are SQL errors; consult the function-specific rules above.

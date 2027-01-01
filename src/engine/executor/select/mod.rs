@@ -3263,9 +3263,9 @@ pub(super) fn fold_select_constants(stmt: &mut Select) {
             }
         }
     }
-    for item in &mut stmt.projection {
+    for (position, item) in stmt.projection.iter_mut().enumerate() {
         if let SelectItem::Expr { expr, .. } = item {
-            fold_constant_subexprs(expr);
+            crate::engine::expr::with_projection_slot(position, || fold_constant_subexprs(expr));
         }
     }
     if let Some(values) = &mut stmt.values {
@@ -3320,9 +3320,9 @@ fn validate_select_collations_with(
             validate(condition)?;
         }
     }
-    for item in &stmt.projection {
+    for (position, item) in stmt.projection.iter().enumerate() {
         if let SelectItem::Expr { expr, .. } = item {
-            validate(expr)?;
+            crate::engine::expr::with_projection_slot(position, || validate(expr))?;
         }
     }
     for expr in &stmt.group_by {
@@ -8885,7 +8885,7 @@ pub(crate) fn execute_const_select(
             let _ = eval_plan_expr_with_db(db, txn, &order.expr, &plan_row, &mut eval_ctx)?;
         }
     }
-    for item in &stmt.projection {
+    for (position, item) in stmt.projection.iter().enumerate() {
         let SelectItem::Expr { expr, alias } = item else {
             unreachable!();
         };
@@ -8895,7 +8895,11 @@ pub(crate) fn execute_const_select(
                 format!("Unknown column '{column}' in 'field list'"),
             ));
         }
-        let mut evaluate = || eval_plan_expr_with_db(db, txn, expr, &plan_row, &mut eval_ctx);
+        let mut evaluate = || {
+            crate::engine::expr::in_projection_slot(expr, position, || {
+                eval_plan_expr_with_db(db, txn, expr, &plan_row, &mut eval_ctx)
+            })
+        };
         let value = if !passes_selection {
             Value::Null
         } else if crate::engine::expr::expr_contains_assignment_int_div(expr) {

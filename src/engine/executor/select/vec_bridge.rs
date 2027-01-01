@@ -3794,8 +3794,10 @@ impl BatchOperator for QueryProjectionBatchOperator<'_> {
                             {
                                 column.typed_value_at(row, program.result_type().column_type())
                             } else {
-                                crate::engine::expr_program::with_eval_scratch(|scratch| {
-                                    program.eval_row(&view, scratch)
+                                crate::engine::expr::with_projection_slot(index, || {
+                                    crate::engine::expr_program::with_eval_scratch(|scratch| {
+                                        program.eval_row(&view, scratch)
+                                    })
                                 })?
                             }
                         }
@@ -3845,7 +3847,9 @@ impl BatchOperator for QueryProjectionBatchOperator<'_> {
                             {
                                 ColumnVector::from_values(vec![value.clone(); batch.num_rows()])
                             } else {
-                                expr_batch::eval_to_column(program, &batch)?
+                                crate::engine::expr::with_projection_slot(index, || {
+                                    expr_batch::eval_to_column(program, &batch)
+                                })?
                             };
                             if batch.selection().is_some() {
                                 computed.take_indices_exact(&indices)
