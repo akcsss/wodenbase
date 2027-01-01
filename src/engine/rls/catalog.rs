@@ -89,6 +89,10 @@ pub(crate) struct CatalogSnapshot {
     _memory: ControlledMemoryCharge,
 }
 impl CatalogSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(crate) fn object_for_storage(&self, storage_id: u64) -> Option<u64> {
         self.entries
             .iter()

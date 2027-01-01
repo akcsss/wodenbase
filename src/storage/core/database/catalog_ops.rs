@@ -2112,8 +2112,20 @@ impl Database {
     where
         F: FnOnce(&mut crate::engine::auth::AuthCatalog) -> Result<bool, QueryError>,
     {
+        self.mutate_auth_catalog_with_resources(|catalog, _| f(catalog))
+    }
+
+    pub(crate) fn mutate_auth_catalog_with_resources<F>(&self, f: F) -> Result<(), QueryError>
+    where
+        F: FnOnce(
+            &mut crate::engine::auth::AuthCatalog,
+            &mut Vec<crate::engine::auth::AccountKey>,
+        ) -> Result<bool, QueryError>,
+    {
         use crate::engine::auth::stats;
+        let mdl_wait = stats::MDL_WAIT.time();
         let _mdl = self.lock_auth_catalog_write_mdl()?;
+        drop(mdl_wait);
         let waiting = stats::WRITER_WAIT.time();
         let _auth_mutation = crate::engine::auth::catalog_mutation_lock()
             .lock()
@@ -2124,6 +2136,7 @@ impl Database {
                 )
             })?;
         drop(waiting);
+        let _hold = stats::WRITER_HOLD.time();
         let validating = stats::VALIDATION.time();
         let store_bytes = self.with_auth_catalog(|auth| auth.clone_capacity_bytes())?;
         let mut store_charge = Some(
@@ -2145,11 +2158,21 @@ impl Database {
         candidate.role_edges.begin_mutation();
         candidate.default_roles.begin_mutation();
         candidate.restrictions.begin_mutation();
-        if !f(&mut candidate)? {
+        let mut resets = Vec::new();
+        if !f(&mut candidate, &mut resets)? {
             crate::engine::cancel::check_cancelled()?;
             drop(validating);
-            let _commit = stats::DD_COMMIT.time();
-            return self.commit_auth_catalog_delta(&snapshot, &snapshot);
+            stats::Event::Unchanged.add(1);
+            // The SQL layer already handled the implicit commit. An empty
+            // delta needs a DD transaction only for a logical DDL event or
+            // an atomic replication receipt. Preserve ordering for both.
+            if crate::binlog::has_ddl_transaction_context()
+                || crate::replication::current_ddl_receipt()?.is_some()
+            {
+                let _commit = stats::DD_COMMIT.time();
+                self.commit_auth_catalog_delta(&snapshot, &snapshot)?;
+            }
+            return Ok(());
         }
         let mut retired = std::collections::BTreeSet::new();
         for change in snapshot.accounts.diff(&candidate.accounts) {
@@ -2234,8 +2257,10 @@ impl Database {
                 return Err(err);
             }
         }
-        self.auth_snapshot.store(candidate);
-        crate::engine::auth::invalidate_authorization_cache();
+        crate::engine::auth::publish_resource_changes(&candidate, &resets, || {
+            self.auth_snapshot.store(candidate.clone());
+            crate::engine::auth::invalidate_authorization_cache();
+        });
         stats::Event::Publication.add(1);
         #[cfg(test)]
         crate::engine::auth::test_faults::hit("after_publish")?;

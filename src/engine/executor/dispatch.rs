@@ -6250,12 +6250,16 @@ fn execute_alter_users(
     // the catalog mutation commits, so a later error cannot leak a new password.
     let mut effects = Vec::with_capacity(statements.len());
     let mut result: Option<crate::engine::api::ResultSet> = None;
-    db.mutate_auth_catalog_if_changed(|auth| {
+    db.mutate_auth_catalog_with_resources(|auth, resets| {
         for stmt in statements {
+            let resources = stmt.resource_options != Default::default();
             let (effect, generated) = apply_alter_user(auth, session, stmt)?;
             // A skipped IF EXISTS target can still return a generated
             // result row, but has no cache or catalog effects.
             if effect.applied {
+                if resources {
+                    resets.push(effect.target_key.clone());
+                }
                 effects.push(effect);
             }
             if let Some(mut generated) = generated {
@@ -7373,11 +7377,14 @@ fn execute_grant(
                 let scope = grant_scope_to_privilege_scope(session, &scope)?;
                 // All authority is evaluated against the pre-statement snapshot.
                 let authority = auth.clone();
-                let mut grant_positions: std::collections::HashMap<AccountKey, Vec<usize>> = stmt.targets.iter().map(|target| {
-                    let key = account_key(target);
-                    let positions = authority.grant_positions_for(&key);
-                    (key, positions)
-                }).collect();
+                let usage_only = !stmt.grant_option
+                    && privileges.iter().all(|spec| spec.name.eq_ignore_ascii_case("USAGE"));
+                let mut grant_positions = std::collections::HashMap::new();
+                if !usage_only {
+                    for key in &target_keys {
+                        grant_positions.insert(key.clone(), authority.grant_positions_for(key));
+                    }
+                }
                 for target in stmt.targets {
                     let grantee = account_key(&target);
                     if !auth.accounts.contains_key(&account_id(&grantee)) {
@@ -7505,6 +7512,8 @@ fn execute_grant(
                         }
                     }
                 }
+                // Even USAGE must validate each grantee and the grantor.
+                Ok(!usage_only)
             }
             GrantKind::Roles(roles) => {
                 let targets = target_keys.into_iter().collect::<BTreeSet<_>>();
@@ -7559,16 +7568,13 @@ fn execute_grant(
                         }
                     }
                 }
-                return Ok(changed);
+                Ok(changed)
             }
-            GrantKind::Proxy(_) => {
-                return Err(error(
-                    crate::error::catalog::ER_NOT_SUPPORTED_YET,
-                    "GRANT PROXY is not supported: no proxy authentication plugin is available",
-                ));
-            }
+            GrantKind::Proxy(_) => Err(error(
+                crate::error::catalog::ER_NOT_SUPPORTED_YET,
+                "GRANT PROXY is not supported: no proxy authentication plugin is available",
+            )),
         }
-        Ok(true)
     })?;
     Ok(QueryResponse::Ok)
 }

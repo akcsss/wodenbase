@@ -13,8 +13,9 @@ pub(crate) enum Event {
     IndexFallback,
     CredentialEviction,
     Publication,
+    Unchanged,
 }
-const EVENTS: [(Event, &str); 8] = [
+const EVENTS: [(Event, &str); 9] = [
     (Event::Match, "account_matches"),
     (Event::Candidates, "account_candidates"),
     (Event::RoleHit, "role_cache_hits"),
@@ -23,6 +24,7 @@ const EVENTS: [(Event, &str); 8] = [
     (Event::IndexFallback, "index_admission_fallbacks"),
     (Event::CredentialEviction, "credential_cache_evictions"),
     (Event::Publication, "catalog_publications"),
+    (Event::Unchanged, "catalog_unchanged"),
 ];
 
 #[repr(align(128))]
@@ -89,6 +91,8 @@ impl Drop for Timer {
     }
 }
 
+pub(crate) static MDL_WAIT: Latency = Latency::new();
+pub(crate) static WRITER_HOLD: Latency = Latency::new();
 pub(crate) static WRITER_WAIT: Latency = Latency::new();
 pub(crate) static VALIDATION: Latency = Latency::new();
 pub(crate) static DD_COMMIT: Latency = Latency::new();
@@ -105,6 +109,8 @@ pub(crate) fn visit(mut emit: impl FnMut(String, u64)) {
         );
     }
     for (name, h) in [
+        ("mdl_wait", &MDL_WAIT),
+        ("writer_hold", &WRITER_HOLD),
         ("writer_wait", &WRITER_WAIT),
         ("validation", &VALIDATION),
         ("dd_commit", &DD_COMMIT),

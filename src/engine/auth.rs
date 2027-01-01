@@ -342,6 +342,9 @@ mod resource_limits {
         pub new_conns: u32,
         pub window_start_ms: u64,
         pub current_conns: u32,
+        // Explicit resource changes replace the shared hourly limits even
+        // when the values are unchanged (a new accounting window).
+        statement_limits: Option<(u32, u32)>,
     }
 
     fn table() -> &'static Mutex<HashMap<AccountKey, AccountUsage>> {
@@ -368,6 +371,30 @@ mod resource_limits {
         )
     }
 
+    pub(crate) fn publish_resource_changes(
+        catalog: &super::AuthCatalog,
+        keys: &[AccountKey],
+        publish: impl FnOnce(),
+    ) {
+        if keys.is_empty() {
+            return publish();
+        }
+        let mut map = table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in keys {
+            if let (Some(usage), Some(account)) = (
+                map.get_mut(key),
+                catalog.accounts.get(&super::account_id(key)),
+            ) {
+                usage.statement_limits = Some((account.max_questions, account.max_updates));
+                usage.window_start_ms = 0;
+            }
+        }
+        // Serialize statement charging with the publication, never with DD I/O.
+        publish();
+    }
+
     pub fn charge_question(account: &AccountKey, limit: u32) -> Result<(), QueryError> {
         charge_statement(account, limit, 0)
     }
@@ -385,6 +412,31 @@ mod resource_limits {
         if questions == 0 && updates == 0 {
             return Ok(());
         }
+        charge(account, questions, updates, None)
+    }
+
+    pub(crate) fn charge_session_statement(
+        session: &crate::engine::api::SessionContext,
+        is_update: impl FnOnce() -> bool,
+    ) -> Result<(), QueryError> {
+        let limits = &session.account_limits;
+        if session.internal_system_session || !limits.is_metered() {
+            return Ok(());
+        }
+        charge(
+            &session.authenticated_as,
+            limits.max_questions,
+            limits.max_updates,
+            Some(is_update()),
+        )
+    }
+
+    fn charge(
+        account: &AccountKey,
+        questions: u32,
+        updates: u32,
+        statement: Option<bool>,
+    ) -> Result<(), QueryError> {
         let mut map = table()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -394,6 +446,13 @@ mod resource_limits {
             map.entry(account.clone()).or_default()
         };
         roll_window(usage, super::current_time_ms());
+        let (questions, updates) = match statement {
+            Some(write) => {
+                let (q, u) = usage.statement_limits.unwrap_or((questions, updates));
+                (q, if write { u } else { 0 })
+            }
+            None => (questions, updates),
+        };
         if questions != 0 {
             if usage.questions >= questions {
                 return Err(err_limit(account, "max_questions", questions));
@@ -465,7 +524,11 @@ mod resource_limits {
         usage.new_conns = usage.new_conns.saturating_add(1);
         // Count every authenticated connection, including currently unlimited
         // accounts: a later ALTER USER must see sessions that are already live.
-        usage.current_conns = usage.current_conns.saturating_add(1);
+        // Same-account CHANGE_USER transfers the live slot. The hourly
+        // charge above is independent of the concurrent connection count.
+        if !replacing_self {
+            usage.current_conns = usage.current_conns.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -525,6 +588,25 @@ mod resource_limits {
 
     #[cfg(test)]
     #[test]
+    fn simultaneous_slot_transfers_at_capacity_still_charge_hourly() {
+        let k = AccountKey::new("quota_transfer", "%");
+        for _ in 0..2 {
+            charge_new_connection(&k, 4, 2).unwrap();
+        }
+        // Both authentications finish before either old context is cleaned up.
+        for _ in 0..2 {
+            charge_reauthenticated_connection(&k, Some(&k), 4, 2).unwrap();
+        }
+        assert!(charge_reauthenticated_connection(&k, Some(&k), 4, 2).is_err());
+        assert!(charge_new_connection(&k, 0, 2).is_err());
+        release_connection(&k);
+        charge_new_connection(&k, 0, 2).unwrap();
+        assert!(charge_new_connection(&k, 0, 2).is_err());
+        clear(&k);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn dropped_and_renamed_accounts_release_resource_rows() {
         let old = AccountKey::new("ml12_old", "localhost");
         let new = AccountKey::new("ml12_new", "localhost");
@@ -540,12 +622,14 @@ mod resource_limits {
     }
 }
 
+#[cfg(test)]
 pub(crate) use resource_limits::charge_statement;
 pub use resource_limits::{
     charge_new_connection, charge_question, charge_reauthenticated_connection, charge_update,
     clear as clear_user_resources, flush_all as flush_user_resources, release_connection,
     rename as rename_user_resources,
 };
+pub(crate) use resource_limits::{charge_session_statement, publish_resource_changes};
 
 /// Temporary failed-login lock tracking (the `FAILED_LOGIN_ATTEMPTS` /
 /// `PASSWORD_LOCK_TIME` feature). Kept **in memory** — like MySQL, the
@@ -914,27 +998,29 @@ fn verify_cached_digests(digests: [Option<[u8; 32]>; 2], token: &[u8], seed: &[u
 /// None requests a full exchange. Snapshot both retained digests and
 /// completeness under one lock, then release it before token verification.
 pub(crate) fn cached_login(account: &UserAccount, token: &[u8], seed: &[u8]) -> Option<bool> {
-    let digests = {
+    let (digests, complete) = {
         let cache = auth_cache().lock().ok()?;
         let entries = cache.get(&account.key)?;
-        let find = |hash: &str| {
-            entries
+        let mut complete = true;
+        let digests = [
+            Some(account.authentication_string.as_str()),
+            account.secondary_authentication_string.as_deref(),
+        ]
+        .map(|hash| {
+            let hash = hash.filter(|h| !h.is_empty())?;
+            let digest = entries
                 .iter()
                 .find(|e| e.authentication_string == hash)
-                .map(|e| e.digest)
-        };
-        let primary = if account.authentication_string.is_empty() {
-            None
-        } else {
-            Some(find(&account.authentication_string)?)
-        };
-        let secondary = match account.secondary_authentication_string.as_deref() {
-            None | Some("") => None,
-            Some(hash) => Some(find(hash)?),
-        };
-        [primary, secondary]
+                .map(|e| e.digest);
+            complete &= digest.is_some();
+            digest
+        });
+        (digests, complete)
     };
-    Some(verify_cached_digests(digests, token, seed))
+    // A known credential can succeed independently. Only a complete
+    // cache can decide that neither retained credential matches.
+    let verified = verify_cached_digests(digests, token, seed);
+    (verified || complete).then_some(verified)
 }
 
 /// Auth-cache lookup keyed by *connection identity* (username + peer host).
@@ -1129,6 +1215,15 @@ pub struct ResourceLimits {
     pub max_updates: u32,
     pub max_connections: u32,
     pub max_user_connections: u32,
+}
+
+impl ResourceLimits {
+    pub(crate) fn is_metered(&self) -> bool {
+        self.max_questions != 0
+            || self.max_updates != 0
+            || self.max_connections != 0
+            || self.max_user_connections != 0
+    }
 }
 
 impl UserAccount {

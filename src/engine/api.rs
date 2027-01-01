@@ -2399,6 +2399,13 @@ pub trait QueryEngine: Send + Sync + 'static {
         true
     }
 
+    fn rebind_after_auth_change(
+        &self,
+        _execution: &mut crate::engine::executor::workload_execution::PreparedExecution,
+    ) -> bool {
+        false
+    }
+
     /// Cheap readiness probe; storage engines must reject fail-stopped state.
     fn is_ready(&self) -> bool {
         true
@@ -4359,6 +4366,9 @@ impl SessionContext {
         fresh.login_user = self.login_user.clone();
         fresh.host = self.host.clone();
         fresh.authenticated_as = self.authenticated_as.clone();
+        // RESET preserves SET ROLE (including NONE). Effective grants are
+        // still resolved against the executing statement's catalog.
+        fresh.active_roles = self.active_roles.clone();
         fresh.auth_epoch = self.auth_epoch;
         fresh.password_expired = self.password_expired;
         fresh.account_locked = self.account_locked;

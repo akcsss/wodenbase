@@ -1155,7 +1155,29 @@ impl PlanIdentity {
         db: &Database,
         session: &crate::engine::api::SessionContext,
     ) -> bool {
-        self.matches_environment(session, &PlanIdentityEnvironment::capture(db), true)
+        self.matches_environment(session, &PlanIdentityEnvironment::capture(db), true, || {
+            false
+        })
+    }
+
+    pub(crate) fn matches_select(
+        &self,
+        db: &Database,
+        session: &crate::engine::api::SessionContext,
+        can_reauthorize: impl FnOnce() -> bool,
+    ) -> bool {
+        self.matches_environment(
+            session,
+            &PlanIdentityEnvironment::capture(db),
+            true,
+            can_reauthorize,
+        )
+    }
+
+    pub(crate) fn unprotected_catalog(&self, db: &Database) -> bool {
+        self.policy == crate::engine::auth::PolicySnapshot::capture()
+            && statement_catalog(db)
+                .is_ok_and(|catalog| catalog.epoch == self.security_epoch && catalog.is_empty())
     }
 
     fn matches_environment(
@@ -1163,11 +1185,13 @@ impl PlanIdentity {
         session: &crate::engine::api::SessionContext,
         environment: &PlanIdentityEnvironment,
         include_parameters: bool,
+        can_reauthorize: impl FnOnce() -> bool,
     ) -> bool {
         self.account == session.authenticated_as
             && self.roles.iter().eq(session.active_roles.iter())
-            && self.generation == environment.generation
-            && self.auth_epoch == environment.auth_epoch
+            && ((self.generation == environment.generation
+                && self.auth_epoch == environment.auth_epoch)
+                || can_reauthorize())
             && self.security_epoch == environment.security_epoch
             && self.policy == environment.policy
             && self.internal == session.internal_system_session
@@ -1210,7 +1234,7 @@ fn identity_signature(
         session.rls.shared_identity.borrow_mut()
     };
     if let Some(identity) = cached.as_ref() {
-        if identity.matches_environment(session, &environment, include_parameters) {
+        if identity.matches_environment(session, &environment, include_parameters, || false) {
             return identity.clone();
         }
     }

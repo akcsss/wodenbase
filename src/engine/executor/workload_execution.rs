@@ -168,9 +168,46 @@ impl PreparedExecution {
         if self.cost.is_none() && self.select.is_none() && self.uncached.is_none() {
             return true;
         }
+        self.plan_dependencies_current(engine)
+            && (self.authorization_generation == crate::engine::auth::authorization_generation()
+                || self.select.as_ref().is_some_and(|memo| {
+                    memo.semantics.can_reauthorize_select(
+                        &engine.db,
+                        &memo.compiled.deps,
+                        &memo.compiled.object_deps,
+                    )
+                })
+                || self.uncached.as_ref().is_some_and(|(template, _)| {
+                    template.semantics.can_reauthorize_select(
+                        &engine.db,
+                        &template.deps,
+                        &template.object_deps,
+                    )
+                }))
+    }
+
+    /// Last admission attempt only. Retain the ticket, original cost and
+    /// deadline but expose no executable plan or binding proof to dispatch.
+    /// Schema, policy catalog, access costs and optimizer changes still retry.
+    pub(super) fn rebind_after_auth_change(&mut self, engine: &StorageQueryEngine) -> bool {
+        if (self.select.is_none() && self.uncached.is_none())
+            || self.authorization_generation == crate::engine::auth::authorization_generation()
+            || !self.plan_dependencies_current(engine)
+        {
+            return false;
+        }
+        self.select = None;
+        self.uncached = None;
+        self.qualified_join = None;
+        self.select_bindings = None;
+        self.text_probe = None;
+        self.fallback = Some("authorization_changed");
+        true
+    }
+
+    fn plan_dependencies_current(&self, engine: &StorageQueryEngine) -> bool {
         self.planning_version == crate::engine::sysvar::builtin::tuning::planning().version
             && self.epoch == engine.plan_cache.current_epoch()
-            && self.authorization_generation == crate::engine::auth::authorization_generation()
             && self.security_epoch == engine.db.row_security_catalog_snapshot().epoch
             && (self.deps.is_empty() || select::plan_deps_match_catalog(&engine.db, &self.deps))
             && self.cbo_epoch == crate::engine::cbo::cbo_epoch()

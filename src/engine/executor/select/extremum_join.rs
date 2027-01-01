@@ -974,7 +974,7 @@ pub(in crate::engine::executor) fn endpoint_table(
         || session.sysvars.sql_select_limit != u64::MAX
         || session.sysvars.wb_skip_corrupt_pages
         || session.has_explicit_table_locks()
-        || session.account_limits.max_questions != 0
+        || session.account_limits.is_metered()
         || session.current_database.is_empty()
         || !super::super::tx::can_use_read_only_select(session, s)
         || session.effective_isolation() == crate::storage::IsolationLevel::ReadUncommitted

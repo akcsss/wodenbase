@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise account administration with real TLS, text and binary clients on loopback."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier
 import os
 import re
 from pathlib import Path
@@ -107,12 +109,25 @@ def check_prepared(port, password, text_rows, admin):
                 "ALTER USER IF EXISTS absent ACCOUNT LOCK",
                 "DROP USER IF EXISTS absent",
                 "GRANT report_r TO reader",
+                "GRANT USAGE ON *.* TO reader",
                 "SET DEFAULT ROLE ALL TO reader",
             ]:
                 query(admin, statement)
                 cursor.execute("SELECT id FROM test.t WHERE id=%s", (17,))
                 require(cursor.fetchall() == [(17,)], "prepared read after " + statement)
                 require(status(admin, *fields) == before, "unexpected invalidation by " + statement)
+            query(admin, "CREATE USER idle ACCOUNT LOCK")
+            query(admin, "CREATE ROLE idle_r")
+            for statement in [
+                "GRANT idle_r TO idle",
+                "REVOKE idle_r FROM idle",
+                "GRANT SELECT(id) ON test.t TO idle",
+                "REVOKE SELECT(id) ON test.t FROM idle",
+            ]:
+                query(admin, statement)
+                cursor.execute("SELECT id FROM test.t WHERE id=%s", (17,))
+                require(cursor.fetchall() == [(17,)], "unrelated grant changed row")
+                require(status(admin, "column_bindings") == before[2:], "unrelated rebind")
             query(admin, "REVOKE SELECT(id) ON test.t FROM base_r")
             try:
                 cursor.execute("SELECT id FROM test.t WHERE id=%s", (17,))
@@ -121,6 +136,61 @@ def check_prepared(port, password, text_rows, admin):
             else:
                 raise AssertionError("prepared read retained revoked privileges")
             query(admin, "GRANT SELECT(id) ON test.t TO base_r")
+
+
+def check_pool(port, admin):
+    password = secrets.token_hex(20)
+    query(admin, f"CREATE USER pooled IDENTIFIED BY '{password}' "
+                 "DEFAULT ROLE report_r WITH MAX_USER_CONNECTIONS 8")
+    barrier = Barrier(8, timeout=30)
+
+    def worker(_):
+        with mysql.connector.connect(host="127.0.0.1", port=port, user="pooled",
+                                     password=password, use_pure=True, ssl_disabled=False,
+                                     autocommit=True, connection_timeout=15) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT CONNECTION_ID()")
+                cid, = cur.fetchone()
+                for _ in range(8):
+                    cur.execute("SET ROLE NONE")
+                    conn.cmd_reset_connection()
+                    cur.execute("SELECT CURRENT_ROLE()")
+                    require(cur.fetchone() == ("NONE",), "RESET reactivated a role")
+                    cur.execute("BEGIN")
+                    cur.execute("SELECT 1")
+                    cur.fetchall()
+                    barrier.wait()
+                    conn.cmd_change_user(username="pooled", password=password, database="test")
+                    cur.execute("SELECT CONNECTION_ID(), CURRENT_ROLE()")
+                    require(cur.fetchone() == (cid, "`report_r`@`%`"), "CHANGE_USER identity")
+                barrier.wait()
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(worker, range(8)))
+
+
+def check_rotation(port, admin):
+    old = secrets.token_hex(20)
+    query(admin, f"CREATE USER rotating IDENTIFIED BY '{old}'")
+
+    def login(password, lookups):
+        before, = status(admin, "account_matches")
+        with connect(port, "rotating", password) as client:
+            require(query(client, "SELECT CURRENT_USER()") == (("rotating@%",),), "rotation")
+        require(status(admin, "account_matches") == (before + lookups,), "credential lookup count")
+
+    for prefix in ["ALTER USER rotating IDENTIFIED BY ", "SET PASSWORD FOR rotating="]:
+        new = secrets.token_hex(20)
+        query(admin, f"{prefix}'{new}' RETAIN CURRENT PASSWORD")
+        login(new, 1)
+        login(old, 2)
+        query(admin, "FLUSH PRIVILEGES")
+        login(old, 2)
+        login(old, 1)
+        login(new, 2)
+        login(new, 1)
+        query(admin, "ALTER USER rotating DISCARD OLD PASSWORD")
+        old = new
 
 
 def check(binary, root):
@@ -162,6 +232,8 @@ def check(binary, root):
                         "inherited role path")
                 if plugin == default:
                     check_prepared(port, reader, sources, admin)
+                    check_pool(port, admin)
+                    check_rotation(port, admin)
             if plugin == default:
                 query(admin, "FLUSH PRIVILEGES")
                 matches, = status(admin, "account_matches")

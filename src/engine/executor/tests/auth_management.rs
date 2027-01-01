@@ -1119,7 +1119,14 @@ fn account_parity_prepared_role_binding_rechecks_privileges() {
     };
     execute(&mut s).unwrap().materialize().unwrap();
     let warm = bindings();
+    let admission = e
+        .prepare_workload_execution(&mut s, sql, Some(&parsed), &[Value::Int(1)])
+        .unwrap()
+        .expect("workload admission");
     run(&e, &mut root, "CREATE USER IF NOT EXISTS col_user");
+    run(&e, &mut root, "CREATE USER unrelated ACCOUNT LOCK");
+    run(&e, &mut root, "GRANT SELECT(val) ON test.ps_t TO unrelated");
+    assert!(admission.is_current(&e));
     for _ in 0..5 {
         let QueryResponse::ResultSet(rs) = execute(&mut s).unwrap().materialize().unwrap() else {
             panic!("expected row")
@@ -1137,4 +1144,182 @@ fn account_parity_prepared_role_binding_rechecks_privileges() {
         "REVOKE SELECT(val) ON test.ps_t FROM col_reader",
     );
     assert!(execute(&mut s).is_err());
+    run(&e, &mut root, "ALTER TABLE test.ps_t ADD COLUMN z INT");
+    assert!(!admission.is_current(&e));
+    let mut admission = admission;
+    assert!(!e.rebind_after_auth_change(Arc::get_mut(&mut admission).unwrap()));
+}
+
+#[test]
+fn policy_sensitive_admission_discards_artifacts_and_retains_ticket_on_churn() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE TABLE test.policy_table(id INT PRIMARY KEY)",
+        "ALTER TABLE test.policy_table ENABLE ROW LEVEL SECURITY",
+        "CREATE TABLE test.ordinary(id INT PRIMARY KEY)",
+    ] {
+        run(&e, &mut root, sql);
+    }
+    let sql = "SELECT id FROM test.ordinary WHERE id=?";
+    let parsed = e.prepare_cached(&mut root, sql, 1).unwrap();
+    let mut admission = e
+        .prepare_workload_execution(&mut root, sql, Some(&parsed), &[Value::Int(1)])
+        .unwrap()
+        .unwrap();
+    let ticket = admission.ticket.clone();
+    assert!(admission.select.is_some());
+    run(&e, &mut root, "CREATE ROLE unrelated");
+    assert!(!admission.is_current(&e));
+    assert!(e.rebind_after_auth_change(Arc::get_mut(&mut admission).unwrap()));
+    assert!(admission.select.is_none() && admission.uncached.is_none());
+    assert!(Arc::ptr_eq(&ticket, &admission.ticket));
+}
+
+#[test]
+fn unchanged_grants_validate_and_commit_without_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE ROLE assigned",
+        "CREATE USER recipient DEFAULT ROLE assigned",
+        "CREATE TABLE test.grant_commit(id INT)",
+        "BEGIN",
+        "INSERT INTO test.grant_commit VALUES (9)",
+    ] {
+        run(&e, &mut root, sql);
+    }
+    let diagnostic = |s: &mut SessionContext| {
+        rows(&e, s, "SHOW WB AUTH STATUS")
+            .into_iter()
+            .map(|v| (v[0].clone(), v[1].clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = diagnostic(&mut root);
+    run(&e, &mut root, "GRANT USAGE ON *.* TO recipient");
+    run(&e, &mut root, "ROLLBACK");
+    assert_eq!(
+        rows(&e, &mut root, "SELECT id FROM test.grant_commit"),
+        vec![vec!["9"]]
+    );
+    run(&e, &mut root, "GRANT assigned TO recipient");
+    assert!(e
+        .execute_with_session(&mut root, "GRANT USAGE ON *.* TO recipient, nonexistent")
+        .is_err());
+    let after = diagnostic(&mut root);
+    assert_eq!(before["catalog_epoch"], after["catalog_epoch"]);
+    assert_eq!(before["dd_commit_count"], after["dd_commit_count"]);
+    assert_eq!(
+        before["catalog_unchanged"].parse::<u64>().unwrap() + 2,
+        after["catalog_unchanged"].parse::<u64>().unwrap()
+    );
+    run(
+        &e,
+        &mut root,
+        "GRANT USAGE ON *.* TO recipient WITH GRANT OPTION",
+    );
+    assert_ne!(
+        diagnostic(&mut root)["catalog_epoch"],
+        before["catalog_epoch"]
+    );
+}
+
+#[test]
+fn role_cache_tracks_incoming_edges_including_initially_empty_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE ROLE r_top, r_leaf, r_other",
+        "CREATE USER edge_user DEFAULT ROLE r_top",
+        "CREATE USER other_user",
+    ] {
+        run(&e, &mut root, sql);
+    }
+    let ctx = session(&e, "edge_user", "%").authorization_context();
+    let roles = || e.db.auth_catalog().effective_roles(&ctx);
+    let misses = || {
+        let mut count = 0;
+        auth::stats::visit(|k, v| {
+            if k == "role_cache_misses" {
+                count = v
+            }
+        });
+        count
+    };
+    let original = roles();
+    assert_eq!(original.len(), 1);
+    run(&e, &mut root, "GRANT r_other TO other_user");
+    let before = misses();
+    assert_eq!(original, roles());
+    assert_eq!(before, misses());
+    run(&e, &mut root, "GRANT r_leaf TO r_top");
+    assert!(roles().contains(&AccountKey::new("r_leaf", "%")));
+    run(&e, &mut root, "REVOKE r_leaf FROM r_top");
+    assert_eq!(original, roles());
+    run(&e, &mut root, "REVOKE r_top FROM edge_user");
+    assert!(roles().is_empty());
+}
+
+#[test]
+fn altered_limits_share_one_window_across_prepared_text_and_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE TABLE test.metered(id INT PRIMARY KEY)",
+        "CREATE USER metered WITH MAX_QUERIES_PER_HOUR 3 MAX_USER_CONNECTIONS 1",
+        "GRANT SELECT ON test.metered TO metered",
+    ] {
+        run(&e, &mut root, sql);
+    }
+    let mut u = session(&e, "metered", "%");
+    let key = u.authenticated_as.clone();
+    u.account_limits = e.db.auth_catalog().accounts[&auth::account_id(&key)].resource_limits();
+    auth::charge_new_connection(&key, 0, 1).unwrap();
+    let sql = "SELECT id FROM test.metered WHERE id=?";
+    let parsed = e.prepare_cached(&mut u, sql, 1).unwrap();
+    let mut memo = crate::engine::api::PreparedSelectMemoState::default();
+    let mut read = |s: &mut SessionContext| {
+        QueryEngine::execute_prepared_select(&e, s, &mut memo, &parsed, sql, &[Value::Int(1)])
+            .unwrap()
+    };
+    run(&e, &mut u, "SELECT 1");
+    for limit in [3, 2, 4] {
+        run(
+            &e,
+            &mut root,
+            &format!("ALTER USER metered WITH MAX_QUERIES_PER_HOUR {limit}"),
+        );
+        assert!(auth::charge_new_connection(&key, 0, 1).is_err());
+        read(&mut u).unwrap().materialize().unwrap();
+        for _ in 1..limit {
+            run(&e, &mut u, "SELECT 1");
+        }
+        assert_eq!(read(&mut u).unwrap_err().code(), 1226);
+        assert!(e
+            .execute_with_session(
+                &mut root,
+                "ALTER USER metered, missing WITH MAX_QUERIES_PER_HOUR 10"
+            )
+            .is_err());
+        let mut fresh = e.fresh_connection_context(&u).unwrap();
+        assert_eq!(
+            e.execute_with_session(&mut fresh, "SELECT 1")
+                .unwrap_err()
+                .code(),
+            1226
+        );
+    }
+    run(
+        &e,
+        &mut root,
+        "ALTER USER metered WITH MAX_QUERIES_PER_HOUR 0",
+    );
+    for _ in 0..5 {
+        run(&e, &mut u, "SELECT 1");
+    }
+    auth::clear_user_resources(&key);
 }

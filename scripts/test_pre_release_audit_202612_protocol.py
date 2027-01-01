@@ -197,13 +197,15 @@ def raw_reset_roles():
         u.cmd_reset_connection()
         cur.execute("SELECT CURRENT_ROLE()")
         r = cur.fetchall()
-        assert r == [("NONE",)], r
+        assert r == [("`elevated`@`%`",)], r
+        query(c, "REVOKE elevated FROM low")
+        u.cmd_reset_connection()
         try:
             cur.execute("CREATE DATABASE leaked")
         except mysql.connector.Error:
             pass
         else:
-            raise AssertionError("reset retained elevated privilege")
+            raise AssertionError("reset retained revoked privilege")
         u.close()
         c.close()
     finally:
