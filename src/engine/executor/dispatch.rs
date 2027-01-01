@@ -11552,6 +11552,16 @@ fn execute_qualified_command(
             }
         }
         Statement::Describe { table } => describe_table(db, session, &table),
+        Statement::ShowDatabases { filter: None } if session.show_page.is_some() => {
+            crate::engine::show::page::execute(db, session, None)
+        }
+        Statement::ShowTables {
+            database: Some(database),
+            full: true,
+            filter: None,
+        } if session.show_page.is_some() => {
+            crate::engine::show::page::execute(db, session, Some(&database))
+        }
         Statement::ShowDatabases { filter } => show_databases(db, session, filter.as_ref()),
         Statement::ShowTables {
             database,

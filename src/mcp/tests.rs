@@ -708,6 +708,8 @@ async fn mcp_http2_cancel_has_transport_capacity_when_sql_slots_are_full() {
 
 #[path = "audit_tests.rs"]
 mod audit;
+#[path = "metadata_tests.rs"]
+mod metadata;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_sql_diagnostics_are_structured_and_bound_values_are_private() {

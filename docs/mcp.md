@@ -95,8 +95,16 @@ For example, call `list_tables` with
 The prefix is a literal case-sensitive name prefix. Pass the returned
 `next_offset` as the next offset until it is null. Offset starts at zero
 and limit ranges from 1 to the current MCP row ceiling. Supplying any of
-these options pages the visible SHOW rows in name order. Each call reads
-the current catalog and privileges, so concurrent changes can shift pages.
+these options pages the visible SHOW rows in name order. The scan seeks to
+the literal prefix and counts only visible objects toward the offset. It reads
+table statistics for the returned rows only. Deep offsets still require
+checking earlier matching names, so use a selective prefix when possible.
+
+Each call reads the current catalog and privileges. Concurrent changes can
+shift pages. If the catalog changes between scan batches, the server can
+restart the read-only scan within the original deadline. If repeated changes
+produce `ER_TABLE_DEF_CHANGED`, restart the listing from offset zero. The page
+must still fit the session and MCP result limits.
 Without options the original complete listing and overflow behavior apply.
 For `describe_table`, choose `section` from `columns`, `indexes`, `definition`
 or `constraints` to request just one result set.

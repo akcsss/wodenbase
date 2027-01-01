@@ -2741,6 +2741,35 @@ pub(crate) fn rows_for_table_name_with_request(
 
 // FULL rows follow the wodenbase-enhanced result format defined by show::show_tables_columns;
 // the extra metadata columns are an intentional product extension, not a MySQL compatibility gap. System objects without matching stats return NULL.
+pub(super) fn system_listing_row(def: &SystemTableDef, full: bool) -> Vec<Value> {
+    let mut row = vec![Value::String(def.name.to_string())];
+    if full {
+        row.push(Value::String(def.table_type.to_string()));
+        row.extend([
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::String(
+                if def.table_type.to_ascii_uppercase().contains("VIEW") {
+                    "VIEW"
+                } else {
+                    ""
+                }
+                .to_string(),
+            ),
+        ]);
+    }
+    row
+}
+
+pub(super) fn mysql_extension_table(table: &crate::storage::TableSchema) -> bool {
+    !table.system
+        && table.database.eq_ignore_ascii_case("mysql")
+        && find_system_table("mysql", &table.name).is_none()
+        && !crate::engine::mysql_schema::is_hidden_dd_table("mysql", &table.name)
+}
+
 pub(crate) fn show_tables_rows(
     db: &Database,
     database: &str,
@@ -2753,70 +2782,19 @@ pub(crate) fn show_tables_rows(
     let mut rows = system_table_definitions()
         .filter(|def| def.schema == schema)
         .filter(|def| !def.hidden)
-        .map(|def| {
-            let mut row = vec![Value::String(def.name.to_string())];
-            if full {
-                row.push(Value::String(def.table_type.to_string()));
-                row.extend([
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::String(
-                        if def.table_type.to_ascii_uppercase().contains("VIEW") {
-                            "VIEW"
-                        } else {
-                            ""
-                        }
-                        .to_string(),
-                    ),
-                ]);
-            }
-            row
-        })
+        .map(|def| system_listing_row(def, full))
         .collect::<Vec<_>>();
     if schema == "mysql" {
         let catalog = db.catalog();
-        for table in catalog.tables.values().filter(|table| {
-            !table.system
-                && table.database.eq_ignore_ascii_case("mysql")
-                && find_system_table("mysql", &table.name).is_none()
-                && !crate::engine::mysql_schema::is_hidden_dd_table("mysql", &table.name)
-        }) {
-            let mut row = vec![Value::String(table.name.clone())];
-            if full {
-                let stats = crate::engine::table_stats_view::TableStatsView::for_table(
-                    db,
-                    &*db.metadata_descriptor(table)?,
-                )?;
-                row.extend([
-                    Value::String("BASE TABLE".to_string()),
-                    Value::Int(i64::try_from(stats.rows).unwrap_or(i64::MAX)),
-                    Value::Int(i64::try_from(stats.data_length).unwrap_or(i64::MAX)),
-                    Value::Int(i64::try_from(stats.index_length).unwrap_or(i64::MAX)),
-                    mysql_time_value(table.created_ms),
-                    Value::String(table.comment.clone()),
-                ]);
-            }
-            rows.push(row);
+        for table in catalog.tables.values().filter(|t| mysql_extension_table(t)) {
+            rows.push(super::show::table_listing_row(db, table, full)?);
         }
         for view in catalog
             .views
             .values()
             .filter(|view| view.database.eq_ignore_ascii_case("mysql"))
         {
-            let mut row = vec![Value::String(view.name.clone())];
-            if full {
-                row.extend([
-                    Value::String("VIEW".to_string()),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::String("VIEW".to_string()),
-                ]);
-            }
-            rows.push(row);
+            rows.push(super::show::view_listing_row(view.name.clone(), full));
         }
     }
     rows.sort_by(|a, b| a[0].to_display_string().cmp(&b[0].to_display_string()));

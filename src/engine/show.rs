@@ -1,4 +1,5 @@
 pub(crate) mod auth_admin;
+pub(crate) mod page;
 use crate::parser::{Expr, RoutineKind, ShowEngineKind, ShowFilter};
 use crate::storage::sequence::{SeqType, SequenceSchema};
 use crate::storage::{
@@ -431,6 +432,44 @@ fn require_show_database(db: &Database, database: &str) -> Result<(), QueryError
     Ok(())
 }
 
+pub(super) fn table_listing_row(
+    db: &Database,
+    table: &std::sync::Arc<TableSchema>,
+    full: bool,
+) -> Result<Vec<Value>, QueryError> {
+    let mut row = vec![Value::String(table.name.clone())];
+    if full {
+        let stats = crate::engine::table_stats_view::TableStatsView::for_table(
+            db,
+            &*db.metadata_descriptor(table)?,
+        )?;
+        row.extend([
+            Value::String("BASE TABLE".to_string()),
+            Value::Int(saturating_i64(stats.rows)),
+            Value::Int(saturating_i64(stats.data_length)),
+            Value::Int(saturating_i64(stats.index_length)),
+            mysql_time_value(table.created_ms),
+            Value::String(table.comment.clone()),
+        ]);
+    }
+    Ok(row)
+}
+
+pub(super) fn view_listing_row(name: String, full: bool) -> Vec<Value> {
+    let mut row = vec![Value::String(name)];
+    if full {
+        row.extend([
+            Value::String("VIEW".to_string()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::String("VIEW".to_string()),
+        ]);
+    }
+    row
+}
+
 pub(crate) fn show_tables(
     db: &Database,
     session: &SessionContext,
@@ -475,39 +514,13 @@ pub(crate) fn show_tables(
         if !table.database.eq_ignore_ascii_case(database) || !visible(&table.name) {
             continue;
         }
-        let mut row = vec![Value::String(table.name.clone())];
-        if full {
-            let stats = crate::engine::table_stats_view::TableStatsView::for_table(
-                db,
-                &*db.metadata_descriptor(table)?,
-            )?;
-            row.extend([
-                Value::String("BASE TABLE".to_string()),
-                Value::Int(saturating_i64(stats.rows)),
-                Value::Int(saturating_i64(stats.data_length)),
-                Value::Int(saturating_i64(stats.index_length)),
-                mysql_time_value(table.created_ms),
-                Value::String(table.comment.clone()),
-            ]);
-        }
-        rows.push(row);
+        rows.push(table_listing_row(db, table, full)?);
     }
     for view in catalog.views.values() {
         if !view.database.eq_ignore_ascii_case(database) || !visible(&view.name) {
             continue;
         }
-        let mut row = vec![Value::String(view.name.clone())];
-        if full {
-            row.extend([
-                Value::String("VIEW".to_string()),
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                Value::String("VIEW".to_string()),
-            ]);
-        }
-        rows.push(row);
+        rows.push(view_listing_row(view.name.clone(), full));
     }
     rows.sort_by(|a, b| a[0].to_display_string().cmp(&b[0].to_display_string()));
     apply_show_filter(&mut rows, &columns, filter, &columns[0].name)?;

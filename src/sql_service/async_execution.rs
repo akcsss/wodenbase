@@ -4,30 +4,6 @@ use super::*;
 use crate::parser::Statement;
 use crate::types::Value;
 
-impl MetadataPage {
-    // Only fixed SHOW listings opt in. Filter the engine's privilege-checked
-    // rows before charging the result ceiling.
-    fn apply(&self, response: &mut QueryResponse) -> Result<Option<usize>> {
-        let QueryResponse::ResultSet(list) = response else {
-            return Err(Failure::internal("Expected a SHOW listing"));
-        };
-        list.rows.retain(|row| {
-            row.first()
-                .and_then(crate::types::value_str)
-                .is_some_and(|v| v.starts_with(&self.prefix))
-        });
-        list.rows.sort_unstable_by(|a, b| {
-            crate::types::value_str(&a[0]).cmp(&crate::types::value_str(&b[0]))
-        });
-        let start = self.offset.min(list.rows.len());
-        let end = start.saturating_add(self.limit).min(list.rows.len());
-        let next = (end < list.rows.len()).then_some(end);
-        list.rows.truncate(end);
-        list.rows.drain(..start);
-        Ok(next)
-    }
-}
-
 pub(super) struct Batch<E: QueryEngine> {
     pub owned: ContextGuard<E>,
     pub output: Output<E>,
@@ -332,6 +308,7 @@ pub(super) async fn run<E: QueryEngine>(
             batch.output.metrics.statements.fetch_add(1, Ordering::Relaxed);
             stage_state.executed.fetch_add(1, Ordering::Relaxed); batch.started = true;
             let sql = stage_items[index].sql.as_str();
+            ctx.show_page = batch.output.metadata_page.take().map(Box::new);
             let response = stage_state.engine.execute_parsed_with_params(
                 ctx, sql, statement, params, Arc::from(sql),
             );
@@ -339,9 +316,11 @@ pub(super) async fn run<E: QueryEngine>(
             drop(permit);
             ctx.workload_spare = ctx.workload.take();
             ctx.workload_external = false;
-            let mut response = response?;
+            batch.output.metadata_page = ctx.show_page.take().map(|page| *page);
+            let response = response?;
             if let Some(page) = &batch.output.metadata_page {
-                batch.output.next_offset = page.apply(&mut response)?;
+                let more = page.has_more.ok_or_else(|| Failure::internal("SHOW did not apply metadata pagination"))?;
+                batch.output.next_offset = more.then(|| page.offset.saturating_add(page.limit));
             }
             let insert = api::take_statement_ok_insert_id().unwrap_or(ctx.statement_insert_id);
             let meta = json!({"last_insert_id":insert.to_string(),"matched_rows":api::take_statement_matched_rows().map(|v|v.to_string()),"info":api::take_statement_info()});
