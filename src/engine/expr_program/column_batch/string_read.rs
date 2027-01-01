@@ -75,7 +75,7 @@ fn ast_extent(expr: &Expr) -> Option<i64> {
 #[derive(Clone, Copy)]
 pub(super) enum Unary<'a> {
     Repeat(usize),
-    Substring(Text<'a>, i64),
+    Substring(Text<'a>, i64, bool),
     Quote,
     Unhex,
     Insert(i64, i64, Text<'a>),
@@ -538,8 +538,14 @@ impl<'a> StringRead<'a> {
             FunctionKernel::Repeat if args.len() == 2 => {
                 Unary::Repeat(usize::try_from(node_extent(&args[1])?.max(0)).ok()?)
             }
-            FunctionKernel::SubstringIndex if args.len() == 3 => {
-                Unary::Substring(Text::node(&args[1])?, node_extent(&args[2])?)
+            FunctionKernel::SubstringIndex | FunctionKernel::SingleByteSubstringIndex
+                if args.len() == 3 =>
+            {
+                Unary::Substring(
+                    Text::node(&args[1])?,
+                    node_extent(&args[2])?,
+                    matches!(kernel, FunctionKernel::SingleByteSubstringIndex),
+                )
             }
             FunctionKernel::LegacyDeterministic("QUOTE") if args.len() == 1 => Unary::Quote,
             FunctionKernel::LegacyDeterministic("UNHEX") if args.len() == 1 => Unary::Unhex,
@@ -1194,9 +1200,12 @@ impl<'a> StringRead<'a> {
                                     }
                                 }
                             }
-                            Unary::Substring(_, count) => data.extend_from_slice(
+                            Unary::Substring(_, count, single_byte) => data.extend_from_slice(
                                 &bytes[crate::engine::expr::substring_index_range(
-                                    bytes, delimiter, *count,
+                                    bytes,
+                                    delimiter,
+                                    *count,
+                                    *binary || *single_byte,
                                 )],
                             ),
                             Unary::Trim(_, leading, trailing) => {
@@ -1362,7 +1371,7 @@ impl<'a> StringRead<'a> {
                     )
                 };
                 match kind {
-                    Unary::Substring(delimiter, _)
+                    Unary::Substring(delimiter, ..)
                     | Unary::Insert(_, _, delimiter)
                     | Unary::Trim(delimiter, _, _) => delimiter.with(|d| evaluate(d.as_bytes())),
                     _ => evaluate(&[]),

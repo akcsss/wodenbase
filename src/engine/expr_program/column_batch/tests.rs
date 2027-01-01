@@ -5933,3 +5933,45 @@ fn spatial_point_column_declines_invalid_visible_lanes_and_coercions() {
         });
     }
 }
+
+#[test]
+fn ordered_branch_arithmetic_preserves_selected_values_and_conversion_warnings() {
+    for sql in [
+        "IF(x,DATE '2024-05-06','0')+0",
+        "2 * CASE WHEN x THEN DATE '2024-05-06' ELSE 'bad' END",
+        "IF(x,1,'3.5')-2",
+    ] {
+        let (program, schema) = compile(sql, ColumnType::Long);
+        let expr = crate::parser::parse_expr_fragment(sql).unwrap();
+        let input = crate::engine::executor::vec::expr_batch::batch_schema_to_input(&schema);
+        let legacy = ExprCompiler::compile_legacy_oracle(&expr, &input).unwrap();
+        assert!(
+            program.has_ordered_value_kernel_root(),
+            "{sql}: {:?}",
+            program.root
+        );
+        let batch = Batch::new(
+            schema,
+            vec![ColumnVector::from_values(vec![
+                Value::Int(1),
+                Value::Int(0),
+                Value::Null,
+            ])],
+        );
+        let eval = |p: &ExprProgram| {
+            let warnings = crate::engine::api::StatementWarningSink::default();
+            let rows = crate::engine::api::with_statement_warning_sink(warnings.clone(), || {
+                oracle(p, &batch).unwrap()
+            });
+            let messages = warnings.lock().clone();
+            (rows, messages)
+        };
+        let expected = eval(&legacy);
+        assert_eq!(
+            expected.1.len(),
+            if sql.contains("bad") { 2 } else { 0 },
+            "{sql}"
+        );
+        assert_eq!(eval(&program), expected, "{sql}");
+    }
+}

@@ -39,6 +39,8 @@ Result:
 
 ## Notes
 
+- Evaluation stops at the first SQL NULL. In a mixed date comparison, invalid dates contribute a zero and can raise warning 1292. A zero winner in string context triggers comparison of the original strings.
+
 - Argument-count errors and invalid argument types are SQL errors; consult the function-specific rules above.
 
 ## Related Functions

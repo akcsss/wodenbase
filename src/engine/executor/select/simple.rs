@@ -3184,14 +3184,18 @@ impl TableProjectionProgram {
         values: &[Value],
     ) -> Result<Vec<Value>, QueryError> {
         let mut out = Vec::new();
-        for item in &self.items {
+        for (position, item) in self.items.iter().enumerate() {
             match item {
                 TableProjectionItem::Wildcard | TableProjectionItem::QualifiedWildcard => {
                     for (idx, _) in table.iter_select_columns() {
                         out.push(values.get(idx).cloned().unwrap_or(Value::Null));
                     }
                 }
-                TableProjectionItem::Expr(expr) => out.push(expr.eval(table, values)?),
+                TableProjectionItem::Expr(expr) => {
+                    out.push(crate::engine::expr::with_projection_slot(position, || {
+                        expr.eval(table, values)
+                    })?)
+                }
             }
         }
         Ok(out)
@@ -3273,7 +3277,11 @@ pub(in crate::engine::executor) fn project_table_row(
                     out.push(values.get(idx).cloned().unwrap_or(Value::Null));
                 }
             }
-            SelectItem::Expr { expr, .. } => out.push(eval_expr(expr, table, values)?),
+            SelectItem::Expr { expr, .. } => out.push(crate::engine::expr::in_projection_slot(
+                expr,
+                out.len(),
+                || eval_expr(expr, table, values),
+            )?),
         }
     }
     Ok(out)

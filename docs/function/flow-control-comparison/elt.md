@@ -36,6 +36,8 @@ second
 
 ## Notes
 
+- After evaluating the index, ELT evaluates only the selected argument. A NULL or out-of-range index skips every candidate. Name and type resolution still cover all arguments.
+
 - Argument-count errors and invalid argument types are SQL errors; consult the function-specific rules above.
 
 ## Related Functions

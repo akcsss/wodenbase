@@ -36,6 +36,8 @@ a/b	c
 
 ## Notes
 
+- The source and delimiter keep their declared temporal fractional precision. For negative counts, binary and single-byte strings search from the right. Multibyte strings count non-overlapping matches from the left. With `aaaaa`, delimiter `aa` and count -1, binary input returns an empty string and utf8mb4 returns `a`.
+
 - See [text and binary semantics](README.md#text-and-binary-semantics) for encoding, indexing and result-size limits.
 
 ## Related Functions

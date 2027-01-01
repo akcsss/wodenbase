@@ -80,9 +80,19 @@ results or affected-row counts with MySQL:
   expression domains; they need not match MySQL's internal display-width
   estimates byte for byte.
 
-- Mixed integer/DECIMAL `CASE` and `IF` results retain the common DECIMAL scale,
-  consistent with their result metadata; a selected integer branch can display
-  as `128.0`.
+- Mixed integer/DECIMAL `CASE` and `IF` projections retain their common
+  DECIMAL metadata. A string consumer such as `LENGTH` reads the selected
+  branch, so `LENGTH(IF(1,1,2.00))` returns 1.
+- Numeric consumers of `NULLIF` compare hexadecimal and bit literals in the
+  original comparison domain. Before upgrading, check stored generated
+  columns, expression indexes, unique keys and CHECK constraints that use
+  these expressions on a copy of the database. Compare stored results with
+  recomputed expressions and resolve potential conflicts before rebuilding
+  affected data. Restarting does not rewrite existing rows or keys.
+- JSON `BETWEEN` issues warning 1235. Numeric bounds use DOUBLE conversion,
+  which can also produce warning 3156. SQL NULL retains three-valued
+  semantics. A bare JSON predicate compares against JSON integer zero and
+  issues warning 3986.
 - Nonrecursive CTEs can reference a CTE defined later in the same `WITH` clause.
   Window position functions return signed integers, so subtracting two
   `ROW_NUMBER()` results can produce a negative number.

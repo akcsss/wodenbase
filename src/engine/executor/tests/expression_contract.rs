@@ -714,3 +714,200 @@ fn expression_spatial_constructive_operations() {
     db.error("SELECT ST_BUFFER(POINT(1,1),-1)", 1210);
     db.error("SELECT ST_UNION(POINT(0,0),ST_SRID(POINT(0,0),4326))", 3033);
 }
+
+#[test]
+fn numeric_consumers_preserve_nullif_comparison_and_stored_keys() {
+    let mut db = Fixture::new();
+    db.check("SELECT NULLIF(0x31,0x31)+0, NULLIF(b'00110001',b'00110001')*2, ABS(NULLIF(0x31,0x31)), NULLIF(0x31,0x31)=49", &["<null>|<null>|<null>|<null>"]);
+    db.check("SELECT IFNULL(0x31,0)+0, COALESCE(0x31,0)+0, IF(1,0x31,0)+0, CASE WHEN TRUE THEN 0x31 ELSE 0 END+0", &["1|1|49|49"]);
+    db.exec("CREATE TABLE h(id INT PRIMARY KEY,s VARCHAR(8),g BIGINT AS (NULLIF(0x31,s)+0) STORED, UNIQUE KEY ix(g))");
+    db.exec("INSERT INTO h(id,s) VALUES(1,'1'),(2,'1'),(3,'49')");
+    db.check(
+        "SELECT id FROM h FORCE INDEX(ix) WHERE g IS NULL ORDER BY id",
+        &["1", "2"],
+    );
+    db.check(
+        "SELECT id FROM h IGNORE INDEX(ix) WHERE NULLIF(0x31,s)+0 IS NULL ORDER BY id",
+        &["1", "2"],
+    );
+    db.check(
+        "SELECT COUNT(NULLIF(0x31,s)+0), SUM(NULLIF(0x31,s)+0) FROM h",
+        &["1|49"],
+    );
+    db.exec("BEGIN");
+    db.exec("UPDATE h SET s='1' WHERE id=3");
+    db.check("SELECT COUNT(g) FROM h", &["0"]);
+    db.exec("ROLLBACK");
+    db.check("SELECT id FROM h WHERE g=49", &["3"]);
+    db.exec("CREATE TABLE ck(s VARCHAR(8), CHECK(NULLIF(0x31,s)+0 IS NULL))");
+    db.exec("INSERT INTO ck VALUES('1')");
+    db.error("INSERT INTO ck VALUES('49')", 3819);
+    db.exec("PREPARE p FROM 'SELECT NULLIF(0x31,?)+0'");
+    for (arg, want) in [("1", "<null>"), ("49", "49"), ("1", "<null>")] {
+        db.exec(&format!("SET @x='{arg}'"));
+        db.check("EXECUTE p USING @x", &[want]);
+    }
+}
+
+#[test]
+fn conditional_consumers_preserve_temporal_numbers_and_selected_scale() {
+    let mut db = Fixture::new();
+    db.exec("SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO'");
+    db.exec("CREATE TABLE a(n INT,dt DATE,d DECIMAL(10,2),g BIGINT AS (IF(n,dt,'0')+0) STORED,h INT AS (LENGTH(IF(n,1,d))) STORED)");
+    db.exec("INSERT INTO a(n,dt,d) VALUES(1,'2024-05-06',1.50),(0,'2024-05-07',2.00)");
+    db.check(
+        "SELECT n,g,h,CASE WHEN n THEN dt ELSE '0' END+0,CONCAT(IF(n,1,d)) FROM a ORDER BY n",
+        &["0|0|4|0|2.00", "1|20240506|1|20240506|1"],
+    );
+    db.check(
+        "SELECT n FROM a WHERE IF(n,dt,'0')+0>10000000 AND LENGTH(IF(n,1,d))=1",
+        &["1"],
+    );
+    db.check("SELECT IF(1,DATE '2024-05-06','0')+0,IFNULL(DATE '2024-05-06','0')+0,LEAST(DATE '2024-05-06',1)",&["20240506|2024|1"]);
+}
+
+#[test]
+fn lazy_function_arguments_and_nested_scalar_branches() {
+    let mut db = Fixture::new();
+    db.probe();
+    db.exec("SET sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO'");
+    for f in ["ELT(1,'ok',@v:=9)", "FIELD(1,1,@v:=9)", "LEAST(NULL,@v:=9)"] {
+        db.exec("SET @v=0");
+        db.exec(&format!("SELECT {f}"));
+        db.check("SELECT @v", &["0"]);
+    }
+    db.check("SELECT ELT(1,'ok',ABS(-9223372036854775808)),FIELD(1,1,ABS(-9223372036854775808)),GREATEST(NULL,ABS(-9223372036854775808))",&["ok|1|<null>"]);
+    db.check(
+        "SELECT ELT(n,'ok',1/0),FIELD(n,1,1/0) FROM p WHERE id=2",
+        &["ok|1"],
+    );
+    db.check("SHOW WARNINGS", &[]);
+    db.error("SELECT ELT(2,'ok',ABS(-9223372036854775808))", 1690);
+    for expr in [
+        "IF(1,42,(SELECT id FROM p))",
+        "IFNULL(42,(SELECT id FROM p))",
+        "CASE WHEN TRUE THEN 42 ELSE (SELECT id FROM p) END",
+    ] {
+        db.check(&format!("SELECT (SELECT {expr})"), &["42"]);
+    }
+    db.error("SELECT (SELECT IF(0,42,(SELECT id FROM p)))", 1242);
+    db.check(
+        "SELECT id FROM p WHERE id IN (SELECT IF(1,1,(SELECT id FROM p)))",
+        &["1"],
+    );
+}
+
+#[test]
+fn json_ranges_and_conversion_diagnostics() {
+    let mut db = Fixture::new();
+    db.exec("CREATE TABLE j(i INT PRIMARY KEY, v JSON)");
+    db.exec(r#"INSERT INTO j VALUES(1,'null'),(2,'true'),(3,'false'),(4,'[]'),(5,'{}'),(6,'"2"'),(7,NULL)"#);
+    db.check(
+        "SELECT i FROM j WHERE v BETWEEN 0 AND 1 ORDER BY i",
+        &["1", "2", "3", "4", "5"],
+    );
+    let warnings = db.rows("SHOW WARNINGS");
+    assert_eq!(
+        warnings
+            .iter()
+            .map(|r| r[1].to_display_string())
+            .collect::<Vec<_>>(),
+        ["1235", "3156", "3156", "3156"]
+    );
+    for _ in 0..2 {
+        db.check(
+            "SELECT v BETWEEN 0 AND 1,v BETWEEN 0 AND 1 FROM j LIMIT 0",
+            &[],
+        );
+        let warnings = db.rows("SHOW WARNINGS");
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|r| r[1].to_display_string())
+                .collect::<Vec<_>>(),
+            ["1235", "1235"]
+        );
+    }
+    db.check("SELECT i FROM j WHERE v NOT BETWEEN 0 AND 1", &["6"]);
+    db.check(
+        "SELECT i FROM j WHERE v ORDER BY i",
+        &["1", "2", "3", "4", "5", "6"],
+    );
+    assert_eq!(db.rows("SHOW WARNINGS")[0][1].to_display_string(), "3986");
+}
+
+#[test]
+fn string_consumers_preserve_charset_and_declared_precision() {
+    let mut db = Fixture::new();
+    db.check("SELECT HEX(SUBSTRING_INDEX(_binary 'aaaaa',_binary 'aa',-1)),HEX(SUBSTRING_INDEX(_latin1 'aaaaa',_latin1 'aa',-1)),HEX(SUBSTRING_INDEX('aaaaa','aa',-1))",&["||61"]);
+    db.exec("CREATE TABLE s(t DATETIME(6),d DECIMAL(8,2),f DOUBLE)");
+    db.exec("INSERT INTO s VALUES('2020-01-02 03:04:05.123000',2,10)");
+    db.check("SELECT SUBSTRING_INDEX(t,' ',-1),WEIGHT_STRING(d),WEIGHT_STRING(f),BIN(DATE '2020-01-02'),OCT(TIME '12:34:56.20') FROM s",&["03:04:05.123000|<null>|<null>|11111100100|14"]);
+}
+
+#[test]
+fn binding_is_silent_and_in_warnings_follow_source_occurrences() {
+    let mut db = Fixture::new();
+    db.probe();
+    db.exec("SET sql_mode='ERROR_FOR_DIVISION_BY_ZERO'");
+    for expr in ["IF(n,'ok',1/0)", "MAKE_SET(n,'ok',1/0)", "CONCAT('ok',1/0)"] {
+        db.check(&format!("SELECT {expr} FROM p WHERE id=999"), &[]);
+        db.check("SHOW WARNINGS", &[]);
+    }
+    for (sql, n) in [
+        ("SELECT 1 IN ('a','b'),2 IN ('a','b'),3 IN ('a','b')", 6),
+        ("SELECT 1 IN ('a','a','a')", 3),
+        ("SELECT 1 IN ('a','a'),1 IN ('a','a')", 4),
+        ("SELECT '11abc' IN (1,2,3,4)", 1),
+        ("SELECT n IN ('a','b') FROM p", 2),
+        ("SELECT n IN ('a','a'),n IN ('a','a') FROM p ORDER BY id", 4),
+        ("SELECT id FROM p WHERE n IN ('a','b')", 2),
+    ] {
+        db.exec(sql);
+        assert_eq!(db.rows("SHOW WARNINGS").len(), n, "{sql}");
+    }
+}
+
+#[test]
+fn decimal_membership_preserves_exact_scale_nulls_and_rebinding() {
+    let mut db = Fixture::new();
+    db.exec("CREATE TABLE decimals(id INT PRIMARY KEY, d DECIMAL(65,4))");
+    let large = "1234567890123456789012345678901234567890123456789012345678901.2500";
+    db.exec(&format!(
+        "INSERT INTO decimals VALUES(1,-1.2500),(2,0),(3,2.5),(4,{large}),(5,NULL),(6,77)"
+    ));
+    db.check(&format!("SELECT id,d IN (-1.25,-1.250,0,2.500,{large}),d NOT IN (0,2.500,NULL,-1.250,{large}) FROM decimals ORDER BY id"), &["1|1|0","2|1|0","3|1|0","4|1|0","5|<null>|<null>","6|0|<null>"]);
+    db.check(
+        "SELECT id FROM decimals WHERE d IN (3.1,4.20,0,-1.25) ORDER BY id",
+        &["1", "2"],
+    );
+    db.check(
+        "SELECT d IN (NULL,NULL,NULL,NULL) FROM decimals WHERE id=1",
+        &["<null>"],
+    );
+    db.exec("PREPARE q FROM 'SELECT d IN (?,2.00,3.05,NULL) FROM decimals WHERE id=1'");
+    for (v, out) in [("-1.25", "1"), ("-1.251", "<null>"), ("-1.2500", "1")] {
+        db.exec(&format!("SET @x={v}"));
+        db.check("EXECUTE q USING @x", &[out]);
+    }
+}
+
+#[test]
+fn extrema_consume_winning_temporal_values_in_the_parent_domain() {
+    let mut db = Fixture::new();
+    db.check("SELECT LEAST(DATE '2024-05-06','bad'),LEAST(DATE '2024-05-06','bad')+0,GREATEST(DATE '2024-05-06',DATE '1999-01-02')+0",&["2024-05-06|0|20240506"]);
+    assert_eq!(db.rows("SHOW WARNINGS").len(), 2);
+    db.check(
+        "SELECT CONCAT(LEAST(TIME '12:34:56.20',2.00)),LEAST(TIME '12:34:56.20',2.00)+0",
+        &["12:34:56.20|2"],
+    );
+    db.check(
+        "SELECT IF(1,DATE '2024-05-06','0')+0,CASE WHEN TRUE THEN TIME '12:30:00' ELSE '0' END+0",
+        &["20240506|123000"],
+    );
+    db.check(
+        "SELECT CONCAT(GREATEST(DATE '2024-05-06',1))",
+        &["2024-05-06"],
+    );
+    assert_eq!(db.rows("SHOW WARNINGS").len(), 1);
+}

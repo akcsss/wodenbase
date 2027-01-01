@@ -42,6 +42,14 @@ use crate::parser::{Select, Statement};
 use crate::storage::{Database, TxnView};
 use crate::types::QueryError;
 
+/// Admission and memo construction can precede the statement's diagnostic
+/// scope. If binding produces a warning (for example JSON BETWEEN), use
+/// ordinary dispatch so it is published once on every execution, including
+/// empty scans. Never store session diagnostics in a shared plan.
+fn prepare_reusable_select(db: &Arc<Database>, select: &mut Select) -> Option<()> {
+    crate::engine::api::try_silent_conversion(|| prepare_select_for_planning(db, select).ok())
+}
+
 /// Structural eligibility: only the SELECT shapes that `execute_select`
 /// routes straight to the planner + [`execute_physical_select`] are
 /// candidates. Everything `execute_select` special-cases *before* the
@@ -216,7 +224,7 @@ pub(super) fn compile_uncached_prepared_select(
 
     let mut normalized = select.into_owned();
     super::dispatch::apply_sql_select_limit(session, &mut normalized);
-    prepare_select_for_planning(db, &mut normalized).ok()?;
+    prepare_reusable_select(db, &mut normalized)?;
     let normalized = Arc::new(normalized);
     let physical = Arc::new(
         crate::planner::with_planning_params(params, || {
@@ -378,7 +386,7 @@ pub(super) fn compile_prepared_select_from_memo(
         }
         let mut normalized = select.into_owned();
         super::dispatch::apply_sql_select_limit(session, &mut normalized);
-        prepare_select_for_planning(db, &mut normalized).ok()?;
+        prepare_reusable_select(db, &mut normalized)?;
         if merging {
             eligible_base_select(&normalized)?;
             if !crate::planner_decorrelate::derived::merged_base_join(db, &normalized) {

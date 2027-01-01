@@ -39,6 +39,8 @@ yes	no	no
 
 ## Notes
 
+- A numeric consumer can read the selected temporal value directly. For example, `IF(1, DATE '2024-05-06', '0') + 0` returns 20240506. String functions preserve the selected numeric branch’s own scale.
+
 - Argument-count errors and invalid argument types are SQL errors; consult the function-specific rules above.
 
 ## Related Functions

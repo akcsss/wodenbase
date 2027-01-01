@@ -180,6 +180,7 @@ pub(crate) enum BuiltinId {
     Database,
     InetNtoa,
     Bin,
+    Oct,
     Hex,
     Conv,
     JsonType,
@@ -305,6 +306,14 @@ pub(crate) fn string_wire_override(expr: &Expr, kind: ColumnType) -> Option<(u8,
             254,
             Some(29 * u32::from(crate::engine::expr::connection_charset_max_len())),
         )),
+        "ELT" | "HEX"
+            if args
+                .iter()
+                .skip(usize::from(name.eq_ignore_ascii_case("ELT")))
+                .any(|arg| column_type::expr_result_type(arg) == ColumnType::Json) =>
+        {
+            Some((251, Some(u32::MAX)))
+        }
         "REGEXP_REPLACE" => Some((
             251,
             Some(
@@ -312,7 +321,7 @@ pub(crate) fn string_wire_override(expr: &Expr, kind: ColumnType) -> Option<(u8,
                     .min(u32::MAX as u64) as u32,
             ),
         )),
-        "WEIGHT_STRING" | "WEIGHT_STRING_TYPED" | "ST_GEOMETRYTYPE" => Some((253, None)),
+        "ELT" | "WEIGHT_STRING" | "WEIGHT_STRING_TYPED" | "ST_GEOMETRYTYPE" => Some((253, None)),
         "__TYPED_CONST" if matches!(kind, ColumnType::VarString | ColumnType::Blob) => {
             let (ty, wire) = typed_constant_domain(args)?;
             Some((wire?, ty.max_octets))
@@ -3183,7 +3192,8 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                 "USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_USER" => {
                     system_string_result(Some(288 * 3), true)
                 }
-                "CONCAT"
+                "ELT"
+                | "CONCAT"
                 | "__GROUP_CONCAT_VALUE"
                 | "CONCAT_WS"
                 | "SUBSTRING"
@@ -3204,10 +3214,11 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     // would otherwise re-infer every subtree per pass.
                     let operands: smallvec::SmallVec<[ExprType; 4]> = args
                         .iter()
+                        .skip(usize::from(normalized.as_str() == "ELT"))
                         .take(
                             if matches!(
                                 normalized.as_str(),
-                                "CONCAT" | "CONCAT_WS" | "__GROUP_CONCAT_VALUE"
+                                "ELT" | "CONCAT" | "CONCAT_WS" | "__GROUP_CONCAT_VALUE"
                             ) {
                                 args.len()
                             } else {
@@ -3324,6 +3335,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                         })
                         .collect();
                     result.max_octets = widths.map(|widths| match normalized.as_str() {
+                        "ELT" => widths.into_iter().max().unwrap_or(0),
                         "CONCAT" | "__GROUP_CONCAT_VALUE" => {
                             widths.into_iter().fold(0u32, u32::saturating_add)
                         }

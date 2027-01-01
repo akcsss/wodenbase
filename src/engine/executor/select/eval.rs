@@ -596,7 +596,7 @@ impl PlanProjectionProgram {
         capacity: usize,
     ) -> Result<Vec<Value>, QueryError> {
         let mut out = Vec::with_capacity(capacity);
-        for item in &self.items {
+        for (position, item) in self.items.iter().enumerate() {
             match item {
                 CompiledPlanSelectItem::Wildcard => out.extend(
                     row.fields
@@ -647,7 +647,9 @@ impl PlanProjectionProgram {
                             eval_aggregate_expr(expr, row.group.as_deref().unwrap(), row)
                         }
                         None if row.agg_values.is_some() => eval_aggregate_expr(expr, &[], row),
-                        None => compiled.eval(row),
+                        None => crate::engine::expr::in_projection_slot(expr, position, || {
+                            compiled.eval(row)
+                        }),
                     }?);
                 }
             }
@@ -859,7 +861,7 @@ fn eval_plan_in_list(
     let mut iter = list.iter();
     let collation_id = plan_in_list_collation(expr, list, row);
     let value = bind_plan_binary_value(expr, row, collation_id, value)?;
-    crate::engine::expr::with_constant_in_warning_dedup(list, || {
+    crate::engine::expr::with_constant_in_warning_dedup(expr, list, || {
         crate::engine::expr::with_compare_collation(collation_id, || {
             crate::engine::expr::eval_in_list_compared(
                 value,
@@ -1061,7 +1063,9 @@ fn eval_plan_structural_expr(
                 collation,
                 eval,
             )?;
-            crate::engine::expr::coerce_result_to_expr_type(
+            crate::engine::expr::coerce_selection(
+                results,
+                true,
                 value,
                 super::plan::plan_bound_expr_type(expr, row),
             )
@@ -1339,14 +1343,10 @@ fn eval_plan_expr_legacy_inner(expr: &Expr, row: &PlanRow) -> Result<Value, Quer
                 } else {
                     None
                 };
-                let mut values = args
-                    .iter()
-                    .map(|arg| eval_plan_expr_legacy(arg, row))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let domain =
-                    crate::engine::expr::bind_field_numeric_literals(args, &mut values, domain);
                 return crate::engine::expr::with_compare_collation(collation, || {
-                    crate::engine::expr::eval_field_values(&values, domain)
+                    crate::engine::expr::eval_field_ast(args, domain, |arg| {
+                        eval_plan_expr_legacy(arg, row)
+                    })
                 });
             }
             eval_plan_scalar_function(name, args, row, |arg| eval_plan_expr_legacy(arg, row))
@@ -3443,23 +3443,14 @@ fn eval_plan_expr_with_db_inner(
             })? {
                 return Ok(v);
             }
-            let comparison = crate::parser::boolean::is_comparison!(*op);
-            let mut left_value = if comparison {
-                crate::engine::expr::exact_decimal_comparison_literal(left)
-                    .map(Ok)
-                    .unwrap_or_else(|| eval_plan_expr_with_db(db, txn, left, row, eval_ctx))?
-            } else {
-                eval_plan_expr_with_db(db, txn, left, row, eval_ctx)?
-            };
+            let mut left_value = crate::engine::expr::eval_binary_input(left, right, *op, || {
+                eval_plan_expr_with_db(db, txn, left, row, eval_ctx)
+            })?;
             left_value =
                 crate::engine::expr::prepared_arithmetic_expr_value(left, left_value, *op)?;
-            let mut right_value = if comparison {
-                crate::engine::expr::exact_decimal_comparison_literal(right)
-                    .map(Ok)
-                    .unwrap_or_else(|| eval_plan_expr_with_db(db, txn, right, row, eval_ctx))?
-            } else {
-                eval_plan_expr_with_db(db, txn, right, row, eval_ctx)?
-            };
+            let mut right_value = crate::engine::expr::eval_binary_input(right, left, *op, || {
+                eval_plan_expr_with_db(db, txn, right, row, eval_ctx)
+            })?;
             right_value =
                 crate::engine::expr::prepared_arithmetic_expr_value(right, right_value, *op)?;
             if matches!(
@@ -3728,23 +3719,14 @@ fn eval_aggregate_expr_inner(
             })? {
                 return Ok(value);
             }
-            let comparison = crate::parser::boolean::is_comparison!(*op);
-            let mut left_value = if comparison {
-                crate::engine::expr::exact_decimal_comparison_literal(left)
-                    .map(Ok)
-                    .unwrap_or_else(|| eval_aggregate_expr(left, group, row))?
-            } else {
-                eval_aggregate_expr(left, group, row)?
-            };
+            let mut left_value = crate::engine::expr::eval_binary_input(left, right, *op, || {
+                eval_aggregate_expr(left, group, row)
+            })?;
             left_value =
                 crate::engine::expr::prepared_arithmetic_expr_value(left, left_value, *op)?;
-            let mut right_value = if comparison {
-                crate::engine::expr::exact_decimal_comparison_literal(right)
-                    .map(Ok)
-                    .unwrap_or_else(|| eval_aggregate_expr(right, group, row))?
-            } else {
-                eval_aggregate_expr(right, group, row)?
-            };
+            let mut right_value = crate::engine::expr::eval_binary_input(right, left, *op, || {
+                eval_aggregate_expr(right, group, row)
+            })?;
             right_value =
                 crate::engine::expr::prepared_arithmetic_expr_value(right, right_value, *op)?;
             (left_value, right_value) = crate::engine::expr::coerce_binary_literal_operands(
@@ -4424,21 +4406,13 @@ pub(super) fn eval_plan_binary_legacy(
         return Ok(v);
     }
     let comparison = crate::parser::boolean::is_comparison!(op);
-    let mut left_value = if comparison {
-        crate::engine::expr::exact_decimal_comparison_literal(left)
-            .map(Ok)
-            .unwrap_or_else(|| eval_plan_expr_legacy(left, row))?
-    } else {
-        eval_plan_expr_legacy(left, row)?
-    };
+    let mut left_value = crate::engine::expr::eval_binary_input(left, right, op, || {
+        eval_plan_expr_legacy(left, row)
+    })?;
     left_value = crate::engine::expr::prepared_arithmetic_expr_value(left, left_value, op)?;
-    let mut right_value = if comparison {
-        crate::engine::expr::exact_decimal_comparison_literal(right)
-            .map(Ok)
-            .unwrap_or_else(|| eval_plan_expr_legacy(right, row))?
-    } else {
-        eval_plan_expr_legacy(right, row)?
-    };
+    let mut right_value = crate::engine::expr::eval_binary_input(right, left, op, || {
+        eval_plan_expr_legacy(right, row)
+    })?;
     right_value = crate::engine::expr::prepared_arithmetic_expr_value(right, right_value, op)?;
     (left_value, right_value) = crate::engine::expr::coerce_binary_literal_operands(
         left,
@@ -5890,9 +5864,24 @@ fn fold_legacy_nested_scalar_constants_expr_inner(
             // Row subqueries are cardinality-checked by the row evaluator;
             // scalar constant folding would reject their multiple columns.
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, op, right } => {
             visit(left, eval_ctx)?;
-            visit(right, eval_ctx)?;
+            if !matches!(op, BinaryOp::And | BinaryOp::Or) {
+                visit(right, eval_ctx)?;
+            }
+        }
+        // Folding a scalar subquery executes it and checks cardinality.
+        // Conditional arguments must remain in the runtime evaluator.
+        Expr::Function { name, args, .. }
+            if [
+                "IF", "IFNULL", "COALESCE", "ELT", "FIELD", "MAKE_SET", "GREATEST", "LEAST",
+            ]
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f)) =>
+        {
+            if let Some(first) = args.first_mut() {
+                visit(first, eval_ctx)?;
+            }
         }
         Expr::Function { args, .. } | Expr::Tuple(args) => {
             for arg in args {
@@ -5936,20 +5925,12 @@ fn fold_legacy_nested_scalar_constants_expr_inner(
         Expr::Case {
             operand,
             conditions,
-            results,
-            else_result,
+            ..
         } => {
             if let Some(operand) = operand {
                 visit(operand, eval_ctx)?;
-            }
-            for condition in conditions {
-                visit(condition, eval_ctx)?;
-            }
-            for result in results {
-                visit(result, eval_ctx)?;
-            }
-            if let Some(else_result) = else_result {
-                visit(else_result, eval_ctx)?;
+            } else if let Some(first) = conditions.first_mut() {
+                visit(first, eval_ctx)?;
             }
         }
         Expr::WindowFunction { args, spec, .. } => {

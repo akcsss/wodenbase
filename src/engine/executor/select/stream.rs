@@ -819,12 +819,15 @@ impl PlanStreamCursor {
                             let columns = input
                                 .projection
                                 .iter()
-                                .map(|projection| match projection {
+                                .enumerate()
+                                .map(|(index, projection)| match projection {
                                     super::vec_bridge::VecResultProjection::Column(_) => Ok(None),
                                     super::vec_bridge::VecResultProjection::Expr(program) => {
-                                        crate::engine::executor::vec::expr_batch::eval_to_column(
-                                            program, &batch,
-                                        )
+                                        crate::engine::expr::with_projection_slot(index, || {
+                                            crate::engine::executor::vec::expr_batch::eval_to_column(
+                                                program, &batch,
+                                            )
+                                        })
                                         .map(Some)
                                     }
                                     super::vec_bridge::VecResultProjection::Scalar(_) => {

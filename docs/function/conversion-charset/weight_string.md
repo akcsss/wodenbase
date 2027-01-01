@@ -19,7 +19,7 @@ WEIGHT_STRING(str [AS {CHAR|BINARY}(N)])
 
 ## Return Value
 
-Returns binary comparison-weight bytes, or SQL NULL for SQL NULL input. Text uses its collation; binary input uses bytes. Numeric input uses a fixed-width sortable numeric key rather than the textual digits. The representation is a comparison aid, not a persistent cross-version key format.
+Returns binary comparison-weight bytes, or SQL NULL for SQL NULL input. Text uses its collation; binary input uses bytes. Without an AS clause, integers use fixed-width sortable keys. DECIMAL, FLOAT and DOUBLE inputs return SQL NULL. The representation is a comparison aid, not a persistent cross-version key format.
 
 ## Examples
 

@@ -153,6 +153,10 @@ macro_rules! scalar_catalog {
             OrdCharset(&'static str),
             TemporalString(u8),
             DecimalString(u8),
+            BranchNumber(bool),
+            BinaryElt,
+            NumericExtremum(bool),
+            SingleByteSubstringIndex,
             BitString(u8),
             Field(crate::engine::expr::FieldComparisonDomain),
             Math(crate::engine::expr::math::MathFunction),
@@ -168,13 +172,13 @@ macro_rules! scalar_catalog {
             fn may_error(self, arity: usize) -> bool {
                 match self {
                     $(Self::$variant => ($diagnostic)(arity),)*
-                    Self::IntegerCast { .. } | Self::JsonCharCast | Self::JsonScalar(_) | Self::JsonObjectAggKey | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) | Self::LegacySession(_) => true,
+                    Self::IntegerCast { .. } | Self::JsonCharCast | Self::JsonScalar(_) | Self::JsonObjectAggKey | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BranchNumber(_) | Self::BinaryElt | Self::NumericExtremum(_) | Self::SingleByteSubstringIndex | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) | Self::LegacySession(_) => true,
                 }
             }
             fn is_deterministic(self) -> bool {
                 match self {
                     $(Self::$variant => $deterministic,)*
-                    Self::IntegerCast { .. } | Self::JsonCharCast | Self::JsonScalar(_) | Self::JsonObjectAggKey | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) => true,
+                    Self::IntegerCast { .. } | Self::JsonCharCast | Self::JsonScalar(_) | Self::JsonObjectAggKey | Self::MemberOf(_) | Self::WeightStringTyped(_) | Self::OrdCharset(_) | Self::TemporalString(_) | Self::DecimalString(_) | Self::BranchNumber(_) | Self::BinaryElt | Self::NumericExtremum(_) | Self::SingleByteSubstringIndex | Self::BitString(_) | Self::Field(_) | Self::Math(_) | Self::Network(_) | Self::GeometryConstructor(..) | Self::Spatial(_) | Self::LegacyDeterministic(_) => true,
                     Self::LegacySession(_) => false,
                 }
             }
@@ -561,7 +565,7 @@ scalar_catalog! {
             [("POW", "pow"), ("POWER", "power"), ("LN", "ln"), ("LOG", "log"), ("LOG2", "log2"), ("LOG10", "log10"), ("EXP", "exp")] => (IntegerArith, Double, None, false);
             [("PI", "pi")] => (IntegerArith, Double, None, true);
             [("BIN", "bin")] => (CheapString, VarString, (Bin, 1, 1, Immutable, fixed_string_result(None, true)), true);
-            [("OCT", "oct")] => (CheapString, VarString, None, true);
+            [("OCT", "oct")] => (CheapString, VarString, (Oct, 1, 1, Immutable, fixed_string_result(None, true)), true);
             [("UNHEX", "unhex")] => (CheapString, Blob, None, true);
             [("FIND_IN_SET", "find_in_set"), ("BIT_LENGTH", "bit_length")] => (CheapString, LongLong, None, false);
             [("ELT", "elt"), ("FORMAT", "format"), ("QUOTE", "quote")] => (CheapString, VarString, None, false);
