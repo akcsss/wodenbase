@@ -3111,6 +3111,8 @@ pub struct SessionContext {
     pub(crate) active_txn_isolation: Option<IsolationLevel>,
     pub current_database: String,
     pub(crate) current_graph: Option<crate::engine::executor::graph::GraphRef>,
+    /// Scoped to a single fixed SHOW invocation. Never inherited from SQL text.
+    pub(crate) show_page: Option<Box<super::show::page::MetadataPage>>,
     pub user: String,
     pub host: String,
     pub authenticated_as: AccountKey,
@@ -4222,6 +4224,7 @@ impl SessionContext {
             active_txn_isolation: None,
             current_database: DEFAULT_DATABASE.to_string(),
             current_graph: None,
+            show_page: None,
             user: "root".to_string(),
             host: "localhost".to_string(),
             authenticated_as: AccountKey::new("root", "localhost"),

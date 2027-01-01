@@ -80,6 +80,7 @@ impl ListArgs {
         Ok(Some(crate::sql_service::MetadataPage {
             prefix,
             offset: self.offset.unwrap_or(0),
+            has_more: None,
             limit,
         }))
     }

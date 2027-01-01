@@ -75,11 +75,7 @@ impl Memory {
         Ok(())
     }
 }
-pub struct MetadataPage {
-    pub prefix: String,
-    pub offset: usize,
-    pub limit: usize,
-}
+pub(crate) use crate::engine::show::page::MetadataPage;
 
 /// Ownership carried through classification and SQL even if the caller stops
 /// awaiting. An optional adapter admission lease also covers detached workers.

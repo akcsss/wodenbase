@@ -65,13 +65,25 @@ pub(crate) fn default_database_name() -> String {
     DEFAULT_DATABASE.to_string()
 }
 
+fn dotted_table_key(database: &str, table: &str) -> String {
+    // NUL cannot appear in SQL identifiers. A byte length keeps the two
+    // components injective without reinterpreting literal quote characters.
+    format!("\0{}:{database}{table}", database.len())
+}
+
+/// Ordered catalog scans merge the compact namespace with the length-prefixed
+/// namespace used when either identifier contains a literal dot.
+pub(crate) fn table_key_namespaces(database: &str) -> (Option<String>, String) {
+    let database = normalize_name_cow(database);
+    let compact = (!database.contains('.')).then(|| format!("{database}."));
+    (compact, dotted_table_key(&database, ""))
+}
+
 pub fn table_key(database: &str, table: &str) -> String {
     if database.contains('.') || table.contains('.') {
         let database = normalize_name(database);
         let table = normalize_name(table);
-        // NUL cannot appear in SQL identifiers. A byte length keeps the two
-        // components injective without reinterpreting literal quote characters.
-        return format!("\0{}:{database}{table}", database.len());
+        return dotted_table_key(&database, &table);
     }
     if is_already_normalized(database) && is_already_normalized(table) {
         let mut key = String::with_capacity(database.len() + 1 + table.len());
