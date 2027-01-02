@@ -25,6 +25,8 @@ pub const MAGIC: [u8; 4] = *b"REPL";
 pub const PROTOCOL_VERSION: u32 =
     crate::storage::format_versions::NATIVE_REPLICATION_PROTOCOL_VERSION;
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+// Two LSNs, frame count and byte-string length precede the frame bytes.
+pub(crate) const MAX_WAL_CHUNK_BYTES: usize = MAX_PAYLOAD_BYTES - 24;
 pub const FRAME_HEADER_LEN: usize = 4 + 1 + 4;
 pub const FRAME_TRAILER_LEN: usize = 4;
 

@@ -2219,14 +2219,13 @@ impl VectorIndexFile {
                             WalPayload::full_page_image(relative.clone(), page_id, after.clone())
                         });
                     let mut log = self.log.lock();
-                    let lsn = log.reserve_lsn()?;
-                    if crate::wal::page_lsn(before) >= lsn {
+                    if crate::wal::page_lsn(before) >= log.next_lsn() {
                         return Err(error(
                             crate::error::catalog::ER_GET_ERRNO,
                             "vector page replacement LSN does not follow its base",
                         ));
                     }
-                    log.append_reserved(lsn, 0, payload)?;
+                    let lsn = log.append(0, payload)?;
                     drop(log);
                     stamp_vector_page(&mut after, page_id, lsn);
                     Ok((lsn, after))

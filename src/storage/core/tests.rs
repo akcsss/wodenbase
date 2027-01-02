@@ -24034,6 +24034,58 @@ fn replica_promotion_rollback_physically_compensates_active_rows() {
     );
 }
 
+fn failed_commit_rotation_recovery(buffering: bool) {
+    std::env::set_var("WB_WAL_TXN_BUFFER", if buffering { "1" } else { "0" });
+    std::env::set_var("WB_WAL_SEGMENT_PREP", "0");
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        Database::open_with_config(
+            dir.path(),
+            test_storage_config(DurabilityMode::Strict, false),
+        )
+        .unwrap()
+    };
+    let db = open();
+    pmtx_test_table(&db);
+    let txn = db.begin_txn().unwrap();
+    db.insert_rows(
+        txn,
+        "test.pmtx",
+        vec![vec![Value::Int(1), Value::String("pending".into())]],
+    )
+    .unwrap();
+    let pending = {
+        let mut log = db.log.lock();
+        let cap = log.active_segment_info().size_bytes + 1;
+        log.set_max_segment_bytes(cap);
+        crate::wal::segment_path(log.path().parent().unwrap(), log.active_segment_id() + 1)
+            .with_extension("log.pending")
+    };
+    std::fs::create_dir(&pending).unwrap();
+    let failure = db.commit_txn(txn.txn_id).unwrap_err();
+    std::fs::remove_dir(&pending).unwrap();
+    assert!(!failure.message().contains("Commit outcome unknown"));
+    drop(db);
+    let reopened = open();
+    let rows = reopened
+        .scan_rows(
+            "test.pmtx",
+            TxnView::read_only(u64::MAX, IsolationLevel::ReadCommitted),
+        )
+        .unwrap();
+    assert!(rows.is_empty(), "rejected WAL commit became visible");
+}
+
+#[test]
+fn buffered_commit_rejected_before_wal_rotation_failure() {
+    failed_commit_rotation_recovery(true);
+}
+
+#[test]
+fn eager_commit_rejected_before_wal_rotation_failure() {
+    failed_commit_rotation_recovery(false);
+}
+
 #[test]
 fn published_commit_durability_failure_fail_stops_database() {
     let dir = tempfile::tempdir().unwrap();
@@ -24054,6 +24106,7 @@ fn published_commit_durability_failure_fail_stops_database() {
     let err = crate::storage::txn::with_durability_sync_failure(|| db.commit_txn(txn.txn_id))
         .unwrap_err();
     assert!(err.message().contains("durability"));
+    assert!(err.message().contains("Commit outcome unknown"));
     assert_eq!(
         db.txns.read().status(txn.txn_id),
         Some(TxnStatus::Committed),

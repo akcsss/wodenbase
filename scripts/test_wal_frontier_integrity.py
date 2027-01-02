@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject ambiguous zero-filled WAL damage without modifying acknowledged history.
+"""Reject ambiguous WAL header and payload damage without modifying acknowledged history.
 
 Uses the existing WAL layout without changing its version. Tests incomplete new
 frames and post-ACK zeroing of a final XA PREPARE. Rejection must preserve the
@@ -43,6 +43,18 @@ def inject_frontier(root, written, pending, prepared):
         # Post-ACK damage has exactly the same zero-tail shape as an append
         # interrupted before acknowledgement. A tail-only repair loses the XA.
         assert struct.unpack_from("<H", data, last_offset + 32)[0] == 19
+        if prepared != "payload":
+            damaged = bytearray(data[:offset])
+            if prepared == "zero-header":
+                damaged[last_offset:last_offset + 48] = bytes(48)
+            else:
+                damaged[last_offset + {"magic": 0, "length": 7, "crc": 44}[prepared]] ^= 1
+            with path.open("wb") as wal:
+                wal.write(damaged)
+                wal.flush()
+                os.fsync(wal.fileno())
+            return {"segment": str(path), "offset": last_offset, "damage": prepared,
+                    "lsn": last_lsn, "acknowledged_prepare": True}, data
         end = offset
         start = last_offset + 48 + 512
         assert end > start + 512
@@ -91,9 +103,11 @@ def main():
         parser.error("output must be below /tmp/mydb")
     root.mkdir(parents=True, exist_ok=False)
     results = []
-    for written, pending, prepared in [(48, False, False), (512, False, False),
-                                       (4096, True, False), (512, False, True)]:
-        artifact = root / ("acknowledged-prepare" if prepared else f"written-{written}")
+    cases = [(48, False, None), (512, False, None), (4096, True, None)]
+    cases.extend((512, False, damage) for damage in
+                 ("payload", "magic", "length", "zero-header", "crc"))
+    for written, pending, prepared in cases:
+        artifact = root / (f"acknowledged-prepare-{prepared}" if prepared else f"written-{written}")
         artifact.mkdir()
         server = Server(args.binary.resolve(), artifact, args.buffering)
         connection = None
@@ -116,7 +130,12 @@ def main():
                 try:
                     connection = server.start()
                 except RuntimeError as error:
-                    assert "frame checksum mismatch" in str(error), error
+                    expected_error = {
+                        "magic": "invalid frame magic or length",
+                        "length": "invalid frame magic or length",
+                        "zero-header": "zero header precedes nonzero data",
+                    }.get(prepared, "frame checksum mismatch")
+                    assert expected_error in str(error), error
                 else:
                     raise AssertionError("ambiguous WAL corruption was silently accepted")
                 assert damaged.read_bytes() == original_damage, "rejection modified the source"

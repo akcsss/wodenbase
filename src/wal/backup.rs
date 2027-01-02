@@ -345,7 +345,7 @@ pub(crate) fn visit_raw_prefix(
         if start == 0 || (previous != 0 && start != previous + 1) {
             return Err(error(
                 crate::error::catalog::WB_ER_BACKUP_FAILED,
-                "WAL frame gap",
+                format!("WAL frame gap: previous end {previous}, next start {start}"),
             ));
         }
         if first == 0 {
@@ -476,7 +476,7 @@ pub(crate) fn visit_pinned_range(
         if first != expected {
             return Err(error(
                 crate::error::catalog::WB_ER_BACKUP_FAILED,
-                "pinned WAL gap or split batch",
+                format!("pinned WAL gap or split batch: expected {expected}, found {first}"),
             ));
         }
         visit(first, record.lsn, record.source_time_us, offset, &bytes)?;

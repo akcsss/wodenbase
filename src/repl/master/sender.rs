@@ -512,7 +512,8 @@ where
         .clamp(4 * 1024, env.config.chunk_bytes);
     let _memory = crate::engine::executor::mem_budget::ControlledMemoryCharge::try_new(
         crate::engine::executor::mem_budget::ControlledMemoryCategory::NativeReplicationTransient,
-        requested_chunk_bytes.saturating_mul(3),
+        // WalReader charges its actual allocation through the send.
+        requested_chunk_bytes.saturating_mul(2),
     )?;
     let mut wal_reader = match WalReader::open(&env.log, req.requested_start_lsn) {
         Ok(r) => r,

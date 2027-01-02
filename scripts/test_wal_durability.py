@@ -68,13 +68,13 @@ def run(binary, root, observe=False):
             # transaction without a surviving commit ledger. Probe that case
             # only in observation mode, never count it as a passing gate.
             if retention != '0' or observe:
-                cases += ['tail', 'short-tail']
+                cases += ['tail', 'short-tail', 'partial-payload']
             for case in cases:
                 name = retention + '-' + case
                 destination = root / name
                 clone(source, destination)
                 copied = [destination / p.relative_to(source) for p in effective]
-                if case in ('tail', 'short-tail'):
+                if case in ('tail', 'short-tail', 'partial-payload'):
                     # Drop unused trailing segments too. Otherwise deleting
                     # the final data segment would merely test a middle gap.
                     for spare in wal_files(destination):
@@ -94,7 +94,24 @@ def run(binary, root, observe=False):
                 elif case == 'short-tail':
                     p = copied[-1]
                     data = p.read_bytes()
-                    p.write_bytes(data[:max(64, len(data) // 2)])
+                    # A genuinely partial header can be trimmed. The surviving
+                    # ledger must still reject the missing committed suffix.
+                    assert len(data) >= 64 + 48
+                    p.write_bytes(data[:64 + 17])
+                elif case == 'partial-payload':
+                    # With a complete header, frame validation must fail before
+                    # recovery consults the ledger. Cut inside the first payload.
+                    p = copied[-1]
+                    data = p.read_bytes()
+                    offset = 64
+                    while True:
+                        assert offset + 48 <= len(data)
+                        size = int.from_bytes(data[offset + 4:offset + 8], 'little')
+                        offset += 48
+                        if size:
+                            assert offset + size <= len(data)
+                            p.write_bytes(data[:offset + size // 2])
+                            break
                 before = evidence(destination)
                 row = dict(retention_ms=retention, case=case)
                 try:
@@ -108,6 +125,8 @@ def run(binary, root, observe=False):
                         assert 'WAL' in diagnostic, diagnostic[-1000:]
                         if case in ('tail', 'short-tail'):
                             assert 'commit ledger is ahead' in diagnostic, diagnostic[-1000:]
+                        if case == 'partial-payload':
+                            assert 'invalid frame magic or length' in diagnostic, diagnostic[-1000:]
                     # Salvage cannot repair a missing segment or ledger mismatch.
                     try:
                         forced_process, forced_connection = servers.start(name, free_port(), dict(options, WB_WAL_FORCE_RECOVER='1'))

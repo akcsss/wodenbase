@@ -158,7 +158,13 @@ pub(super) fn collect(db: &Database) -> Vec<(String, String)> {
         // - sync method actually in force (platform/durability-resolved + overrides)
         // - durable lag = appended-but-not-yet-fsynced LSN distance
         "wal_sync_method" => crate::wal::resolved_wal_sync_method().as_str().to_string(),
-        "wal_durable_lag_lsn" => status .current_lsn .saturating_sub(status.durable_lsn) .to_string(),
+        "wal_durable_lag_lsn" => status.wal_appended_lsn.saturating_sub(status.durable_lsn).to_string(),
+        "durability_queue_wait_total_us" => status.durability_queue_wait_total_us.to_string(),
+        "wal_appended_lsn" => status.wal_appended_lsn.to_string(),
+        "wal_directory_syncs" => status.wal_directory_syncs.to_string(),
+        "wal_directory_sync_total_us" => status.wal_directory_sync_total_us.to_string(),
+        "wal_cleanup_failures" => status.wal_cleanup_failures.to_string(),
+        "wal_reader_positions" => status.wal_reader_positions.to_string(),
         "wal_bytes" => status.wal_bytes.to_string(),
         "wal_logical_records" => status.wal_logical_records.to_string(),
         "wal_page_fallback_records" => status.wal_page_fallback_records.to_string(),

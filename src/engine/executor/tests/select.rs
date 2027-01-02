@@ -4901,12 +4901,26 @@ fn show_engine_wb_status_reports_storage_state_after_checkpoint() {
     assert!(status.rows.iter().any(|row| row[1]
         == Value::String("last_checkpoint_unix_ms".into())
         && row[2] != Value::String(String::new())));
+    for name in ["wal_durable_lag_lsn", "checkpoint_age_lsn"] {
+        let row = status
+            .rows
+            .iter()
+            .find(|r| r[1] == Value::String(name.into()))
+            .unwrap();
+        assert_eq!(row[2], Value::String("0".into()), "{name}");
+    }
     for name in [
         "buffer_hits",
         "buffer_misses",
         "row_migrations",
         "undo_bytes",
         "wal_sync_avg_us",
+        "wal_appended_lsn",
+        "wal_directory_syncs",
+        "wal_directory_sync_total_us",
+        "wal_cleanup_failures",
+        "wal_reader_positions",
+        "durability_queue_wait_total_us",
         "reduced_redo_transactions",
         "reduced_redo_skipped_records",
         "reduced_redo_skipped_payload_bytes",

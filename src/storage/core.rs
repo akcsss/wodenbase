@@ -4434,6 +4434,12 @@ enum StartupValidationPath {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageStatus {
+    pub wal_appended_lsn: u64,
+    pub durability_queue_wait_total_us: u64,
+    pub wal_directory_syncs: u64,
+    pub wal_directory_sync_total_us: u64,
+    pub wal_cleanup_failures: u64,
+    pub wal_reader_positions: u64,
     pub durability: &'static str,
     pub current_lsn: u64,
     pub durable_lsn: u64,
