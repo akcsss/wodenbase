@@ -1288,6 +1288,81 @@ impl Database {
             &mut crate::engine::executor::mem_budget::ScopedCharge::tracked())
     }
 
+    /// Keep the original index candidate order (including visibility repairs).
+    /// A heap scan projects only the simple filter columns. Deferred versions
+    /// must use the write view, not SELECT snapshot semantics. Never invoke
+    /// the locking consumer under a heap or buffer-pool latch.
+    pub(crate) fn visit_delete_matches(
+        &self,
+        table: &TableSchema,
+        txn: TxnView,
+        ids: Option<&[RowId]>,
+        columns: &[usize],
+        mut matches: impl FnMut(&[Value]) -> Result<bool, QueryError>,
+        mut accept: impl FnMut(RowId) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
+        use crate::engine::executor::mem_budget::{ScopedCharge, StorageLatchAdmissionScope};
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        self.check_primary_read_view(table, txn)?;
+        let examined = crate::engine::perf_events::RowsExaminedBatch::for_table(table, ids.is_none());
+        let mut values = vec![Value::Null; table.columns.len()];
+        let plan = ProjectedReadPlan::new(columns, table);
+        let mut cache = ScanVisibilityCache::new();
+        let mut test = |id, header: RowHeader, mut projected: Vec<Value>, stored_count| {
+            if header.is_deleted() || !self.row_version_visible_cached(&mut cache, header, txn)? {
+                let Some(row) = self.dml_candidate_row(table, id, txn)? else { return Ok(false); };
+                return matches(&row.values);
+            }
+            if plan.needs_adjustment(&projected, stored_count) {
+                plan.apply(&mut projected, columns, stored_count, table);
+            }
+            for (&i, v) in columns.iter().zip(projected) {
+                values[i] = v;
+            }
+            matches(&values)
+        };
+        if let Some(ids) = ids {
+            for &id in ids {
+                crate::engine::cancel::check_cancelled()?;
+                examined.add(1);
+                if let Some((header, projected, stored)) =
+                    self.read_mvcc_row_columns_with_plan(table.id, id, columns, None)?
+                {
+                    if test(id, header, projected, stored)? && accept(id)? {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let policy = self.scan_cache_policy_for_table(table)?;
+            let end = self.with_heap_read(table.id, |heap| heap.page_count())?;
+            for start in (0..end).step_by(16) {
+                crate::engine::cancel::check_cancelled()?;
+                let mut memory = ScopedCharge::tracked();
+                let mut rows = Vec::new();
+                self.with_heap_read(table.id, |heap| {
+                    let _latch = StorageLatchAdmissionScope::enter();
+                    heap.scan_mvcc_columns_range_until_with_policy(
+                        columns, start, (start + 16).min(end), policy, |row| {
+                            let data = row.values.to_vec();
+                            let bytes = data.allocated_bytes();
+                            memory.push_owned(&mut rows, (row.row_id, row.header, data, row.stored_count), bytes)?;
+                            Ok(false)
+                        },
+                    )
+                })?;
+                for (id, header, data, stored) in rows {
+                    examined.add(1);
+                    if test(id, header, data, stored)? && accept(id)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+
     pub(crate) fn charged_write_candidates(
         &self,
         table: &TableSchema,

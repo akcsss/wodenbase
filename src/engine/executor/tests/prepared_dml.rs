@@ -4082,3 +4082,203 @@ fn point_update_survives_handle_eviction_and_rechecks_ddl() {
         ]
     );
 }
+
+#[test]
+fn limited_delete_projected_heap_and_range_keep_snapshot_and_recover() {
+    let dir = tempfile::tempdir().unwrap();
+    let select = "SELECT id FROM batch_del FORCE INDEX(ki) WHERE k>=1 ORDER BY id";
+    let all: Vec<_> = (1..=800).map(|i| vec![Value::Int(i)]).collect();
+    {
+        let engine = StorageQueryEngine::open(dir.path()).unwrap();
+        engine.execute("CREATE TABLE batch_del(id INT PRIMARY KEY,k INT,payload MEDIUMBLOB,flag INT,KEY ki(k))").unwrap();
+        let values = (1..=800)
+            .map(|i| {
+                format!(
+                    "({i},{i},REPEAT('x',{}),{})",
+                    if i % 100 == 0 { 20000 } else { 10 },
+                    if i % 2 == 0 { "NULL" } else { "1" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute(&format!("INSERT INTO batch_del VALUES {values}"))
+            .unwrap();
+        let mut reader = SessionContext::default();
+        reader.connection_id = 550;
+        engine
+            .execute_with_session(
+                &mut reader,
+                "SET SESSION transaction_isolation='REPEATABLE-READ'",
+            )
+            .unwrap();
+        engine
+            .execute_with_session(&mut reader, "START TRANSACTION WITH CONSISTENT SNAPSHOT")
+            .unwrap();
+        assert_eq!(
+            result_rows(engine.execute_with_session(&mut reader, select).unwrap()),
+            all
+        );
+        let mut writer = SessionContext::default();
+        writer.connection_id = 551;
+        for sql in [
+            "DELETE FROM batch_del WHERE flag IS NULL LIMIT ?",
+            "DELETE FROM batch_del WHERE k>=1 AND flag IS NULL LIMIT ?",
+        ] {
+            let parsed = engine.prepare_cached(&mut writer, sql, 1).unwrap();
+            let mut state = PreparedDmlState::default();
+            engine.execute_with_session(&mut writer, "BEGIN").unwrap();
+            for limit in [0, 257, 400] {
+                engine
+                    .execute_with_session(&mut writer, "SAVEPOINT p")
+                    .unwrap();
+                let n = affected(
+                    fast(
+                        &engine,
+                        &mut writer,
+                        &mut state,
+                        &parsed,
+                        sql,
+                        &[Value::Int(limit)],
+                    )
+                    .unwrap()
+                    .unwrap(),
+                );
+                assert_eq!(n, limit as u64);
+                let rows = result_rows(engine.execute_with_session(&mut writer, select).unwrap());
+                assert_eq!(rows.len(), 800 - limit as usize);
+                assert_eq!(
+                    result_rows(engine.execute_with_session(&mut reader, select).unwrap()),
+                    all
+                );
+                engine
+                    .execute_with_session(&mut writer, "ROLLBACK TO SAVEPOINT p")
+                    .unwrap();
+                assert_eq!(
+                    result_rows(engine.execute_with_session(&mut writer, select).unwrap()),
+                    all
+                );
+            }
+            engine
+                .execute_with_session(&mut writer, "ROLLBACK")
+                .unwrap();
+        }
+        assert_eq!(
+            affected(
+                engine
+                    .execute("DELETE FROM batch_del WHERE k>=1 AND flag IS NULL LIMIT 400")
+                    .unwrap()
+            ),
+            400
+        );
+        assert_eq!(
+            result_rows(engine.execute_with_session(&mut reader, select).unwrap()),
+            all
+        );
+        engine.execute_with_session(&mut reader, "COMMIT").unwrap();
+    }
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    assert_eq!(
+        result_rows(engine.execute(select).unwrap()),
+        all.into_iter().step_by(2).collect::<Vec<_>>()
+    );
+    engine.db_for_tests().check_consistency().unwrap();
+}
+
+#[test]
+fn limited_delete_lock_timeout_rolls_back_earlier_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with_lock_wait_ms(dir.path(), 50);
+    engine
+        .execute("CREATE TABLE del_wait(id INT PRIMARY KEY,k INT,KEY ki(k))")
+        .unwrap();
+    let values = (1..=400)
+        .map(|id| format!("({id},{id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO del_wait VALUES {values}"))
+        .unwrap();
+    let mut holder = SessionContext::default();
+    holder.connection_id = 990;
+    engine.execute_with_session(&mut holder, "BEGIN").unwrap();
+    engine
+        .execute_with_session(
+            &mut holder,
+            "SELECT id FROM del_wait WHERE id=350 FOR UPDATE",
+        )
+        .unwrap();
+    let mut writer = short_lock_wait_session();
+    writer.connection_id = 991;
+    engine.execute_with_session(&mut writer, "BEGIN").unwrap();
+    engine
+        .execute_with_session(&mut writer, "INSERT INTO del_wait VALUES (500,500)")
+        .unwrap();
+    let err = engine
+        .execute_with_session(&mut writer, "DELETE FROM del_wait WHERE k<=400 LIMIT 400")
+        .unwrap_err();
+    assert_eq!(err.code(), 1205);
+    engine
+        .execute_with_session(&mut holder, "ROLLBACK")
+        .unwrap();
+    engine.execute_with_session(&mut writer, "COMMIT").unwrap();
+    let rows = result_rows(
+        engine
+            .execute("SELECT id FROM del_wait FORCE INDEX(ki) WHERE k>=1 ORDER BY id")
+            .unwrap(),
+    );
+    assert_eq!(
+        rows,
+        (1..=400)
+            .chain([500])
+            .map(|id| vec![Value::Int(id)])
+            .collect::<Vec<_>>()
+    );
+    engine.db_for_tests().check_consistency().unwrap();
+}
+
+#[test]
+fn limited_delete_own_writer_does_not_force_a_full_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = StorageQueryEngine::open(dir.path()).unwrap();
+    let mut session = SessionContext::default();
+    let values = (1..=1600)
+        .map(|id| format!("({id},{id},1)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (name, condition) in [("del_seek", "k>=1"), ("del_heap", "flag=1")] {
+        for sql in [
+            format!("CREATE TABLE {name}(id INT PRIMARY KEY,k INT,flag INT,KEY ki(k))"),
+            format!("INSERT INTO {name} VALUES {values}"),
+        ] {
+            engine.execute_with_session(&mut session, &sql).unwrap();
+        }
+        let sql = format!("DELETE FROM {name} WHERE {condition} LIMIT 257");
+        assert_eq!(
+            affected(engine.execute_with_session(&mut session, &sql).unwrap()),
+            257
+        );
+        let summary = result_rows(
+            engine
+                .execute_with_session(
+                    &mut session,
+                    &format!(
+                        "SELECT SUM_ROWS_EXAMINED FROM performance_schema.events_statements_summary_by_digest WHERE DIGEST_TEXT LIKE 'DELETE%{name}%'"
+                    ),
+                )
+                .unwrap(),
+        );
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0][0].to_display_string(), "257", "{name}");
+        assert_eq!(
+            result_rows(
+                engine
+                    .execute(&format!("SELECT id FROM {name} ORDER BY id"))
+                    .unwrap()
+            ),
+            (258..=1600)
+                .map(|i| vec![Value::Int(i)])
+                .collect::<Vec<_>>()
+        );
+    }
+}

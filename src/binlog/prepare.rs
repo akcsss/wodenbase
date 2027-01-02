@@ -63,10 +63,7 @@ impl BinlogSourceManager {
             })
         {
             let spool = EncodedSpool::create(self.dir.parent().expect("binlog directory"), 0)?;
-            for op in &pending.ops {
-                crate::engine::cancel::check_cancelled()?;
-                spool.append(&self.config, op)?;
-            }
+            spool.append_ops(&self.config, &pending.ops)?;
             Body::File(spool)
         } else {
             // Cover the encoded body and the immutable framed chunks which
