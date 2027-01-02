@@ -112,6 +112,14 @@ fn reject_zero_and_middle_gap_before_modifying_segments() {
     }
 }
 
+// These fixtures rotate explicitly. Bound their disk usage even on
+// filesystems that reserve the entire segment when it is created.
+fn rotation_fixture(dir: &Path) -> LogManager {
+    let mut log = LogManager::open(dir).unwrap();
+    log.set_max_segment_bytes(4096);
+    log
+}
+
 fn decision() -> WalPayload {
     WalPayload::CommitTxn {
         commit_scn: 2,
@@ -137,7 +145,7 @@ fn damaged_final_decisions_never_become_short_tails() {
     ] {
         for pending in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let mut log = LogManager::open(dir.path()).unwrap();
+            let mut log = rotation_fixture(dir.path());
             log.append(0, WalPayload::EndTxn).unwrap();
             if pending {
                 log.rotate_segment().unwrap();
@@ -178,7 +186,7 @@ fn damaged_final_decisions_never_become_short_tails() {
 fn single_archive_failure_never_leaves_a_segment_gap() {
     for id in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
-        let mut log = LogManager::open(dir.path()).unwrap();
+        let mut log = rotation_fixture(dir.path());
         for _ in 0..4 {
             log.append(0, WalPayload::EndTxn).unwrap();
             log.rotate_segment().unwrap();
@@ -239,7 +247,7 @@ fn failed_successor_does_not_accept_decisions() {
 #[test]
 fn force_recovery_cannot_bridge_a_corrupt_sealed_segment() {
     let dir = tempfile::tempdir().unwrap();
-    let mut log = LogManager::open(dir.path()).unwrap();
+    let mut log = rotation_fixture(dir.path());
     let path = log.path().to_owned();
     for _ in 0..3 {
         log.append(0, WalPayload::EndTxn).unwrap();
@@ -286,7 +294,7 @@ fn caught_up_reader_keeps_its_offset_and_never_flushes_newer_data() {
 fn unlink_failure_preserves_the_remaining_prefix_across_restart() {
     for id in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
-        let mut manager = LogManager::open(dir.path()).unwrap();
+        let mut manager = rotation_fixture(dir.path());
         for _ in 0..4 {
             manager.append(0, WalPayload::EndTxn).unwrap();
             manager.rotate_segment().unwrap();
@@ -345,7 +353,7 @@ fn active_force_recovery_saves_original_and_allows_normal_reopen() {
 #[test]
 fn reopen_syncs_published_predecessor_before_pending_publication() {
     let dir = tempfile::tempdir().unwrap();
-    let mut log = LogManager::open(dir.path()).unwrap();
+    let mut log = rotation_fixture(dir.path());
     for _ in 0..2 {
         log.append(0, WalPayload::EndTxn).unwrap();
         log.rotate_segment().unwrap();
@@ -428,7 +436,7 @@ fn unused_reservation_can_reopen_but_cannot_be_exported_as_contiguous() {
 #[test]
 fn caught_up_reader_follows_checkpoint_replacement_without_repeating_records() {
     let dir = tempfile::tempdir().unwrap();
-    let log = Arc::new(LogMutex::new(LogManager::open(dir.path()).unwrap()));
+    let log = Arc::new(LogMutex::new(rotation_fixture(dir.path())));
     let mut reader = WalReader::open(&log, 1).unwrap();
     for _ in 0..3 {
         let end = log.lock().append(0, WalPayload::EndTxn).unwrap();
