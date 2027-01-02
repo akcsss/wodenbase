@@ -6079,7 +6079,8 @@ fn visit_segment_records_located_from(
     file.seek(SeekFrom::Start(start_offset)).map_err(io_err)?;
     let metadata = file.metadata().map_err(io_err)?;
     let len = metadata.len();
-    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    static ZERO_BLOCK: [u8; 64 * 1024] = [0; 64 * 1024];
+    let mut reader = std::io::BufReader::with_capacity(ZERO_BLOCK.len(), file);
     let mut offset = start_offset;
     if start_offset > len {
         return Err(error(
@@ -6183,7 +6184,10 @@ fn visit_segment_records_located_from(
                 if n == 0 {
                     return Err(io_err(std::io::ErrorKind::UnexpectedEof.into()));
                 }
-                if buf[..n].iter().any(|&byte| byte != 0) {
+                // Compare whole slices so even unoptimized builds use a bulk
+                // comparison over large preallocated extents. The final
+                // partial block is checked through the last captured byte.
+                if buf[..n] != ZERO_BLOCK[..n] {
                     return Err(error(crate::error::catalog::ER_GET_ERRNO, format!(
                         "corrupt WAL '{}' at offset {offset}: zero header precedes nonzero data or a later frame; refusing tail truncation",
                         path.display()

@@ -446,3 +446,27 @@ fn caught_up_reader_follows_checkpoint_replacement_without_repeating_records() {
         assert!(reader.next_chunk(checkpoint, 4096).unwrap().is_none());
     }
 }
+
+#[test]
+fn zero_padding_checks_every_block_and_the_last_partial_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = LogManager::open(dir.path()).unwrap();
+    let expected = log.append(0, WalPayload::EndTxn).unwrap();
+    let end = log.active_info.size_bytes;
+    let path = log.path().to_owned();
+    drop(log);
+
+    let block = 64 * 1024;
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.resize(2 * block + 17, 0);
+    for index in [block - 1, block, block + 1, 2 * block, bytes.len() - 1] {
+        bytes[index] = 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(LogManager::open(dir.path()).is_err(), "offset {index}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        bytes[index] = 0;
+    }
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(LogManager::open(dir.path()).unwrap().last_lsn(), expected);
+    assert_eq!(fs::metadata(path).unwrap().len(), end);
+}
