@@ -872,3 +872,58 @@ fn locking_union_all_only_logs_committed_changes() {
         vec![vec![Value::Int(10)], vec![Value::Int(21)]]
     );
 }
+
+#[test]
+fn limited_delete_binlog_batches_preserve_savepoints_and_full_images() {
+    let fixture = BinlogFixture::open_strict();
+    let engine = &fixture.engine;
+    engine
+        .execute("CREATE TABLE del_log(id INT PRIMARY KEY, k INT, KEY ki(k))")
+        .unwrap();
+    let values = (1..=800)
+        .map(|id| format!("({id},{id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO del_log VALUES {values}"))
+        .unwrap();
+    let start = fixture.events().len();
+    let mut session = SessionContext::default();
+    for sql in [
+        "BEGIN",
+        "DELETE FROM del_log WHERE k <= 300 LIMIT 300",
+        "SAVEPOINT kept",
+        "DELETE FROM del_log WHERE k > 300 LIMIT 400",
+        "ROLLBACK TO SAVEPOINT kept",
+        "DELETE FROM del_log WHERE k > 500 LIMIT 300",
+        "COMMIT",
+        "BEGIN",
+        "DELETE FROM del_log WHERE id > 0 LIMIT 200",
+        "ROLLBACK",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    let events = fixture.events();
+    let tail = &events[start..];
+    assert_eq!(count_type(tail, GTID_EVENT), 1);
+    assert_eq!(count_type(tail, XID_EVENT), 1);
+    let maps = count_type(tail, TABLE_MAP_EVENT);
+    assert!(maps > 0 && maps < 10, "unexpected map count {maps}");
+    let mut deleted = Vec::new();
+    for event in tail.iter().filter(|e| e.event_type == DELETE_ROWS_EVENT_V2) {
+        // v2 post-header, length-encoded column count, FULL bitmap, then
+        // null bitmap + two signed LONG fields per row. Exclude the CRC32.
+        let bytes = &event.bytes;
+        assert_eq!(&bytes[29..31], &[2, 3]);
+        let body = &bytes[31..bytes.len() - 4];
+        assert_eq!(body.len() % 9, 0);
+        for row in body.chunks_exact(9) {
+            assert_eq!(row[0], 0);
+            assert_eq!(&row[1..5], &row[5..9]);
+            deleted.push(i32::from_le_bytes(row[1..5].try_into().unwrap()));
+        }
+    }
+    deleted.sort_unstable();
+    assert_eq!(deleted, (1..=300).chain(501..=800).collect::<Vec<_>>());
+    engine.db_for_tests().check_consistency().unwrap();
+}

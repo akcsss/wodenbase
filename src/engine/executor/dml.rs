@@ -2488,6 +2488,11 @@ pub(super) fn execute_delete(
     if let Some(response) = execute_ordered_index_delete(db, txn, &stmt, &table)? {
         return Ok(response);
     }
+    if !selection_is_correlated {
+        if let Some(response) = try_limited_delete(db, txn, &stmt, &table)? {
+            return Ok(response);
+        }
+    }
     let recheck = DeleteRecheck::begin(db, &table, txn);
     let correlated = selection_is_correlated.then(|| {
         CorrelatedWriteFilter::new(
@@ -2869,6 +2874,177 @@ fn eval_bound_write_exists(
     eval_bool(&resolved, outer.table, outer.values)
 }
 
+/// Only local comparisons can be evaluated against a sparse, schema-shaped
+/// row. Leave callbacks, volatile expressions and ordering on the general path.
+fn limited_delete_columns(
+    table: &TableSchema,
+    expr: &Expr,
+    columns: &mut Vec<usize>,
+) -> Option<()> {
+    let mut add = |expr: &Expr| {
+        let Expr::Identifier(name) = expr else {
+            return None;
+        };
+        let i = table.column_index(name).ok()?;
+        if !columns.contains(&i) {
+            columns.push(i);
+        }
+        Some(())
+    };
+    let constant = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Literal(_) | Expr::BoundValue(_) | Expr::Placeholder(_)
+        )
+    };
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            limited_delete_columns(table, left, columns)?;
+            limited_delete_columns(table, right, columns)
+        }
+        Expr::Binary { left, op, right } if crate::parser::boolean::is_comparison!(*op) => {
+            if constant(right) {
+                add(left)
+            } else if constant(left) {
+                add(right)
+            } else {
+                None
+            }
+        }
+        Expr::IsNull(inner) | Expr::IsNotNull(inner) => add(inner),
+        _ => None,
+    }
+}
+
+fn try_limited_delete(
+    db: &Arc<Database>,
+    txn: TxnView,
+    stmt: &Delete,
+    table: &TableSchema,
+) -> Result<Option<QueryResponse>, QueryError> {
+    if stmt.limit.is_none()
+        || !stmt.order_by.is_empty()
+        || stmt.ignore
+        || stmt.returning.is_some()
+        || table.is_partitioned()
+        || !table.fk_referenced_by.is_empty()
+        || table_has_delete_triggers(db, &stmt.table)
+        || crate::engine::rls::might_require_binding(db, table)
+        || table.indexes.iter().any(|index| {
+            !index.index_type.eq_ignore_ascii_case("BTREE")
+                || index.has_expression_parts()
+                || index.has_multi_valued_parts()
+                || index.predicate.is_some()
+                || index.is_global()
+        })
+    {
+        return Ok(None);
+    }
+    let Some(expr) = &stmt.selection else {
+        return Ok(None);
+    };
+    let mut columns = Vec::new();
+    if limited_delete_columns(table, expr, &mut columns).is_none() {
+        return Ok(None);
+    }
+    columns.sort_unstable();
+    let Some(limit) = optional_limit_value(stmt.limit.as_ref())?.filter(|n| *n > 0) else {
+        return Ok(None);
+    };
+    let recheck = DeleteRecheck::begin(db, table, txn);
+    let filter = CompiledWritePredicate::compile(expr, table);
+    let predicate = |values: &[Value]| filter.eval_bool(table, values);
+    let mut memory = mem_budget::ScopedCharge::tracked();
+    let mut pending = Vec::new();
+    let mut count = 0;
+    // If a writer can retire a candidate while we wait, freeze the original
+    // matches before locking. Otherwise stop as soon as the locked window
+    // succeeds. Losing a race resumes the scan at the next physical row.
+    let freeze = db.has_other_write_txns(txn.txn_id);
+    let mut accept = |id| {
+        memory.push_owned(&mut pending, id, 0)?;
+        if !freeze && pending.len() == limit - count {
+            count +=
+                db.delete_prefiltered_window(table, txn, &pending, limit - count, &predicate)?;
+            pending.clear();
+        }
+        Ok(count == limit)
+    };
+    // An uncontended scalar range can seek in small chunks. Retain the
+    // ordinary write planner's complete repair set for contested reads.
+    let cursor = match super::indexes::plan_write_candidates(table, expr) {
+        Some(super::indexes::WriteCandidateAccess::Single(
+            index,
+            super::indexes::EngineIndexAccess::Range { low, high },
+        )) if !freeze
+            && !index.has_prefix_columns()
+            && index.included_columns.is_empty()
+            && !db.has_pending_index_repairs_for(table.id, &index.name) =>
+        {
+            db.check_index_read_view(table, index, txn)?;
+            let current = TxnView {
+                snapshot_scn: u64::MAX,
+                ..txn
+            };
+            Some(db.range_index_snapshot_cursor(table, index, low, high, current)?)
+        }
+        _ => None,
+    };
+    if let Some(mut cursor) = cursor {
+        let mut done = false;
+        while !done {
+            crate::engine::cancel::check_cancelled()?;
+            let chunk = cursor.next_chunk(limit.min(1024))?;
+            if chunk.is_empty() {
+                break;
+            }
+            crate::engine::api::add_statement_dml_candidate_rows(chunk.len() as u64);
+            let ids = chunk.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+            db.visit_delete_matches(table, txn, Some(&ids), &columns, &predicate, |id| {
+                done = accept(id)?;
+                Ok(done)
+            })?;
+        }
+    } else {
+        let ids = candidate_row_ids_for_write(db, txn, table, Some(expr))?;
+        db.visit_delete_matches(
+            table,
+            txn,
+            ids.as_deref().map(Vec::as_slice),
+            &columns,
+            &predicate,
+            accept,
+        )?;
+    }
+    if !pending.is_empty() {
+        count += db.delete_prefiltered_window(table, txn, &pending, limit - count, &predicate)?;
+    }
+    drop((pending, memory));
+    let mut retry = None;
+    while count < limit {
+        let refs = recheck.replacements(db, txn, table, &mut retry)?;
+        if refs.is_empty() {
+            break;
+        }
+        for row in refs {
+            crate::engine::cancel::check_cancelled()?;
+            if db.delete_row_by_id_at_if(txn, table, row.storage_id, row.row_id, &predicate)? {
+                count += 1;
+                if count == limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(QueryResponse::OkAffected {
+        affected_rows: count as u64,
+    }))
+}
+
 pub(super) fn execute_delete_borrowed_simple(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -2901,6 +3077,9 @@ pub(super) fn execute_delete_borrowed_simple(
         crate::engine::expr::validate_dml_temporal_functions(selection)?;
     }
     if let Some(response) = execute_ordered_index_delete(db, txn, stmt, &table)? {
+        return Ok(Some(response));
+    }
+    if let Some(response) = try_limited_delete(db, txn, stmt, &table)? {
         return Ok(Some(response));
     }
     let compiled_selection = stmt

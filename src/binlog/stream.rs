@@ -3,6 +3,8 @@ use super::*;
 use crate::engine::executor::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
 use crate::engine::executor::spill_quota::ProtocolSpillFile;
 
+const SPOOL_BUFFER: usize = 64 * 1024;
+
 pub(super) struct EncodedSpool {
     file: parking_lot::Mutex<ProtocolSpillFile>,
     body_bytes: AtomicU64,
@@ -32,46 +34,72 @@ impl EncodedSpool {
         }))
     }
     pub(super) fn append(&self, config: &BinlogConfig, op: &BinlogTxnOp) -> Result<(), QueryError> {
-        let _input = ControlledMemoryCharge::try_new(
-            ControlledMemoryCategory::BinlogTransient,
-            binlog_op_nested_bytes(op),
-        )?;
-        let events = encode_pending_ops(std::slice::from_ref(op))?;
-        let _encoded = ControlledMemoryCharge::try_new(
-            ControlledMemoryCategory::BinlogTransient,
-            events.iter().map(|(_, bytes, _)| bytes.capacity()).sum(),
-        )?;
-        let mut file = self.file.lock();
-        let mut checksum = self.checksum.lock();
-        for (kind, payload, force) in events {
-            crate::engine::cancel::check_cancelled()?;
-            let length = u32::try_from(payload.len()).map_err(|_| {
-                error(
-                    crate::error::catalog::ER_TOO_BIG_ROWSIZE,
-                    "binlog spool event exceeds u32",
+        self.append_ops(config, std::slice::from_ref(op))
+    }
+
+    // Batch the private prepare spool only. Incremental producers must still
+    // observe quota and I/O errors before each append returns.
+    pub(super) fn append_ops(
+        &self,
+        config: &BinlogConfig,
+        ops: &[BinlogTxnOp],
+    ) -> Result<(), QueryError> {
+        let buffer = (ops.len() > 1)
+            .then(|| {
+                ControlledMemoryCharge::try_new_optional(
+                    ControlledMemoryCategory::BinlogTransient,
+                    SPOOL_BUFFER,
                 )
-            })?;
-            let mut header = [0u8; 6];
-            header[0] = kind;
-            header[1] = force as u8;
-            header[2..].copy_from_slice(&length.to_le_bytes());
-            file.write_all(&header)
-                .and_then(|_| file.write_all(&payload))
-                .map_err(spill_error)?;
-            if kind == QUERY_EVENT {
-                self.may_have_statement.store(true, Ordering::Relaxed);
+            })
+            .flatten();
+        let mut handle = self.file.lock();
+        let mut file = std::io::BufWriter::with_capacity(
+            if buffer.is_some() { SPOOL_BUFFER } else { 0 },
+            &mut *handle,
+        );
+        let mut checksum = self.checksum.lock();
+        for op in ops {
+            crate::engine::cancel::check_cancelled()?;
+            let _input = ControlledMemoryCharge::try_new(
+                ControlledMemoryCategory::BinlogTransient,
+                binlog_op_nested_bytes(op),
+            )?;
+            let events = encode_pending_ops(std::slice::from_ref(op))?;
+            let _encoded = ControlledMemoryCharge::try_new(
+                ControlledMemoryCategory::BinlogTransient,
+                events.iter().map(|(_, bytes, _)| bytes.capacity()).sum(),
+            )?;
+            for (kind, payload, force) in events {
+                crate::engine::cancel::check_cancelled()?;
+                let length = u32::try_from(payload.len()).map_err(|_| {
+                    error(
+                        crate::error::catalog::ER_TOO_BIG_ROWSIZE,
+                        "binlog spool event exceeds u32",
+                    )
+                })?;
+                let mut header = [0u8; 6];
+                header[0] = kind;
+                header[1] = force as u8;
+                header[2..].copy_from_slice(&length.to_le_bytes());
+                file.write_all(&header)
+                    .and_then(|_| file.write_all(&payload))
+                    .map_err(spill_error)?;
+                if kind == QUERY_EVENT {
+                    self.may_have_statement.store(true, Ordering::Relaxed);
+                }
+                checksum.update(&header);
+                checksum.update(&payload);
+                self.body_bytes.fetch_add(
+                    encoded_event_size(config, payload.len(), force)?,
+                    Ordering::Relaxed,
+                );
+                self.file_bytes
+                    .fetch_add(payload.len() as u64 + 6, Ordering::Relaxed);
+                self.max_payload
+                    .fetch_max(payload.len() as u64, Ordering::Relaxed);
             }
-            checksum.update(&header);
-            checksum.update(&payload);
-            self.body_bytes.fetch_add(
-                encoded_event_size(config, payload.len(), force)?,
-                Ordering::Relaxed,
-            );
-            self.file_bytes
-                .fetch_add(payload.len() as u64 + 6, Ordering::Relaxed);
-            self.max_payload
-                .fetch_max(payload.len() as u64, Ordering::Relaxed);
         }
+        file.flush().map_err(spill_error)?;
         Ok(())
     }
 
@@ -89,6 +117,13 @@ impl EncodedSpool {
         )?;
         let mut file = self.file.lock();
         file.rewind()?;
+        let buffers = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::BinlogTransient,
+            SPOOL_BUFFER * 2,
+        );
+        let capacity = if buffers.is_some() { SPOOL_BUFFER } else { 0 };
+        let mut file = std::io::BufReader::with_capacity(capacity, &mut *file);
+        let mut output = Vec::with_capacity(capacity);
         let mut remaining = self.file_bytes.load(Ordering::Relaxed);
         let mut checksum = Hasher::new();
         let mut calls = 0;
@@ -105,15 +140,28 @@ impl EncodedSpool {
             checksum.update(&header);
             checksum.update(&payload);
             let encoded = encode_event(config, header[0], position, &payload, header[1] != 0);
-            writer.write_all(&encoded).map_err(io_error)?;
+            if !output.is_empty() && encoded.len() > capacity - output.len() {
+                writer.write_all(&output).map_err(io_error)?;
+                calls += 1;
+                output.clear();
+            }
+            if encoded.len() >= capacity {
+                writer.write_all(&encoded).map_err(io_error)?;
+                calls += 1;
+            } else {
+                output.extend_from_slice(&encoded);
+            }
             position += encoded.len() as u64;
             remaining -= length as u64 + 6;
-            calls += 1;
         }
         if checksum.finalize() != self.checksum.lock().clone().finalize()
             || position - start != self.body_bytes.load(Ordering::Relaxed)
         {
             return Err(stream_error("binlog spool checksum or length mismatch"));
+        }
+        if !output.is_empty() {
+            writer.write_all(&output).map_err(io_error)?;
+            calls += 1;
         }
         Ok((calls, position - start))
     }
@@ -275,5 +323,51 @@ impl BinlogSourceManager {
             force_sync: false,
             published: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_spool_preserves_event_positions_payloads_and_checksums() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::super::tests::test_config(dir.path());
+        for checksum in [BinlogChecksum::None, BinlogChecksum::Crc32] {
+            config.checksum = checksum;
+            let spool = EncodedSpool::create(dir.path(), 0).unwrap();
+            let ops: Vec<_> = (0..400)
+                .map(|i| {
+                    let size = if i == 200 { SPOOL_BUFFER + 13 } else { 383 };
+                    BinlogTxnOp::Encoded {
+                        events: vec![(DELETE_ROWS_EVENT_V2, vec![i as u8; size], false)],
+                    }
+                })
+                .collect();
+            spool.append_ops(&config, &ops).unwrap();
+            let path = dir.path().join("body");
+            let mut writer = File::create(&path).unwrap();
+            let (calls, written) = spool.write_body(&config, &mut writer, 123).unwrap();
+            drop(writer);
+            assert!(calls < 10, "{calls} writes");
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes.len() as u64, written);
+            let mut offset = 0;
+            for (kind, payload, force) in encode_pending_ops(&ops).unwrap() {
+                let timestamp = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                let expected = encode_event_with_timestamp(
+                    &config,
+                    kind,
+                    timestamp,
+                    123 + offset as u64,
+                    &payload,
+                    force,
+                );
+                assert_eq!(&bytes[offset..offset + expected.len()], expected.as_slice());
+                offset += expected.len();
+            }
+            assert_eq!(offset, bytes.len());
+        }
     }
 }

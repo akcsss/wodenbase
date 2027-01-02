@@ -3281,10 +3281,24 @@ impl Database {
             }, bytes)?;
         }
         self.lock_delete_unique_keys(txn.txn_id, &table, &deletes)?;
+        let deleted_count = self.apply_locked_deletes(txn, &table, deletes, true)?;
+        _io.rows(deleted_count as u64);
+        Ok(deleted_count)
+    }
+
+    // Both entry points own the row and unique-key locks before publishing
+    // any tombstones. Keep WAL, undo, index retirement and row images together.
+    fn apply_locked_deletes(
+        &self,
+        txn: TxnView,
+        table: &TableSchema,
+        mut deletes: Vec<DmlDelete>,
+        allow_retention: bool,
+    ) -> Result<usize, QueryError> {
         let mut heap_writes = Vec::with_capacity(deletes.len().min(256));
         let mut vector_undo_ids =
-            table_has_deferred_ann_indexes(&table).then(|| Vec::with_capacity(deletes.len()));
-        let retain_index_entries = !is_temp_table_id(table.id)
+            table_has_deferred_ann_indexes(table).then(|| Vec::with_capacity(deletes.len()));
+        let retain_index_entries = allow_retention && !is_temp_table_id(table.id)
             && txn.txn_id != 0
             && current_redo_enabled()
             && table.indexes.iter().any(index_supports_delete_mark);
@@ -3345,11 +3359,11 @@ impl Database {
             .collect::<Vec<_>>();
         self.note_zone_map_deletes(txn.txn_id, table.id, &deleted_row_ids)?;
         let mut fulltext = FulltextWriteBatch::default();
-        self.delete_index_batches_deferred(txn.txn_id, &table, &deletes, &mut fulltext)?;
+        self.delete_index_batches_deferred(txn.txn_id, table, &deletes, &mut fulltext)?;
         self.maintain_fulltext_batch(
             fulltext,
             txn.txn_id,
-            &table,
+            table,
             table.id,
             deletes.iter().map(|delete| (Some(delete.values.as_slice()), None)),
         )?;
@@ -3360,7 +3374,7 @@ impl Database {
                 self.defer_vector_delete(
                     txn.txn_id,
                     undo_id,
-                    &table,
+                    table,
                     &delete.values,
                     delete.row_id,
                     table.id,
@@ -3375,22 +3389,136 @@ impl Database {
         );
         self.record_non_temp_table_modifications(
             txn.txn_id,
-            &table,
+            table,
             deletes.len() as u64,
             -(deletes.len().min(i64::MAX as usize) as i64),
         )?;
         let deleted_count = deletes.len();
-        if crate::binlog::should_record_table_rows(&table) {
+        if crate::binlog::should_record_table_rows(table) {
             crate::binlog::record_delete_rows(
                 txn.txn_id,
-                &table,
+                table,
                 deletes.into_iter().map(|delete| delete.values).collect(),
             )?;
         }
-        _io.rows(deleted_count as u64);
         self.dml_stats.record_deletes(deleted_count as u64);
         crate::engine::cancel::check_cancelled()?;
         Ok(deleted_count)
+    }
+
+    fn lock_matching_delete(
+        &self,
+        txn: TxnView,
+        table: &TableSchema,
+        storage_id: u64,
+        row_id: RowId,
+        heap: &HeapHandle,
+        layout: Option<&mut Option<DmlRowLayout>>,
+        predicate: &mut impl FnMut(&[Value]) -> Result<bool, QueryError>,
+    ) -> Result<Option<MvccStoredRow>, QueryError> {
+        // Lock the known row id before decoding its payload. Besides removing
+        // the normal read-lock-reread duplication, this makes a contended
+        // nonblocking prepared DELETE fail before row materialisation.
+        let held_before =
+            txn.txn_id != 0 && self.txn_holds_row_lock(txn.txn_id, storage_id, row_id);
+        if txn.txn_id != 0 {
+            self.acquire_row_lock_blocking(txn.txn_id, storage_id, row_id, LockMode::Exclusive)?;
+        }
+        let Some(current) = Self::read_mvcc_row_layout(heap, row_id, layout)? else {
+            if txn.txn_id != 0 && !held_before {
+                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
+            }
+            return Ok(None);
+        };
+        if current.header.is_deleted() {
+            self.note_retired_delete_candidate(txn, storage_id, &current)?;
+            if txn.txn_id != 0 && !held_before {
+                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
+            }
+            return Ok(None);
+        }
+        let mut predicate_values = current.values.clone();
+        Self::pad_full_row_to_schema(&mut predicate_values, table);
+        if !self.row_security_old(
+            txn,
+            table,
+            crate::parser::rls::Command::Delete,
+            &predicate_values,
+        )? {
+            if txn.txn_id != 0 && !held_before {
+                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
+            }
+            return Ok(None);
+        }
+        if !predicate(&predicate_values)? {
+            if txn.txn_id != 0 && !held_before {
+                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
+            }
+            return Ok(None);
+        }
+        Ok(Some(current))
+    }
+
+    /// Consume a prefiltered window in candidate order. A lost match releases
+    /// only a newly acquired lock and never uses up the successful-row limit.
+    pub(crate) fn delete_prefiltered_window(
+        &self,
+        table: &TableSchema,
+        txn: TxnView,
+        ids: &[RowId],
+        limit: usize,
+        mut predicate: impl FnMut(&[Value]) -> Result<bool, QueryError>,
+    ) -> Result<usize, QueryError> {
+        use crate::engine::executor::memory_footprint::AllocatedBytes;
+        if table.database == crate::recyclebin::DATABASE {
+            return Err(crate::recyclebin::failure("recycle-bin objects are read only"));
+        }
+        self.check_dml_allowed_for_table(txn, table.id)?;
+        let io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(table, None, false), 3, 1, 0);
+        self.acquire_table_write_binding(txn.txn_id, table)?;
+        let heap = self.heap_handle(table.id)?;
+        let mut count = 0;
+        let mut remaining = ids.iter().copied();
+        while count < limit && remaining.len() != 0 {
+            let mut memory = crate::engine::executor::mem_budget::ScopedCharge::tracked();
+            let mut deletes = Vec::new();
+            let mut seen = HashSet::new();
+            let mut bytes = 0;
+            for row_id in remaining.by_ref().take(256) {
+                crate::engine::cancel::check_cancelled()?;
+                // A repaired index can yield the same physical row twice.
+                // Duplicates from earlier windows already see our tombstone.
+                if !seen.insert(row_id) {
+                    continue;
+                }
+                let mut layout = None;
+                let Some(row) = self.lock_matching_delete(
+                    txn, table, table.id, row_id, &heap, Some(&mut layout), &mut predicate,
+                )? else { continue };
+                self.lock_unique_keys_for_stored_values(txn.txn_id, table, &row.values)?;
+                let size = row.values.allocated_bytes();
+                memory.push_owned(&mut deletes, DmlDelete {
+                    layout,
+                    row_id,
+                    header: row.header,
+                    values: row.values,
+                    retain_index_entries: false,
+                }, size)?;
+                bytes += size;
+                if count + deletes.len() == limit || bytes >= 1024 * 1024 {
+                    break;
+                }
+            }
+            if !deletes.is_empty() {
+                // LIMIT callers may immediately resume the same range or
+                // acquire DDL locks. Unlink secondary entries in this batch
+                // instead of leaving another IX lease for background purge.
+                count += self.apply_locked_deletes(txn, table, deletes, false)?;
+                self.maybe_flush_txn_wal_buffer(txn.txn_id)?;
+            }
+        }
+        io.rows(count as u64);
+        Ok(count)
     }
 
     pub fn delete_row_by_id(
@@ -3441,50 +3569,16 @@ impl Database {
         self.check_dml_allowed_for_table(txn, table.id)?;
         let _io = crate::engine::perf_io::Observation::new(crate::engine::perf_io::table(&table, None, false), 3, 1, 0);
         self.acquire_table_write_binding(txn.txn_id, &table)?;
-        // Lock the known row id before decoding its payload. Besides removing
-        // the normal read-lock-reread duplication, this makes a contended
-        // nonblocking prepared DELETE fail before row materialisation.
-        let held_before =
-            txn.txn_id != 0 && self.txn_holds_row_lock(txn.txn_id, storage_id, row_id);
-        if txn.txn_id != 0 {
-            self.acquire_row_lock_blocking(txn.txn_id, storage_id, row_id, LockMode::Exclusive)?;
-        }
-        let Some(current) = self.read_mvcc_row(storage_id, row_id)? else {
-            if txn.txn_id != 0 && !held_before {
-                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
-            }
-            return Ok(false);
-        };
-        if current.header.is_deleted() {
-            self.note_retired_delete_candidate(txn, storage_id, &current)?;
-            if txn.txn_id != 0 && !held_before {
-                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
-            }
-            return Ok(false);
-        }
-        let mut predicate_values = current.values.clone();
-        Self::pad_full_row_to_schema(&mut predicate_values, table);
         let _rowid_scope = crate::storage::rowid::RowScope::enter(
             table,
             crate::storage::DmlRowRef { storage_id, row_id },
         )?;
-        if !self.row_security_old(
-            txn,
-            table,
-            crate::parser::rls::Command::Delete,
-            &predicate_values,
-        )? {
-            if txn.txn_id != 0 && !held_before {
-                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
-            }
+        let heap = self.heap_handle(storage_id)?;
+        let Some(current) = self.lock_matching_delete(
+            txn, table, storage_id, row_id, &heap, None, &mut predicate,
+        )? else {
             return Ok(false);
-        }
-        if !predicate(&predicate_values)? {
-            if txn.txn_id != 0 && !held_before {
-                self.release_new_point_row_lock(txn.txn_id, storage_id, row_id);
-            }
-            return Ok(false);
-        }
+        };
         let cascade_savepoint = (txn.txn_id != 0
             && table.fk_referenced_by.iter().any(|fk| {
                 !matches!(

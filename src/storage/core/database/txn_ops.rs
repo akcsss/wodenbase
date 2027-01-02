@@ -7709,6 +7709,16 @@ impl Database {
             || self.sequences.active_writes.load(Ordering::SeqCst) > 0
     }
 
+    /// Write-first statements already own a writer slot. Read-first
+    /// transactions may still be unpromoted, so do not subtract a writer
+    /// without checking both the count and the slot under the same latch.
+    pub(crate) fn has_other_write_txns(&self, txn_id: u64) -> bool {
+        let txns = self.txns.read();
+        let own_writer = txns.active_slot(txn_id).is_ok_and(|slot| slot.is_writer);
+        txns.active_write_count > usize::from(own_writer)
+            || self.sequences.active_writes.load(Ordering::SeqCst) > 0
+    }
+
     pub(crate) fn backup_maintenance_capture_guard(
         &self,
     ) -> Result<
